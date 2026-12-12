@@ -230,23 +230,15 @@ def _clean_color_tags(text: str) -> str:
     """清理颜色标记：确保 [red]/[blue] 标签在单行内闭合，否则去除。"""
     result = []
     for line in text.split('\n'):
-        has_red = '[red]' in line or '[/red]' in line
-        has_blue = '[blue]' in line or '[/blue]' in line
-        if has_red or has_blue:
-            # 必须在一行内正确匹配 [tag]...[/tag]
-            valid = False
-            for tag in ('red', 'blue'):
-                open_tag = f'[{tag}]'
-                close_tag = f'[/{tag}]'
-                if open_tag in line and close_tag in line:
-                    # 确保开标签在闭标签之前，且只跨一行
-                    open_idx = line.index(open_tag)
-                    close_idx = line.index(close_tag)
-                    if open_idx < close_idx:
-                        valid = True
-                        break
-            if not valid:
-                line = re.sub(r'\[/?red\]|\[/?blue\]', '', line)
+        for tag in ('red', 'blue'):
+            pattern = r'\[/?{0}\]'.format(tag)
+            depth = 0
+            for marker in re.findall(pattern, line):
+                depth += -1 if marker.startswith('[/') else 1
+                if depth < 0:
+                    break
+            if depth != 0:
+                line = re.sub(pattern, '', line)
         result.append(line)
     return '\n'.join(result)
 

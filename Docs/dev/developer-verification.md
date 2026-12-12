@@ -62,6 +62,14 @@ python -m playwright install chromium
 
 ## 建议使用方式
 
+### 属性测试与重构证据
+
+历史修复对应关系、性能统计口径、形式化模型及其未覆盖边界见
+[性能与正确性重构记录](refactor-evidence.md)。
+`python -m pytest tests -q` 自动隔离数据库与每个测试的行为策略文件。
+默认属性检查最多生成 200 个样例；`HYPOTHESIS_PROFILE=deep` 提升到 2,000。
+Z3 证明入口为 `python tools/prove_agent_invariants.py`，不会连接 QQ 或生产数据库。
+
 - 日常修改后先跑：`python tools/verify_features.py`。
 - 修改渲染、记忆、命令等局部功能时，优先跑对应 suite 或 case。
 - 发版前跑：`python tools/verify_features.py --suite all`，并按需追加 `--online` 检查外部依赖。

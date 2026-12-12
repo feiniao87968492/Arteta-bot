@@ -4,6 +4,7 @@ import logging
 import os
 import sys
 import time
+from uuid import uuid4
 from datetime import datetime
 
 # 系统 sqlite3 可能过旧（ChromaDB 要求 >= 3.35.0），使用 pysqlite3-binary 替代
@@ -66,6 +67,30 @@ def build_memory_document(user_id: str, nickname: str, aliases: list, user_msg: 
     )
 
 
+def _clip(text: str, budget: int) -> str:
+    if len(text) <= budget:
+        return text
+    return text[:budget - 3] + "..." if budget >= 4 else text[:budget]
+
+
+def build_bounded_memory_document(user_id: str, nickname: str, aliases: list, user_msg: str, assistant_reply: str) -> str:
+    content = build_memory_document(user_id, nickname, aliases, user_msg, assistant_reply)
+    if len(content) <= MAX_DOC_LENGTH:
+        return content
+    header = build_memory_document(user_id, nickname, aliases, "", "")
+    if len(header) > MAX_DOC_LENGTH - 40:
+        alias_text = "、".join(_dedupe_aliases(nickname, aliases))
+        header = build_memory_document(
+            _clip(user_id, 64), _clip(nickname, 64), [_clip(alias_text, 128)], "", "",
+        )
+    available = MAX_DOC_LENGTH - len(header)
+    user_budget = min(len(user_msg), max(20, int(available * 0.4)))
+    assistant_budget = min(len(assistant_reply), available - user_budget)
+    user_budget = min(len(user_msg), available - assistant_budget)
+    prefix = header.rsplit("\nAssistant: ", 1)[0]
+    return prefix + _clip(user_msg, user_budget) + "\nAssistant: " + _clip(assistant_reply, assistant_budget)
+
+
 class MemoryStore:
     """ChromaDB 记忆存储封装，全局单例"""
 
@@ -97,24 +122,12 @@ class MemoryStore:
         if not self._ready:
             return
 
-        content = build_memory_document(user_id, nickname or user_id, aliases or [], user_msg, assistant_reply)
-        if len(content) > MAX_DOC_LENGTH:
-            # 不再简单从末尾截断（会丢掉 Assistant 发言），改为分别截断两部分
-            header = build_memory_document(user_id, nickname or user_id, aliases or [], "", "")
-            header_len = len(header)
-            available = MAX_DOC_LENGTH - header_len
-            # 给 Assistant 留更多空间（60%），因为大模型回复通常比用户消息更长
-            user_budget = max(20, int(available * 0.4))
-            asst_budget = max(20, available - user_budget)
-            truncated_user = user_msg[:user_budget] + ("..." if len(user_msg) > user_budget else "")
-            truncated_asst = assistant_reply[:asst_budget] + ("..." if len(assistant_reply) > asst_budget else "")
-            content = build_memory_document(user_id, nickname or user_id, aliases or [], truncated_user, truncated_asst)
-            # 兜底：如果仍然超长（罕见），再从末尾硬截断
-            if len(content) > MAX_DOC_LENGTH:
-                content = content[:MAX_DOC_LENGTH]
+        content = build_bounded_memory_document(
+            user_id, nickname or user_id, aliases or [], user_msg, assistant_reply,
+        )
 
         ts = time.time()
-        doc_id = f"{group_id}_{int(ts)}_{user_id[-8:]}"
+        doc_id = uuid4().hex
 
         try:
             self.collection.add(

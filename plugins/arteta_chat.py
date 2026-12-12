@@ -2502,6 +2502,13 @@ async def handle_algo(bot: Bot, event: MessageEvent):
     answer = await solve_algorithm_problem(tool_context, question=user_text)
 
     if answer:
+        memory_store.add_memory(
+            tool_context.group_id,
+            tool_context.user_id,
+            user_text,
+            answer,
+            nickname=tool_context.nickname,
+        )
         try:
             if needs_html_render(answer):
                 html_answer = style_tags_to_html(answer)

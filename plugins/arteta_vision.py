@@ -65,7 +65,7 @@ def _normalize_image_data_url(data_url: str) -> str:
     if max(w, h) <= _MAX_IMAGE_DIM:
         return data_url
     ratio = _MAX_IMAGE_DIM / max(w, h)
-    new_size = (int(w * ratio), int(h * ratio))
+    new_size = (max(1, int(w * ratio)), max(1, int(h * ratio)))
     img = img.resize(new_size, Image.LANCZOS)
     buf = io.BytesIO()
     img.convert("RGB").save(buf, format="JPEG", quality=_JPEG_QUALITY)

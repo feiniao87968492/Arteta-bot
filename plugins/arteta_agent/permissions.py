@@ -4,6 +4,11 @@ from .context import ToolContext
 from .registry import ToolSpec
 
 
+def group_scope_allowed(ctx: ToolContext, args: dict) -> bool:
+    target_group = str(args.get("group_id") or ctx.group_id)
+    return bool(ctx.is_admin) or target_group == str(ctx.group_id)
+
+
 def check_permission(spec: ToolSpec, ctx: ToolContext, args: dict) -> Tuple[bool, str]:
     # Permission levels are intentionally coarse: read/generate tools can run,
     # state-changing tools need confirmation, and admin tools require admin +

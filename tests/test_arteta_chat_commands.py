@@ -95,6 +95,7 @@ def install_chat_import_stubs(memory_module, config_values=None):
 
     httpx_mod = types.ModuleType("httpx")
     httpx_mod.AsyncClient = object
+    httpx_mod.Response = object
     httpx_mod.TimeoutException = type("TimeoutException", (Exception,), {})
     httpx_mod.TransportError = type("TransportError", (Exception,), {})
     remember("httpx", httpx_mod)

@@ -177,83 +177,65 @@ class AgentRuntimeRunner:
                 index += 1
                 continue
             batch = self._parallel_safe_batch(calls, index, config, completed_call_ids)
+            if config.max_tool_calls > 0:
+                remaining = max(1, config.max_tool_calls - state.tool_call_count)
+                batch = batch[:remaining]
             await self._emit_progress(AgentProgressEvent(
                 kind=PROGRESS_TOOL_BATCH_STARTED,
                 tools=[self._progress_call_from_tool_call(tool_call) for tool_call in batch],
             ), state)
             started = time.monotonic()
+            for offset, tool_call in enumerate(batch):
+                call_id = str((tool_call or {}).get("id") or "")
+                dependencies = config.tool_call_dependencies.get(call_id, [])
+                guard_reason = (
+                    "unmet tool dependency"
+                    if any(str(item) not in completed_call_ids for item in dependencies)
+                    else guard.before_tool_call(tool_call, state.tool_call_count + offset)
+                )
+                if guard_reason:
+                    state.stop_reason = STOP_REASON_LOOP_GUARD
+                    await self._emit_progress(AgentProgressEvent(
+                        kind=PROGRESS_RUNTIME_STOPPED,
+                        status=STOP_REASON_LOOP_GUARD,
+                        metadata={"stop_reason": STOP_REASON_LOOP_GUARD},
+                    ), state)
+                    return AgentRunResult(loop_guard_message(guard_reason), STOP_REASON_LOOP_GUARD, state)
             if len(batch) > 1:
-                for tool_call in batch:
-                    guard_reason = guard.before_tool_call(tool_call, state.tool_call_count)
-                    if guard_reason:
-                        state.stop_reason = STOP_REASON_LOOP_GUARD
-                        await self._emit_progress(AgentProgressEvent(
-                            kind=PROGRESS_RUNTIME_STOPPED,
-                            status=STOP_REASON_LOOP_GUARD,
-                            metadata={"stop_reason": STOP_REASON_LOOP_GUARD},
-                        ), state)
-                        return AgentRunResult(loop_guard_message(guard_reason), STOP_REASON_LOOP_GUARD, state)
                 tool_results = await asyncio.gather(*[
                     self.tool_executor(tool_call, state.ctx) for tool_call in batch
                 ])
-                duration_ms = int((time.monotonic() - started) * 1000)
-                for tool_call, tool_result in zip(batch, tool_results):
-                    await self._emit_progress(AgentProgressEvent(
-                        kind=PROGRESS_TOOL_FINISHED,
-                        tools=[self._progress_call_from_result(tool_result, tool_call)],
-                        status=self._progress_status(tool_result),
-                        duration_ms=int(getattr(tool_result, "duration_ms", 0) or duration_ms),
-                        error_code=str(getattr(tool_result, "error_code", "") or ""),
-                    ), state)
-                    stopped = await self._observe_tool_result(state, config, guard, tool_call, tool_result)
-                    completed_call_ids.add(str(tool_call.get("id") or ""))
-                    if stopped is not None:
-                        return stopped
-                await self._emit_progress(AgentProgressEvent(
-                    kind=PROGRESS_TOOL_BATCH_FINISHED,
-                    tools=[self._progress_call_from_result(result, call) for call, result in zip(batch, tool_results)],
-                    status="ok" if all(self._progress_status(result) == "ok" for result in tool_results) else "error",
-                    duration_ms=duration_ms,
-                    metadata={
-                        "success_count": sum(1 for result in tool_results if self._progress_status(result) == "ok"),
-                        "failure_count": sum(1 for result in tool_results if self._progress_status(result) != "ok"),
-                    },
-                ), state)
-                index += len(batch)
-                continue
-
-            tool_call = calls[index]
-            guard_reason = guard.before_tool_call(tool_call, state.tool_call_count)
-            if guard_reason:
-                state.stop_reason = STOP_REASON_LOOP_GUARD
-                await self._emit_progress(AgentProgressEvent(
-                    kind=PROGRESS_RUNTIME_STOPPED,
-                    status=STOP_REASON_LOOP_GUARD,
-                    metadata={"stop_reason": STOP_REASON_LOOP_GUARD},
-                ), state)
-                return AgentRunResult(loop_guard_message(guard_reason), STOP_REASON_LOOP_GUARD, state)
-
-            tool_result = await self.tool_executor(tool_call, state.ctx)
+            else:
+                tool_results = [await self.tool_executor(batch[0], state.ctx)]
             duration_ms = int((time.monotonic() - started) * 1000)
-            await self._emit_progress(AgentProgressEvent(
-                kind=PROGRESS_TOOL_FINISHED,
-                tools=[self._progress_call_from_result(tool_result, tool_call)],
-                status=self._progress_status(tool_result),
-                duration_ms=int(getattr(tool_result, "duration_ms", 0) or duration_ms),
-                error_code=str(getattr(tool_result, "error_code", "") or ""),
-            ), state)
-            stopped = await self._observe_tool_result(state, config, guard, tool_call, tool_result)
-            completed_call_ids.add(str(tool_call.get("id") or ""))
-            if stopped is not None:
-                return stopped
+            for tool_call, tool_result in zip(batch, tool_results):
+                await self._emit_progress(AgentProgressEvent(
+                    kind=PROGRESS_TOOL_FINISHED,
+                    tools=[self._progress_call_from_result(tool_result, tool_call)],
+                    status=self._progress_status(tool_result),
+                    duration_ms=int(getattr(tool_result, "duration_ms", 0) or duration_ms),
+                    error_code=str(getattr(tool_result, "error_code", "") or ""),
+                ), state)
+                stopped = await self._observe_tool_result(state, config, guard, tool_call, tool_result)
+                completed_call_ids.add(str(tool_call.get("id") or ""))
+                if stopped is not None:
+                    return stopped
+            single = tool_results[0] if len(tool_results) == 1 else None
             await self._emit_progress(AgentProgressEvent(
                 kind=PROGRESS_TOOL_BATCH_FINISHED,
-                tools=[self._progress_call_from_result(tool_result, tool_call)],
-                status=self._progress_status(tool_result),
-                duration_ms=int(getattr(tool_result, "duration_ms", 0) or duration_ms),
-                error_code=str(getattr(tool_result, "error_code", "") or ""),
+                tools=[self._progress_call_from_result(result, call) for call, result in zip(batch, tool_results)],
+                status=(
+                    self._progress_status(single) if single is not None else
+                    "ok" if all(self._progress_status(result) == "ok" for result in tool_results) else "error"
+                ),
+                duration_ms=int(getattr(single, "duration_ms", 0) or duration_ms),
+                error_code=str(getattr(single, "error_code", "") or ""),
+                metadata={} if single is not None else {
+                    "success_count": sum(1 for result in tool_results if self._progress_status(result) == "ok"),
+                    "failure_count": sum(1 for result in tool_results if self._progress_status(result) != "ok"),
+                },
             ), state)
-            index += 1
+            index += len(batch)
         return None
 
     def _completed_tool_call_ids(self, state: AgentState) -> Set[str]:

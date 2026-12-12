@@ -1,6 +1,5 @@
 """Global football news sync and vector search."""
 
-import hashlib
 import html
 import logging
 import os
@@ -40,6 +39,7 @@ from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent
 from nonebot_plugin_apscheduler import scheduler
 
 from plugins.arteta_football_intelligence.storage import FootballNewsSQLiteStore as BaseFootballNewsSQLiteStore
+from plugins.arteta_football_intelligence.storage import build_content_hash, normalize_title
 from plugins.arteta_football_intelligence.vector_index import (
     FootballNewsChromaStore as BaseFootballNewsChromaStore,
     build_item_chroma_id,
@@ -198,21 +198,6 @@ class SyncResult:
     digest_written: bool = False
     cleanup_deleted: int = 0
     cleanup_warning: str = ""
-
-
-def normalize_title(title: str) -> str:
-    text = html.unescape(title or "")
-    text = re.sub(r"<[^>]+>", "", text)
-    text = text.replace("　", " ")
-    text = re.sub(r"[！!。；;，,：:]+", "", text)
-    text = re.sub(r"[—–−]+", " ", text)
-    text = re.sub(r"\s+", " ", text)
-    return text.strip()
-
-
-def build_content_hash(title: str, source: str) -> str:
-    normalized = "%s|%s" % (normalize_title(title), str(source or "").strip())
-    return hashlib.sha1(normalized.encode("utf-8")).hexdigest()
 
 
 def clean_text(text: str) -> str:

@@ -8,11 +8,14 @@ from loguru import logger
 from nonebot.adapters.onebot.v11 import Adapter
 
 
-_SECRET_LOG_KEY_RE = re.compile(r"('(?:[^']*(?:key|token|secret|password)[^']*)'\s*:\s*)'[^']*'", re.IGNORECASE)
+_SECRET_LOG_KEY_RE = re.compile(
+    r"((['\"])[^'\"]*(?:key|token|secret|password)[^'\"]*\2\s*:\s*)(['\"])(?:\\.|(?!\3)[^\\])*\3",
+    re.IGNORECASE | re.DOTALL,
+)
 
 
 def sanitize_log_message(message: str) -> str:
-    return _SECRET_LOG_KEY_RE.sub(r"\1'<masked>'", message)
+    return _SECRET_LOG_KEY_RE.sub(r"\1\3<masked>\3", message)
 
 
 def _sanitize_loguru_record(record):

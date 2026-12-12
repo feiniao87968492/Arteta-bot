@@ -38,7 +38,12 @@ RELATIVE_TIME_MARKERS = (
     "previous match",
 )
 
-CURRENT_FACT_MARKERS = (
+TRANSFER_FACT_MARKERS = (
+    "转会", "续约", "解约", "成没成", "签约", "感兴趣", "有意",
+    "关注", "报价", "问价", "接触", "想买", "想签", "引援",
+)
+
+CURRENT_FACT_MARKERS = TRANSFER_FACT_MARKERS + (
     "比分",
     "首发",
     "替补",
@@ -51,15 +56,6 @@ CURRENT_FACT_MARKERS = (
     "受伤",
     "复出",
     "停赛",
-    "转会",
-    "续约",
-    "解约",
-    "感兴趣",
-    "有意",
-    "关注",
-    "报价",
-    "问价",
-    "接触",
     "官宣",
     "发布会",
     "赛程",
@@ -297,7 +293,10 @@ def _has_any(text: str, markers: Iterable[str]) -> bool:
 
 
 def _has_question_or_verification_signal(text: str) -> bool:
-    return _has_any(text, QUESTION_OR_VERIFICATION_MARKERS)
+    return _has_any(text, QUESTION_OR_VERIFICATION_MARKERS) or bool(re.search(
+        r"(?:最近(?:的)?一场|上一场)(?:比赛)?(?:的)?(?:比分|赛果|结果)\s*[?？]?$",
+        str(text or ""),
+    ))
 
 
 def _has_pronoun_followup_signal(text: str) -> bool:
@@ -382,7 +381,7 @@ def _intent_for_current_text(text: str, context_text: str) -> str:
         return "injury_status"
     if _has_any(combined, ("首发", "大名单", "名单", "没上", "不上", "缺席")):
         return "lineup"
-    if _has_any(combined, ("转会", "续约", "解约", "成没成", "签约", "感兴趣", "有意", "关注", "报价", "问价", "接触")):
+    if _has_any(combined, TRANSFER_FACT_MARKERS):
         return "transfer_status"
     if _extract_x_status_url(combined) or _has_any(combined, NEWS_OR_X_MARKERS):
         return "breaking_football_news"

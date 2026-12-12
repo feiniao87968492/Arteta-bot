@@ -1,5 +1,7 @@
 # Python
 __pycache__/
+.hypothesis/
+.pytest_cache/
 *.py[cod]
 *.egg-info/
 venv/

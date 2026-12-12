@@ -2,34 +2,10 @@ import re
 from typing import Dict, Set
 
 from . import behavior_policy
+from .behavior_policy import CHINESE_NUMBERS, _parse_turns
 
 
 TOOL_NAME_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)")
-CHINESE_NUMBERS = {
-    "一": 1,
-    "两": 2,
-    "二": 2,
-    "三": 3,
-    "四": 4,
-    "五": 5,
-    "六": 6,
-    "七": 7,
-    "八": 8,
-    "九": 9,
-    "十": 10,
-}
-
-
-def _parse_turns(text: str, default: int = 10) -> int:
-    match = re.search(r"(\d+)\s*轮", text)
-    if match:
-        return max(1, min(int(match.group(1)), 100))
-    for word, value in CHINESE_NUMBERS.items():
-        if "{0}轮".format(word) in text:
-            return value
-    return default
-
-
 def parse_tool_block_instruction(text: str) -> Dict[str, object]:
     # Turn natural-language test commands into an enforceable policy. This is
     # intentionally outside prompts so the model cannot "agree" and bypass it.

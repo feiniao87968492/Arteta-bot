@@ -6,7 +6,7 @@ import time
 from .audit import record_tool_audit
 from .context import ToolContext
 from .pending import store_from_context
-from .permissions import check_permission
+from .permissions import check_permission, group_scope_allowed
 from .registry import ToolArgumentError, get_tool, parse_and_validate_arguments
 from .response.artifacts import legacy_artifacts_for_tool
 from .result import (
@@ -170,6 +170,12 @@ def _normalize_handler_tool_result(
 
 
 async def _run_tool_handler(spec, args: dict, ctx: ToolContext, trace, name: str) -> ToolResult:
+    if not group_scope_allowed(ctx, args):
+        return _make_result(
+            trace, name, spec.permission, args, TOOL_STATUS_ERROR,
+            "[PermissionDenied] Cross-group access requires global administrator permission.",
+            error_code="group_scope_denied",
+        )
     started = time.monotonic()
 
     def _elapsed_ms() -> int:

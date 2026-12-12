@@ -4,6 +4,7 @@ import logging
 import os
 import re
 from pathlib import Path
+from functools import lru_cache
 from typing import Dict, List, Tuple
 
 logger = logging.getLogger(__name__)
@@ -37,6 +38,7 @@ def clear_cache():
     global _cache_loaded
     _cache_loaded = False
     _file_cache.clear()
+    _query_loaded_knowledge.cache_clear()
 
 
 def query_knowledge(topic: str, max_chars: int = 1500) -> str:
@@ -50,10 +52,13 @@ def query_knowledge(topic: str, max_chars: int = 1500) -> str:
         匹配的知识片段，无匹配时返回空字符串
     """
     _load_all_files()
+    return _query_loaded_knowledge(topic.lower(), max_chars)
+
+
+@lru_cache(maxsize=128)
+def _query_loaded_knowledge(topic_lower: str, max_chars: int) -> str:
     if not _file_cache:
         return ""
-
-    topic_lower = topic.lower()
 
     # 评分：按关键词匹配度给分
     scored: List[Tuple[int, str, str]] = []  # (score, filename, content)
