@@ -1,14 +1,21 @@
 import io
 import asyncio
+import base64
+from unittest.mock import AsyncMock
 
-from PIL import Image
+import pytest
+from hypothesis import given, settings, strategies as st
+from PIL import Image, ImageDraw
 
+from plugins import arteta_render
 from plugins.arteta_agent.context import ToolContext
 from plugins.arteta_agent.tools import render as agent_render
 from plugins.arteta_render import (
-    HEADER_IMAGE_PATH,
+    REPLY_STICKER_PATHS,
+    _compress_reply_png,
     _get_template_env,
-    _header_image_data_uri,
+    _reply_sticker_data_uri,
+    _sticker_data_uri,
     normalize_inline_style_markup,
     parse_inline_style_chunks,
     style_tags_to_html,
@@ -89,37 +96,153 @@ def test_agent_render_markdown_converts_style_tags_before_html(monkeypatch, tmp_
     assert 'style="color: green"' in captured["markdown"]
 
 
-def test_render_template_uses_reply_header_image():
+@pytest.mark.parametrize("render_mode", ["full", "compact"])
+def test_render_template_uses_cream_bubble_without_header_or_frames(render_mode):
     html = _get_template_env().get_template("arteta_render.html").render(
         text="hello",
-        header_image_data_uri=_header_image_data_uri(),
-        render_mode="full",
+        sticker_image_data_uri=_reply_sticker_data_uri(),
+        render_mode=render_mode,
     )
 
-    assert HEADER_IMAGE_PATH.endswith("situation_room_header.png")
-    assert 'class="reply-header"' in html
-    assert 'class="notice-stage"' in html
-    assert 'class="notice-frame"' in html
-    assert 'class="notice-frame-red"' in html
-    assert 'class="notice-paper"' in html
-    assert 'class="notice-frame-gold"' not in html
-    assert "data:image/png;base64," in html
-    assert "ARSENAL | TACTICAL BOARD" not in html
+    assert 'class="reply-bubble"' in html
+    assert 'class="reply-sticker"' in html
+    assert "background: #fffaf1" in html
+    assert "border-radius: 32px 32px 12px 32px" in html
+    assert "background: transparent" in html
+    assert "data:image/webp;base64," in html
+    assert "reply-header" not in html
+    assert "notice-frame" not in html
+    assert "notice-paper" not in html
+    assert "marked.parse" in html
+    assert "renderMathInElement" in html
+    assert "hljs.highlightAll" in html
 
 
-def test_render_template_supports_compact_mode_without_header_or_nested_frames():
+def test_render_template_supports_missing_sticker():
     html = _get_template_env().get_template("arteta_render.html").render(
         text="short",
-        header_image_data_uri=_header_image_data_uri(),
+        sticker_image_data_uri="",
         render_mode="compact",
     )
 
-    assert 'class="reply-header"' not in html
-    assert 'class="notice-stage compact"' in html
-    assert 'class="notice-frame"' not in html
-    assert 'class="notice-frame-red"' not in html
-    assert 'class="notice-frame-gold"' not in html
-    assert 'class="notice-paper compact"' in html
+    assert '<img class="reply-sticker"' not in html
+    assert 'class="reply-bubble"' in html
+
+
+@pytest.mark.parametrize("selected", [0, 1, 2])
+def test_reply_sticker_uses_each_small_static_asset(monkeypatch, selected):
+    monkeypatch.setattr(arteta_render.random, "choice", lambda choices: choices[selected])
+    data = _reply_sticker_data_uri()
+    assert data == _sticker_data_uri(REPLY_STICKER_PATHS[selected])
+    payload = base64.b64decode(data.split(",", 1)[1])
+    with Image.open(io.BytesIO(payload)) as image:
+        assert image.format == "WEBP"
+        assert max(image.size) <= 144
+        assert getattr(image, "n_frames", 1) == 1
+    assert len(payload) < 4096
+
+
+def test_reply_sticker_missing_assets_does_not_break_rendering(monkeypatch, tmp_path):
+    monkeypatch.setattr(arteta_render, "REPLY_STICKER_PATHS", (str(tmp_path / "missing.webp"),))
+    assert _reply_sticker_data_uri() == ""
+
+
+def test_reply_render_assets_are_locally_available_and_versioned():
+    assets = arteta_render._render_asset_paths()
+    assert len(assets) >= 20
+    assert all(url.startswith(arteta_render.RENDER_ASSET_URL) for url in assets)
+    assert any(url.endswith("marked@15.0.12/lib/marked.umd.js") for url in assets)
+    assert any(url.endswith("katex@0.16.10/LICENSE") for url in assets)
+    assert any(url.endswith("@highlightjs/cdn-assets@11.9.0/LICENSE") for url in assets)
+
+
+def test_render_asset_route_fulfills_local_vendor_file():
+    class Request:
+        url = arteta_render.RENDER_ASSET_URL + "marked@15.0.12/lib/marked.umd.js"
+
+    class Route:
+        request = Request()
+
+        def __init__(self):
+            self.fulfilled = None
+
+        async def fulfill(self, **kwargs):
+            self.fulfilled = kwargs
+
+    route = Route()
+    asyncio.run(arteta_render._serve_render_asset(route))
+    assert route.fulfilled["path"].endswith("marked.umd.js")
+
+
+@pytest.mark.parametrize("url", [
+    arteta_render.RENDER_ASSET_URL + "../../.env.prod",
+    arteta_render.RENDER_ASSET_URL + "missing.js",
+])
+def test_render_asset_route_rejects_unknown_paths(url):
+    route = AsyncMock()
+    route.request.url = url
+
+    asyncio.run(arteta_render._serve_render_asset(route))
+
+    route.abort.assert_awaited_once()
+    route.fulfill.assert_not_awaited()
+
+
+@settings(max_examples=20, deadline=None)
+@given(
+    width=st.integers(min_value=64, max_value=200),
+    height=st.integers(min_value=64, max_value=200),
+    color=st.tuples(*(st.integers(min_value=0, max_value=255) for _ in range(3))),
+)
+def test_reply_compression_preserves_size_and_transparent_corners(width, height, color):
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    ImageDraw.Draw(image).rounded_rectangle((8, 8, width - 9, height - 9), 16, fill=color + (255,))
+    output = io.BytesIO()
+    image.save(output, format="PNG")
+    original = output.getvalue()
+    compressed = _compress_reply_png(original)
+    assert len(compressed) <= len(original)
+    with Image.open(io.BytesIO(compressed)) as result:
+        assert result.size == (width, height)
+        rgba = result.convert("RGBA")
+        for point in [(0, 0), (width - 1, 0), (0, height - 1), (width - 1, height - 1)]:
+            assert rgba.getpixel(point)[3] == 0
+        assert rgba.getpixel((width // 2, height // 2))[3] == 255
+
+
+def test_html_to_image_captures_transparent_body_and_closes_page(monkeypatch):
+    output = io.BytesIO()
+    Image.new("RGBA", (640, 200), (0, 0, 0, 0)).save(output, format="PNG")
+    page = AsyncMock()
+    body = AsyncMock()
+    body.screenshot.return_value = output.getvalue()
+    page.locator = lambda selector: body
+    page.evaluate.side_effect = [640, 200]
+    browser = AsyncMock()
+    browser.new_page.return_value = page
+    monkeypatch.setattr(arteta_render, "_get_browser", AsyncMock(return_value=browser))
+
+    result = asyncio.run(arteta_render.html_to_image("hello"))
+
+    assert result.startswith(b"\x89PNG")
+    browser.new_page.assert_awaited_once_with(
+        viewport={"width": 640, "height": 800}, device_scale_factor=1,
+    )
+    body.screenshot.assert_awaited_once_with(type="png", omit_background=True, animations="disabled")
+    page.close.assert_awaited_once()
+
+
+def test_html_to_image_closes_page_when_rendering_fails(monkeypatch):
+    page = AsyncMock()
+    page.set_content.side_effect = RuntimeError("browser failed")
+    browser = AsyncMock()
+    browser.new_page.return_value = page
+    monkeypatch.setattr(arteta_render, "_get_browser", AsyncMock(return_value=browser))
+
+    with pytest.raises(RuntimeError, match="browser failed"):
+        asyncio.run(arteta_render.html_to_image("hello"))
+
+    page.close.assert_awaited_once()
 
 
 def test_text_to_tactical_board_uses_image_header_and_notice_frame():

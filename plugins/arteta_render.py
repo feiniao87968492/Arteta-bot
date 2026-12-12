@@ -4,6 +4,8 @@ import io
 import os
 import html
 import base64
+import random
+from functools import lru_cache
 import jinja2
 import asyncio
 import logging
@@ -24,6 +26,13 @@ HEADER_IMAGE_PATH = os.path.join(
     "render",
     "situation_room_header.png",
 )
+REPLY_STICKER_PATHS = tuple(
+    os.path.join(TEMPLATE_DIR, os.pardir, "assets", "render", filename)
+    for filename in ("arteta_calm.webp", "arteta_puff.webp", "arteta_shout.webp")
+)
+REPLY_WIDTH = 640
+RENDER_ASSET_URL = "https://arteta-render.invalid/vendor/"
+RENDER_ASSET_DIR = os.path.join(TEMPLATE_DIR, os.pardir, "assets", "render", "vendor")
 
 # 全局 Playwright 实例和浏览器（复用，避免每次启动 Chromium）
 _playwright = None
@@ -283,16 +292,48 @@ def _load_header_image(width: int):
         return None
 
 
-def _header_image_data_uri() -> str:
-    if not os.path.exists(HEADER_IMAGE_PATH):
-        return ""
+@lru_cache(maxsize=3)
+def _sticker_data_uri(path: str) -> str:
     try:
-        with open(HEADER_IMAGE_PATH, "rb") as image_file:
+        with open(path, "rb") as image_file:
             payload = base64.b64encode(image_file.read()).decode("ascii")
-        return "data:image/png;base64,{0}".format(payload)
-    except Exception as exc:
-        logger.warning("回复框顶部横幅编码失败: %s", exc)
+        return "data:image/webp;base64,{0}".format(payload)
+    except OSError as exc:
+        logger.warning("回复气泡配图读取失败: %s", exc)
         return ""
+
+
+def _reply_sticker_data_uri() -> str:
+    available = [path for path in REPLY_STICKER_PATHS if os.path.isfile(path)]
+    return _sticker_data_uri(random.choice(available)) if available else ""
+
+
+@lru_cache(maxsize=1)
+def _render_asset_paths():
+    assets = {}
+    for directory, _, filenames in os.walk(RENDER_ASSET_DIR):
+        for filename in filenames:
+            path = os.path.join(directory, filename)
+            relative_path = os.path.relpath(path, RENDER_ASSET_DIR).replace(os.sep, "/")
+            assets[RENDER_ASSET_URL + relative_path] = path
+    return assets
+
+
+async def _serve_render_asset(route):
+    path = _render_asset_paths().get(route.request.url)
+    if path:
+        await route.fulfill(path=path)
+    else:
+        await route.abort()
+
+
+def _compress_reply_png(screenshot: bytes) -> bytes:
+    with Image.open(io.BytesIO(screenshot)) as source:
+        palette = source.convert("RGBA").quantize(colors=256, method=Image.Quantize.FASTOCTREE)
+        output = io.BytesIO()
+        palette.save(output, format="PNG", optimize=True)
+        compressed = output.getvalue()
+    return compressed if len(compressed) < len(screenshot) else screenshot
 
 
 def text_to_tactical_board(text: str) -> bytes:
@@ -468,28 +509,32 @@ async def html_to_image(markdown_text: str, render_mode: str = "full") -> bytes:
     template = env.get_template(TEMPLATE_FILE)
     html_content = template.render(
         text=markdown_text,
-        header_image_data_uri=_header_image_data_uri(),
+        sticker_image_data_uri=_reply_sticker_data_uri(),
         render_mode=render_mode,
     )
 
     browser = await _get_browser()
     page = await browser.new_page(
-        viewport={"width": 1500, "height": 800},
-        device_scale_factor=2
+        viewport={"width": REPLY_WIDTH, "height": 800},
+        device_scale_factor=1
     )
     try:
+        await page.route(RENDER_ASSET_URL + "**", _serve_render_asset)
         await page.set_content(html_content, wait_until="networkidle", timeout=15000)
         await page.wait_for_function("window.__RENDERED__ === true", timeout=15000)
-        await asyncio.sleep(0.5)
+        content_width = await page.evaluate("Math.max(640, document.body.scrollWidth)")
+        if content_width > REPLY_WIDTH:
+            await page.evaluate("width => document.body.style.width = width + 'px'", content_width)
+        content_height = await page.evaluate("Math.ceil(document.body.getBoundingClientRect().height)")
+        await page.set_viewport_size({"width": content_width, "height": max(1, content_height)})
 
-        content_height = await page.evaluate("document.body.scrollHeight")
-        await page.set_viewport_size({"width": 1500, "height": content_height})
-
-        screenshot = await page.screenshot(
+        screenshot = await page.locator("body").screenshot(
             type="png",
-            full_page=True
+            omit_background=True,
+            animations="disabled",
         )
-        return screenshot
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, _compress_reply_png, screenshot)
     finally:
         await page.close()
 
