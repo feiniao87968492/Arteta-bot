@@ -1,5 +1,8 @@
 # 每日群聊总结 —— 阿尔特塔的更衣室日报
 
+> 日报模型调用现统一走 Magpie `group/artetabot`，不再读取独立 DeepSeek
+> 密钥和模型。接入配置见 [模型路由说明](dashboard-provider-configuration.md)。
+
 ## 1. 背景
 
 - 记录所有群聊消息到本地数据库，每天 22:30 自动生成一份"阿尔特塔风格"的群聊日报。

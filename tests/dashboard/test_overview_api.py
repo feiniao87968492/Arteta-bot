@@ -54,7 +54,7 @@ def test_overview_returns_mission_control_summary_without_real_chroma(monkeypatc
     assert data["groups"]["count"] == 1
     assert data["groups"]["items"][0]["group_id"] == "g1"
     assert data["chroma"]["available"] is False
-    assert data["config"]["keys"][0]["name"] == "DEEPSEEK_API_KEY"
+    assert data["config"]["keys"][0]["name"] == "ARTETA_MAGPIE_URL"
 def test_overview_returns_ecs_sync_status(monkeypatch, tmp_path):
     db_path = tmp_path / "arsenal_data.db"
     env_file = tmp_path / ".env"

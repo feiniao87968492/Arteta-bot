@@ -43,7 +43,8 @@ cloc Windows 二进制使用 AlDanial/cloc 的 v2.06 release 中的
   文档截断先预留两方正文预算；异常长身份字段也不能挤掉 Assistant 部分。
 - `/算法` 在回答后写入同一长期记忆模块，保留引用消息内容。
 - 极窄或极长图片缩放后每条边至少 1px，最长边不超过 2048px。
-  配置的 Vision 服务仍优先，失败再调用备用服务，沿用配置的 timeout。
+  沿用配置的 timeout。后续 Magpie 迁移将主备选择交给 `group/artetabot`，
+  应用不再直连 SiliconFlow，参见 `dashboard-provider-configuration.md`。
 - 转会意向和不带问号的最近比赛结果查询需要当前事实验证；
   已给出比分的陈述不因本轮规则而被强制查证。
 - 日志脱敏支持字典 repr、JSON、单双引号与转义字符。

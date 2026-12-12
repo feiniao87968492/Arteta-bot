@@ -35,10 +35,9 @@ pip install nonebot2 nonebot-adapter-onebot nonebot-plugin-apscheduler httpx aio
 
 # 3. 配置环境变量
 cp .env.dev .env
-# 编辑 .env，填入你的 API Key：
-#   - DEEPSEEK_API_KEY：DeepSeek API 密钥
-#   - DEEPSEEK_API_URL：完整聊天端点（默认 https://api.deepseek.com/chat/completions）
-#   - DEEPSEEK_MODEL：主对话和工具调用模型（默认 deepseek-v4-pro）
+# 编辑 .env，连接提供 group/artetabot 的 Magpie：
+#   - ARTETA_MAGPIE_URL：网关地址（默认 http://127.0.0.1:3425/v1）
+#   - ARTETA_MAGPIE_API_KEY：需要认证时使用网关凭据；上游供应商密钥在 Magpie 管理
 #   - FOOTBALL_API_TOKEN：football-data.org API 令牌
 #   - SUPERUSERS：管理员 QQ 号列表
 
@@ -61,9 +60,9 @@ python bot.py
 
 # 2. 编辑部署脚本参数
 # 编辑 deploy/deploy_ecs.sh，修改以下参数：
-#   - DEEPSEEK_API_KEY：你的 DeepSeek API 密钥
-#   - DEEPSEEK_API_URL：完整聊天端点（默认 https://api.deepseek.com/chat/completions）
-#   - DEEPSEEK_MODEL：主对话和工具调用模型（默认 deepseek-v4-pro）
+#   - ARTETA_MAGPIE_URL：ECS 可达的 Magpie 网关地址
+#   - ARTETA_MAGPIE_API_KEY：需要认证时使用网关凭据
+#   - 模型固定 group/artetabot；本机 Windows 网关不能直接使用 ECS 的 127.0.0.1 访问
 #   - FOOTBALL_API_TOKEN：football-data.org API 令牌
 #   - SUPERUSERS：管理员 QQ 号列表
 
@@ -99,9 +98,8 @@ supervisorctl start arteta_bot
 ```bash
 # 1. 创建 .env 文件
 cat > deploy/.env << 'EOF'
-DEEPSEEK_API_KEY=sk-xxxxxxxxxxxxxxxx
-DEEPSEEK_API_URL=https://api.deepseek.com/chat/completions
-DEEPSEEK_MODEL=deepseek-v4-pro
+ARTETA_MAGPIE_URL=http://your-magpie-host:3425/v1
+ARTETA_MAGPIE_API_KEY=<gateway-key>
 FOOTBALL_API_TOKEN=xxxxxxxxxxxxxxxx
 SUPERUSERS=["2648955710"]
 EOF

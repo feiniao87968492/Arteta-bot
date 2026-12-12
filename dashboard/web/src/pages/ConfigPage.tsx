@@ -1,130 +1,50 @@
 import { useEffect, useState } from 'react';
 import { apiGet, apiPost } from '../api/client';
-import { ConfirmDialog } from '../components/ConfirmDialog';
-
-type ProviderField = {
-  name: string;
-  label: string;
-  secret: boolean;
-  configured: boolean;
-  value: string;
-};
 
 type Provider = {
   id: string;
   label: string;
-  configured: boolean;
-  fields: ProviderField[];
+  description: string;
+  model: string;
 };
 
-type Validation = {
-  provider: string;
-  receipt: string;
-  expires_in: number;
-};
-
-type ApplyResult = {
-  provider: string;
-  active: boolean;
-  persistence_succeeded: boolean;
-  initial_restart_failed: boolean;
-  rolled_back: boolean;
-  recovery_active: boolean;
-  recovery_restart_succeeded: boolean;
-  restart_error: string;
-};
+type TestResult = { provider: string; ok: boolean; duration_ms: number };
 
 export function ConfigPage() {
   const [providers, setProviders] = useState<Provider[]>([]);
-  const [drafts, setDrafts] = useState<Record<string, Record<string, string>>>({});
-  const [validation, setValidation] = useState<Record<string, Validation | null>>({});
-  const [busy, setBusy] = useState<string | null>(null);
-  const [pendingApply, setPendingApply] = useState<Provider | null>(null);
-  const [message, setMessage] = useState('');
+  const [results, setResults] = useState<Record<string, TestResult | null>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState<string | null>(null);
   const [loadError, setLoadError] = useState('');
-
-  useEffect(() => { void load(); }, []);
 
   async function load() {
     setLoadError('');
     try {
-      const result = await apiGet<Provider[]>('/api/config/providers');
-      setProviders(result);
+      setProviders(await apiGet<Provider[]>('/api/config/providers'));
     } catch (error) {
       setProviders([]);
-      setLoadError(error instanceof Error ? error.message : 'Failed to load provider configuration');
+      setLoadError(error instanceof Error ? error.message : '无法加载连通性测试');
     }
   }
 
-  function candidate(provider: Provider): Record<string, string> {
-    const draft = drafts[provider.id] || {};
-    return Object.fromEntries(provider.fields.map(field => [
-      field.name,
-      draft[field.name] ?? (field.secret ? '' : field.value),
-    ]));
-  }
+  useEffect(() => { void load(); }, []);
 
-  function setField(provider: Provider, field: ProviderField, value: string) {
-    setDrafts(current => ({
-      ...current,
-      [provider.id]: { ...(current[provider.id] || {}), [field.name]: value },
-    }));
-    setValidation(current => ({ ...current, [provider.id]: null }));
-    setErrors(current => ({ ...current, [provider.id]: '' }));
-  }
-
-  function hasCompleteCandidate(provider: Provider): boolean {
-    return Object.values(candidate(provider)).every(value => value.trim().length > 0);
-  }
-
-  async function verify(provider: Provider) {
-    setBusy(`verify:${provider.id}`);
+  async function test(provider: Provider) {
+    setBusy(provider.id);
+    setResults(current => ({ ...current, [provider.id]: null }));
     setErrors(current => ({ ...current, [provider.id]: '' }));
     try {
-      const result = await apiPost<Validation>(
-        `/api/config/providers/${encodeURIComponent(provider.id)}/validate`,
-        { values: candidate(provider) },
+      const result = await apiPost<TestResult>(
+        `/api/config/providers/${encodeURIComponent(provider.id)}/test`, {},
       );
-      setValidation(current => ({ ...current, [provider.id]: result }));
-      setMessage(`${provider.label} configuration verified`);
+      setResults(current => ({ ...current, [provider.id]: result }));
     } catch (error) {
-      setValidation(current => ({ ...current, [provider.id]: null }));
-      setErrors(current => ({ ...current, [provider.id]: error instanceof Error ? error.message : 'Verification failed' }));
+      setErrors(current => ({
+        ...current,
+        [provider.id]: error instanceof Error ? error.message : '连通性测试失败',
+      }));
     } finally {
       setBusy(null);
-    }
-  }
-
-  async function apply(provider: Provider) {
-    const receipt = validation[provider.id]?.receipt;
-    if (!receipt) return;
-    setBusy(`apply:${provider.id}`);
-    setErrors(current => ({ ...current, [provider.id]: '' }));
-    try {
-      const result = await apiPost<ApplyResult>(
-        `/api/config/providers/${encodeURIComponent(provider.id)}/apply`,
-        { values: candidate(provider), receipt },
-      );
-      setValidation(current => ({ ...current, [provider.id]: null }));
-      if (!result.active) {
-        const recovery = result.recovery_active ? 'Previous configuration was restored.' : 'Recovery restart failed.';
-        setErrors(current => ({ ...current, [provider.id]: `${result.restart_error || 'Bot restart failed'}. ${recovery}` }));
-        return;
-      }
-      setDrafts(current => {
-        const next = { ...current };
-        delete next[provider.id];
-        return next;
-      });
-      setMessage(`${provider.label} applied and bot restarted`);
-      await load();
-    } catch (error) {
-      setValidation(current => ({ ...current, [provider.id]: null }));
-      setErrors(current => ({ ...current, [provider.id]: error instanceof Error ? error.message : 'Apply failed' }));
-    } finally {
-      setBusy(null);
-      setPendingApply(null);
     }
   }
 
@@ -133,73 +53,34 @@ export function ConfigPage() {
       <section className="panel page-panel config-page">
         <div className="config-heading">
           <div>
-            <p className="eyebrow">PROVIDER CONTROL</p>
-            <h2>服务配置</h2>
+            <h2>服务连通性</h2>
+            <p>对话、算法、图片识别及摘要统一使用 Magpie 的 group/artetabot 路由组。</p>
+            <p>模型、供应商密钥与回退顺序在 Magpie 管理。生图继续使用独立服务。</p>
           </div>
-          <p className="muted">每组独立验证后才能应用。应用会立即重启机器人。</p>
+          <button disabled={busy !== null} onClick={() => { void load(); }}>刷新</button>
         </div>
-        {message && <p className="status-ok config-message">{message}</p>}
-        {loadError && (
-          <div className="provider-load-error">
-            <p className="status-error config-message">{loadError}</p>
-            <button onClick={() => { void load(); }}>Retry loading configuration</button>
-          </div>
-        )}
+        {loadError && <p role="alert" className="status-error">{loadError}</p>}
         <div className="provider-grid">
-          {providers.map(provider => {
-            const verified = validation[provider.id];
-            const complete = hasCompleteCandidate(provider);
-            const verifying = busy === `verify:${provider.id}`;
-            const applying = busy === `apply:${provider.id}`;
-            return (
-              <section className="provider-card" key={provider.id}>
-                <header className="provider-card-header">
-                  <div>
-                    <h3>{provider.label}</h3>
-                    <small className={provider.configured ? 'status-ok' : 'status-warn'}>
-                      {provider.configured ? 'Configured' : 'Incomplete'}
-                    </small>
-                  </div>
-                  {verified && <span className="provider-verified">Verified</span>}
-                </header>
-                <div className="provider-fields">
-                  {provider.fields.map(field => (
-                    <label key={field.name}>
-                      <span>{field.label}</span>
-                      <small>{field.name}</small>
-                      <input
-                        type={field.secret ? 'password' : 'text'}
-                        autoComplete={field.secret ? 'new-password' : 'off'}
-                        value={candidate(provider)[field.name]}
-                        placeholder={field.secret && field.configured ? 'Re-enter API key to update' : field.secret ? 'API key' : field.label}
-                        onChange={event => setField(provider, field, event.target.value)}
-                      />
-                    </label>
-                  ))}
-                </div>
-                <div className="provider-actions">
-                  <button disabled={!complete || busy !== null} onClick={() => { void verify(provider); }}>
-                    {verifying ? 'Verifying...' : 'Verify configuration'}
-                  </button>
-                  <button disabled={!verified || busy !== null} onClick={() => setPendingApply(provider)}>
-                    {applying ? 'Applying...' : 'Apply and restart bot'}
-                  </button>
-                </div>
-                {verified && <small className="provider-note">Verification expires in {verified.expires_in}s and is invalidated by edits.</small>}
-                {errors[provider.id] && <small className="status-error provider-note">{errors[provider.id]}</small>}
-              </section>
-            );
-          })}
+          {providers.map(provider => (
+            <section className="provider-card" key={provider.id}>
+              <h3>{provider.label}</h3>
+              <p>{provider.description}</p>
+              {provider.model && <code>{provider.model}</code>}
+              <div className="provider-actions">
+                <button disabled={busy !== null} onClick={() => { void test(provider); }}>
+                  {busy === provider.id ? '测试中…' : '测试连通性'}
+                </button>
+              </div>
+              <div aria-live="polite">
+                {results[provider.id] && (
+                  <p className="provider-note">连接成功 · {results[provider.id]?.duration_ms} ms</p>
+                )}
+                {errors[provider.id] && <p role="alert" className="status-error">{errors[provider.id]}</p>}
+              </div>
+            </section>
+          ))}
         </div>
       </section>
-      {pendingApply && (
-        <ConfirmDialog
-          title="Apply provider configuration"
-          message={`Apply the verified ${pendingApply.label} configuration and restart arteta_bot?`}
-          onCancel={() => setPendingApply(null)}
-          onConfirm={() => { void apply(pendingApply); }}
-        />
-      )}
     </div>
   );
 }

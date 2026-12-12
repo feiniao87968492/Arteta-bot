@@ -50,7 +50,8 @@ supervisorctl tail -f arteta_bot       # 查看日志
 ```bash
 # 1. 创建 .env 文件
 cat > deploy/.env << 'EOF'
-DEEPSEEK_API_KEY=sk-xxxxxxxxxxxxxxxx
+ARTETA_MAGPIE_URL=http://your-magpie-host:3425/v1
+ARTETA_MAGPIE_API_KEY=<gateway-key>
 FOOTBALL_API_TOKEN=xxxxxxxxxxxxxxxx
 SUPERUSERS=["2648955710"]
 EOF

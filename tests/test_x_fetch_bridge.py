@@ -2,8 +2,19 @@ import asyncio
 import os
 
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 
 from tools import x_fetch_bridge as bridge
+
+
+def test_x_bridge_probe_checks_auth_without_fetching_a_post(monkeypatch):
+    monkeypatch.setattr(bridge, "BRIDGE_API_KEY", "probe-secret")
+    client = TestClient(bridge.app)
+    assert client.get("/probe").status_code == 401
+    assert client.get("/probe", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    response = client.get("/probe", headers={"Authorization": "Bearer probe-secret"})
+    assert response.status_code == 200
+    assert response.json() == {"status": "healthy"}
 
 
 def test_x_bridge_loads_env_file_without_shell_parsing(tmp_path, monkeypatch):

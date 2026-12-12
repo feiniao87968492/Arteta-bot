@@ -698,15 +698,12 @@ def test_vision_configured_provider_priority_and_timeout(model, timeout, failure
     config = vision.VisionConfig(
         vision_api_url="https://primary.example/v1", vision_api_key="primary",
         vision_model=model, vision_timeout=timeout,
-        siliconflow_api_key="fallback", siliconflow_model="fallback-model",
     )
     with patch.object(vision, "_normalize_image_data_url", lambda value: value), patch.object(vision, "_call_vision_api", call):
         result = asyncio.run(vision.analyze_image_base64("image", config))
-    assert result == "description"
+    assert result.startswith("[图片识别失败") if failure else result == "description"
     assert calls[0] == ("https://primary.example/v1", model, timeout)
-    assert len(calls) == (2 if failure else 1)
-    if failure:
-        assert calls[1] == (config.fallback_api_url(), "fallback-model", timeout)
+    assert len(calls) == 1
 
 
 def test_shutdown_imports_agent_client_only_inside_the_hook():

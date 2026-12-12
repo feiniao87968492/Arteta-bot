@@ -27,15 +27,16 @@ def test_dashboard_vision_config_does_not_borrow_image_generation_values(monkeyp
 
     config = _build_vision_config_from_env()
 
-    assert config.vision_api_key == ""
-    assert config.vision_api_url == ""
+    assert config.vision_api_key == "magpie-artetabot"
+    assert config.vision_api_url == "http://127.0.0.1:3425/v1"
+    assert config.vision_model == "group/artetabot"
 
 
 def test_dashboard_vision_uses_the_selected_environment_file(monkeypatch, tmp_path):
     env_file = tmp_path / "selected.env"
     env_file.write_text(
-        "VISION_API_KEY=sk-selected\n"
-        "VISION_API_URL=https://selected.example/v1\n"
+        "ARTETA_MAGPIE_API_KEY=sk-selected\n"
+        "ARTETA_MAGPIE_URL=https://selected.example/v1\n"
         "VISION_MODEL=selected-model\n"
         "VISION_TIMEOUT=45\n",
         encoding="utf-8",
@@ -56,15 +57,15 @@ def test_dashboard_vision_uses_the_selected_environment_file(monkeypatch, tmp_pa
 
     assert config.vision_api_key == "sk-selected"
     assert config.vision_api_url == "https://selected.example/v1"
-    assert config.vision_model == "selected-model"
+    assert config.vision_model == "group/artetabot"
     assert config.vision_timeout == 45.0
 
 
 def test_dashboard_chat_uses_the_selected_environment_file(monkeypatch, tmp_path):
     env_file = tmp_path / "selected.env"
     env_file.write_text(
-        "DEEPSEEK_API_KEY=sk-selected\n"
-        "DEEPSEEK_API_URL=https://selected.example/v1/chat/completions\n"
+        "ARTETA_MAGPIE_API_KEY=sk-selected\n"
+        "ARTETA_MAGPIE_URL=https://selected.example/v1/chat/completions\n"
         "DEEPSEEK_MODEL=selected-model\n"
         "DEEPSEEK_TEMPERATURE=0.4\n",
         encoding="utf-8",
@@ -88,7 +89,8 @@ def test_dashboard_chat_uses_the_selected_environment_file(monkeypatch, tmp_path
 
     assert captured["deepseek_api_key"] == "sk-selected"
     assert captured["deepseek_api_url"] == "https://selected.example/v1/chat/completions"
-    assert captured["deepseek_model"] == "selected-model"
+    assert captured["deepseek_model"] == "group/artetabot"
+    assert captured["model_gateway"].model == "group/artetabot"
     assert captured["deepseek_temperature"] == "0.4"
 
 
@@ -191,8 +193,8 @@ async def test_dashboard_call_algo_llm_keeps_dynamic_prompt_out_of_system(monkey
 async def test_dashboard_algo_uses_the_selected_environment_file(monkeypatch, tmp_path):
     env_file = tmp_path / "selected.env"
     env_file.write_text(
-        "ALGO_API_KEY=sk-selected\n"
-        "ALGO_API_URL=https://selected.example/v1/chat/completions\n"
+        "ARTETA_MAGPIE_API_KEY=sk-selected\n"
+        "ARTETA_MAGPIE_URL=https://selected.example/v1/chat/completions\n"
         "ALGO_MODEL=selected-model\n",
         encoding="utf-8",
     )
@@ -234,11 +236,11 @@ async def test_dashboard_algo_uses_the_selected_environment_file(monkeypatch, tm
     assert await call_algo_llm("prompt", "question") == "solved"
     assert captured["url"] == "https://selected.example/v1/chat/completions"
     assert captured["headers"]["Authorization"] == "Bearer sk-selected"
-    assert captured["json"]["model"] == "selected-model"
+    assert captured["json"]["model"] == "group/artetabot"
 
 
 @pytest.mark.anyio
-async def test_dashboard_algo_does_not_fall_back_to_chat_credentials(monkeypatch, tmp_path):
+async def test_dashboard_algo_uses_magpie_without_independent_algo_credentials(monkeypatch, tmp_path):
     env_file = tmp_path / ".env"
     env_file.write_text("DEEPSEEK_API_KEY=unit-test-deepseek\n", encoding="utf-8")
     monkeypatch.setenv("DASHBOARD_ENV_FILE", str(env_file))
@@ -256,14 +258,23 @@ async def test_dashboard_algo_does_not_fall_back_to_chat_credentials(monkeypatch
         async def __aexit__(self, exc_type, exc, tb):
             return False
 
+        async def post(self, url, **kwargs):
+            assert url == "http://127.0.0.1:3425/v1/chat/completions"
+            assert kwargs["headers"]["Authorization"] == "Bearer magpie-artetabot"
+            assert kwargs["json"]["model"] == "group/artetabot"
+            return type("Response", (), {
+                "status_code": 200,
+                "json": lambda self: {"choices": [{"message": {"content": "solved"}}]},
+            })()
+
     monkeypatch.setattr("dashboard.api.services.bot_chat_service.httpx.AsyncClient", ForbiddenClient)
 
     from dashboard.api.services.bot_chat_service import call_algo_llm
 
     result = await call_algo_llm("prompt", "question")
 
-    assert called is False
-    assert result
+    assert called is True
+    assert result == "solved"
 
 
 @pytest.mark.anyio
@@ -480,7 +491,7 @@ async def test_bot_chat_service_passes_deepseek_model_into_tool_config(monkeypat
 
     BotChatService()
 
-    assert captured["deepseek_model"] == "gpt-5.5"
+    assert captured["deepseek_model"] == "group/artetabot"
 
 
 @pytest.mark.anyio
@@ -510,4 +521,4 @@ async def test_bot_chat_service_passes_deepseek_api_url_into_tool_config(monkeyp
 
     BotChatService()
 
-    assert captured["deepseek_api_url"] == "https://proxy.example/v1/chat/completions"
+    assert captured["deepseek_api_url"] == "http://127.0.0.1:3425/v1/chat/completions"

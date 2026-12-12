@@ -45,8 +45,8 @@ def test_config_page_makes_initial_loading_failure_visible_and_retryable():
     source = read_file(CONFIG_PAGE_FILE)
 
     assert "const [loadError, setLoadError] = useState('');" in source
-    assert "setLoadError(error instanceof Error ? error.message : 'Failed to load provider configuration')" in source
-    assert "Retry loading configuration" in source
+    assert "setLoadError(error instanceof Error ? error.message : '无法加载连通性测试')" in source
+    assert "刷新" in source
 
 
 def test_launch_kicker_is_enlarged():

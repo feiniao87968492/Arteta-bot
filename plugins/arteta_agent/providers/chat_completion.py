@@ -3,9 +3,10 @@ import os
 from .http_client import get_shared_async_client
 from .openai_compatible import OpenAICompatibleProvider
 from ..registry import build_openai_tools
+from plugins.arteta_model_gateway import DEFAULT_MAGPIE_URL
 
 
-DEFAULT_CHAT_API_URL = "https://www.boxying.com/v1/chat/completions"
+DEFAULT_CHAT_API_URL = DEFAULT_MAGPIE_URL + "/chat/completions"
 
 
 def _env_int(name: str, default: int) -> int:

@@ -31,8 +31,6 @@ try:
 except AttributeError:
     config = driver.config.dict()
 
-DEEPSEEK_API_KEY = str(config.get("deepseek_api_key", "")).strip('"\'')
-
 # --- 2. 终极理科绘图引擎 (LaTeX 原生版) ---
 # 注：cmath/物理/数学/计算 指令已合并到 arteta_chat.py 的 /算法 指令中
 def generate_math_board(text: str) -> bytes:

@@ -2,7 +2,6 @@ import json
 
 from dashboard.api.config import ENV_WHITELIST, REPO_ROOT, get_settings
 from dashboard.api.services.env_service import EnvService
-from dashboard.api.services.provider_config_service import provider_field_names
 from dashboard.api.services.logs_service import LogsService
 from dashboard.api.services.verify_service import VerifyService
 from dashboard.api.services.sqlite_service import SQLiteService
@@ -67,16 +66,6 @@ def check_config(ctx: ToolContext) -> str:
     items = EnvService(env_file, ENV_WHITELIST).list_masked()
     record_tool_audit(ctx, "check_config", "ok", "checked config {0}".format(env_file))
     return json.dumps(items, ensure_ascii=False, indent=2)
-
-
-def update_config(ctx: ToolContext, name: str, value: str) -> str:
-    if str(name) in provider_field_names():
-        record_tool_audit(ctx, "update_config", "rejected", "provider group field {0}".format(name))
-        return "This setting belongs to a provider group and must be verified and applied from Dashboard Config."
-    env_file = str((ctx.extra or {}).get("env_file") or _settings().env_file)
-    EnvService(env_file, ENV_WHITELIST).update(str(name), str(value))
-    record_tool_audit(ctx, "update_config", "ok", "updated config {0}".format(name))
-    return "已更新配置 {0}。".format(name)
 
 
 def update_favor(ctx: ToolContext, user_id: str, favor: int = None, delta: int = None, group_id: str = "", nickname: str = "") -> str:
@@ -181,22 +170,6 @@ def register_tools() -> None:
         description="读取白名单配置的脱敏状态。管理员工具。",
         parameters={"type": "object", "properties": {}, "required": []},
         handler=check_config,
-        permission="admin_action",
-        category="admin",
-        timeout_seconds=10.0,
-    ))
-    ensure_tool(ToolSpec(
-        name="update_config",
-        description="更新白名单配置项。管理员工具，必须二次确认后执行，并写入 audit log。",
-        parameters={
-            "type": "object",
-            "properties": {
-                "name": {"type": "string", "description": "配置项名称"},
-                "value": {"type": "string", "description": "新值"},
-            },
-            "required": ["name", "value"],
-        },
-        handler=update_config,
         permission="admin_action",
         category="admin",
         timeout_seconds=10.0,

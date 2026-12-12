@@ -22,6 +22,7 @@ def test_runtime_files_do_not_hardcode_deepseek_flash():
         text = _read(rel_path)
         assert '"model": "deepseek-v4-flash"' not in text, rel_path
         assert "https://api.deepseek.com/v1/chat/completions" not in text, rel_path
+        assert "https://www.boxying.com/v1/chat/completions" not in text, rel_path
 
 
 def test_chat_registers_tools_with_deepseek_model():
@@ -29,23 +30,21 @@ def test_chat_registers_tools_with_deepseek_model():
     assert "deepseek_model=DEEPSEEK_MODEL" in text
 
 
-def test_chat_reads_configurable_deepseek_api_url():
+def test_chat_reads_shared_gateway_api_url():
     text = _read("plugins/arteta_chat.py")
-    assert 'DEEPSEEK_API_URL = str(config.get("deepseek_api_url"' in text
+    assert "DEEPSEEK_API_URL = MODEL_GATEWAY.chat_url" in text
     assert "DEEPSEEK_API_URL," in text
 
 
-def test_main_chat_defaults_to_the_configured_deepseek_provider():
+def test_main_chat_and_legacy_tools_share_magpie():
     chat_text = _read("plugins/arteta_chat.py")
     tools_text = _read("plugins/arteta_tools.py")
     dashboard_text = _read("dashboard/api/services/bot_chat_service.py")
 
-    assert '"https://api.deepseek.com/chat/completions"' in chat_text
-    assert '"deepseek-v4-pro"' in chat_text
-    assert '"https://api.deepseek.com/chat/completions"' in tools_text
-    assert '"deepseek-v4-pro"' in tools_text
-    assert '"https://api.deepseek.com/chat/completions"' in dashboard_text
-    assert '"deepseek-v4-pro"' in dashboard_text
+    for source in (chat_text, tools_text, dashboard_text):
+        assert "get_model_gateway" in source
+        assert '"https://api.deepseek.com/chat/completions"' not in source
+        assert '"deepseek-v4-pro"' not in source
 
 
 def test_agent_runtime_uses_configured_deepseek_api_url():
@@ -75,25 +74,24 @@ def test_daily_plugin_imports_os_for_env_fallback():
     assert "import os" in text
 
 
-def test_deploy_files_expose_deepseek_model_default():
+def test_deploy_files_expose_shared_gateway_configuration():
     deploy_text = _read("deploy/deploy_ecs.sh")
     env_dev_text = _read(".env.dev")
 
-    assert 'DEEPSEEK_API_URL="${DEEPSEEK_API_URL:-https://api.deepseek.com/chat/completions}"' in deploy_text
-    assert 'DEEPSEEK_MODEL="${DEEPSEEK_MODEL:-deepseek-v4-pro}"' in deploy_text
+    assert 'ARTETA_MAGPIE_URL="${ARTETA_MAGPIE_URL:-http://127.0.0.1:3425/v1}"' in deploy_text
+    assert 'ARTETA_MAGPIE_API_KEY="${ARTETA_MAGPIE_API_KEY:-}"' in deploy_text
     assert 'DEEPSEEK_TEMPERATURE="${DEEPSEEK_TEMPERATURE:-0.9}"' in deploy_text
-    assert "DEEPSEEK_API_URL=${DEEPSEEK_API_URL}" in deploy_text
-    assert "DEEPSEEK_MODEL=${DEEPSEEK_MODEL}" in deploy_text
+    assert "ARTETA_MAGPIE_URL=${ARTETA_MAGPIE_URL}" in deploy_text
+    assert "ARTETA_MAGPIE_API_KEY=${ARTETA_MAGPIE_API_KEY}" in deploy_text
     assert "DEEPSEEK_TEMPERATURE=${DEEPSEEK_TEMPERATURE}" in deploy_text
-    assert "DEEPSEEK_API_URL=https://api.deepseek.com/chat/completions" in env_dev_text
-    assert "DEEPSEEK_MODEL=deepseek-v4-pro" in env_dev_text
+    assert "ARTETA_MAGPIE_URL=http://127.0.0.1:3425/v1" in env_dev_text
     assert "DEEPSEEK_TEMPERATURE=0.9" in env_dev_text
 
 
 def test_env_dev_keeps_secret_values_blank():
     env_dev_text = _read(".env.dev")
 
-    assert "DEEPSEEK_API_KEY=\n" in env_dev_text
+    assert "ARTETA_MAGPIE_API_KEY=\n" in env_dev_text
     assert "IMAGE_API_KEY=\n" in env_dev_text
-    assert "VISION_API_KEY=\n" in env_dev_text
+    assert "VISION_API_KEY=" not in env_dev_text
     assert "sk-" not in env_dev_text

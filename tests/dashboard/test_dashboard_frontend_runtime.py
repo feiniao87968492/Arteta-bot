@@ -179,9 +179,13 @@ async function main() {
     apiGet: async () => {
       calls += 1;
       if (calls === 1) throw new Error('provider endpoint unavailable');
-      return [{ id: 'chat', label: 'Chat', configured: true, fields: [] }];
+      return [{ id: 'magpie', label: 'Magpie', description: 'text route', model: 'group/artetabot' }];
     },
-    apiPost: async () => ({}),
+    apiPost: async (path, payload) => {
+      check(path === '/api/config/providers/magpie/test', 'test must use the read-only endpoint');
+      check(Object.keys(payload).length === 0, 'test must not send configuration values');
+      return { provider: 'magpie', ok: true, duration_ms: 8 };
+    },
   };
   const configHooks = createHooks();
   const config = loadModule(compile('src/pages/ConfigPage.tsx', 'tsx'), {
@@ -194,12 +198,23 @@ async function main() {
   await tick();
   let configTree = configHooks.render(config.ConfigPage);
   check(JSON.stringify(configTree).includes('provider endpoint unavailable'), 'load failure must be rendered');
-  const retry = findElementWithText(configTree, 'Retry loading configuration');
+  const retry = findElementWithText(configTree, '刷新');
   check(retry && typeof retry.props.onClick === 'function', 'load failure must provide retry action');
   retry.props.onClick();
   await tick();
   configTree = configHooks.render(config.ConfigPage);
-  check(JSON.stringify(configTree).includes('Chat'), 'retry must render recovered provider data');
+  check(JSON.stringify(configTree).includes('Magpie'), 'retry must render recovered provider data');
+  check(!findElementByType(configTree, 'input'), 'connectivity page must not contain key inputs');
+  findElementWithText(configTree, '测试连通性').props.onClick();
+  await tick();
+  configTree = configHooks.render(config.ConfigPage);
+  check(JSON.stringify(configTree).includes('连接成功'), 'successful probe must render its result');
+  configClient.apiPost = async () => { throw new Error('HTTP 503'); };
+  findElementWithText(configTree, '测试连通性').props.onClick();
+  await tick();
+  configTree = configHooks.render(config.ConfigPage);
+  check(JSON.stringify(configTree).includes('HTTP 503'), 'failed probe must display the error');
+  check(!JSON.stringify(configTree).includes('连接成功'), 'failed retest must clear stale success');
 }
 
 main().catch((error) => {

@@ -3,26 +3,22 @@
 
 import base64
 import io
-import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, Optional, Tuple
 
 import httpx
 from PIL import Image
+from plugins.arteta_model_gateway import get_model_gateway
 
 
-SILICONFLOW_API_KEY = os.environ.get("SILICONFLOW_API_KEY", "")
-SILICONFLOW_VISION_MODEL = "Qwen/Qwen3-VL-32B-Instruct"
 DEFAULT_VISION_TIMEOUT = 60.0
 
 
 @dataclass
 class VisionConfig:
-    vision_api_key: str = ""
-    vision_api_url: str = ""
-    vision_model: str = "gpt-4o-mini"
-    siliconflow_api_key: str = SILICONFLOW_API_KEY
-    siliconflow_model: str = SILICONFLOW_VISION_MODEL
+    vision_api_key: str = field(default_factory=lambda: get_model_gateway().api_key)
+    vision_api_url: str = field(default_factory=lambda: get_model_gateway().base_url)
+    vision_model: str = field(default_factory=lambda: get_model_gateway().model)
     vision_timeout: float = DEFAULT_VISION_TIMEOUT
 
     def configured_api_key(self) -> str:
@@ -30,13 +26,6 @@ class VisionConfig:
 
     def configured_api_url(self) -> str:
         return self.vision_api_url
-
-    def fallback_api_key(self) -> str:
-        return self.siliconflow_api_key
-
-    def fallback_api_url(self) -> str:
-        return "https://api.siliconflow.cn"
-
 
 def detect_image_format(data: bytes) -> str:
     if data.startswith(b"\xff\xd8"):
@@ -179,20 +168,4 @@ async def analyze_image_base64(data_url: str, config: Optional[VisionConfig] = N
         )
         if result and not _is_error_response(result):
             return result
-        print(f"[Vision] Configured service failed ({result[:200]}), fallback to SiliconFlow")
-
-    fallback_url = cfg.fallback_api_url()
-    fallback_key = cfg.fallback_api_key()
-    if not fallback_url or not fallback_key:
-        return "[图片识别失败（无可用备用 Vision 服务）]"
-    fallback = await _call_vision_api(
-        fallback_url,
-        fallback_key,
-        cfg.siliconflow_model,
-        data_url,
-        cfg.vision_timeout,
-    )
-    if fallback and not _is_error_response(fallback):
-        return fallback
-    print(f"[Vision] SiliconFlow also failed: {fallback[:200]}")
-    return "[图片识别失败（配置服务和 SiliconFlow 均失败）]"
+    return "[图片识别失败，请检查 Magpie artetabot 路由组的图片识别能力和连通性]"

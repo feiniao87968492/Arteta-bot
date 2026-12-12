@@ -22,23 +22,26 @@ def test_dashboard_settings_include_logs_web_dist_and_public(monkeypatch, tmp_pa
     assert settings.public is True
 
 
-def test_dashboard_config_whitelist_includes_vision_api_key():
-    assert "VISION_API_KEY" in ENV_WHITELIST
-    assert "VISION_API_URL" in ENV_WHITELIST
-    assert "VISION_MODEL" in ENV_WHITELIST
+def test_dashboard_config_whitelist_removes_independent_vision_credentials():
+    assert "VISION_API_KEY" not in ENV_WHITELIST
+    assert "VISION_API_URL" not in ENV_WHITELIST
+    assert "VISION_MODEL" not in ENV_WHITELIST
     assert "VISION_TIMEOUT" in ENV_WHITELIST
 
 
-def test_dashboard_config_whitelist_includes_deepseek_model():
-    assert "DEEPSEEK_API_URL" in ENV_WHITELIST
-    assert "DEEPSEEK_MODEL" in ENV_WHITELIST
+def test_dashboard_config_uses_magpie_instead_of_vendor_fields():
+    assert "DEEPSEEK_API_URL" not in ENV_WHITELIST
+    assert "DEEPSEEK_MODEL" not in ENV_WHITELIST
+    assert "DEEPSEEK_API_KEY" not in ENV_WHITELIST
+    assert "ARTETA_MAGPIE_URL" in ENV_WHITELIST
+    assert "ARTETA_MAGPIE_API_KEY" not in ENV_WHITELIST
     assert "DEEPSEEK_TEMPERATURE" in ENV_WHITELIST
 
 
 def test_dashboard_config_whitelist_includes_groksearch_backend():
     assert "ARTETA_GROKSEARCH_API_URL" in ENV_WHITELIST
     assert "ARTETA_GROKSEARCH_API_KEY" in ENV_WHITELIST
-    assert "ARTETA_GROKSEARCH_MODEL" in ENV_WHITELIST
+    assert "ARTETA_GROKSEARCH_MODEL" not in ENV_WHITELIST
     assert "ARTETA_GROKSEARCH_TIMEOUT" in ENV_WHITELIST
 
 

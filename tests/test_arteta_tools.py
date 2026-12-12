@@ -110,7 +110,7 @@ def test_call_deepseek_tool_uses_chat_temperature(monkeypatch):
     assert captured["json"]["temperature"] == 0.9
 
 
-def test_register_config_accepts_deepseek_model():
+def test_register_config_ignores_legacy_model_and_key():
     arteta_tools.register_config(
         football_api_token="token",
         deepseek_api_key="deepseek-key",
@@ -120,7 +120,8 @@ def test_register_config_accepts_deepseek_model():
         has_web_search=False,
     )
 
-    assert arteta_tools.DEEPSEEK_MODEL == "gpt-5.5"
+    assert arteta_tools.DEEPSEEK_MODEL == "group/artetabot"
+    assert arteta_tools.DEEPSEEK_API_KEY == "magpie-artetabot"
     assert arteta_tools.DEEPSEEK_TEMPERATURE == 0.95
 
 

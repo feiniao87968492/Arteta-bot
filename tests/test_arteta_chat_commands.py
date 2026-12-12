@@ -236,6 +236,24 @@ def load_arteta_chat_module(config_values=None):
 
 
 class ClearGroupMemoryCommandTests(unittest.TestCase):
+    def test_model_routes_ignore_legacy_keys_and_models(self):
+        arteta_chat, previous = load_arteta_chat_module(config_values={
+            "deepseek_api_key": "legacy-chat-secret",
+            "deepseek_model": "legacy-chat-model",
+            "algo_api_key": "legacy-algo-secret",
+            "vision_api_key": "legacy-vision-secret",
+            "arteta_magpie_url": "http://127.0.0.1:3425/v1",
+            "arteta_magpie_api_key": "gateway-key",
+        })
+        try:
+            self.assertEqual(arteta_chat.DEEPSEEK_API_KEY, "gateway-key")
+            self.assertEqual(arteta_chat.ALGO_API_KEY, "gateway-key")
+            self.assertEqual(arteta_chat.DEEPSEEK_MODEL, "group/artetabot")
+            self.assertEqual(arteta_chat.ALGO_MODEL, "group/artetabot")
+            self.assertEqual(arteta_chat.ALGO_API_URL, arteta_chat.DEEPSEEK_API_URL)
+        finally:
+            restore_modules(previous)
+
     def test_format_user_facing_exception_hides_raw_deepseek_402(self):
         arteta_chat, previous = load_arteta_chat_module()
         try:
@@ -244,7 +262,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
 
             message = arteta_chat.format_user_facing_exception(exc)
 
-            self.assertIn("DeepSeek", message)
+            self.assertIn("Magpie", message)
             self.assertIn("402", message)
             self.assertIn("额度", message)
             self.assertNotIn("raw should not be shown", message)

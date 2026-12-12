@@ -697,13 +697,20 @@ pre {
   font-size: 24px;
 }
 
-.config-heading .muted {
-  max-width: 360px;
+.config-heading > div {
+  flex: 1;
+  min-width: 0;
+}
+
+.config-heading > button {
+  flex: none;
+  width: auto;
   margin: 0;
 }
 
-.config-message {
-  margin: 0 0 16px;
+.config-heading p {
+  color: #c6cfdf;
+  line-height: 1.6;
 }
 
 .provider-grid {
@@ -714,6 +721,7 @@ pre {
 
 .provider-card {
   display: grid;
+  align-content: start;
   gap: 14px;
   min-width: 0;
   padding: 16px;
@@ -721,10 +729,9 @@ pre {
   background: rgba(5, 7, 10, 0.28);
 }
 
-.provider-card-header,
 .provider-actions {
   display: flex;
-  justify-content: space-between;
+  justify-content: flex-start;
   gap: 12px;
   align-items: center;
 }
@@ -734,54 +741,9 @@ pre {
   font-size: 16px;
 }
 
-.provider-card-header small {
-  display: block;
-  margin-top: 5px;
-  font-size: 11px;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-}
-
-.provider-verified {
-  padding: 5px 8px;
-  color: #37f29b;
-  border: 1px solid rgba(55, 242, 155, 0.48);
-  font-size: 11px;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-}
-
-.provider-fields {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.provider-fields label {
-  display: grid;
-  gap: 4px;
-  min-width: 0;
-  color: #d8e1f5;
-  font-size: 13px;
-}
-
-.provider-fields label > small {
-  min-width: 0;
-  overflow: hidden;
-  color: #9aa6bd;
-  font-family: "Cascadia Mono", "Consolas", monospace;
-  font-size: 10px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.provider-fields input {
-  width: 100%;
-  min-width: 0;
-}
-
-.provider-actions {
-  justify-content: flex-start;
+.provider-card p {
+  margin: 0;
+  line-height: 1.5;
 }
 
 .provider-actions button {
@@ -1001,8 +963,7 @@ pre {
     display: grid;
   }
 
-  .config-heading,
-  .provider-fields {
+  .config-heading {
     display: grid;
     grid-template-columns: 1fr;
   }

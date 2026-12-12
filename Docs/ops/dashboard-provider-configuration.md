@@ -1,33 +1,47 @@
-# Dashboard 服务组配置运维
+# Magpie 路由接入运维
 
-## 部署后的配置入口
+Dashboard 只保留服务连通性测试，不能编辑密钥或应用重启。供应商 key、
+回退顺序与可用模型统一在 Magpie 的既有 `artetabot` 路由组维护。
+本次不会修改该路由组，也不会覆盖生产 `.env.prod` 或任何运行数据。
 
-部署新版 Dashboard 后，外部服务凭据只能通过 Dashboard 的服务组页面更新。不要用
-`scp` 覆盖生产 `.env` 中的单个 URL、模型或 Key，也不要手动执行独立的
-`supervisorctl restart arteta_bot` 来让单字段改动生效。
+## 配置与部署
 
-每次应用服务组时，Dashboard 会保存旧 `.env`、原子写入整组字段，并自动重启
-`arteta_bot`。重启失败会还原旧文件并尝试恢复旧进程配置。
+1. 在运行 Bot/Dashboard 的机器上确认能访问提供 `group/artetabot` 的 Magpie。
+   本机默认地址为 `http://127.0.0.1:3425/v1`。
+2. 部署者在 Bot、Dashboard、搜索 bridge 实际读取的环境中设置
+   `ARTETA_MAGPIE_URL`；需要认证时设置 `ARTETA_MAGPIE_API_KEY`。
+   不将真实网关密钥放入 Git、日志或文档。
+3. 生图保留原 `IMAGE_*`。足球数据与抓取 bridge 的服务认证保留，
+   不将这些非模型协议请求发送到 `/chat/completions`。
+4. 上传运行时改动（包括 `plugins/arteta_model_gateway.py`）并构建前端。
+   保留 SQLite、Chroma、prompt、`.env.prod` 和其他运行时数据。
+5. 按常规运维流程重启受影响进程；进入 Dashboard“服务连通性”，
+   分别测试文本和图片识别，再验证生图、数据和抓取服务。
+6. 旧 `/validate`、`/apply` 应返回 404/405，页面不应再出现密钥输入、
+   应用或自动重启按钮。
 
-## 部署检查
+## ECS 与本机 Magpie
 
-1. 上传并部署 Dashboard API、前端构建产物和机器人运行时改动。
-2. 保留 `/opt/arteta_bot/.env.prod`、SQLite、Chroma、prompt 和其他运行时数据，不要用部署包覆盖它们。
-3. 重启 Dashboard 服务，使新 API 路由和前端资源生效。
-4. 打开 Dashboard 的服务配置页，确认七个服务组均可见且 Key 只显示脱敏状态。
-5. 用非生产或可安全验证的供应商配置执行一次验证和应用，确认 `arteta_bot` 自动重启。
-6. 检查状态与日志：
+ECS 的 `127.0.0.1` 指 ECS 自己，不是运行 Windows Magpie 的电脑。
+上线前必须选择 ECS 可达的网关部署或隧道；仅提交代码不会建立此连接。
+如使用 Windows 到 ECS 的 SSH 反向隧道，可以由运维单独运行：
 
-```bash
-supervisorctl status arteta_bot arteta_dashboard
-supervisorctl tail -100 arteta_bot
-supervisorctl tail -100 arteta_dashboard
+```powershell
+ssh -N -R 127.0.0.1:13425:127.0.0.1:3425 arteta
 ```
 
-## 故障处理
+ECS 的网关地址设为 `http://127.0.0.1:13425/v1`。隧道绑定 loopback，
+不公开 Magpie 端口。Windows 休眠、Magpie 退出或 SSH 断开都会影响可用性；
+长期服务应使用稳定的网关及连接维护方式。本次没有启动隧道或修改生产配置。
 
-当服务组应用失败时，先查看 Dashboard 页面显示的恢复状态，再检查 Supervisor
-状态和最近日志。不要通过重新输入旧 Key 的方式抢救；页面已在首次重启失败时自动恢复旧 `.env`。
+## 故障定位与回滚
 
-如果恢复重启也失败，先确认 `arteta_bot` 的 Supervisor 配置和权限，再检查
-`/opt/arteta_bot/.env.prod` 是否保留了预期旧值。不要把 `.env.prod` 内容贴入日志、工单或提交记录。
+- 模型目录没有 `group/artetabot`：检查地址、路由组状态及网关 key 的模型权限。
+- 文本成功但图片失败：检查该路由组的图片能力路由；应用不会绕过 Magpie
+  私自直连 SiliconFlow。
+- 401/403：检查网关凭据和模型权限；供应商密钥在 Magpie 后台检查。
+- 超时：检查连接与路由组上游；`VISION_TIMEOUT` 仍控制正常图片识别请求。
+- 生图失败：检查独立 `IMAGE_*`，与本次非生图路由迁移分开定位。
+
+回滚时还原代码及前端构建并重启进程；旧供应商环境字段未自动清除，
+可按原部署备份恢复。没有数据库迁移。
