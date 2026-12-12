@@ -559,8 +559,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
             self.assertTrue(arteta_chat.AGENT_VISUAL_TRACE)
             self.assertEqual(240.0, arteta_chat.AGENT_RESPONSE_TIMEOUT)
             self.assertEqual(55.0, arteta_chat.AGENT_MODEL_CALL_TIMEOUT)
-            self.assertTrue(arteta_chat.AGENT_PROGRESS_RECALL_ENABLED)
-            self.assertEqual(1.5, arteta_chat.AGENT_PROGRESS_RECALL_TIMEOUT)
+            self.assertFalse(hasattr(arteta_chat, "AGENT_PROGRESS_ENABLED"))
             self.assertEqual(arteta_chat.AGENT_VISUAL_TRACE_GROUPS, {"1104602373"})
             self.assertTrue(arteta_chat.agent_visual_trace_enabled("1104602373"))
             self.assertFalse(arteta_chat.agent_visual_trace_enabled("491603775"))
@@ -811,7 +810,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
                 pass
             restore_modules(previous)
 
-    def test_process_chat_sends_progress_without_saving_it_to_memory(self):
+    def test_process_chat_sends_only_final_reply_even_with_progress_enabled(self):
         arteta_chat, previous = load_arteta_chat_module({
             "arteta_use_agent_registry": True,
         })
@@ -885,12 +884,8 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
 
             async def fake_answer(*args, **kwargs):
                 observer = kwargs.get("progress_observer")
-                assert observer is not None
+                assert observer is None
                 assert kwargs.get("model_call_timeout") == arteta_chat.AGENT_MODEL_CALL_TIMEOUT
-                await observer(AgentProgressEvent(
-                    kind=PROGRESS_TOOL_BATCH_STARTED,
-                    tools=[ProgressToolCall(call_id="call-1", name="grok_search", permission="safe_read")],
-                ), None)
                 return "结论：罗杰斯可以聊，但要看价格、位置和无球强度。"
 
             async def fake_should_update_profile(*args, **kwargs):
@@ -933,12 +928,8 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
 
             asyncio.run(exercise())
 
-            self.assertIn(
-                "[Action] 我将调用 grok_search 实时检索服务，检索最新新闻、官宣、记者原帖和 X/Twitter 实时线索。",
-                sent,
-            )
-            self.assertIn("结论：罗杰斯可以聊，但要看价格、位置和无球强度。", sent)
-            self.assertEqual([1], deleted)
+            self.assertEqual(["结论：罗杰斯可以聊，但要看价格、位置和无球强度。"], sent)
+            self.assertEqual([], deleted)
             self.assertEqual(len(saved_memory), 1)
             self.assertNotIn("[Action]", saved_memory[0][3])
         finally:
@@ -948,7 +939,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
                 pass
             restore_modules(previous)
 
-    def test_process_chat_sends_final_reply_before_progress_recall(self):
+    def test_process_chat_does_not_construct_progress_reporter(self):
         arteta_chat, previous = load_arteta_chat_module({
             "arteta_use_agent_registry": True,
         })
@@ -1022,8 +1013,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
 
             async def fake_answer(*args, **kwargs):
                 observer = kwargs.get("progress_observer")
-                assert observer is not None
-                await observer(AgentProgressEvent(kind=PROGRESS_FINAL_SYNTHESIS_STARTED), None)
+                assert observer is None
                 return "Final answer"
 
             async def fake_should_update_profile(*args, **kwargs):
@@ -1069,7 +1059,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
             asyncio.run(exercise())
 
             ordered = [item for item in events if item in ("close", "recall", "final_send")]
-            self.assertEqual(["close", "final_send", "recall"], ordered)
+            self.assertEqual(["final_send"], ordered)
         finally:
             try:
                 arteta_chat.asyncio.create_task = original_create_task
@@ -1077,7 +1067,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
                 pass
             restore_modules(previous)
 
-    def test_process_chat_sends_final_reply_when_progress_recall_fails(self):
+    def test_process_chat_never_invokes_legacy_progress_recall(self):
         arteta_chat, previous = load_arteta_chat_module({
             "arteta_use_agent_registry": True,
         })
@@ -1192,7 +1182,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
             asyncio.run(exercise())
 
             ordered = [item for item in events if item in ("close", "recall", "final_send")]
-            self.assertEqual(["close", "final_send", "recall"], ordered)
+            self.assertEqual(["final_send"], ordered)
             self.assertFalse(any(item.startswith("bot_send:") for item in events))
         finally:
             try:
@@ -1201,7 +1191,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
                 pass
             restore_modules(previous)
 
-    def test_process_chat_closes_progress_reporter_on_reply_processing_error(self):
+    def test_process_chat_reports_error_without_starting_progress_reporter(self):
         arteta_chat, previous = load_arteta_chat_module({
             "arteta_use_agent_registry": True,
         })
@@ -1321,9 +1311,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
 
             asyncio.run(exercise())
 
-            self.assertEqual(1, len(reporters))
-            self.assertTrue(reporters[0].closed)
-            self.assertEqual(0, reporters[0].recall_count)
+            self.assertEqual([], reporters)
             self.assertTrue(any("回复处理出错" in item for item in sent))
         finally:
             try:

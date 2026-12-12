@@ -2,6 +2,7 @@ import asyncio
 import inspect
 import json
 import logging
+import re
 import time
 from typing import Awaitable, Callable, Iterable, Optional, Set
 
@@ -142,6 +143,24 @@ class AgentRuntimeRunner:
             state.append_message(assistant_msg)
             tool_calls = assistant_msg.get("tool_calls") or []
             if not tool_calls:
+                content = str(assistant_msg.get("content") or "").strip()
+                if re.fullmatch(r"(?:<tool_call>.*?</tool_call>\s*)+", content, re.DOTALL):
+                    if state.metadata.get("invalid_text_tool_call_retried"):
+                        return await self._finish_final_response(state, {
+                            "content": "刚才模型返回了无效的工具调用，没能生成正常回答，请再试一次。",
+                        })
+                    state.metadata["invalid_text_tool_call_retried"] = True
+                    state.append_message({
+                        "role": "user",
+                        "content": (
+                            "APP_GENERATED_TOOL_FORMAT_RETRY:\n"
+                            "Your previous response was a textual <tool_call> block, not an executed tool call. "
+                            "Use the provided structured tool_calls API if a tool is necessary; "
+                            "otherwise answer the original user request in natural language. "
+                            "Never return tool-call markup as the final answer."
+                        ),
+                    })
+                    continue
                 return await self._finish_final_response(state, assistant_msg)
 
             stopped = await self._execute_tool_calls(state, config, guard, tool_calls)

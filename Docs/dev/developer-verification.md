@@ -2,7 +2,18 @@
 
 `tools/verify_features.py` 是本地开发验收脚本，用来快速检查当前实现的关键链路是否还能工作。它偏向安全、离线、可复现的开发者验证，不替代完整的 NoneBot + NapCat 实机联调。
 
-## 用途
+## 2026-12-12 回复链路回归
+
+- 已复现图片只显示绿色 `get_group_members`：模型实际返回
+  `<tool_call>get_group_members</tool_call>`，旧运行时将伪工具调用误当最终正文，渲染器仅显示标签内文本。
+- 运行时对完整文本工具调用块最多纠正一次：要求使用标准 `tool_calls` 或直接自然语言回答；
+  不从文本猜测参数、不直接执行工具，标准调用仍经过原权限层。再次返回伪调用时给出明确失败提示。
+- QQ 聊天链路已移除进度播报器、心跳与自动撤回接线；旧环境变量和 `progress.*` 策略不能重新开启
+  `[Plan]` / `[Action]` / `[Agent]` 等预回复消息。内部事件与用户主动查询 trace 的能力保留。
+- 回归验证：`python -m pytest tests/test_arteta_agent_runtime_progress.py tests/test_arteta_agent_runtime.py tests/test_arteta_chat_commands.py tests/test_chat_historical_properties.py -q`。
+  属性测试覆盖工具名、空白、重复错误、结构化恢复分支，以及仅最终回复发送和等级变更不丢失。
+
+## 验证范围
 
 - 验证渲染链路：PIL 战术板、HTML/Markdown 图片渲染、引用图预处理。
 - 验证数据链路：SQLite、ChromaDB 向量记忆、本地知识库查询。

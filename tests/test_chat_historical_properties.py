@@ -30,28 +30,16 @@ def wrapped_body(name, body, arguments=(), asynchronous=False):
 @given(
     old_level=st.sampled_from(["青训生", "核心首发", "看台内鬼"]),
     new_level=st.sampled_from(["青训生", "核心首发", "传奇队长"]),
-    favor=st.integers(-100, 1000), recall_fails=st.booleans(),
+    favor=st.integers(-100, 1000), progress_enabled=st.booleans(),
     body=st.text(alphabet="abc中文 ", min_size=1, max_size=100),
 )
-def test_delayed_reply_preserves_level_and_precedes_progress_recall(old_level, new_level, favor, recall_fails, body):
+def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_level, favor, progress_enabled, body):
     events = []
     notices = []
 
     class Reporter:
         def __init__(self, *args, **kwargs):
-            pass
-
-        async def close(self):
-            events.append("close")
-
-        async def handle_event(self, *args):
-            pass
-
-        async def recall_sent_messages(self):
-            assert events.count("final") == 1
-            events.append("recall")
-            if recall_fails:
-                raise RuntimeError("recall failed")
+            raise AssertionError("QQ replies must not construct a progress reporter")
 
     async def answer_model(*args, **kwargs):
         await asyncio.sleep(0)
@@ -87,7 +75,7 @@ def test_delayed_reply_preserves_level_and_precedes_progress_recall(old_level, n
         "event": None, "bot": SimpleNamespace(send=unexpected_send),
         "tool_context": SimpleNamespace(extra={}), "ADMIN_QQ": "admin",
         "agent_visual_trace_enabled": lambda group: False,
-        "agent_progress_enabled": lambda group: True,
+        "agent_progress_enabled": lambda group: progress_enabled,
         "USE_AGENT_REGISTRY": True, "AGENT_PROGRESS_RECALL_ENABLED": True,
         "DebugProgressReporter": Reporter, "ProgressReporterConfig": SimpleNamespace,
         "ProgressFormatterPolicy": SimpleNamespace, "progress_show_observations": lambda group: False,
@@ -107,9 +95,7 @@ def test_delayed_reply_preserves_level_and_precedes_progress_recall(old_level, n
         "AGENT_SYNTHESIS_HEARTBEAT", "AGENT_PROGRESS_MAX_MESSAGES", "AGENT_PROGRESS_RECALL_TIMEOUT",
     ):
         namespace[name] = 0
-    selected_functions("plugins/arteta_chat.py", [
-        "recall_progress_messages_best_effort", "should_skip_agent_reply",
-    ], namespace)
+    selected_functions("plugins/arteta_chat.py", ["should_skip_agent_reply"], namespace)
     tree = ast.parse(CHAT_PATH.read_text(encoding="utf-8"))
     process = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "process_chat")
     delayed = next(node for node in ast.walk(process) if isinstance(node, ast.AsyncFunctionDef) and node.name == "delayed_response")
@@ -119,7 +105,7 @@ def test_delayed_reply_preserves_level_and_precedes_progress_recall(old_level, n
     exec(compile(ast.Module(body=[wrapper], type_ignores=[]), str(CHAT_PATH), "exec"), namespace)
     asyncio.run(namespace["make_reply"](old_level, favor)())
     assert notices == [(old_level, new_level, favor)]
-    assert events == ["close", "final", "recall"]
+    assert events == ["final"]
 
 
 @given(html=st.booleans(), fallback=st.booleans(), answer=st.text(min_size=1))

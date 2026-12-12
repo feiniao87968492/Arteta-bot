@@ -69,8 +69,6 @@ from plugins.arteta_agent.response.favorability import (
     strip_legacy_favor_markers,
 )
 from plugins.arteta_agent.response.transport import ReplyTransportDecision, choose_reply_transport
-from plugins.arteta_agent.progress.formatter import ProgressFormatterPolicy
-from plugins.arteta_agent.progress.reporter import DebugProgressReporter, ProgressReporterConfig
 try:
     from plugins.arteta_agent.planner import ProviderResponseError
 except ImportError:
@@ -81,11 +79,6 @@ from plugins.arteta_agent.tools import register_all_tools
 from plugins.arteta_agent.tools.qq_actions import send_pending_mood_emojis
 from plugins.arteta_agent.ui_preferences import apply_text_preferences
 from plugins.arteta_agent.behavior_policy import format_group_policies
-try:
-    from plugins.arteta_agent.behavior_policy import get_group_policy
-except ImportError:
-    def get_group_policy(group_id: str, key: str) -> dict:
-        return {}
 try:
     from duckduckgo_search import DDGS
     HAS_WEB_SEARCH = True
@@ -177,30 +170,6 @@ AGENT_RESPONSE_TIMEOUT = float(
 AGENT_MODEL_CALL_TIMEOUT = float(
     _read_runtime_setting("ARTETA_AGENT_MODEL_CALL_TIMEOUT", "arteta_agent_model_call_timeout", "60")
 )
-AGENT_PROGRESS_ENABLED = _setting_enabled(
-    _read_runtime_setting("ARTETA_AGENT_PROGRESS_ENABLED", "arteta_agent_progress_enabled", "true")
-)
-AGENT_PROGRESS_INITIAL_DELAY = float(
-    _read_runtime_setting("ARTETA_AGENT_PROGRESS_INITIAL_DELAY", "arteta_agent_progress_initial_delay", "0.8")
-)
-AGENT_PROGRESS_MIN_INTERVAL = float(
-    _read_runtime_setting("ARTETA_AGENT_PROGRESS_MIN_INTERVAL", "arteta_agent_progress_min_interval", "1.8")
-)
-AGENT_PROGRESS_HEARTBEAT = float(
-    _read_runtime_setting("ARTETA_AGENT_PROGRESS_HEARTBEAT", "arteta_agent_progress_heartbeat", "12.0")
-)
-AGENT_SYNTHESIS_HEARTBEAT = float(
-    _read_runtime_setting("ARTETA_AGENT_SYNTHESIS_HEARTBEAT", "arteta_agent_synthesis_heartbeat", "10.0")
-)
-AGENT_PROGRESS_MAX_MESSAGES = int(
-    _read_runtime_setting("ARTETA_AGENT_PROGRESS_MAX_MESSAGES", "arteta_agent_progress_max_messages", "9")
-)
-AGENT_PROGRESS_RECALL_ENABLED = _setting_enabled(
-    _read_runtime_setting("ARTETA_AGENT_PROGRESS_RECALL_ENABLED", "arteta_agent_progress_recall_enabled", "true")
-)
-AGENT_PROGRESS_RECALL_TIMEOUT = float(
-    _read_runtime_setting("ARTETA_AGENT_PROGRESS_RECALL_TIMEOUT", "arteta_agent_progress_recall_timeout", "2.0")
-)
 AGENT_AUTONOMOUS_ACTIVATION = _setting_enabled(
     _read_runtime_setting("ARTETA_AGENT_AUTONOMOUS_ACTIVATION", "arteta_agent_autonomous_activation", "true")
 )
@@ -228,29 +197,6 @@ def agent_visual_trace_enabled(group_id: str) -> bool:
     if not AGENT_VISUAL_TRACE_GROUPS:
         return False
     return str(group_id) in AGENT_VISUAL_TRACE_GROUPS
-
-
-def agent_progress_enabled(group_id: str) -> bool:
-    item = get_group_policy(str(group_id), "progress.enabled")
-    if item:
-        return bool(item.get("value"))
-    return AGENT_PROGRESS_ENABLED
-
-
-def progress_show_observations(group_id: str) -> bool:
-    item = get_group_policy(str(group_id), "progress.show_observations")
-    if item:
-        return bool(item.get("value"))
-    return True
-
-
-async def recall_progress_messages_best_effort(progress_reporter) -> None:
-    if progress_reporter is None or not AGENT_PROGRESS_RECALL_ENABLED:
-        return
-    try:
-        await progress_reporter.recall_sent_messages()
-    except Exception as exc:
-        print(f"[AgentProgress] recall skipped after final send: {exc}")
 
 
 def append_agent_visual_trace(answer: str, trace) -> str:
@@ -2114,31 +2060,6 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
         print(f"[delayed_response] 后台任务开始 group={group_id} user={user_id}")
         trace = None
         show_trace = agent_visual_trace_enabled(group_id)
-        progress_reporter = None
-        if USE_AGENT_REGISTRY and agent_progress_enabled(group_id):
-            async def send_progress_message(text):
-                return await bot.send(event, Message(text))
-
-            async def recall_progress_message(message_id):
-                await bot.call_api("delete_msg", message_id=int(message_id))
-
-            progress_reporter = DebugProgressReporter(
-                send_progress_message,
-                recall_message=recall_progress_message,
-                config=ProgressReporterConfig(
-                    initial_delay_seconds=AGENT_PROGRESS_INITIAL_DELAY,
-                    minimum_update_interval_seconds=AGENT_PROGRESS_MIN_INTERVAL,
-                    tool_heartbeat_seconds=AGENT_PROGRESS_HEARTBEAT,
-                    synthesis_heartbeat_seconds=AGENT_SYNTHESIS_HEARTBEAT,
-                    maximum_messages=AGENT_PROGRESS_MAX_MESSAGES,
-                    recall_timeout_seconds=AGENT_PROGRESS_RECALL_TIMEOUT,
-                ),
-                formatter_policy=ProgressFormatterPolicy(
-                    show_observations=progress_show_observations(group_id),
-                ),
-            )
-            async def progress_observer(event, _state):
-                await progress_reporter.handle_event(event)
 
         async def call_answer_model(active_messages):
             nonlocal trace
@@ -2163,7 +2084,6 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                         temperature=DEEPSEEK_TEMPERATURE,
                         request_timeout=AGENT_RESPONSE_TIMEOUT,
                         model_call_timeout=AGENT_MODEL_CALL_TIMEOUT,
-                        progress_observer=progress_observer if progress_reporter else None,
                     ),
                     timeout=AGENT_RESPONSE_TIMEOUT,
                 )
@@ -2191,29 +2111,19 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                 answer = await call_answer_model(retry_messages)
         except asyncio.TimeoutError:
             print(f"[delayed_response] timeout group={group_id} user={user_id}")
-            if progress_reporter:
-                await progress_reporter.close()
             await bot.send(event, Message("连接中断：LLM 通道响应超时，请稍后再试。"))
-            await recall_progress_messages_best_effort(progress_reporter)
             return
         except Exception as e:
             print(f"[delayed_response] 异常: {e} group={group_id} user={user_id}")
-            if progress_reporter:
-                await progress_reporter.close()
             await bot.send(event, Message(format_user_facing_exception(e)))
-            await recall_progress_messages_best_effort(progress_reporter)
             return
 
         if should_skip_agent_reply(answer):
-            if progress_reporter:
-                await progress_reporter.close()
             if allow_no_reply:
-                await recall_progress_messages_best_effort(progress_reporter)
                 await send_pending_mood_emojis(tool_context)
                 print(f"[AgentActivation] skipped reply group={group_id} user={user_id}")
                 return
             await bot.send(event, Message("我在。刚才这条被误判成不用回复了，重新问我一句，我直接接上。"))
-            await recall_progress_messages_best_effort(progress_reporter)
             print(f"[AgentActivation] explicit no_reply fallback group={group_id} user={user_id}")
             return
 
@@ -2268,8 +2178,6 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                     if trace_block:
                         answer = append_agent_visual_trace(answer, trace)
 
-                if progress_reporter:
-                    await progress_reporter.close()
                 transport_decision = await send_agent_answer_message(
                     bot,
                     event,
@@ -2281,7 +2189,6 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                     f"mode={transport_decision.mode} reason={transport_decision.reason} "
                     f"group={group_id} user={user_id}"
                 )
-                await recall_progress_messages_best_effort(progress_reporter)
                 for artifact_path in agent_image_artifacts:
                     resolved_artifact = _resolve_agent_image_artifact(artifact_path)
                     if not resolved_artifact:
@@ -2310,16 +2217,12 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                     print(f"[AgentTrace] rendered group={group_id} user={user_id}")
             except Exception as e:
                 print(f"[delayed_response] 回复处理出错: {e}")
-                if progress_reporter:
-                    await progress_reporter.close()
                 try:
                     await bot.send(event, Message(f"回复处理出错：{str(e)}"))
                 except Exception as e2:
                     print(f"[delayed_response] 连错误提示都发不出去: {e2}")
         else:
             print(f"[delayed_response] answer 为空，group={group_id} user={user_id}")
-            if progress_reporter:
-                await progress_reporter.close()
             await bot.send(event, Message("让我想想再回答你。"))
 
     asyncio.create_task(delayed_response())
