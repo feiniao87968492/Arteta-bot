@@ -12,7 +12,24 @@ dependencies = [
     "pillow",
     "pilmoji",
     "duckduckgo_search",
+    "loguru",
+    "fastapi",
+    "uvicorn",
+    "python-jose[cryptography]",
+    "python-multipart",
+    "pypdf",
 ]
+
+[project.optional-dependencies]
+test = [
+    "pytest==8.3.5",
+    "hypothesis==6.113.0",
+    "z3-solver==4.13.3.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
 
 [tool.nonebot]
 plugin_dirs = ["plugins"]
