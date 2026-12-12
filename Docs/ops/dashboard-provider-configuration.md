@@ -2,7 +2,8 @@
 
 Dashboard 只保留服务连通性测试，不能编辑密钥或应用重启。供应商 key、
 回退顺序与可用模型统一在 Magpie 的既有 `artetabot` 路由组维护。
-本次不会修改该路由组，也不会覆盖生产 `.env.prod` 或任何运行数据。
+部署不修改该路由组；生产 `.env.prod` 先备份，再仅更新网关地址，
+保留其他配置及运行数据。
 
 ## 配置与部署
 
@@ -32,7 +33,48 @@ ssh -N -R 127.0.0.1:13425:127.0.0.1:3425 arteta
 
 ECS 的网关地址设为 `http://127.0.0.1:13425/v1`。隧道绑定 loopback，
 不公开 Magpie 端口。Windows 休眠、Magpie 退出或 SSH 断开都会影响可用性；
-长期服务应使用稳定的网关及连接维护方式。本次没有启动隧道或修改生产配置。
+长期服务应使用稳定的网关及连接维护方式。
+
+仓库提供 `deploy/maintain_magpie_tunnel.ps1`：SSH 每 15 秒检测连接，
+连续三次无响应后退出，脚本等待 10 秒重连；远端转发失败时也会退出重试。
+该脚本仅维护隧道，不启动 Magpie，不更改路由组。
+
+### 2026-12-12 ECS 部署记录
+
+- 已部署业务版本：`17d1191223dc2703dfba9b0c1ed6c21551042615`。
+  按远端文件校验结果增量更新 30 个代码及前端文件，移除旧
+  `provider_config_service.py`，未执行数据库迁移。
+- 备份：`/opt/arteta_bot/backups/magpie_20261212_185558/`。
+  包含被替换代码、完整旧前端、原 `.env.prod` 和回滚脚本。
+- `.env.prod` 仅更新 `ARTETA_MAGPIE_URL=http://127.0.0.1:13425/v1`。
+  已逐项确认原有其他环境字段（包括全部 `IMAGE_*`）保持原值。
+- Windows 已安装当前用户登录时启动的计划任务 `ArtetaBot-Magpie-Tunnel`，
+  当前正在运行；脚本副本及日志位于 `%LOCALAPPDATA%\ArtetaBot\`。
+  任务使用现有 SSH `arteta` 别名和密钥，不保存服务器密码。
+- `arteta_bot`、`arteta_dashboard`、`arteta_groksearch_bridge`、
+  `arteta_x_fetch_bridge` 均已重启并处于 `RUNNING`；核心插件成功加载。
+- Dashboard 公网端口 8765 返回 HTTP 200，已加载新前端；
+  六项真实连通性测试全部通过：文本、图片识别、生图模型目录、足球数据、
+  搜索桥接、X bridge。生图检查未生成图片。
+- 未登录访问敏感测试接口返回 401，测试请求夹带配置字段返回 422；
+  旧密钥、应用、验证及重启接口返回 404/405。
+- QQ 端未完成收发验收：NapCat 日志显示部署前的 15:54 已登录失败并等待扫码，
+  本轮没有更改 QQ 账号或重启 NapCat。
+
+本机需要保持开机、登录且 Magpie 正在运行。计划任务可恢复 SSH 断线，
+不能消除本机休眠、关机、退出登录或 Magpie 退出的影响。
+
+本机查看、重启隧道任务：
+
+```powershell
+Get-ScheduledTask -TaskName ArtetaBot-Magpie-Tunnel
+Start-ScheduledTask -TaskName ArtetaBot-Magpie-Tunnel
+Get-Content "$env:LOCALAPPDATA\ArtetaBot\magpie-tunnel.log" -Tail 20
+```
+
+部署验收报告存放于 ECS
+`/tmp/arteta-magpie-17d1191/verification.json` 及部署备份目录的
+`verification.json`，本地副本为 `artifacts/magpie/ecs-verification.json`。
 
 ## 故障定位与回滚
 
@@ -45,3 +87,13 @@ ECS 的网关地址设为 `http://127.0.0.1:13425/v1`。隧道绑定 loopback，
 
 回滚时还原代码及前端构建并重启进程；旧供应商环境字段未自动清除，
 可按原部署备份恢复。没有数据库迁移。
+
+本次部署可直接使用备份中的脚本恢复代码、前端及 `.env.prod`，并重启四个服务：
+
+```bash
+ssh arteta "/opt/arteta_bot/venv/bin/python /opt/arteta_bot/backups/magpie_20261212_185558/deploy_ecs_incremental.py rollback /opt/arteta_bot/backups/magpie_20261212_185558"
+```
+
+回滚完成后如不再需要隧道，可在 Windows 执行
+`Disable-ScheduledTask -TaskName ArtetaBot-Magpie-Tunnel` 和
+`Stop-ScheduledTask -TaskName ArtetaBot-Magpie-Tunnel`。
