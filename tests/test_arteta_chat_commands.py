@@ -126,7 +126,11 @@ def install_chat_import_stubs(memory_module, config_values=None):
 
     render_mod = types.ModuleType("plugins.arteta_render")
     render_mod.text_to_tactical_board = lambda *args, **kwargs: None
-    render_mod.html_to_image = lambda *args, **kwargs: None
+    render_mod.text_to_reply_bubble = lambda *args, **kwargs: None
+    async def fake_html_to_image(text, **kwargs):
+        return text
+
+    render_mod.html_to_image = fake_html_to_image
     render_mod.needs_html_render = lambda *args, **kwargs: False
     render_mod.style_tags_to_html = lambda text: text
     render_mod.favorability_bar_chart = lambda *args, **kwargs: None
@@ -685,7 +689,17 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
                     return data
 
             arteta_chat.MessageSegment = FakeMessageSegment
-            arteta_chat.text_to_tactical_board = lambda text: text
+            rendered = []
+
+            async def fake_html_to_image(text, **kwargs):
+                rendered.append((text, kwargs))
+                return text
+
+            def forbidden_legacy(text):
+                raise AssertionError("normal replies must not use the old tactical board")
+
+            arteta_chat.html_to_image = fake_html_to_image
+            arteta_chat.text_to_tactical_board = forbidden_legacy
 
             result = asyncio.run(arteta_chat.send_agent_answer_message(
                 FakeBot(),
@@ -698,6 +712,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
             self.assertEqual(result.reason, "default_ui_image")
             self.assertEqual(image_called, sent)
             self.assertEqual(sent, ["早，今天先把节奏稳住。"])
+            self.assertEqual(rendered, [("早，今天先把节奏稳住。", {"render_mode": "full"})])
         finally:
             restore_modules(previous)
 

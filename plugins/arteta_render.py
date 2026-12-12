@@ -336,6 +336,39 @@ def _compress_reply_png(screenshot: bytes) -> bytes:
     return compressed if len(compressed) < len(screenshot) else screenshot
 
 
+def text_to_reply_bubble(text: str) -> bytes:
+    """Render a Cream bubble when browser rendering is unavailable."""
+    clean = normalize_inline_style_markup(str(text or ""))
+    clean = re.sub(r"<[^>]+>", "", clean)
+    clean = re.sub(r"```(?:[A-Za-z0-9_+-]+)?\n?", "", clean)
+    clean = clean.replace("```", "").replace("*", "")
+    clean = re.sub(r"\[/?(?:red|blue|green|bold|large|scale(?:=[^\]]+)?|color(?:=[^\]]+)?)\]", "", clean)
+    clean = re.sub(r"\n{3,}", "\n\n", clean).strip() or "…"
+    font_path = _get_chinese_font()
+    font = ImageFont.truetype(font_path, 22) if font_path else ImageFont.load_default()
+    lines = split_text_to_lines(clean, font, 455)
+    height = max(178, 76 + len(lines) * 32)
+    image = Image.new("RGBA", (REPLY_WIDTH, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle((12, 12, REPLY_WIDTH - 12, height - 12), radius=30, fill=(255, 250, 241, 255))
+    draw.rounded_rectangle((28, 43, 31, height - 43), radius=2, fill=(219, 0, 7, 255))
+    sticker_paths = [path for path in REPLY_STICKER_PATHS if os.path.isfile(path)]
+    if sticker_paths:
+        try:
+            with Image.open(random.choice(sticker_paths)) as source:
+                sticker = source.convert("RGBA").resize((88, 88), Image.Resampling.LANCZOS)
+            mask = Image.new("L", (88, 88), 0)
+            ImageDraw.Draw(mask).rounded_rectangle((0, 0, 87, 87), radius=20, fill=255)
+            image.paste(sticker, (48, 43), mask)
+        except OSError as exc:
+            logger.warning("回复气泡配图读取失败: %s", exc)
+    for index, line in enumerate(lines):
+        draw.text((155, 38 + index * 32), line, font=font, fill=(30, 41, 59, 255))
+    output = io.BytesIO()
+    image.save(output, format="PNG", optimize=True)
+    return _compress_reply_png(output.getvalue())
+
+
 def text_to_tactical_board(text: str) -> bytes:
     text = normalize_inline_style_markup(text)
     text = text.replace('*', '')

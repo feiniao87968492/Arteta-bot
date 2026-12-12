@@ -35,6 +35,28 @@ def test_parse_inline_style_chunks_supports_rich_trace_style():
     }]
 
 
+@pytest.mark.parametrize("text", ["收到，想你了。", "**重点**\n" + "长回复内容。" * 600, "", "```python\nprint('hello')\n```"])
+def test_pil_reply_fallback_is_compact_cream_with_transparent_corners(text):
+    data = arteta_render.text_to_reply_bubble(text)
+    with Image.open(io.BytesIO(data)) as image:
+        rgba = image.convert("RGBA")
+        width, height = rgba.size
+        assert width == 640
+        assert height >= 178
+        for point in ((0, 0), (width - 1, 0), (0, height - 1), (width - 1, height - 1)):
+            assert rgba.getpixel(point)[3] == 0
+        red, green, blue, alpha = rgba.getpixel((width // 2, 20))
+        assert alpha >= 250 and red >= 250 and green >= 245 and blue >= 235
+        assert len(data) < 500000
+
+
+def test_pil_reply_fallback_works_without_stickers(monkeypatch):
+    monkeypatch.setattr(arteta_render, "REPLY_STICKER_PATHS", ())
+    data = arteta_render.text_to_reply_bubble("没有配图时也保留文字和奶油气泡。")
+    with Image.open(io.BytesIO(data)) as image:
+        assert image.width == 640
+
+
 def test_parse_inline_style_chunks_supports_custom_scale_and_color():
     chunks = parse_inline_style_chunks("[color=#16a34a][scale=5]大字[/scale][/color]")
 

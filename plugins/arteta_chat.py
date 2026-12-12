@@ -26,6 +26,7 @@ from plugins.arteta_mute import is_muted
 from plugins.arteta_power import is_bot_enabled
 from plugins.arteta_render import (
     text_to_tactical_board,
+    text_to_reply_bubble,
     html_to_image,
     needs_html_render,
     style_tags_to_html,
@@ -227,24 +228,14 @@ async def send_agent_answer_message(
     if decision.mode == "text":
         decision = ReplyTransportDecision("image", "default_ui_image")
 
-    should_use_html = needs_html_render(answer) or decision.reason in {
-        "long_structured_content",
-        "long_text",
-        "rich_style",
-    }
     render_mode = "compact" if decision.reason == "user_requested_image" else "full"
-    if should_use_html:
+    html_answer = style_tags_to_html(answer)
+    try:
+        img_bytes = await html_to_image(html_answer, render_mode=render_mode)
+    except Exception as exc:
         with open("/tmp/debug.log", "a") as df:
-            df.write("RENDER: needs_html_render=True, trying html_to_image\n")
-        html_answer = style_tags_to_html(answer)
-        try:
-            img_bytes = await html_to_image(html_answer, render_mode=render_mode)
-        except Exception as e:
-            with open("/tmp/debug.log", "a") as df:
-                df.write(f"RENDER: html_to_image failed: {e}, falling back to PIL\n")
-            img_bytes = text_to_tactical_board(answer)
-    else:
-        img_bytes = text_to_tactical_board(answer)
+            df.write("RENDER: Cream HTML failed ({0}), using Cream PIL fallback\n".format(type(exc).__name__))
+        img_bytes = await asyncio.get_running_loop().run_in_executor(None, text_to_reply_bubble, answer)
     await bot.send(event, MessageSegment.image(img_bytes))
     return decision
 
