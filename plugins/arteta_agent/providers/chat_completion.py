@@ -23,7 +23,7 @@ async def call_llm_with_tools(
     api_url: str = DEFAULT_CHAT_API_URL,
     allowed_permissions=None,
     disabled_tools=None,
-    temperature: float = 0.9,
+    temperature: float = 1.15,
     request_timeout: float = 80.0,
 ):
     tools = build_openai_tools(

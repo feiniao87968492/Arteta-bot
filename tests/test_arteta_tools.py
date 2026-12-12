@@ -127,7 +127,7 @@ def test_register_config_ignores_legacy_model_and_key():
 
 def test_register_config_clamps_invalid_deepseek_temperature():
     arteta_tools.register_config(deepseek_temperature="bad")
-    assert arteta_tools.DEEPSEEK_TEMPERATURE == 0.9
+    assert arteta_tools.DEEPSEEK_TEMPERATURE == 1.15
 
     arteta_tools.register_config(deepseek_temperature="3.5")
     assert arteta_tools.DEEPSEEK_TEMPERATURE == 2.0

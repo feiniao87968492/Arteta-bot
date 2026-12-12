@@ -6,7 +6,7 @@ from .. import behavior_policy
 from ..context import ToolContext
 from .contextual_tools import detect_memory_preference_args
 from .contextual_tools import detect_ui_preference_args
-from .freshness import detect_football_freshness
+from .freshness import detect_current_information
 from .models import Intent, PlannedToolCall, RouteDecision
 from ..tool_policy import parse_tool_block_instruction
 
@@ -260,7 +260,7 @@ def _append_freshness_required_tool(decision: RouteDecision) -> None:
     freshness = decision.freshness
     if freshness.mode != "required":
         return
-    if freshness.domain != "football":
+    if freshness.domain not in {"football", "public"}:
         return
     decision.intents.append(Intent("public_current_fact", freshness.confidence, "current football information required"))
     decision.constraints["current_information_required"] = True
@@ -409,7 +409,7 @@ def route_message(messages, ctx: ToolContext = None) -> RouteDecision:
         _allows_public_fact_with_local_memory(text)
         and not any(intent.name == "memory_preference" for intent in decision.intents)
     ):
-        decision.freshness = detect_football_freshness(text, decision.intents, ctx)
+        decision.freshness = detect_current_information(text, decision.intents, ctx)
         _append_freshness_required_tool(decision)
 
     science_tool = _science_tool_for_text(text)

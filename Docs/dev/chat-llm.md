@@ -449,7 +449,7 @@ AI 对话相关的配置通过 NoneBot 的 `.env` 文件加载，通过 `driver.
 | `DEEPSEEK_API_KEY` | DeepSeek API 密钥 | string |
 | `DEEPSEEK_API_URL` | 主对话与工具调用的完整聊天端点，默认 `https://api.deepseek.com/chat/completions` | string |
 | `DEEPSEEK_MODEL` | 主对话与工具调用模型，默认 `deepseek-v4-pro` | string |
-| `DEEPSEEK_TEMPERATURE` | 主对话生成温度，默认 `0.9`；画像分析仍固定 `0.3`，激活判定仍固定 `0` | float |
+| `DEEPSEEK_TEMPERATURE` | 主对话生成温度，默认 `1.15`；画像分析仍固定 `0.3`，激活判定仍固定 `0` | float |
 | `FOOTBALL_API_TOKEN` | football-data.org API Token | string |
 | `ARSENAL_ID` | 阿森纳在 football-data.org 的 ID（固定 57） | int |
 

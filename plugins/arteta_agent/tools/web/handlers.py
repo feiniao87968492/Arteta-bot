@@ -746,6 +746,14 @@ async def _search_web(query: str, max_results: int = 5, freshness: str = "recent
     若 GrokSearch 已配置，优先使用；失败或超时则回退到 DuckDuckGo。
     """
     limit = _safe_int(max_results, 5, 1, MAX_SEARCH_RESULTS)
+    from ..player_match import current_source_leads
+
+    try:
+        direct = await current_source_leads(query)
+        if direct:
+            return direct[:limit]
+    except Exception as exc:
+        _log_web_fallback("current_source", exc, "direct_source")
     grok_timeout = _web_search_grok_timeout()
     hits = await run_search_backends(
         _search_backends_for_request(
@@ -825,6 +833,8 @@ async def web_search(ctx: ToolContext, query: str, freshness: str = "recent", ma
         )
 
     visible_results = results[:limit]
+    if not visible_results:
+        return _web_tool_result("web_search", TOOL_STATUS_UNAVAILABLE, "这次搜索没有返回结果。", "NoResults")
     markers = ["[grok]"] if any(_is_grok_result(item) for item in visible_results) else []
     return _web_tool_result(
         "web_search",
@@ -875,6 +885,8 @@ async def grok_search(ctx: ToolContext, query: str, freshness: str = "recent", m
             item["_backend"] = "grok"
 
     visible_results = results[:limit]
+    if not visible_results:
+        return _web_tool_result("grok_search", TOOL_STATUS_UNAVAILABLE, "这次搜索没有返回结果。", "NoResults")
     return _web_tool_result(
         "grok_search",
         TOOL_STATUS_OK,

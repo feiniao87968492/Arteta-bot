@@ -240,6 +240,13 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
         _record_executor_audit(ctx, name, result.status, "unknown_tool", "", {})
         return result
 
+    if (ctx.extra or {}).get("public_information_only") and (
+        spec.permission != "safe_read" or spec.category not in {"web", "football"}
+    ):
+        result = _make_result(trace, name, spec.permission, {}, TOOL_STATUS_ERROR, "[PermissionDenied] This entrypoint only permits public information reads.", error_code="public_information_only")
+        _record_executor_audit(ctx, name, result.status, "permission_denied", spec.permission, {})
+        return result
+
     if name in get_disabled_tools(ctx.group_id):
         content = "[ToolDisabled] tool {0} is temporarily disabled for this group.".format(name)
         result = _make_result(trace, name, spec.permission, {}, TOOL_STATUS_DISABLED, content)

@@ -9,6 +9,7 @@ from .models import AgentPlan
 FOOTBALL_KNOWLEDGE_TOOL = "query_current_football_knowledge"
 PUBLIC_CURRENT_FACT_TOOLS = ("web_search", "verify_recent_claim", "grok_search")
 CURRENT_INFORMATION_TOOLS = (
+    "get_player_recent_match",
     FOOTBALL_KNOWLEDGE_TOOL,
     "grok_search",
     "verify_recent_claim",
@@ -142,10 +143,22 @@ def _rewrite_public_current_fact_tools(
     freshness_intent = str(getattr(getattr(decision, "freshness", None), "intent", "") or "")
     use_knowledge_first = (
         _football_knowledge_first_enabled()
+        and getattr(decision.freshness, "domain", "") == "football"
+        and freshness_intent != "current_player_evaluation"
         and not _knowledge_first_excluded_intent(freshness_intent)
     )
 
     rewritten = []
+    if freshness_intent == "current_player_evaluation" and "specified match" not in getattr(decision.freshness, "query_hint", "") and getattr(decision.freshness, "resolved_entities", []):
+        if "get_player_recent_match" not in set(disabled_tools or []) and (is_tool_available is None or is_tool_available("get_player_recent_match")):
+            from ..routing.freshness import PLAYER_ALIASES
+
+            for player in decision.freshness.resolved_entities:
+                if player in set(PLAYER_ALIASES.values()):
+                    rewritten.append(PlannedToolCall(
+                        name="get_player_recent_match", arguments={"player": player},
+                        reason="locate latest completed club or national match", forced=True,
+                    ))
     for planned in decision.required_tools or []:
         if planned.name in PUBLIC_CURRENT_FACT_TOOLS:
             fallback = build_public_current_fact_planned_call(
@@ -231,6 +244,10 @@ def build_plan(
                 dependencies.setdefault(planned.name, [])
                 if FOOTBALL_KNOWLEDGE_TOOL not in dependencies[planned.name]:
                     dependencies[planned.name].append(FOOTBALL_KNOWLEDGE_TOOL)
+    if any(planned.name == "get_player_recent_match" for planned in required_tools):
+        for planned in required_tools:
+            if planned.name in PUBLIC_CURRENT_FACT_TOOLS:
+                dependencies.setdefault(planned.name, []).append("get_player_recent_match")
     return AgentPlan(
         required_tools=required_tools,
         excluded_tools=set(decision.excluded_tools or set()),

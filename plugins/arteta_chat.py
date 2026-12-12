@@ -111,16 +111,14 @@ def _read_runtime_setting(env_name: str, config_name: str, default: str = ""):
     return config.get(config_name, default)
 
 
-def _coerce_temperature(value, default: float = 0.9) -> float:
-    try:
-        temperature = float(value)
-    except (TypeError, ValueError):
-        return default
-    return max(0.0, min(2.0, temperature))
+def _coerce_temperature(value, default: float = 1.15) -> float:
+    from plugins.arteta_agent.response.contract import chat_temperature
+
+    return chat_temperature(value, default)
 
 
 DEEPSEEK_TEMPERATURE = _coerce_temperature(
-    config.get("deepseek_temperature", os.environ.get("DEEPSEEK_TEMPERATURE", 0.9))
+    config.get("deepseek_temperature", os.environ.get("DEEPSEEK_TEMPERATURE", 1.15))
 )
 
 

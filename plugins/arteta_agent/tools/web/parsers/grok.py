@@ -33,11 +33,11 @@ def _parse_groksearch_search_response(data: dict, max_results: int) -> list:
             continue
         url = _search_result_url(item)
         title = _clean_text(item.get("title") or item.get("name")) or ""
-        snippet = _clean_text(item.get("snippet") or item.get("content") or item.get("description") or "")
+        snippet = _clean_text(item.get("snippet") or item.get("body") or item.get("content") or item.get("description") or "")
         if not title and url:
             title = url
         if title and _safe_url(url) and url not in seen:
-            results.append({"title": title, "href": url, "body": snippet})
+            results.append({"title": title, "href": url, "body": snippet, "date": item.get("date") or item.get("published_time") or item.get("published") or ""})
             seen.add(url)
         if len(results) >= max_results:
             break
@@ -114,7 +114,7 @@ def _parse_groksearch_sources_response(data: dict, max_results: int) -> list:
         if not title and url:
             title = url
         if title and _safe_url(url) and url not in seen:
-            results.append({"title": title, "href": url, "body": snippet})
+            results.append({"title": title, "href": url, "body": snippet, "date": item.get("date") or item.get("published_time") or item.get("published") or ""})
             seen.add(url)
         if len(results) >= max_results:
             break

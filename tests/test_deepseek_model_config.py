@@ -80,12 +80,12 @@ def test_deploy_files_expose_shared_gateway_configuration():
 
     assert 'ARTETA_MAGPIE_URL="${ARTETA_MAGPIE_URL:-http://127.0.0.1:3425/v1}"' in deploy_text
     assert 'ARTETA_MAGPIE_API_KEY="${ARTETA_MAGPIE_API_KEY:-}"' in deploy_text
-    assert 'DEEPSEEK_TEMPERATURE="${DEEPSEEK_TEMPERATURE:-0.9}"' in deploy_text
+    assert 'DEEPSEEK_TEMPERATURE="${DEEPSEEK_TEMPERATURE:-1.15}"' in deploy_text
     assert "ARTETA_MAGPIE_URL=${ARTETA_MAGPIE_URL}" in deploy_text
     assert "ARTETA_MAGPIE_API_KEY=${ARTETA_MAGPIE_API_KEY}" in deploy_text
     assert "DEEPSEEK_TEMPERATURE=${DEEPSEEK_TEMPERATURE}" in deploy_text
     assert "ARTETA_MAGPIE_URL=http://127.0.0.1:3425/v1" in env_dev_text
-    assert "DEEPSEEK_TEMPERATURE=0.9" in env_dev_text
+    assert "DEEPSEEK_TEMPERATURE=1.15" in env_dev_text
 
 
 def test_env_dev_keeps_secret_values_blank():

@@ -179,7 +179,7 @@ class BotChatService:
             deepseek_api_key=gateway.api_key,
             deepseek_api_url=gateway.chat_url,
             deepseek_model=gateway.model,
-            deepseek_temperature=self._setting_value(env_values, "DEEPSEEK_TEMPERATURE") or "0.9",
+            deepseek_temperature=self._setting_value(env_values, "DEEPSEEK_TEMPERATURE") or "1.15",
             arsenal_id=57,
             has_web_search=True,
         )

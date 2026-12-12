@@ -246,8 +246,8 @@ def build_response_style_guard(profile: ResponseStyleProfile, recent_opening_gua
     elif profile.mode == "current_news":
         lines.extend([
             "- 先区分已确认事实、传闻和个人判断。",
-            "- 来源不足时明确说无法核实，不用旧印象兜底。",
-            "- 语气克制，不自动发表情。",
+            "- 直接讲本轮查到的内容和判断，用日期及来源自然归属，不念证据不足或交叉印证的免责声明，不用旧印象兜底。",
+            "- 可以兴奋、失望、调侃，有明确态度；不自动发表情。",
         ])
     elif profile.mode == "tactical_deep_dive":
         lines.extend([

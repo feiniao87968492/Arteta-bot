@@ -1,4 +1,5 @@
 import re
+from datetime import datetime
 from typing import Iterable, List, Optional
 
 from ..context import ToolContext
@@ -44,6 +45,7 @@ TRANSFER_FACT_MARKERS = (
 )
 
 CURRENT_FACT_MARKERS = TRANSFER_FACT_MARKERS + (
+    "发挥", "表现", "踢得", "踢的", "拉不拉", "拉了", "carry", "performance", "form",
     "比分",
     "首发",
     "替补",
@@ -210,6 +212,17 @@ PRONOUN_OR_FOLLOWUP_MARKERS = (
 )
 
 PLAYER_ALIASES = {
+    "哈兰德": "Erling Haaland",
+    "haaland": "Erling Haaland",
+    "姆巴佩": "Kylian Mbappe",
+    "mbappe": "Kylian Mbappe",
+    "帕尔默": "Cole Palmer",
+    "palmer": "Cole Palmer",
+    "萨拉赫": "Mohamed Salah",
+    "维尼修斯": "Vinicius Junior",
+    "贝林厄姆": "Jude Bellingham",
+    "梅西": "Lionel Messi",
+    "c罗": "Cristiano Ronaldo",
     "萨卡": "Bukayo Saka",
     "saka": "Bukayo Saka",
     "赖斯": "Declan Rice",
@@ -237,6 +250,10 @@ PLAYER_ALIASES = {
 }
 
 TEAM_ALIASES = {
+    "曼联": "Manchester United",
+    "皇马": "Real Madrid",
+    "巴萨": "Barcelona",
+    "拜仁": "Bayern Munich",
     "阿森纳": "Arsenal",
     "arsenal": "Arsenal",
     "枪手": "Arsenal",
@@ -391,7 +408,7 @@ def _intent_for_current_text(text: str, context_text: str) -> str:
         return "current_fixture"
     if _has_any(combined, ("积分榜", "排名", "standings", "table")):
         return "current_standings"
-    if _has_any(combined, ("最近状态", "状态怎么样", "状态如何", "recent form")):
+    if _has_any(text, ("发挥", "表现", "踢得", "踢的", "拉不拉", "carry", "performance", "form")) or _has_any(combined, ("最近状态", "状态怎么样", "状态如何", "recent form")):
         return "current_player_evaluation"
     if _has_any(combined, ("上一场", "最近一场", "最近的一场", "比分", "赛果", "谁进", "result", "score")):
         return "recent_match_result"
@@ -402,11 +419,11 @@ def _intent_for_current_text(text: str, context_text: str) -> str:
 
 def _query_hint(text: str, intent: str, entities: ConversationEntities) -> str:
     raw_text = str(text or "").strip()
-    if raw_text and raw_text.isascii():
+    if raw_text and raw_text.isascii() and intent != "current_player_evaluation":
         return raw_text
     needs_context_expansion = _has_pronoun_followup_signal(raw_text)
     parts = []
-    if needs_context_expansion:
+    if needs_context_expansion or intent == "current_player_evaluation":
         parts.extend(entities.players)
         parts.extend(entities.teams)
     if not parts and intent == "current_fixture" and _has_any(raw_text, IMPLICIT_FOOTBALL_QUERY_MARKERS):
@@ -425,7 +442,10 @@ def _query_hint(text: str, intent: str, entities: ConversationEntities) -> str:
     elif intent == "current_standings":
         parts.append("standings table latest")
     elif intent == "current_player_evaluation":
-        parts.append("recent form latest performance")
+        if re.search(r"昨天|昨晚|前天|对阵|\d{1,2}月\d{1,2}日|\bagainst\b|\bvs\b", raw_text, re.I):
+            parts.append("specified match date opponent player performance match report")
+        else:
+            parts.append("as of {0} latest completed match club or national team opponent date minutes played performance match report".format(datetime.now().date().isoformat()))
     elif intent == "recent_match_result":
         parts.append("latest match result scorers")
     return " ".join([item for item in parts if item]).strip()
@@ -483,7 +503,9 @@ def detect_football_freshness(
         or _has_any(text, IMPLICIT_FOOTBALL_QUERY_MARKERS)
         or _has_known_football_entity(text)
     )
-    text_has_question_signal = _has_question_or_verification_signal(text)
+    text_has_question_signal = _has_question_or_verification_signal(text) or (
+        has_football_context and _has_any(text, ("发挥", "表现", "踢得", "踢的", "拉不拉", "performance", "form"))
+    )
     text_has_relative_time = _has_any(text, RELATIVE_TIME_MARKERS)
     text_has_current_fact = _has_any(text, CURRENT_FACT_MARKERS) or _has_scoreline(text)
     text_has_news_source = _has_any(text, NEWS_OR_X_MARKERS)
@@ -580,3 +602,24 @@ def detect_football_freshness(
         resolved_entities=entities.players + entities.teams,
         query_hint=_query_hint(text, intent_name, entities),
     )
+
+
+def detect_current_information(message, intents, ctx=None):
+    football = detect_football_freshness(message, intents, ctx)
+    if football.mode == "required":
+        return football
+    text = str(message or "").strip()
+    public_topics = (
+        "新闻", "发布", "版本", "价格", "股价", "汇率", "天气", "政策", "总统", "首相", "选举",
+        "ceo", "融资", "上映", "票房", "比分", "赛程", "伤情", "转会", "官宣", "球队", "球员",
+    )
+    explicit_search = _has_any(text, ("联网", "网上查", "查一下最新", "搜一下", "查查最新"))
+    current_public = _has_any(text, public_topics) and _has_any(text, RELATIVE_TIME_MARKERS + ("最新", "多少", "谁", "怎么样", "如何", "出了没"))
+    if explicit_search or current_public:
+        return FreshnessDecision(
+            mode="required", domain="public", intent="public_current_fact", confidence=0.9,
+            freshness_window="day", preferred_web_tools=["web_search"],
+            reason_codes=["current_public_information"],
+            query_hint="{0} as of {1}".format(text, datetime.now().date().isoformat()),
+        )
+    return football

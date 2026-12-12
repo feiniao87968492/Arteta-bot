@@ -29,7 +29,7 @@ OpenAI 兼容模型名固定为 `group/artetabot`。供应商 API key、模型�
 ARTETA_MAGPIE_URL=http://127.0.0.1:3425/v1
 ARTETA_MAGPIE_API_KEY=
 VISION_TIMEOUT=60
-DEEPSEEK_TEMPERATURE=0.9
+DEEPSEEK_TEMPERATURE=1.15
 ```
 
 URL 可以是网关根地址、`/v1` 地址或完整 `/v1/chat/completions` 地址，
