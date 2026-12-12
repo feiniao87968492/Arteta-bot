@@ -12,6 +12,14 @@
   `[Plan]` / `[Action]` / `[Agent]` 等预回复消息。内部事件与用户主动查询 trace 的能力保留。
 - 回归验证：`python -m pytest tests/test_arteta_agent_runtime_progress.py tests/test_arteta_agent_runtime.py tests/test_arteta_chat_commands.py tests/test_chat_historical_properties.py -q`。
   属性测试覆盖工具名、空白、重复错误、结构化恢复分支，以及仅最终回复发送和等级变更不丢失。
+- 验证结果：相关运行时、Provider、工具注册、聊天、Dashboard 与渲染共 `305 passed`；
+  属性测试清理后单独复跑 `5 passed`，业务文件通过 Python 3.8.20 编译。
+- 已部署提交 `6ac33fe`（分支 `feat/chromadb-memory`），线上备份为
+  `/opt/arteta_bot/backups/reply_fix_20261212_202749`。仅覆盖三个 Python 业务文件并重启 Bot，
+  未覆盖配置、数据库或提示词运行时数据。Bot/Dashboard 均 RUNNING，QQ WebSocket 已重连。
+- ECS 经 `group/artetabot` 实际验证普通问候和注入伪调用后的恢复，两者均生成正常中文；
+  恢复结果气泡为 `640×178 / 8901 bytes`，四角透明。验证不向真实 QQ 群发消息。
+  本地证据位于 `artifacts/reply_fix_20261212/`。
 
 ## 验证范围
 
