@@ -26,6 +26,11 @@ FORBIDDEN_KEY_PARTS = (
     "permission",
     "admin",
 )
+PROFILE_REFRESH_POLICY_BOUNDS = {
+    "reply.profile_refresh.interval_seconds": (3600, 2592000),
+    "reply.profile_refresh.cooldown_seconds": (60, 86400),
+}
+PROFILE_REFRESH_POLICY_KEYS = frozenset(PROFILE_REFRESH_POLICY_BOUNDS)
 
 CHINESE_NUMBERS = {
     "一": 1,
@@ -269,6 +274,10 @@ def set_group_policy(
     source: str = "agent",
 ) -> Dict[str, Any]:
     safe_key = validate_policy_key(key)
+    if safe_key in PROFILE_REFRESH_POLICY_BOUNDS:
+        minimum, maximum = PROFILE_REFRESH_POLICY_BOUNDS[safe_key]
+        if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
+            raise ValueError("invalid profile refresh policy value: {0}".format(safe_key))
     ttl = _normalize_ttl(ttl_turns)
     item = {
         "key": safe_key,
@@ -327,7 +336,8 @@ def get_group_policy(group_id: str, key: str) -> Dict[str, Any]:
                 """,
                 (_group_id(group_id), str(key or "")),
             ).fetchone()
-            return _policy_item_from_sqlite_row(row)
+            item = _policy_item_from_sqlite_row(row)
+            return _validated_profile_refresh_policy(key, item)
         finally:
             conn.close()
 
@@ -342,7 +352,17 @@ def get_group_policy(group_id: str, key: str) -> Dict[str, Any]:
         return {}
     if int(item.get("ttl_turns") or 1) <= 0:
         return {}
-    return dict(item)
+    return _validated_profile_refresh_policy(key, dict(item))
+
+
+def _validated_profile_refresh_policy(key: str, item: Dict[str, Any]) -> Dict[str, Any]:
+    if key not in PROFILE_REFRESH_POLICY_BOUNDS or not item:
+        return item
+    minimum, maximum = PROFILE_REFRESH_POLICY_BOUNDS[key]
+    value = item.get("value")
+    if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
+        return {}
+    return item
 
 
 def list_group_policies(group_id: str) -> Dict[str, Dict[str, Any]]:
@@ -595,7 +615,8 @@ def get_disabled_tools(group_id: str) -> Set[str]:
 def parse_policy_value(value: str = "", value_json: str = ""):
     raw_json = str(value_json or "").strip()
     if raw_json:
-        return json.loads(raw_json)
+        parsed = json.loads(raw_json)
+        return parsed
     raw = str(value or "").strip()
     lowered = raw.lower()
     if lowered == "true":
@@ -604,6 +625,8 @@ def parse_policy_value(value: str = "", value_json: str = ""):
         return False
     if lowered == "null":
         return None
+    if raw.isdigit():
+        return int(raw)
     return raw
 
 

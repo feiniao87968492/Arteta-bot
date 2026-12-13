@@ -4,7 +4,7 @@
 
 在早期版本中，LLM 对群成员的认知完全依赖当前对话上下文，无法区分不同成员的历史发言和信息，经常出现混淆（例如将 A 说过的事张冠李戴到 B 身上）。为了让"阿尔特塔"真正认识每一位球员，需要建立一套**永久性的个人档案系统**，记录每个用户的昵称变更历史、发言记录等基础信息。
 
-在档案系统运行一段时间后，我们进一步引入了**人格画像系统**：当用户发言数量达到一定阈值时，自动调用 LLM 分析该用户的历史发言，生成结构化的性格画像，让主教练不仅知道"谁说过什么"，还了解"这个人是什么样的"。
+在档案系统运行一段时间后，我们进一步引入了**人格画像系统**：按每日周期、明确的新个人事实或用户显式请求调用 LLM 分析历史发言，生成结构化画像，让主教练不仅知道"谁说过什么"，还了解"这个人是什么样的"。
 
 ---
 
@@ -214,52 +214,42 @@ CREATE TABLE IF NOT EXISTS profile_updates (
 
 ### 3.3 更新触发策略
 
-由 `should_update_profile()` 函数判定：
+档案继续保存在既有 `players.profile_json` 和 `profile_updates` 中，不会因策略变化而清空。`plugins/arteta_agent/profile_refresh.py::ProfileRefreshService` 负责资格判断、有界消息快照、模型结果回写和 SQLite 刷新元数据。
 
-```python
-async def should_update_profile(user_id: str, group_id: str, message_count: int) -> bool:
-```
+- 自动刷新：距上次**成功**更新达到 24 小时，或最近至多 20 条消息出现新的明确第一人称个人事实。
+- 不再按消息数量、每五条消息或新用户消息阈值更新。闲聊、足球讨论、引用、假设、疑问和明显第三方转述不触发。
+- 有界规则只识别姓名、年龄、职业/教育/所在地、兴趣和支持球队等明确句型，并与现有档案比对、摘要去重。
+- 用户可用 `更新档案` / `刷新我的档案` 明确更新本人画像。Agent 写工具依然需要 `confirm_write`，普通用户只能更新本人当前群档案。
+- 默认自动尝试冷却 600 秒，明确请求冷却 60 秒。失败会记录最近尝试以抑制连续调用，但不修改成功时间；冷却后可以重试。
+- 统一 Behavior Policy：`reply.profile_refresh.interval_seconds` 默认 86400、允许 3600–2592000；`reply.profile_refresh.cooldown_seconds` 默认 600、允许 60–86400。只接受整数，不增加孤立开关。
+- 分析上下文限制为最多 20 条、单条 1000 字符、总计 12000 字符；LLM 输出最多 600 tokens，只合并已知字段，成功时间由本地程序设置。
+- SQLite 短 lease 避免并发刷新；条件更新避免覆盖并发写入的新档案。模型、JSON 或事务失败不会标记成功。
 
-判定逻辑（按优先级）：
-
-1. **冷却期检查**：距离上次更新不足 10 分钟（600 秒）时，不触发更新。这是为了避免频繁调用 LLM API 造成浪费和速率限制问题。
-2. **新用户初始化**：如果当前没有任何画像数据（`personality` 字段为空）且消息数 >= 3 条，触发首次初始化。
-3. **时间阈值**：距离上次更新超过 24 小时（86400 秒），触发更新。
-4. **消息数量阈值**：距离上次更新后新增 >= 5 条消息，触发更新。
-
-**触发入口**：在 `process_chat()` 的消息处理流程末尾（约第 1337 行）：
-
-```python
-if await should_update_profile(user_id, group_id, msg_count):
-    asyncio.create_task(update_user_profile(user_id, group_id, nickname, lvl, fav))
-```
-
-使用 `asyncio.create_task()` 异步执行，不阻塞主聊天流程。
+自动检查在有主回复的对话链路中异步执行；明确命令等待结果。只读 `档案` 命令不隐式请求模型更新。
 
 ### 3.4 核心函数
 
 #### `get_message_count(user_id, group_id) -> int`
 
-查询 `messages` 表，统计指定用户在指定群的发言总数。用于配合 `message_count_at_update` 计算新增消息数。
+该统计函数仍供档案展示和历史兼容使用；不再参与画像刷新触发判定。
 
-#### `should_update_profile(user_id, group_id, message_count) -> bool`
+#### `should_update_profile(user_id, group_id, message_count=0) -> bool`
 
-见 3.3 节。返回 `True` 或 `False`。
+兼容入口，委托 `ProfileRefreshService`；消息数量参数不参与是否刷新的判断。
 
 #### `update_user_profile(user_id, group_id, nickname, level, favorability)`
 
-核心画像更新逻辑：
+核心画像更新逻辑委托 `ProfileRefreshService`：
 
 1. 从数据库读取当前 `profile_json`。
-2. 调用 `get_message_count()` 获取用户总消息数。
-3. 查询最近 20 条发言记录，格式化为 `[月-日 时:分] 消息内容` 的文本。
+2. 查询有条数、单条长度和总长度限制的最近发言快照。
 4. 使用 `PROFILE_ANALYSIS_PROMPT` 构建 LLM 分析 prompt，包含：
    - 当前已有档案（保留已有信息）
    - 最近 20 条发言（用于提取新信息）
    - 当前昵称、身份等级、信任度
 5. 调用 DeepSeek API（`deepseek-chat` 模型，temperature 0.3），要求只输出 JSON。
-6. 解析 LLM 返回的 JSON，更新 `players` 表的 `profile_json` 列。
-7. 将旧画像、新画像、触发消息和时间戳写入 `profile_updates` 表。
+6. 校验已知画像字段，合并到原档案并由本地写入成功时间。
+7. 在同一事务中条件更新档案、写入 `profile_updates` 并记录成功元数据。
 
 **关于 prompt 的关键设计**：
 
