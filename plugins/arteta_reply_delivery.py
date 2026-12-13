@@ -123,8 +123,9 @@ async def send_reply_parts(
         if callback is not None:
             try:
                 await callback(*args)
-            except Exception:
+            except Exception as exc:
                 result.recording_failures += 1
+                logger.warning("Reply recording failed after acceptance: %s", type(exc).__name__)
 
     try:
         if image_bytes is not None:
@@ -180,9 +181,15 @@ async def send_cream_reply(sender, text, can_send=None, group_id=None):
 
 async def report_incomplete_delivery(sender, result, can_send=None):
     if not result.complete:
-        await send_reply_parts(
+        logger.warning("Reply delivery incomplete: images=%s text_chars=%s error=%s",
+                       result.images_sent, result.text_chars, type(result.error).__name__ if result.error else "permission_or_rejection")
+        recovery = await send_reply_parts(
             None, sender, continuation="部分内容未能送达，请稍后重试或重新请求完整内容。", can_send=can_send,
         )
+        if not recovery.complete:
+            logger.warning("Reply recovery notice incomplete: %s",
+                           type(recovery.error).__name__ if recovery.error else "permission_or_rejection")
+        return recovery
 
 
 async def finish_cream_reply(matcher, text, can_send=None, group_id=None):

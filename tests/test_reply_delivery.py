@@ -11,6 +11,7 @@ from plugins.arteta_agent.context import ToolContext
 from plugins.arteta_reply_delivery import (
     MAX_REPLY_TEXT_BYTES, finish_cream_reply, iter_reply_text_chunks, send_cream_reply, send_reply_parts,
     ReplyDeliveryResult, ReplyRateLimited, ReplyRejected,
+    report_incomplete_delivery,
 )
 
 
@@ -551,10 +552,13 @@ def test_daily_report_partial_send_never_replays_body(tmp_path, monkeypatch, man
         "aiosqlite": aiosqlite, "sqlite3": sqlite3, "time": time, "date": date, "datetime": datetime,
         "DB_PATH": db_path, "ADMIN_QQ": "admin", "SUMMARY_ENABLED": True,
         "is_bot_enabled": lambda: True,
+        "is_muted": lambda group: False,
         "nonebot": SimpleNamespace(get_bots=lambda: {"bot": bot}),
         "logger": logging.getLogger("daily-partial"), "Bot": object, "GroupMessageEvent": object,
         "manual_cmd": SimpleNamespace(finish=finish), "generate_summary": generate,
         "send_cream_reply": send_cream_reply, "send_reply_parts": send_reply_parts,
+        "report_incomplete_delivery": report_incomplete_delivery,
+        "MessageSegment": __import__("nonebot.adapters.onebot.v11", fromlist=["MessageSegment"]).MessageSegment,
     })
     namespace["init_db"]()
     with sqlite3.connect(db_path) as db:
@@ -568,7 +572,7 @@ def test_daily_report_partial_send_never_replays_body(tmp_path, monkeypatch, man
     else:
         asyncio.run(namespace["daily_summary_job"]())
     assert len(accepted) == failure_after
-    assert len(attempts) == failure_after + 1
+    assert len(attempts) == failure_after + 1 + int(manual)
     assert sum(segment.type == "image" for segment in attempts) == 1
 
 

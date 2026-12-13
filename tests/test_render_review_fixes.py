@@ -339,3 +339,191 @@ def test_algorithm_stores_only_accepted_prefix_after_delivery(stop_after, double
     accepted = "".join(payload for kind, payload in sent if kind == "text")
     assert memories == ([accepted] if accepted else [])
     assert finishes == [None]
+
+
+@pytest.mark.parametrize("failure", ["rejected", "ambiguous"])
+@pytest.mark.parametrize("revoked", [False, True])
+def test_image_artifact_failure_reaches_scoped_text_without_replaying_image(tmp_path, monkeypatch, failure, revoked):
+    from test_chat_historical_properties import run_delayed_chat_case
+
+    case = run_delayed_chat_case(tmp_path, monkeypatch, image_failure=failure,
+                                 stop_after=3 if revoked else 100,
+                                 main_body="summary", artifact_body="scoped original" * 200)
+    assert case["attempts"].count(("image", b"artifact")) == 1
+    result = case["ctx"].extra["reply_delivery_result"]
+    assert not result.complete
+    if revoked:
+        assert not case["actual_text"].endswith("未能送达")
+        assert len(case["sent"]) == 3
+        assert case["saved"] == ["".join(value for kind, value in case["sent"] if kind == "text")]
+    else:
+        assert case["artifact_body"] in case["actual_text"]
+        assert "未能送达" in case["actual_text"]
+        assert case["saved"] == ["summary" + case["artifact_body"]]
+
+
+@pytest.mark.parametrize("cancel_after", [None, 2])
+def test_delayed_history_flush_hides_inflight_prefix_and_reassembles_split_styles(tmp_path, monkeypatch, cancel_after):
+    from test_chat_historical_properties import run_delayed_chat_case
+
+    path = tmp_path / "accepted.db"
+    namespace = selected_functions("plugins/arteta_chat.py", ["_strip_context_style_tags", "save_bot_reply_to_daily_messages"], {
+        "aiosqlite": aiosqlite, "time": time, "re": __import__("re"), "DB_PATH": str(path),
+    })
+    observed = []
+
+    async def reader():
+        async with aiosqlite.connect(path) as db:
+            cursor = await db.execute("SELECT COUNT(*) FROM sqlite_master WHERE name='daily_messages'")
+            exists = (await cursor.fetchone())[0]
+            if exists:
+                cursor = await db.execute("SELECT COUNT(*) FROM daily_messages")
+                observed.append((await cursor.fetchone())[0])
+            else:
+                observed.append(0)
+
+    text = "x" * 1594 + "[red]" + "body" * 600 + "[/red]"
+    case = run_delayed_chat_case(tmp_path, monkeypatch, main_body=text, artifact_body="",
+                                 cancel_after=cancel_after,
+                                 history_writer=namespace["save_bot_reply_to_daily_messages"], history_reader=reader)
+    assert observed and set(observed) == {0}
+    assert len(case["saved"]) == 1
+    accepted = case["saved"][0]
+    assert accepted and (cancel_after is not None or accepted == text)
+    with sqlite3.connect(str(path)) as db:
+        rows = db.execute("SELECT message FROM daily_messages").fetchall()
+    assert rows == [(namespace["_strip_context_style_tags"](accepted, trim=False),)]
+    if cancel_after is None:
+        assert "[red]" not in rows[0][0] and "[/red]" not in rows[0][0]
+
+
+def test_history_write_failure_is_truthful_recording_status_without_transport_retry(tmp_path, monkeypatch):
+    from test_chat_historical_properties import run_delayed_chat_case
+
+    case = run_delayed_chat_case(tmp_path, monkeypatch, history_error=True)
+    result = case["ctx"].extra["reply_delivery_result"]
+    assert result.complete and result.error is None
+    assert result.recording_failures == 1
+    assert case["sent"] == case["attempts"]
+    assert case["saved"] == case["memories"] == []
+    assert case["actual_text"] == case["main_body"] + case["artifact_body"]
+    assert "OSError" in str(case["logs"])
+    assert "private database detail" not in str(case["logs"])
+
+
+@pytest.mark.parametrize("path", ["html", "pil"])
+def test_final_compressed_png_budget_is_checked_on_both_render_paths(monkeypatch, path):
+    oversized = b"z" * (arteta_render.MAX_REPLY_IMAGE_BYTES + 1)
+    monkeypatch.setattr(arteta_render, "_compress_reply_png", lambda image: oversized)
+    if path == "pil":
+        with pytest.raises(ValueError, match="byte budget"):
+            arteta_render.render_reply_bubble_fallback("short reply")
+    else:
+        page = AsyncMock()
+        page.evaluate.side_effect = [640, 200]
+        page.locator = lambda selector: SimpleNamespace(screenshot=AsyncMock(return_value=b"within initial budget"))
+        browser = AsyncMock()
+        browser.new_page.return_value = page
+        monkeypatch.setattr(arteta_render, "_get_browser", AsyncMock(return_value=browser))
+        with pytest.raises(ValueError, match="byte budget"):
+            asyncio.run(arteta_render.html_to_image("body"))
+        page.close.assert_awaited_once()
+
+
+def test_final_png_rejection_uses_text_recovery_with_honest_render_error(monkeypatch):
+    from plugins.arteta_reply_delivery import send_cream_reply
+
+    monkeypatch.setattr(arteta_render, "html_to_image", AsyncMock(side_effect=ValueError("size budget")))
+    monkeypatch.setattr(arteta_render, "_compress_reply_png", lambda image: b"x" * 512001)
+    sent = []
+
+    async def send(segment):
+        sent.append(segment)
+
+    text = "preserved original" * 200
+    result = asyncio.run(send_cream_reply(send, text))
+    assert result.complete and isinstance(result.render_error, ValueError)
+    assert all(segment.type == "text" for segment in sent)
+    assert "".join(segment.data["text"] for segment in sent) == text
+
+
+def test_command_transport_and_recovery_failure_are_logged_without_content(monkeypatch, caplog):
+    monkeypatch.setattr(arteta_render, "render_cream_reply", AsyncMock(return_value=(b"image", None)))
+
+    async def send(segment):
+        raise OSError("secret transport message")
+
+    async def finish():
+        return None
+
+    with caplog.at_level(logging.WARNING):
+        result = asyncio.run(finish_cream_reply(SimpleNamespace(send=send, finish=finish), "private body"))
+    assert not result.complete and isinstance(result.error, OSError)
+    assert "Reply delivery incomplete" in caplog.text
+    assert "Reply recovery notice incomplete" in caplog.text
+    assert "OSError" in caplog.text
+    assert "secret transport message" not in caplog.text and "private body" not in caplog.text
+
+
+def test_chart_preserves_initialized_host_backend_in_fresh_process():
+    code = """
+import io
+import matplotlib
+matplotlib.use('svg')
+import matplotlib.pyplot as plt
+from PIL import Image
+from plugins.arteta_render import favorability_bar_chart
+host = plt.figure()
+backend = matplotlib.get_backend()
+before = plt.get_fignums()
+image = favorability_bar_chart([('player', 10, 'first team', '1')])
+assert matplotlib.get_backend() == backend == 'svg'
+assert plt.get_fignums() == before
+assert host.canvas.__class__.__module__ == 'matplotlib.backends.backend_svg'
+with Image.open(io.BytesIO(image)) as png:
+    assert png.format == 'PNG' and png.width > 500 and png.height > 200
+"""
+    subprocess.run([__import__("sys").executable, "-c", code], check=True, capture_output=True)
+
+
+@pytest.mark.parametrize("revoked", [False, True])
+def test_manual_daily_partial_notice_rechecks_current_permission(tmp_path, revoked):
+    from datetime import date, datetime
+    from nonebot.adapters.onebot.v11 import MessageSegment
+    from plugins.arteta_reply_delivery import ReplyDeliveryResult, report_incomplete_delivery
+
+    enabled = [True]
+    sent = []
+
+    async def partial(sender, text, can_send=None, group_id=None):
+        assert can_send()
+        enabled[0] = not revoked
+        return ReplyDeliveryResult(complete=False, text_chars=10, error=OSError())
+
+    async def send(name, **kwargs):
+        sent.append(kwargs["message"])
+
+    async def generate(rows):
+        return "summary original"
+
+    async def finish():
+        return None
+
+    path = tmp_path / "daily.db"
+    namespace = selected_functions("plugins/arteta_daily.py", ["init_db", "handle_manual_summary"], {
+        "aiosqlite": aiosqlite, "sqlite3": sqlite3, "DB_PATH": str(path), "date": date, "datetime": datetime,
+        "ADMIN_QQ": "admin", "Bot": object, "GroupMessageEvent": object,
+        "manual_cmd": SimpleNamespace(finish=finish), "generate_summary": generate,
+        "send_cream_reply": partial, "report_incomplete_delivery": report_incomplete_delivery,
+        "is_bot_enabled": lambda: enabled[0], "is_muted": lambda group: False,
+        "MessageSegment": MessageSegment, "logger": logging.getLogger("manual-daily-notice"),
+    })
+    namespace["init_db"]()
+    with sqlite3.connect(path) as db:
+        db.execute("INSERT INTO daily_messages(user_id,group_id,nickname,message,timestamp) VALUES('u','1','p','hello',?)",
+                   (int(time.time()),))
+    asyncio.run(namespace["handle_manual_summary"](SimpleNamespace(call_api=send),
+                SimpleNamespace(group_id=1, get_user_id=lambda: "admin")))
+    assert len(sent) == int(not revoked)
+    if sent:
+        assert "未能送达" in sent[0].data["text"] and "summary original" not in sent[0].data["text"]

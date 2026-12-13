@@ -86,12 +86,13 @@ Python 3.8 grammar parsing and annotation checks passed for all 18 Python files 
   invokes `on_text_sent` only after acceptance. Full HTML images record the raw
   source text rather than transformed HTML; bounded PIL previews record only
   accepted original continuation chunks, never the entire preview source early.
-- The actual delayed chat path writes accepted main/artifact text incrementally
-  to conversation history; scoped files are streamed in 1,600-character blocks
-  and escaped-UTF8-bounded sends without joining the whole artifact in memory.
+- The actual delayed chat path accumulates accepted main/artifact text for one
+  final conversation-history write when delivery stops. Scoped files are read
+  in 1,600-character blocks and sent through escaped-UTF8-bounded messages;
+  the request-local history buffer retains only accepted content until flushing.
   Cancellation/rejection before any part creates no sent-history or vector
   reply. Partial main replies put only their accepted prefix in vector memory;
-  scoped artifact chunks enter daily conversation history as delivered. Audit
+  accepted scoped artifact chunks enter the same final daily-history row. Audit
   or memory failures after acceptance are logged separately and never resend.
 - Daily and weekly reports select image versus full-text fallback before
   transport starts. A partial/failed send returns a non-complete outcome and
@@ -155,11 +156,13 @@ runtime-data changes are part of this verification.
   Locks are reentrant for the owning task and weakly retained; no distributed
   framework or persistent lock store is introduced. Task09 must preserve these
   scopes and its existing per-send/per-effect gates on integration.
-- Accepted chunks append to one `daily_messages` assistant row rather than
-  consuming one row per transport chunk. SQLite performs the append; whole text
-  artifacts are not joined in Python memory. The stored row retains exact
-  accepted prefixes and whitespace, including accepted scoped text. Main vector
-  memory still receives only accepted original main-answer content.
+- Accepted chunks are reassembled into one `daily_messages` assistant row after
+  transport stops, rather than exposing a row while it is still being appended.
+  Style cleanup runs on the assembled accepted text, preserving split tags and
+  exact prefix/whitespace semantics. The request-local accumulation scales with
+  accepted text, is discarded after the flush, and has no global retained cache.
+  Main vector memory receives accepted original main-answer content only after
+  the daily-history write succeeds.
 - Missing-glyph detection checks rendered masks as well as encoding errors,
   so a successful font bounding box no longer hides replacement/tofu glyphs.
   Glyph checks are bounded by the PIL input and do not retain font objects in
@@ -178,3 +181,55 @@ Latest follow-up verification (same full selection plus
 Python files** passed Python 3.8 AST/annotation checks, and the two offline render
 verifier cases passed. Earlier intermediate fixture failures were corrected and
 the complete selection rerun; no focused failure is hidden by these results.
+
+## Eight-finding follow-up on ef7bb73
+
+Image-artifact rejection or ambiguous transport failure stops image attempts but
+still reaches registered, scope-checked text continuations. Each continuation
+chunk and the bounded incomplete-status notice rechecks current power/mute
+permission. No image or ambiguous transport attempt is replayed, and an image
+failure remains an incomplete outcome even if its associated text is delivered.
+
+The chat delivery result is available on
+`tool_context.extra["reply_delivery_result"]`. It tracks transport completion,
+accepted counts and recording failures separately. Accepted main/scoped text is
+flushed once in `finally` when transport completes, fails, is revoked, or is
+cancelled. A first task cancellation permits that awaited cleanup to run; forced
+process termination or repeated cancellation during cleanup cannot promise a
+successful database write. No database write transaction spans network sends,
+and readers do not need delivery locks. Before that flush, concurrent context or
+summary readers see no in-progress assistant row. All accepted chunks are joined
+before style stripping, so supported style tags split across transport boundaries
+cannot leak as separate fragments. The history buffer is request-local and grows
+with accepted text; it does not retain rejected/unsent artifact content.
+
+A failed history flush increments `recording_failures` and logs only error class
+and group identity. It does not change accepted transport into a rejection or
+retry it. This path now uses a coherent history-first policy: vector storage is
+skipped when the daily-history write fails. Vector-store failure is also counted
+and reported separately after a successful history write. Generic shared sender
+recording callbacks likewise report failures without retrying accepted sends.
+
+Both HTML and PIL check the final encoded/compressed PNG against the existing
+512,000-byte bound. An over-budget PIL image raises an explicit rendering error;
+normal chat/command senders then use the supported bounded original-text recovery
+path and retain `render_error`. The byte-only compatibility API can report this
+failure rather than return an unbounded image. No resizing retry loop is added.
+
+Manual daily summaries report partial delivery through the bounded shared notice
+helper under a fresh power/mute check. The shared command helper logs both the
+incomplete transport and failed/revoked recovery notice using counts/error class,
+without message bodies or raw exception strings. Reports never replay the body.
+
+Lazy ranking charts now use `Figure` and `FigureCanvasAgg` directly. They do not
+call `matplotlib.use`, import pyplot, change its active backend, or register a new
+pyplot-managed figure. The local `text.usetex=False` rc context remains restored.
+A fresh subprocess regression initializes an SVG pyplot backend/figure, generates
+and decodes the ranking PNG, and verifies the host backend/figure registry survive.
+
+Final follow-up verification uses the same full 392-test selection plus the new
+regressions: **406 passed in 109.06s**. The two offline render verifier cases pass
+(`artifacts/verify/20261213-171130/report.json`); Python 3.8 AST/annotation checks
+pass for all **21 changed Python files**. `origin/main` was fetched and remains
+`db89601404f40913ddea1d81ce61cf3f4e285752`, already contained by this branch.
+No browser, QQ delivery, deployment or runtime-data mutation was performed.

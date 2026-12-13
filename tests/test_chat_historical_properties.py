@@ -118,6 +118,31 @@ def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_
 def test_actual_delayed_chat_persists_only_delivered_main_and_scoped_text(
     tmp_path, monkeypatch, stop_after, transport_failure,
 ):
+    case = run_delayed_chat_case(tmp_path, monkeypatch, stop_after, transport_failure)
+    actual_text, saved, memories, sent = [case[key] for key in ("actual_text", "saved", "memories", "sent")]
+    assert "".join(saved) == actual_text
+    assert "TextArtifact:" not in "".join(saved)
+    assert len(saved) <= 1
+    expected_parts = [("image", b"preview")]
+    expected_parts.extend(("text", chunk) for chunk in iter_reply_text_chunks(case["main_body"]))
+    artifact_body = case["artifact_body"]
+    for offset in range(0, len(artifact_body), 1600):
+        expected_parts.extend(("text", chunk) for chunk in iter_reply_text_chunks(artifact_body[offset:offset + 1600]))
+    expected_text = "".join(payload for kind, payload in expected_parts[:stop_after] if kind == "text")
+    assert actual_text == expected_text
+    if stop_after in (2, 4):
+        assert actual_text
+    if stop_after == 0:
+        assert saved == memories == sent == []
+    if stop_after == 100:
+        assert actual_text == case["main_body"] + artifact_body
+        assert memories == [case["main_body"]]
+        assert actual_text.endswith("ARTIFACT_END")
+
+
+def run_delayed_chat_case(tmp_path, monkeypatch, stop_after=100, transport_failure=False,
+                          image_failure=None, history_error=False, cancel_after=None,
+                          main_body=None, history_writer=None, artifact_body=None, history_reader=None):
     from plugins import arteta_reply_delivery
     from plugins.arteta_agent.response.artifacts import register_render_text_artifact
     from plugins.arteta_agent.response.transport import ReplyTransportDecision, choose_reply_transport
@@ -126,15 +151,18 @@ def test_actual_delayed_chat_persists_only_delivered_main_and_scoped_text(
     artifact_root = tmp_path / "artifacts" / "agent_tools"
     artifact_root.mkdir(parents=True)
     artifact_path = artifact_root / "continuation.txt"
-    artifact_body = "工具正文&[CQ:at,qq=all]🚀\r\n" * 240 + "ARTIFACT_END"
+    artifact_body = artifact_body if artifact_body is not None else "工具正文&[CQ:at,qq=all]🚀\r\n" * 240 + "ARTIFACT_END"
     artifact_path.write_bytes(artifact_body.encode("utf-8"))
     ctx = ToolContext(None, None, "user", "group", request_id="request")
     register_render_text_artifact(ctx, artifact_path, artifact_root)
-    main_body = "主回复正文" * 500
+    main_body = main_body if main_body is not None else "主回复正文" * 500
     answer = main_body + "\n[TextArtifact: " + str(artifact_path) + "]"
     sent = []
     saved = []
     memories = []
+    attempts = []
+    logs = []
+    observations = []
 
     async def no_op(*args, **kwargs):
         return None
@@ -152,6 +180,10 @@ def test_actual_delayed_chat_persists_only_delivered_main_and_scoped_text(
         return []
 
     async def save(bot_id, group, nickname, text, row_id=0):
+        if history_error:
+            raise OSError("private database detail must not enter logs")
+        if history_writer:
+            await history_writer(bot_id, group, nickname, text, row_id=row_id)
         if not row_id:
             saved.append(text)
         else:
@@ -162,12 +194,22 @@ def test_actual_delayed_chat_persists_only_delivered_main_and_scoped_text(
         raise RuntimeError("force PIL")
 
     async def send(event, message):
+        attempts.append(message)
+        observations.append(list(saved))
+        if history_reader:
+            await history_reader()
+        if cancel_after is not None and len(sent) >= cancel_after:
+            raise asyncio.CancelledError()
+        if image_failure and message == ("image", b"artifact"):
+            if image_failure == "rejected":
+                return False
+            raise OSError("image acceptance unknown")
         if transport_failure and len(sent) >= stop_after:
             raise OSError("ambiguous failure")
         sent.append(message)
 
     namespace = {
-        "asyncio": asyncio, "print": lambda *args, **kwargs: None, "open": mock_open(),
+        "asyncio": asyncio, "print": lambda *args, **kwargs: logs.append(args), "open": mock_open(),
         "group_id": "group", "user_id": "user", "nickname": "player", "msg_count": 1,
         "prompt": "hello", "user_message": "hello", "messages": [],
         "event": None, "bot": SimpleNamespace(send=send, self_id="bot"), "tool_context": ctx,
@@ -182,7 +224,9 @@ def test_actual_delayed_chat_persists_only_delivered_main_and_scoped_text(
         "should_update_profile": dont_update, "get_known_aliases": aliases,
         "memory_store": SimpleNamespace(add_memory=lambda *args, **kwargs: memories.append(args[3])),
         "format_favorability_notice": lambda *args: "", "apply_text_preferences": lambda text, group: text,
-        "extract_agent_image_artifacts": lambda text: [],
+        "extract_agent_image_artifacts": lambda text: ["image-artifact"] if image_failure else [],
+        "strip_agent_image_artifact_markers": lambda text: text,
+        "_resolve_agent_image_artifact": lambda path: SimpleNamespace(read_bytes=lambda: b"artifact"),
         "extract_render_text_artifacts": extract_render_text_artifacts, "strip_render_text_artifacts": strip_render_text_artifacts,
         "send_render_text_artifacts": arteta_reply_delivery.send_render_text_artifacts,
         "save_bot_reply_to_daily_messages": save, "send_pending_mood_emojis": no_op,
@@ -202,25 +246,15 @@ def test_actual_delayed_chat_persists_only_delivered_main_and_scoped_text(
         delayed, ast.Return(value=ast.Name(id="delayed_response", ctx=ast.Load())),
     ], arguments=("lvl", "fav"))
     exec(compile(ast.Module(body=[wrapper], type_ignores=[]), str(CHAT_PATH), "exec"), namespace)
-    asyncio.run(namespace["make_reply"]("青训生", 0)())
+    if cancel_after is None:
+        asyncio.run(namespace["make_reply"]("青训生", 0)())
+    else:
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(namespace["make_reply"]("青训生", 0)())
     actual_text = "".join(value for kind, value in sent if kind == "text")
-    assert "".join(saved) == actual_text
-    assert "TextArtifact:" not in "".join(saved)
-    assert len(saved) <= 1
-    expected_parts = [("image", b"preview")]
-    expected_parts.extend(("text", chunk) for chunk in iter_reply_text_chunks(main_body))
-    for offset in range(0, len(artifact_body), 1600):
-        expected_parts.extend(("text", chunk) for chunk in iter_reply_text_chunks(artifact_body[offset:offset + 1600]))
-    expected_text = "".join(payload for kind, payload in expected_parts[:stop_after] if kind == "text")
-    assert actual_text == expected_text
-    if stop_after in (2, 4):
-        assert actual_text
-    if stop_after == 0:
-        assert saved == memories == sent == []
-    if stop_after == 100:
-        assert actual_text == strip_render_text_artifacts(answer) + artifact_body
-        assert memories == [strip_render_text_artifacts(answer)]
-        assert actual_text.endswith("ARTIFACT_END")
+    return {"actual_text": actual_text, "saved": saved, "memories": memories, "sent": sent,
+            "main_body": main_body, "artifact_body": artifact_body, "ctx": ctx,
+            "attempts": attempts, "logs": logs, "observations": observations}
 
 
 @given(html=st.booleans(), fallback=st.booleans(), omitted=st.booleans(), answer=st.text(min_size=1))

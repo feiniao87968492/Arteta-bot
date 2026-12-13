@@ -278,7 +278,7 @@ def test_manual_daily_summary_sends_one_result_without_redundant_text(group, bod
     async def generate(messages):
         return body
 
-    async def render(sender, text, group_id=None):
+    async def render(sender, text, group_id=None, can_send=None):
         if fallback:
             return await send_reply_parts(None, lambda chunk: sender(("text", chunk)), continuation=text)
         return await send_reply_parts(lambda image: sender(("image", image)), None, b"image")
@@ -291,6 +291,7 @@ def test_manual_daily_summary_sends_one_result_without_redundant_text(group, bod
             "GroupMessageEvent": object, "generate_summary": generate, "Message": str,
             "manual_cmd": SimpleNamespace(finish=finish),
             "send_cream_reply": render, "send_reply_parts": send_reply_parts,
+            "is_bot_enabled": lambda: True, "is_muted": lambda group: False,
             "MessageSegment": SimpleNamespace(image=lambda data: ("image", data), text=lambda text: ("text", text)),
         })
         namespace["init_db"]()

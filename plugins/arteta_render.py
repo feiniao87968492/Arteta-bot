@@ -522,6 +522,12 @@ def _compress_reply_png(screenshot: bytes) -> bytes:
     return compressed if len(compressed) < len(screenshot) else screenshot
 
 
+def _validate_reply_png(image):
+    if len(image) > MAX_REPLY_IMAGE_BYTES:
+        raise ValueError("rendered image exceeds delivery byte budget")
+    return image
+
+
 def text_to_reply_bubble(text: str) -> bytes:
     """Return a bounded preview; senders must use render_cream_reply for continuation."""
     return render_reply_bubble_fallback(text)[0]
@@ -569,7 +575,7 @@ def render_reply_bubble_fallback(text: str):
         y_position += line_height
     output = io.BytesIO()
     image.save(output, format="PNG", optimize=True)
-    return _compress_reply_png(output.getvalue()), original if omitted else None
+    return _validate_reply_png(_compress_reply_png(output.getvalue())), original if omitted else None
 
 
 def text_to_tactical_board(text: str) -> bytes:
@@ -633,7 +639,7 @@ async def html_to_image(markdown_text: str, render_mode: str = "full") -> bytes:
         if len(screenshot) > MAX_REPLY_IMAGE_BYTES:
             raise ValueError("HTML image exceeds delivery byte budget")
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, _compress_reply_png, screenshot)
+        return _validate_reply_png(await loop.run_in_executor(None, _compress_reply_png, screenshot))
     finally:
         await page.close()
 
@@ -658,15 +664,15 @@ def favorability_bar_chart(data: list, title: str = "信任度排行", bar_color
 def _do_bar_chart(data: list, title: str, bar_color: tuple) -> bytes:
     import matplotlib
 
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
+    from matplotlib.figure import Figure
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.font_manager import FontProperties
 
     with matplotlib.rc_context({"text.usetex": False}):
-        return _render_bar_chart(data, title, bar_color, plt, FontProperties)
+        return _render_bar_chart(data, title, bar_color, Figure, FigureCanvasAgg, FontProperties)
 
 
-def _render_bar_chart(data: list, title: str, bar_color: tuple, plt, FontProperties) -> bytes:
+def _render_bar_chart(data: list, title: str, bar_color: tuple, Figure, FigureCanvasAgg, FontProperties) -> bytes:
 
     font_path = _get_chinese_font()
     font_prop = FontProperties(fname=font_path) if font_path else None
@@ -676,7 +682,9 @@ def _render_bar_chart(data: list, title: str, bar_color: tuple, plt, FontPropert
 
     n = len(data)
     fig_height = max(3, n * 0.55)
-    fig, ax = plt.subplots(figsize=(14, fig_height))
+    fig = Figure(figsize=(14, fig_height))
+    FigureCanvasAgg(fig)
+    ax = fig.subplots()
     fig.patch.set_facecolor('#F8FAFC')
     ax.set_facecolor('#F8FAFC')
 
@@ -744,7 +752,7 @@ def _render_bar_chart(data: list, title: str, bar_color: tuple, plt, FontPropert
         fig.savefig(buf, format='png', dpi=150, bbox_inches='tight', facecolor=fig.get_facecolor())
         return buf.getvalue()
     finally:
-        plt.close(fig)
+        fig.clear()
 
 
 async def close_browser():
