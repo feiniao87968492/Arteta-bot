@@ -181,6 +181,7 @@ def install_chat_import_stubs(memory_module):
     render_mod = types.ModuleType("plugins.arteta_render")
     render_mod.text_to_tactical_board = lambda *args, **kwargs: b"stub-image"
     render_mod.text_to_reply_bubble = lambda *args, **kwargs: b"stub-image"
+    render_mod.render_reply_bubble_fallback = lambda text: (b"stub-image", None)
     async def html_to_image(*args, **kwargs):
         return b"stub-image"
     render_mod.html_to_image = html_to_image

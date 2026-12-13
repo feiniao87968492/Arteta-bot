@@ -59,7 +59,7 @@ def register_tools() -> None:
     ))
     ensure_tool(ToolSpec(
         name="render_text_to_tactical_board",
-        description="把普通文本渲染为战术板风格本地 PNG artifact，返回 [RenderedImage: path]。",
+        description="将普通文本渲染为 Cream 风格本地 PNG 图片（保留旧战术板工具名），返回 [RenderedImage: path]。",
         parameters={
             "type": "object",
             "properties": {"text": {"type": "string", "description": "要渲染的文本"}},

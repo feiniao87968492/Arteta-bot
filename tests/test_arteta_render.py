@@ -18,6 +18,7 @@ from plugins.arteta_render import (
     REPLY_STICKER_PATHS,
     _compress_reply_png,
     _get_template_env,
+    _pil_style_chunks,
     _reply_sticker_data_uri,
     _sticker_data_uri,
     normalize_inline_style_markup,
@@ -124,6 +125,79 @@ def test_pil_fallback_normalizes_supported_styles_and_preserves_code_formulas(te
     assert image.getpixel((0, 0))[3] == 0
 
 
+def test_pil_fallback_retains_literal_code_and_actual_style_chunks():
+    text = "*heading* [color=#16a34a][bold]green[/bold][/color] `'<span>[red]x[/red]</span>'` $a*b$"
+    chunks = _pil_style_chunks(text)
+    heading = next(chunk for chunk in chunks if "heading" in chunk["text"])
+    green = next(chunk for chunk in chunks if "green" in chunk["text"])
+    code = next(chunk for chunk in chunks if "<span>" in chunk["text"])
+    formula = next(chunk for chunk in chunks if "$a*b$" in chunk["text"])
+
+    assert heading["text"] == "heading" and heading["bold"]
+    assert green["color"] == (22, 163, 74) and green["bold"]
+    assert code["text"] == "'<span>[red]x[/red]</span>'"
+    assert not code["bold"] and code["color"] == arteta_render.DEFAULT_TEXT_COLOR
+    assert formula["text"].strip() == "$a*b$"
+
+    image = Image.open(io.BytesIO(arteta_render.text_to_reply_bubble(text))).convert("RGB")
+    green_pixels = sum(1 for red, green_value, blue in image.getdata() if green_value > 75 and red < 80 and blue < 100)
+    assert green_pixels > 10
+
+
+def test_pil_fallback_bounds_long_content_and_marks_omission():
+    text = "内容" * (arteta_render.MAX_FALLBACK_INPUT_CHARS + 5000)
+    data, continuation = arteta_render.render_reply_bubble_fallback(text)
+
+    with Image.open(io.BytesIO(data)) as image:
+        assert image.height <= arteta_render.MAX_FALLBACK_IMAGE_HEIGHT
+        assert image.height > 178
+    assert continuation == text
+    assert arteta_render.FALLBACK_OMISSION_NOTICE in arteta_render._layout_pil_reply(
+        text, arteta_render._load_reply_font(22), arteta_render._load_reply_font(27),
+    )[-1][0][0][0]
+
+
+def test_pil_fallback_has_no_continuation_when_all_text_is_rendered():
+    _, continuation = arteta_render.render_reply_bubble_fallback("short complete reply")
+
+    assert continuation is None
+
+
+def test_corrupt_chinese_font_falls_back_to_pillow_default(monkeypatch, tmp_path):
+    corrupt_font = tmp_path / "corrupt.ttf"
+    corrupt_font.write_bytes(b"not a font")
+    monkeypatch.setattr(arteta_render, "_get_chinese_font", lambda: str(corrupt_font))
+
+    font = arteta_render._load_reply_font(22)
+    image = arteta_render.text_to_reply_bubble("safe fallback")
+
+    assert font is not None
+    assert Image.open(io.BytesIO(image)).width == 640
+
+
+def test_font_measurement_supports_pillow_without_getlength():
+    class LegacyFont:
+        def getbbox(self, text):
+            return (0, 0, len(text) * 7, 12)
+
+    assert arteta_render._font_text_width(LegacyFont(), "abc") == 21
+
+
+def test_tactical_render_tool_metadata_describes_cream_output(monkeypatch):
+    from plugins.arteta_agent import registry
+    from plugins.arteta_agent.progress.formatter import TOOL_PROGRESS_CATALOG
+
+    monkeypatch.setattr(registry, "_TOOL_REGISTRY", {})
+    agent_render.register_tools()
+    spec = registry.get_tool("render_text_to_tactical_board")
+
+    assert "Cream" in spec.description
+    assert "战术板风格图片" not in spec.description
+    progress = TOOL_PROGRESS_CATALOG["render_text_to_tactical_board"]
+    assert "Cream" in progress.service_type
+    assert "Cream" in progress.action_purpose
+
+
 def test_agent_render_markdown_converts_style_tags_before_html(monkeypatch, tmp_path):
     captured = {}
 
@@ -227,6 +301,35 @@ def test_render_asset_route_fulfills_local_vendor_file():
 
 
 @pytest.mark.parametrize("url", [
+    "http://127.0.0.1:8765/config",
+    "http://10.0.0.5/internal",
+    "http://169.254.169.254/latest/meta-data",
+    "https://example.com/image.png",
+    "file:///etc/passwd",
+])
+def test_render_request_route_blocks_non_allowlisted_hosts(url):
+    route = AsyncMock()
+    route.request.url = url
+
+    asyncio.run(arteta_render._serve_render_asset(route))
+
+    route.abort.assert_awaited_once()
+    route.fulfill.assert_not_awaited()
+
+
+def test_render_request_route_allows_data_and_exact_vendor_assets():
+    data_route = AsyncMock()
+    data_route.request.url = "data:image/png;base64,AAAA"
+    asyncio.run(arteta_render._serve_render_asset(data_route))
+    data_route.continue_.assert_awaited_once()
+
+    asset_route = AsyncMock()
+    asset_route.request.url = arteta_render.RENDER_ASSET_URL + "marked@15.0.12/lib/marked.umd.js"
+    asyncio.run(arteta_render._serve_render_asset(asset_route))
+    asset_route.fulfill.assert_awaited_once()
+
+
+@pytest.mark.parametrize("url", [
     arteta_render.RENDER_ASSET_URL + "../../.env.prod",
     arteta_render.RENDER_ASSET_URL + "missing.js",
 ])
@@ -240,7 +343,71 @@ def test_render_asset_route_rejects_unknown_paths(url):
     route.fulfill.assert_not_awaited()
 
 
-def test_chat_forced_html_failure_uses_cream_pil_without_playwright(monkeypatch):
+def test_browser_startup_and_close_are_serialized(monkeypatch):
+    import sys
+    import types
+
+    class Browser:
+        def __init__(self):
+            self.close_count = 0
+
+        def is_connected(self):
+            return True
+
+        async def close(self):
+            self.close_count += 1
+
+    class Chromium:
+        def __init__(self):
+            self.launch_count = 0
+            self.browser = Browser()
+
+        async def launch(self, **kwargs):
+            self.launch_count += 1
+            await asyncio.sleep(0.02)
+            return self.browser
+
+    class Playwright:
+        def __init__(self):
+            self.chromium = Chromium()
+            self.stop_count = 0
+
+        async def stop(self):
+            self.stop_count += 1
+
+    playwright = Playwright()
+    starts = []
+
+    async def start():
+        starts.append(True)
+        await asyncio.sleep(0)
+        return playwright
+
+    monkeypatch.setattr(arteta_render, "_playwright", None)
+    monkeypatch.setattr(arteta_render, "_playwright_browser", None)
+    monkeypatch.setattr(arteta_render, "_browser_lock", None)
+    monkeypatch.setitem(sys.modules, "playwright", types.ModuleType("playwright"))
+    api = types.ModuleType("playwright.async_api")
+    api.async_playwright = lambda: types.SimpleNamespace(start=start)
+    monkeypatch.setitem(sys.modules, "playwright.async_api", api)
+
+    async def exercise():
+        browsers = await asyncio.gather(*[arteta_render._get_browser() for _ in range(8)])
+        assert all(browser is browsers[0] for browser in browsers)
+        await arteta_render.close_browser()
+
+    asyncio.run(exercise())
+
+    assert len(starts) == 1
+    assert playwright.chromium.launch_count == 1
+    assert playwright.chromium.browser.close_count == 1
+    assert playwright.stop_count == 1
+    assert arteta_render._playwright is None
+    assert arteta_render._playwright_browser is None
+
+
+@pytest.mark.parametrize("answer", ["short reply", "内容" * 13000 + "RECOVERABLE_END"], ids=["short", "omitted-content"])
+def test_chat_forced_html_failure_uses_cream_pil_without_playwright(monkeypatch, answer):
     source = Path("plugins/arteta_chat.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
     function = next(
@@ -255,6 +422,11 @@ def test_chat_forced_html_failure_uses_cream_pil_without_playwright(monkeypatch)
     async def send(event, message):
         sent.append(message)
 
+    class Message(list):
+        def __iadd__(self, segment):
+            self.append(segment)
+            return self
+
     monkeypatch.setattr(arteta_render, "_get_browser", lambda: (_ for _ in ()).throw(AssertionError("PIL fallback must not start Playwright")))
     namespace = {
         "asyncio": asyncio,
@@ -262,25 +434,35 @@ def test_chat_forced_html_failure_uses_cream_pil_without_playwright(monkeypatch)
         "ReplyTransportDecision": ReplyTransportDecision,
         "html_to_image": failed_html,
         "style_tags_to_html": style_tags_to_html,
-        "text_to_reply_bubble": arteta_render.text_to_reply_bubble,
+        "render_reply_bubble_fallback": arteta_render.render_reply_bubble_fallback,
         "text_to_tactical_board": lambda text: (_ for _ in ()).throw(AssertionError("Legacy tactical board must not run")),
         "open": lambda *args, **kwargs: io.StringIO(),
-        "MessageSegment": type("Segments", (), {"image": staticmethod(lambda payload: ("image", payload))}),
+        "MessageSegment": type("Segments", (), {
+            "image": staticmethod(lambda payload: ("image", payload)),
+            "text": staticmethod(lambda text: ("text", text)),
+        }),
+        "Message": Message,
     }
     exec(compile(ast.Module(body=[function], type_ignores=[]), "plugins/arteta_chat.py", "exec"), namespace)
     result = asyncio.run(namespace["send_agent_answer_message"](
         type("Bot", (), {"send": staticmethod(send)})(),
         object(),
-        "**重点**\n公式 $x^2$，代码 `print(1)` 和表格 | A | B |",
+        answer,
         [],
     ))
     assert result.mode == "image"
     assert len(sent) == 1
-    assert sent[0][0] == "image"
-    with Image.open(io.BytesIO(sent[0][1])) as image:
-        rgba = image.convert("RGBA")
-        assert rgba.width == 640
-        assert rgba.getpixel((0, 0))[3] == 0
+    if len(answer) > arteta_render.MAX_FALLBACK_INPUT_CHARS:
+        image_segment = sent[0][0]
+        assert sent[0][1] == ("text", "\n\n图片未显示完整内容，以下为完整回复：\n" + answer)
+        assert sent[0][1][1].endswith("RECOVERABLE_END")
+    else:
+        image_segment = sent[0]
+    assert image_segment[0] == "image"
+    with Image.open(io.BytesIO(image_segment[1])) as image:
+        assert image.width == 640
+        assert image.height <= arteta_render.MAX_FALLBACK_IMAGE_HEIGHT
+        assert image.convert("RGBA").getpixel((0, 0))[3] == 0
 
 
 def test_render_module_import_is_lazy_for_matplotlib():
@@ -294,15 +476,27 @@ def test_render_module_import_is_lazy_for_matplotlib():
     assert output == ""
 
 
-def test_favorability_chart_remains_png_and_does_not_enable_latex():
-    data = arteta_render.favorability_bar_chart([
-        ("球员甲", 120, "一线队", "1"),
-        ("球员乙", -25, "青训生", "2"),
-    ])
-    assert data.startswith(b"\x89PNG\r\n\x1a\n")
-    import matplotlib.pyplot as plt
+def test_favorability_chart_is_valid_and_restores_latex_setting():
+    import matplotlib
 
-    assert plt.rcParams["text.usetex"] is False
+    original = matplotlib.rcParams["text.usetex"]
+    matplotlib.rcParams["text.usetex"] = True
+    try:
+        data = arteta_render.favorability_bar_chart([
+            ("球员甲", 120, "一线队", "1"),
+            ("球员乙", -25, "青训生", "2"),
+        ])
+        assert data.startswith(b"\x89PNG\r\n\x1a\n")
+        with Image.open(io.BytesIO(data)) as chart:
+            assert chart.format == "PNG"
+            assert chart.width >= 500
+            assert chart.height >= 200
+            rgb = chart.convert("RGB")
+            changed_pixels = sum(1 for red, green, blue in rgb.getdata() if red < 235 or green < 235 or blue < 235)
+            assert changed_pixels > 1000
+        assert matplotlib.rcParams["text.usetex"] is True
+    finally:
+        matplotlib.rcParams["text.usetex"] = original
 
 
 @settings(max_examples=20, deadline=None)

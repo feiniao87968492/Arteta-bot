@@ -342,7 +342,7 @@ def test_default_qq_reply_always_uses_cream_and_sends_exactly_one_image(body, br
 
     def render_fallback(text):
         rendered.append("cream_pil")
-        return b"image"
+        return b"image", None
 
     def forbidden_legacy(text):
         raise AssertionError("old tactical board must not render normal replies")
@@ -354,7 +354,7 @@ def test_default_qq_reply_always_uses_cream_and_sends_exactly_one_image(body, br
         "needs_html_render": lambda text: False,
         "html_to_image": render_html,
         "style_tags_to_html": lambda text: text,
-        "text_to_reply_bubble": render_fallback,
+        "render_reply_bubble_fallback": render_fallback,
         "text_to_tactical_board": forbidden_legacy,
         "open": mock_open(),
         "MessageSegment": SimpleNamespace(image=lambda data: ("image", data)),

@@ -26,7 +26,7 @@ from plugins.arteta_mute import is_muted
 from plugins.arteta_power import is_bot_enabled
 from plugins.arteta_render import (
     text_to_tactical_board,
-    text_to_reply_bubble,
+    render_reply_bubble_fallback,
     html_to_image,
     style_tags_to_html,
     favorability_bar_chart,
@@ -232,8 +232,16 @@ async def send_agent_answer_message(
     except Exception as exc:
         with open("/tmp/debug.log", "a") as df:
             df.write("RENDER: Cream HTML failed ({0}), using Cream PIL fallback\n".format(type(exc).__name__))
-        img_bytes = await asyncio.get_running_loop().run_in_executor(None, text_to_reply_bubble, answer)
-    await bot.send(event, MessageSegment.image(img_bytes))
+        img_bytes, continuation = await asyncio.get_running_loop().run_in_executor(
+            None, render_reply_bubble_fallback, answer,
+        )
+    else:
+        continuation = None
+    message = MessageSegment.image(img_bytes)
+    if continuation is not None:
+        message = Message([message])
+        message += MessageSegment.text("\n\n图片未显示完整内容，以下为完整回复：\n" + continuation)
+    await bot.send(event, message)
     return decision
 
 
@@ -2400,9 +2408,16 @@ async def handle_algo(bot: Bot, event: MessageEvent):
             html_answer = style_tags_to_html(answer)
             try:
                 img_bytes = await html_to_image(html_answer)
+                continuation = None
             except Exception:
-                img_bytes = await asyncio.get_running_loop().run_in_executor(None, text_to_reply_bubble, answer)
-            await algo_cmd.finish(MessageSegment.image(img_bytes))
+                img_bytes, continuation = await asyncio.get_running_loop().run_in_executor(
+                    None, render_reply_bubble_fallback, answer,
+                )
+            message = MessageSegment.image(img_bytes)
+            if continuation is not None:
+                message = Message([message])
+                message += MessageSegment.text("\n\n图片未显示完整内容，以下为完整回复：\n" + continuation)
+            await algo_cmd.finish(message)
         except FinishedException:
             raise
         except Exception as e:

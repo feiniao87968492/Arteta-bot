@@ -108,8 +108,8 @@ def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_
     assert events == ["final"]
 
 
-@given(html=st.booleans(), fallback=st.booleans(), answer=st.text(min_size=1))
-def test_algorithm_finished_exception_is_never_replied_to_again(html, fallback, answer):
+@given(html=st.booleans(), fallback=st.booleans(), omitted=st.booleans(), answer=st.text(min_size=1))
+def test_algorithm_finished_exception_is_never_replied_to_again(html, fallback, omitted, answer):
     class Finished(Exception):
         pass
 
@@ -134,20 +134,34 @@ def test_algorithm_finished_exception_is_never_replied_to_again(html, fallback, 
         )
     )
     wrapper = wrapped_body("render_and_finish", [protected], asynchronous=True)
+
+    class Message(list):
+        def __iadd__(self, segment):
+            self.append(segment)
+            return self
+
     namespace = {
         "asyncio": asyncio, "answer": answer, "needs_html_render": lambda text: html,
         "style_tags_to_html": lambda text: text, "html_to_image": render,
-        "text_to_reply_bubble": lambda text: b"image",
+        "render_reply_bubble_fallback": lambda text: (b"image", text if omitted else None),
         "text_to_tactical_board": lambda text: b"image",
-        "algo_cmd": SimpleNamespace(finish=finish), "Message": str,
-        "MessageSegment": SimpleNamespace(image=lambda data: ("image", data)),
+        "algo_cmd": SimpleNamespace(finish=finish), "Message": Message,
+        "MessageSegment": SimpleNamespace(
+            image=lambda data: ("image", data),
+            text=lambda text: ("text", text),
+        ),
         "FinishedException": Finished,
     }
     exec(compile(ast.Module(body=[wrapper], type_ignores=[]), str(CHAT_PATH), "exec"), namespace)
     with pytest.raises(Finished) as raised:
         asyncio.run(namespace["render_and_finish"]())
     assert raised.value is finished
-    assert calls == [("image", b"image")]
+    if fallback and omitted:
+        assert len(calls) == 1
+        assert calls[0][0] == ("image", b"image")
+        assert calls[0][1] == ("text", "\n\n图片未显示完整内容，以下为完整回复：\n" + answer)
+    else:
+        assert calls == [("image", b"image")]
 
 
 @given(text=st.text(), whitespace=st.sampled_from(["", " ", "\n", "\t"]))

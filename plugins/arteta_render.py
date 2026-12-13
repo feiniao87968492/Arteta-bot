@@ -29,6 +29,7 @@ RENDER_ASSET_DIR = os.path.join(TEMPLATE_DIR, os.pardir, "assets", "render", "ve
 # 全局 Playwright 实例和浏览器（复用，避免每次启动 Chromium）
 _playwright = None
 _playwright_browser = None
+_browser_lock = None
 
 # 缓存的 Jinja2 环境
 _TEMPLATE_ENV = None
@@ -42,20 +43,54 @@ def _get_template_env():
     return _TEMPLATE_ENV
 
 
+def _get_browser_lock():
+    global _browser_lock
+    if _browser_lock is None:
+        _browser_lock = asyncio.Lock()
+    return _browser_lock
+
+
 async def _get_browser():
     global _playwright, _playwright_browser
-    if _playwright_browser is None or not _playwright_browser.is_connected():
-        if _playwright:
-            await _playwright.stop()
+    async with _get_browser_lock():
+        if _playwright_browser is not None and _playwright_browser.is_connected():
+            return _playwright_browser
+        await _close_browser_locked()
         from playwright.async_api import async_playwright
-        _playwright = await async_playwright().start()
-        _playwright_browser = await _playwright.chromium.launch(headless=True)
-    return _playwright_browser
+        playwright = await async_playwright().start()
+        try:
+            browser = await playwright.chromium.launch(headless=True)
+        except BaseException:
+            await playwright.stop()
+            raise
+        _playwright = playwright
+        _playwright_browser = browser
+        return browser
+
+
+async def _close_browser_locked():
+    global _playwright, _playwright_browser
+    browser, playwright = _playwright_browser, _playwright
+    _playwright_browser = None
+    _playwright = None
+    if browser is not None:
+        try:
+            await browser.close()
+        except Exception:
+            logger.exception("关闭渲染浏览器失败")
+    if playwright is not None:
+        try:
+            await playwright.stop()
+        except Exception:
+            logger.exception("停止 Playwright 失败")
 
 
 STYLE_TAG_RE = re.compile(r'\[(/?)(blue|red|bold|large|color|scale)(?:=([^\]]+))?\]')
 CODE_RE = re.compile(r'(```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`\n]*`)')
 DEFAULT_TEXT_COLOR = (30, 41, 59)
+MAX_FALLBACK_INPUT_CHARS = 12000
+MAX_FALLBACK_IMAGE_HEIGHT = 4096
+FALLBACK_OMISSION_NOTICE = "... [content omitted; ask for continuation]"
 STYLE_COLORS = {
     "blue": (2, 132, 199),
     "red": (220, 38, 38),
@@ -242,6 +277,7 @@ def parse_inline_style_chunks(text: str) -> list:
     state = {"color": DEFAULT_TEXT_COLOR, "bold": False, "large": False, "scale": 1.0}
     stack = []
     pos = 0
+    code_ranges = [(code.start(), code.end()) for code in CODE_RE.finditer(text)]
     for match in STYLE_TAG_RE.finditer(text):
         if match.start() > pos:
             chunks.append({
@@ -252,7 +288,7 @@ def parse_inline_style_chunks(text: str) -> list:
                 "scale": state["scale"],
             })
         closing, tag, value = match.groups()
-        if any(code.start() <= match.start() < code.end() for code in CODE_RE.finditer(text)):
+        if any(start <= match.start() < end for start, end in code_ranges):
             chunks.append(dict(state, text=match.group(0)))
             pos = match.end()
             continue
@@ -292,7 +328,10 @@ def parse_inline_style_chunks(text: str) -> list:
 def _font_for_chunk(chunk: dict, normal_font, large_font):
     scale = _normalize_scale(chunk.get("scale"), 1.0)
     if scale != 1.0 and hasattr(normal_font, "font_variant"):
-        return normal_font.font_variant(size=max(1, int(normal_font.size * scale)))
+        try:
+            return normal_font.font_variant(size=max(1, int(normal_font.size * scale)))
+        except (OSError, ValueError, AttributeError):
+            return normal_font
     return large_font if chunk.get("large") else normal_font
 
 
@@ -324,11 +363,116 @@ def _render_asset_paths():
 
 
 async def _serve_render_asset(route):
-    path = _render_asset_paths().get(route.request.url)
+    url = route.request.url
+    if url.startswith("data:"):
+        await route.continue_()
+        return
+    path = _render_asset_paths().get(url)
     if path:
         await route.fulfill(path=path)
     else:
         await route.abort()
+
+
+def _pil_style_chunks(text):
+    chunks = []
+    for index, part in enumerate(CODE_RE.split(text)):
+        if index % 2:
+            if part.startswith(("```", "~~~")):
+                delimiter = part[:3]
+                literal = re.sub(r"^[^\n]*\n", "", part[3:], count=1) if "\n" in part else part[3:]
+                if literal.endswith(delimiter):
+                    literal = literal[:-3]
+            else:
+                literal = part[1:-1]
+            chunks.append({"text": literal, "color": DEFAULT_TEXT_COLOR, "bold": False, "large": False, "scale": 1.0})
+        else:
+            normalized = normalize_inline_style_markup(part)
+            normalized = re.sub(r"\*\*(.+?)\*\*|__(.+?)__", r"[bold]\1\2[/bold]", normalized)
+            pieces = re.split(r"(\$\$[\s\S]*?\$\$|\$[^$\n]+\$|\\\([\s\S]*?\\\)|\\\[[\s\S]*?\\\])", normalized)
+            for piece_index in range(0, len(pieces), 2):
+                pieces[piece_index] = re.sub(r"(?<![\w*\\])\*(?!\s)([^*\n]*?\S)\*(?![\w*])", r"[bold]\1[/bold]", pieces[piece_index])
+            chunks.extend(parse_inline_style_chunks("".join(pieces)))
+    return [chunk for chunk in chunks if chunk["text"]]
+
+
+def _load_reply_font(size):
+    path = _get_chinese_font()
+    if path:
+        try:
+            return ImageFont.truetype(path, size)
+        except (OSError, ValueError):
+            logger.warning("回复字体不可用，使用 Pillow 默认字体")
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _font_text_width(font, text):
+    if hasattr(font, "getlength"):
+        return font.getlength(text)
+    bounds = font.getbbox(text)
+    return bounds[2] - bounds[0]
+
+
+def _font_text(font, text):
+    try:
+        font.getbbox(text)
+        return text
+    except UnicodeEncodeError:
+        return text.encode("latin-1", errors="replace").decode("latin-1")
+
+
+def _layout_pil_reply(text, font, large_font, truncated=False):
+    truncated = truncated or len(text) > MAX_FALLBACK_INPUT_CHARS
+    chunks = _pil_style_chunks(text[:MAX_FALLBACK_INPUT_CHARS])
+    lines = []
+    line = []
+    line_width = 0
+    line_height = 0
+    used_height = 0
+    base_height = font.getbbox("Tg")[3] - font.getbbox("Tg")[1] + 12
+    content_budget = MAX_FALLBACK_IMAGE_HEIGHT - 100 - base_height
+    for chunk in chunks:
+        chunk_font = _font_for_chunk(chunk, font, large_font)
+        bounds = chunk_font.getbbox("Tg")
+        chunk_height = bounds[3] - bounds[1] + 12
+        style = {key: value for key, value in chunk.items() if key != "text"}
+        segment = []
+        for char in _font_text(chunk_font, chunk["text"]):
+            width = _font_text_width(chunk_font, char) if char != "\n" else 0
+            if char == "\n" or (line_width and line_width + width > 455):
+                if segment:
+                    line.append(("".join(segment), style, chunk_font))
+                    segment = []
+                height = max(line_height, base_height)
+                if used_height + height > content_budget:
+                    truncated = True
+                    break
+                lines.append((line, height))
+                used_height += height
+                line, line_width, line_height = [], 0, 0
+            if char != "\n":
+                segment.append(char)
+                line_width += width
+                line_height = max(line_height, chunk_height)
+        else:
+            if segment:
+                line.append(("".join(segment), style, chunk_font))
+            continue
+        break
+    else:
+        if line:
+            height = max(line_height, base_height)
+            if used_height + height <= content_budget:
+                lines.append((line, height))
+            else:
+                truncated = True
+    if truncated:
+        style = {"color": DEFAULT_TEXT_COLOR, "bold": True}
+        lines.append(([(FALLBACK_OMISSION_NOTICE, style, font)], base_height))
+    return lines or [([], base_height)]
 
 
 def _compress_reply_png(screenshot: bytes) -> bytes:
@@ -342,38 +486,24 @@ def _compress_reply_png(screenshot: bytes) -> bytes:
 
 def text_to_reply_bubble(text: str) -> bytes:
     """Render a Cream bubble when browser rendering is unavailable."""
-    clean = normalize_inline_style_markup(str(text or ""))
-    clean = _outside_code(clean, lambda part: re.sub(r"\*\*(.+?)\*\*|__(.+?)__", r"[bold]\1\2[/bold]", part))
-    clean = re.sub(r"```[A-Za-z0-9_+-]*\s*|~~~[A-Za-z0-9_+-]*\s*|```|~~~|`", "", clean)
+    return render_reply_bubble_fallback(text)[0]
+
+
+def render_reply_bubble_fallback(text: str):
+    """Return a bounded Cream image and its full text when the image omits content."""
+    original = str(text or "")
+    clean = normalize_inline_style_markup(original[:MAX_FALLBACK_INPUT_CHARS])
     clean = re.sub(r"\n{3,}", "\n\n", clean).strip() or "…"
-    font_path = _get_chinese_font()
-    font = ImageFont.truetype(font_path, 22) if font_path else ImageFont.load_default()
-    large_font = ImageFont.truetype(font_path, 27) if font_path else font
-    lines = []
-    for paragraph in clean.split("\n"):
-        if not paragraph:
-            lines.append([])
-            continue
-        chunks = parse_inline_style_chunks(paragraph)
-        line = []
-        line_width = 0
-        for chunk in chunks:
-            chunk_font = _font_for_chunk(chunk, font, large_font)
-            for char in chunk["text"]:
-                char_width = chunk_font.getlength(char)
-                if line and line_width + char_width > 455:
-                    lines.append(line)
-                    line = []
-                    line_width = 0
-                line.append((char, dict(chunk)))
-                line_width += char_width
-        if line:
-            lines.append(line)
-    heights = [
-        max([_font_for_chunk(style, font, large_font).getbbox("Tg")[3] - _font_for_chunk(style, font, large_font).getbbox("Tg")[1] for char, style in line] or [font.getbbox("Tg")[3] - font.getbbox("Tg")[1]]) + 12
-        for line in lines
-    ]
-    height = max(178, 100 + sum(heights))
+    font = _load_reply_font(22)
+    large_font = _load_reply_font(27)
+    lines = _layout_pil_reply(clean, font, large_font, len(original) > MAX_FALLBACK_INPUT_CHARS)
+    omitted = any(
+        text_part == FALLBACK_OMISSION_NOTICE
+        for line, _ in lines
+        for text_part, _, _ in line
+    )
+    heights = [line_height for line, line_height in lines]
+    height = max(178, min(MAX_FALLBACK_IMAGE_HEIGHT, 100 + sum(heights)))
     image = Image.new("RGBA", (REPLY_WIDTH, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image)
     draw.rounded_rectangle((12, 12, REPLY_WIDTH - 12, height - 12), radius=30, fill=(255, 250, 241, 255))
@@ -389,19 +519,19 @@ def text_to_reply_bubble(text: str) -> bytes:
         except OSError as exc:
             logger.warning("回复气泡配图读取失败: %s", exc)
     y_position = 38
-    for line, line_height in zip(lines, heights):
+    for line, line_height in lines:
         x_position = 155
-        for char, style in line:
-            chunk_font = _font_for_chunk(style, font, large_font)
+        for text_part, style, chunk_font in line:
+            text_part = _font_text(chunk_font, text_part)
             fill = tuple(style.get("color", DEFAULT_TEXT_COLOR)) + (255,)
-            draw.text((x_position, y_position), char, font=chunk_font, fill=fill)
+            draw.text((x_position, y_position), text_part, font=chunk_font, fill=fill)
             if style.get("bold"):
-                draw.text((x_position + 1, y_position), char, font=chunk_font, fill=fill)
-            x_position += chunk_font.getlength(char)
+                draw.text((x_position + 1, y_position), text_part, font=chunk_font, fill=fill)
+            x_position += _font_text_width(chunk_font, text_part)
         y_position += line_height
     output = io.BytesIO()
     image.save(output, format="PNG", optimize=True)
-    return _compress_reply_png(output.getvalue())
+    return _compress_reply_png(output.getvalue()), original if omitted else None
 
 
 def text_to_tactical_board(text: str) -> bytes:
@@ -425,7 +555,7 @@ async def html_to_image(markdown_text: str, render_mode: str = "full") -> bytes:
         device_scale_factor=1
     )
     try:
-        await page.route(RENDER_ASSET_URL + "**", _serve_render_asset)
+        await page.route("**/*", _serve_render_asset)
         await page.set_content(html_content, wait_until="networkidle", timeout=15000)
         await page.wait_for_function("window.__RENDERED__ === true", timeout=15000)
         content_width = await page.evaluate("Math.max(640, document.body.scrollWidth)")
@@ -468,6 +598,12 @@ def _do_bar_chart(data: list, title: str, bar_color: tuple) -> bytes:
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib.font_manager import FontProperties
+
+    with matplotlib.rc_context({"text.usetex": False}):
+        return _render_bar_chart(data, title, bar_color, plt, FontProperties)
+
+
+def _render_bar_chart(data: list, title: str, bar_color: tuple, plt, FontProperties) -> bytes:
 
     font_path = _get_chinese_font()
     font_prop = FontProperties(fname=font_path) if font_path else None
@@ -541,19 +677,16 @@ def _do_bar_chart(data: list, title: str, bar_color: tuple) -> bytes:
     ax.plot([0, 1], [1.04, 1.04], transform=ax.transAxes, color='#DB0007', linewidth=3, clip_on=False)
 
     buf = io.BytesIO()
-    fig.savefig(buf, format='png', dpi=150, bbox_inches='tight', facecolor=fig.get_facecolor())
-    plt.close(fig)
-    return buf.getvalue()
+    try:
+        fig.savefig(buf, format='png', dpi=150, bbox_inches='tight', facecolor=fig.get_facecolor())
+        return buf.getvalue()
+    finally:
+        plt.close(fig)
 
 
 async def close_browser():
-    global _playwright, _playwright_browser
-    if _playwright_browser:
-        await _playwright_browser.close()
-        _playwright_browser = None
-    if _playwright:
-        await _playwright.stop()
-        _playwright = None
+    async with _get_browser_lock():
+        await _close_browser_locked()
 
 
 def normalize_math_delimiters(text: str) -> str:
