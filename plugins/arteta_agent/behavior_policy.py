@@ -15,7 +15,10 @@ ALLOWED_PREFIXES = (
     "trace.",
     "tool.",
     "route.",
+    "entertainment.",
 )
+ENTERTAINMENT_POLICY_KEYS = frozenset(("entertainment.enabled", "entertainment.oaths.enabled",
+                                       "entertainment.likes.enabled", "entertainment.poke.enabled"))
 FORBIDDEN_KEY_PARTS = (
     "api_key",
     "apikey",
@@ -243,7 +246,13 @@ def validate_policy_key(key: str) -> str:
         raise ValueError("unsupported behavior policy prefix: {0}".format(key))
     if any(part in lowered for part in FORBIDDEN_KEY_PARTS):
         raise ValueError("unsafe behavior policy key: {0}".format(key))
+    if lowered.startswith("entertainment.") and value not in ENTERTAINMENT_POLICY_KEYS:
+        raise ValueError("unsupported entertainment policy key")
     return value
+
+
+def policy_requires_admin(key: str, mode: str = "soft") -> bool:
+    return str(key or "").strip().lower().startswith("entertainment.") or str(mode or "soft").lower() == "hard"
 
 
 def _normalize_mode(mode: str) -> str:
@@ -269,6 +278,11 @@ def set_group_policy(
     source: str = "agent",
 ) -> Dict[str, Any]:
     safe_key = validate_policy_key(key)
+    if safe_key in ENTERTAINMENT_POLICY_KEYS:
+        if type(value) is not bool:
+            raise ValueError("entertainment policies must be boolean")
+        if not str(group_id or "") or str(group_id) == "global":
+            raise ValueError("entertainment policies require a group")
     ttl = _normalize_ttl(ttl_turns)
     item = {
         "key": safe_key,

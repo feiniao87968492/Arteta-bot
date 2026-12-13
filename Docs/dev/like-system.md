@@ -1,5 +1,10 @@
 # QQ 名片赞系统（Like System）
 
+> Task12 已替换下述旧执行链：当前命令和 Agent 共用
+> [simplification-12-entertainment.md](simplification-12-entertainment.md) 中的
+> 逐群 opt-in 服务、原表每日配额和并发预留。默认关闭；不确定失败不再重试或
+> 推测全部成功。仅协议确认成功后增加配额与用量，保留原有10/50上限和历史配额。
+
 ## 背景
 
 `/赞我`（别名 `/点赞我`、`/like_me`）指令用于向 QQ 用户发送名片赞（profile like）。基于 NapCat 实现的 OneBot V11 `send_like` API，每日限量，并配有阿尔特塔风格的随机语录。

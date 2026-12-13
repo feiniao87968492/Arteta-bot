@@ -240,6 +240,14 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
         _record_executor_audit(ctx, name, result.status, "unknown_tool", "", {})
         return result
 
+    if name == "send_like":
+        from plugins.arteta_entertainment import capability_enabled, disabled_message
+
+        if not ctx.is_group or not capability_enabled(ctx.group_id, "likes"):
+            result = _make_result(trace, name, spec.permission, {}, TOOL_STATUS_DISABLED, disabled_message("likes"))
+            _record_executor_audit(ctx, name, result.status, "entertainment_disabled", spec.permission, {})
+            return result
+
     if (ctx.extra or {}).get("public_information_only") and (
         spec.permission != "safe_read" or spec.category not in {"web", "football"}
     ):
