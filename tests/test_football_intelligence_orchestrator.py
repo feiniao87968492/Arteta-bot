@@ -1,5 +1,6 @@
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -77,6 +78,17 @@ def test_orchestrator_records_sync_run_and_continues_after_single_source_failure
     assert store.latest_successful_sync_run() == {}
     assert "最后成功时间" in format_sync_status(store)
     assert "新增/更新：1" in format_sync_status(store)
+
+
+def test_legacy_request_without_candidate_limit_keeps_candidates_with_service_cap(tmp_path):
+    source = StaticSource("legacy", [_candidate("Arsenal candidate %s" % index, "https://example.test/%s" % index) for index in range(4)])
+    orchestrator, store = _orchestrator(tmp_path, [source])
+    orchestrator.service.max_candidates = 2
+    request = SimpleNamespace(query="Arsenal", event_types=[])
+    result = asyncio.run(orchestrator.run_sync("manual", [request], now=1780000000))
+    assert result.status == "success" and result.failed_source_count == 0
+    assert result.fetched_count == result.inserted_count == 2
+    assert store.count_news_items() == 2 and source.requests == [request]
 
 
 def test_orchestrator_rejects_concurrent_sync_run(tmp_path):

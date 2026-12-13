@@ -621,3 +621,20 @@ Python 3.8 运行边界复核：服务可能在 executor 冷启动线程构造�
 直到首次 `run_sync`/合法维护调用才在调用方事件循环创建。测试以必须存在 running
 loop 的 Lock 构造器模拟该约束，确认 worker 构造不触及 Lock，后续同步与维护在
 同一个事件循环仅创建并复用一次锁；HTTP/provider 仍保留原事件循环归属。
+
+### 789b4dd 当前评审收敛
+
+- 维护只把本模块的权限/参数异常作为固定可见拒绝；backend 的 ValueError 或
+  PermissionError 走统一失败回复与类别日志。测试确保内部路径/模拟凭据不会回显。
+- 已知 mixed 老摘要即便没有 bucket 也按最短成员期限删除；删除前仅按同一
+  fetched_at 快照为仍保留的 ready 成员登记摘要恢复义务。未知来源依然使用保守
+  保留期。此规则取代上轮“mixed 无 bucket 保留至最长窗口”的临时处理。
+- 编排器接受无 max_candidates 的旧 request 时，采用现有 service 的候选限额，
+  不再在切片时 AttributeError 丢弃已发现项。实际编排测试验证正数候选入库。
+- 重建摘要测试检查 retained 标题确实进入文档、过期 portal 标题不再存在及来源
+  metadata，避免仅验证相同 ID 存在。
+- JSON/不可信提示不声称消除语义 prompt injection。独立 executor 按服务端
+  ToolContext 权限及 PendingAction 执行；来自证据的 admin/confirmation 字符串
+  不会创建权限。新增真实 executor 测试覆盖非管理员拒绝、管理员待确认及一般
+  confirm_write 待确认，三者均未触发 mutation。安全读取或回复内容仍可能受模型
+  解释影响，不为此加入泛化分类器，也不修改其他任务拥有的权限实现。

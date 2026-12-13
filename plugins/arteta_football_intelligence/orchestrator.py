@@ -32,9 +32,10 @@ class FootballSyncOrchestrator(object):
 
     async def _discover_items(self, source, request, fetched_at):
         candidates = await source.discover(request)
+        limit = max(0, int(getattr(request, "max_candidates", self.service.max_candidates)))
         return [
             candidate_to_item(candidate, self.source_config, self.entity_catalog, fetched_at)
-            for candidate in candidates[:request.max_candidates]
+            for candidate in candidates[:limit]
         ]
 
     async def run_sync(

@@ -420,12 +420,20 @@ MAINTENANCE_ACTIONS = {
 MAINTENANCE_USAGE = "用法：足球情报维护 status|retry|rebuild（状态/重试/重建）"
 
 
+class MaintenancePermissionError(PermissionError):
+    pass
+
+
+class MaintenanceActionError(ValueError):
+    pass
+
+
 async def run_football_maintenance(action: str, user_id: str) -> str:
     if str(user_id) != ADMIN_QQ:
-        raise PermissionError("只有教练组可以维护足球情报。")
+        raise MaintenancePermissionError("只有教练组可以维护足球情报。")
     validated_action = MAINTENANCE_ACTIONS.get(str(action).strip().lower())
     if validated_action is None:
-        raise ValueError(MAINTENANCE_USAGE)
+        raise MaintenanceActionError(MAINTENANCE_USAGE)
     if validated_action == "status":
         return await asyncio.get_running_loop().run_in_executor(None, get_football_intelligence_status_text)
     service = await asyncio.get_running_loop().run_in_executor(None, get_default_sync_service)
@@ -511,8 +519,8 @@ async def handle_sync_football_intelligence(bot: Bot, event: GroupMessageEvent, 
     await sync_football_intelligence_cmd.send("开始同步足球情报，请稍候...")
     try:
         result = await run_default_sync()
-    except Exception as e:
-        logger.exception("[FootballNews] manual intelligence sync failed: %s", e)
+    except Exception as exc:
+        logger.warning("[FootballNews] manual intelligence sync failed cause=%s", type(exc).__name__)
         await sync_football_intelligence_cmd.finish("足球情报同步失败，请检查日志。")
         return
     await sync_football_intelligence_cmd.finish(format_sync_result(result))
@@ -524,10 +532,10 @@ handle_refresh_football_news = handle_sync_football_intelligence
 async def finish_maintenance_action(matcher, event, action):
     try:
         message = await run_football_maintenance(action, event.get_user_id())
-    except (PermissionError, ValueError) as exc:
+    except (MaintenancePermissionError, MaintenanceActionError) as exc:
         message = str(exc)
-    except Exception:
-        logger.exception("[FootballNews] maintenance failed")
+    except Exception as exc:
+        logger.warning("[FootballNews] maintenance failed cause=%s", type(exc).__name__)
         message = "足球情报维护失败，请检查日志；SQLite 原始数据保留。"
     await matcher.finish(message)
 

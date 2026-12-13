@@ -293,8 +293,11 @@ class FootballSyncService(object):
                     match = re.fullmatch(r"football_news_digest_\d+_bucket_(\d+)", digest_id)
                     bucket = int(match.group(1)) if match else None
                 if bucket is None:
-                    if metadata.get("source_type") != "mixed" or fetched_at < min(cutoff, structured_cutoff):
-                        delete_ids.append(digest_id)
+                    self.sqlite_store.mark_digest_bucket_pending(
+                        fetched_at, None, now, FOOTBALL_NEWS_RETENTION_DAYS,
+                        self.structured_retention_days, DIGEST_BATCH_SIZE,
+                    )
+                    delete_ids.append(digest_id)
                     continue
                 self.sqlite_store.mark_digest_bucket_pending(
                     fetched_at, int(bucket), now, FOOTBALL_NEWS_RETENTION_DAYS,

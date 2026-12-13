@@ -253,19 +253,19 @@ class FootballNewsSQLiteStore(object):
             conn.close()
 
     def mark_digest_bucket_pending(
-        self, fetched_at: int, bucket: int, now: int, portal_days: int,
+        self, fetched_at: int, bucket: Optional[int], now: int, portal_days: int,
         structured_days: int, batch_size: int,
     ) -> int:
-        first_id = int(bucket) * int(batch_size) + 1
+        first_id = int(bucket or 0) * int(batch_size) + 1
         conn = sqlite3.connect(self.db_path)
         try:
             cursor = conn.execute(
                 "UPDATE football_news_items SET digest_status = 'pending' "
-                "WHERE fetched_at = ? AND id >= ? AND id < ? AND index_status = 'ready' "
+                "WHERE fetched_at = ? AND (? IS NULL OR (id >= ? AND id < ?)) AND index_status = 'ready' "
                 "AND digest_status = 'written' AND fetched_at >= "
                 "CASE WHEN source_type = 'legacy_portal' THEN ? ELSE ? END",
                 (
-                    int(fetched_at), first_id, first_id + int(batch_size),
+                    int(fetched_at), bucket, first_id, first_id + int(batch_size),
                     int(now) - int(portal_days) * 86400,
                     int(now) - int(structured_days) * 86400,
                 ),
