@@ -59,6 +59,25 @@ def test_overview_returns_mission_control_summary_without_real_chroma(monkeypatc
     assert data["config"]["keys"][0]["name"] == "ARTETA_MAGPIE_URL"
 
 
+def test_overview_redacts_credentials_in_allowlisted_url(monkeypatch, tmp_path):
+    db_path = tmp_path / "arsenal_data.db"
+    env_file = tmp_path / ".env"
+    _make_db(str(db_path))
+    env_file.write_text("ARTETA_MAGPIE_URL=https://viewer:overview-secret@example.test/v1\n", encoding="utf-8")
+    monkeypatch.setenv("DASHBOARD_ADMIN_PASSWORD", "secret")
+    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "unit-test-secret")
+    monkeypatch.setenv("ARTETA_DB_PATH", str(db_path))
+    monkeypatch.setenv("DASHBOARD_ENV_FILE", str(env_file))
+    client = TestClient(create_app())
+
+    response = client.get("/api/overview", headers=_auth_headers(client))
+
+    assert response.status_code == 200
+    config = {item["name"]: item for item in response.json()["data"]["config"]["keys"]}
+    assert config["ARTETA_MAGPIE_URL"]["masked"] == "https://<masked>@example.test/v1"
+    assert "viewer" not in response.text
+
+
 def test_overview_keeps_summary_when_environment_file_exceeds_read_limit(monkeypatch, tmp_path):
     from dashboard.api.services import env_service
 

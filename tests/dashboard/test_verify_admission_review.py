@@ -228,6 +228,6 @@ def test_new_nested_report_competes_with_more_than_two_hundred_flat_reports(tmp_
     newest = root / ("20261213-000000-" + "a" * 32)
     report = newest / "reports" / "20261213-000000" / "report.json"
     report.parent.mkdir(parents=True)
-    (newest / "run.json").write_text('{"created_at":2000000000}', encoding="utf-8")
+    (newest / "run.json").write_text(json.dumps({"owner": "arteta-verify-v1", "run_id": newest.name, "created_at": 2000000000}), encoding="utf-8")
     report.write_text('{"newest":true}', encoding="utf-8")
     assert service.latest_report() == {"newest": True}

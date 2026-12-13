@@ -63,6 +63,34 @@ def test_verify_routes_require_real_login_before_any_service_access(verify_clien
     assert calls == []
 
 
+def test_prelaunch_storage_oserror_returns_sanitized_unavailable(verify_client, monkeypatch):
+    client, headers, calls = verify_client
+
+    def unavailable(*args):
+        raise OSError("private-path-secret")
+
+    monkeypatch.setattr(verify_router.service, "start_run", unavailable)
+    response = client.post("/api/verify/runs", headers=headers, json={})
+    assert response.status_code == 503
+    assert response.json()["detail"] == "Verification artifact storage unavailable"
+    assert "private-path-secret" not in response.text
+    assert calls == []
+
+
+def test_latest_report_storage_error_returns_sanitized_unavailable(verify_client, monkeypatch):
+    client, headers, calls = verify_client
+
+    def unavailable():
+        from dashboard.api.services.verify_service import ArtifactStorageUnavailable
+        raise ArtifactStorageUnavailable("private-report-path")
+
+    monkeypatch.setattr(verify_router.service, "latest_report", unavailable)
+    response = client.get("/api/verify/latest-report", headers=headers)
+    assert response.status_code == 503
+    assert "private-report-path" not in response.text
+    assert calls == []
+
+
 def test_readonly_blocks_start_but_authenticated_inspection_still_works(verify_client, tmp_path, monkeypatch):
     client, headers, calls = verify_client
     monkeypatch.setenv("DASHBOARD_READONLY", "true")

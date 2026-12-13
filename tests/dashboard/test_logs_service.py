@@ -119,3 +119,45 @@ def test_log_directory_failure_is_not_reported_as_empty(tmp_path, monkeypatch):
         service.list_logs()
     with pytest.raises(logs_service.LogsUnavailable, match="log storage unavailable"):
         service.tail("arteta_bot.log")
+
+
+def test_per_file_io_failure_is_unavailable_not_incomplete_success(tmp_path, monkeypatch):
+    from dashboard.api.services import logs_service
+
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "arteta_bot.log").write_text("line\n", encoding="utf-8")
+    service = LogsService(str(logs))
+
+    def fail_io(*args, **kwargs):
+        raise PermissionError("private path detail")
+
+    monkeypatch.setattr(logs_service, "controlled_file_stat", fail_io)
+    with pytest.raises(logs_service.LogsUnavailable):
+        service.list_logs()
+    monkeypatch.setattr(logs_service, "read_log_tail", fail_io)
+    with pytest.raises(logs_service.LogsUnavailable):
+        service.tail("arteta_bot.log")
+
+
+def test_logs_routes_map_storage_faults_to_service_unavailable(monkeypatch):
+    from fastapi import HTTPException
+    from dashboard.api.routers import logs as logs_router
+    from dashboard.api.services.logs_service import LogsUnavailable
+
+    class FailingService:
+        def list_logs(self):
+            raise LogsUnavailable("secret path")
+
+        def tail(self, *args):
+            raise LogsUnavailable("secret path")
+
+    monkeypatch.setattr(logs_router, "_service", lambda: FailingService())
+    with pytest.raises(HTTPException) as list_error:
+        logs_router.list_logs()
+    with pytest.raises(HTTPException) as tail_error:
+        logs_router.tail()
+    assert list_error.value.status_code == 503
+    assert tail_error.value.status_code == 503
+    assert "secret path" not in list_error.value.detail
+    assert "secret path" not in tail_error.value.detail

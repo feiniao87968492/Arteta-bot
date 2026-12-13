@@ -10,21 +10,35 @@ export function LogsPage() {
   const [lines, setLines] = useState<string[]>([]);
   const [level, setLevel] = useState('');
   const [keyword, setKeyword] = useState('');
+  const [unavailable, setUnavailable] = useState(false);
 
   useEffect(() => { void loadLogs(); }, []);
 
   async function loadLogs() {
-    const files = await apiGet<LogFile[]>('/api/logs');
-    setLogs(files);
-    if (!files.length) return;
-    const nextSelected = files.find(file => file.name === selected)?.name || files[0].name;
-    setSelected(nextSelected);
-    await tail(nextSelected);
+    try {
+      const files = await apiGet<LogFile[]>('/api/logs');
+      setLogs(files);
+      setUnavailable(false);
+      if (!files.length) return;
+      const nextSelected = files.find(file => file.name === selected)?.name || files[0].name;
+      setSelected(nextSelected);
+      await tail(nextSelected);
+    } catch (_) {
+      setLogs([]);
+      setLines([]);
+      setUnavailable(true);
+    }
   }
 
   async function tail(name = selected) {
-    const data = await apiGet<TailResponse>(`/api/logs/tail?name=${encodeURIComponent(name)}&limit=300`);
-    setLines(data.lines);
+    try {
+      const data = await apiGet<TailResponse>(`/api/logs/tail?name=${encodeURIComponent(name)}&limit=300`);
+      setLines(data.lines);
+      setUnavailable(false);
+    } catch (_) {
+      setLines([]);
+      setUnavailable(true);
+    }
   }
 
   const filtered = useMemo(() => {
@@ -33,6 +47,7 @@ export function LogsPage() {
 
   return (
     <div className="stack">
+      {unavailable && <section className="panel page-panel" role="alert">Log storage is unavailable. Please retry later.</section>}
       <section className="panel page-panel toolbar">
         <select value={selected} onChange={event => { setSelected(event.target.value); void tail(event.target.value); }}>
           {logs.map(file => <option key={file.name} value={file.name}>{file.name}</option>)}

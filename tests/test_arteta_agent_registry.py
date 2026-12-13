@@ -5834,8 +5834,9 @@ def test_phase5_config_tool_rejects_provider_group_fields(monkeypatch, tmp_path)
     from plugins.arteta_agent.tools import admin
 
     env_file = tmp_path / ".env"
-    env_file.write_text("DEEPSEEK_MODEL=old\n", encoding="utf-8")
+    env_file.write_text("DEEPSEEK_MODEL=old\nARTETA_MAGPIE_URL=https://configured.test/v1\n", encoding="utf-8")
     monkeypatch.setenv("ARTETA_AGENT_DEVELOPER_MODE", "true")
+    monkeypatch.setenv("DASHBOARD_ENV_FILE", str(env_file))
     ctx = make_context(bot=object(), event=types.SimpleNamespace(user_id="user-1", group_id="group-1"), is_admin=True, extra={"env_file": str(env_file), "audit_db_path": str(tmp_path / "audit.db")})
 
     checked = admin.check_config(ctx)
@@ -5843,8 +5844,10 @@ def test_phase5_config_tool_rejects_provider_group_fields(monkeypatch, tmp_path)
     admin.register_tools()
     assert get_tool("update_config") is None
     assert not hasattr(admin, "update_config")
-    assert "ARTETA_MAGPIE_URL" in checked
-    assert env_file.read_text(encoding="utf-8") == "DEEPSEEK_MODEL=old\n"
+    checked_config = {item["name"]: item for item in json.loads(checked)}
+    assert checked_config["ARTETA_MAGPIE_URL"]["exists"] is True
+    assert checked_config["ARTETA_MAGPIE_URL"]["masked"] == "https://configured.test/v1"
+    assert env_file.read_text(encoding="utf-8") == "DEEPSEEK_MODEL=old\nARTETA_MAGPIE_URL=https://configured.test/v1\n"
 
 
 def test_phase5_update_favor_tool_uses_sqlite_service(monkeypatch, tmp_path):

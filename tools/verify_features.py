@@ -1059,7 +1059,8 @@ def agent_registry_phase5_admin_tools(ctx: RunContext) -> CaseResult:
 
     unique = uuid.uuid4().hex
     env_file = ctx.run_path("agent_registry", "phase5_%s.env" % unique)
-    write_text(env_file, "ARTETA_MAGPIE_URL=http://127.0.0.1:3425/v1\n")
+    configured_url = "http://127.0.0.1:3425/v1"
+    write_text(env_file, "ARTETA_MAGPIE_URL=%s\n" % configured_url)
     logs_dir = ctx.run_path("agent_registry", "phase5_logs_%s" % unique)
     ensure_dir(logs_dir)
     write_text(os.path.join(logs_dir, "arteta_bot.log"), "isolated developer log\n")
@@ -1107,7 +1108,13 @@ def agent_registry_phase5_admin_tools(ctx: RunContext) -> CaseResult:
     gate_ok = all(denied) and not developer.DEVELOPER_TOOLS.intersection(hidden) and developer.DEVELOPER_TOOLS.issubset(visible)
     config_audited = any(record["tool_name"] == "check_config" and record["status"] == "ok" for record in records)
     log_audited = any(record["tool_name"] == "read_logs" and record["status"] == "ok" for record in records)
-    handlers_ok = "ARTETA_MAGPIE_URL" in config_result and "isolated developer log" in log_result
+    try:
+        config_values = {item["name"]: item for item in json.loads(config_result)}
+        configured_entry = config_values.get("ARTETA_MAGPIE_URL", {})
+        config_read_ok = configured_entry.get("exists") is True and configured_entry.get("masked") == configured_url
+    except (TypeError, ValueError, KeyError):
+        config_read_ok = False
+    handlers_ok = config_read_ok and "isolated developer log" in log_result
     if missing or wrong_permission or not handlers_ok or "update_config" in specs or not config_audited or not log_audited or not gate_ok:
         return fail_result(
             "agent_registry",

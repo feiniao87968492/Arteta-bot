@@ -603,7 +603,7 @@ class VerifyService:
         def visit_entry():
             visited[0] += 1
             if visited[0] > MAX_ARTIFACT_ENTRIES:
-                raise ValueError("verification report discovery entry limit reached")
+                raise ArtifactStorageUnavailable("verification report discovery entry limit reached")
 
         try:
             with artifact_root(verify_root) as root_descriptor:
@@ -614,6 +614,17 @@ class VerifyService:
                         if not run_entry.is_dir(follow_symlinks=False):
                             continue
                         run_path = os.path.join(verify_root, run_entry.name)
+                        if RUN_ID_RE.fullmatch(run_entry.name):
+                            try:
+                                run_metadata = self._read_metadata(os.path.join(run_path, "run.json"))
+                            except FileNotFoundError:
+                                continue
+                            except (OSError, ValueError) as exc:
+                                raise ArtifactStorageUnavailable("verification run metadata unavailable") from exc
+                            if (not isinstance(run_metadata, dict)
+                                    or run_metadata.get("owner") != RUN_OWNER
+                                    or run_metadata.get("run_id") != run_entry.name):
+                                continue
                         try:
                             with _child_directory(verify_root, root_descriptor, run_entry.name) as run_descriptor:
                                 try:
@@ -645,13 +656,18 @@ class VerifyService:
                                                         continue
                                                     if _is_plain_file(report_info) and report_info.st_nlink == 1:
                                                         reports.append(os.path.join(reports_path, report_entry.name, "report.json"))
-                                            except (OSError, ValueError):
+                                            except ValueError:
                                                 continue
-                        except (OSError, ValueError):
+                        except ValueError:
                             continue
-        except (OSError, ValueError):
-            logging.getLogger(__name__).warning("Verification report discovery is unavailable or exceeded its entry limit")
-            return None
+        except ArtifactStorageUnavailable:
+            raise
+        except OSError as exc:
+            logging.getLogger(__name__).warning("Verification report discovery unavailable (%s)", type(exc).__name__)
+            raise ArtifactStorageUnavailable("verification report discovery unavailable") from exc
+        except ValueError as exc:
+            logging.getLogger(__name__).warning("Verification report discovery unavailable or exceeded its entry limit")
+            raise ArtifactStorageUnavailable("verification report discovery unavailable") from exc
         candidates = []
         for path in reports:
             relative = os.path.relpath(path, verify_root).split(os.sep)
@@ -667,7 +683,20 @@ class VerifyService:
                             created_at = int(name) / 1000.0
                         else:
                             created_at = time.mktime(time.strptime(name, "%Y%m%d-%H%M%S"))
-            except (OSError, ValueError, KeyError, TypeError, OverflowError):
+            except FileNotFoundError:
+                if RUN_ID_RE.fullmatch(relative[0]):
+                    continue
+                name = relative[0]
+                try:
+                    if re.fullmatch(r"[0-9]{13}", name):
+                        created_at = int(name) / 1000.0
+                    else:
+                        created_at = time.mktime(time.strptime(name, "%Y%m%d-%H%M%S"))
+                except (ValueError, OverflowError):
+                    continue
+            except OSError as exc:
+                raise ArtifactStorageUnavailable("verification report metadata unavailable") from exc
+            except (ValueError, KeyError, TypeError, OverflowError):
                 continue
             if not math.isfinite(created_at):
                 continue
@@ -690,6 +719,8 @@ class VerifyService:
                 report = json.loads(data.decode("utf-8"))
                 if isinstance(report, dict):
                     return report
-            except (OSError, ValueError):
+            except OSError as exc:
+                raise ArtifactStorageUnavailable("verification report storage unavailable") from exc
+            except ValueError:
                 continue
         return None

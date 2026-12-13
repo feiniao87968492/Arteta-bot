@@ -104,6 +104,14 @@ def test_mount_type_lookup_uses_most_specific_mount():
     assert _mount_type_for_path("/mnt/remote space/config/.env", mountinfo) == "cifs"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Linux mount table format")
+def test_mount_type_decodes_newline_mountpoint_escape():
+    from plugins.arteta_agent.developer_logs import _mount_type_for_path
+
+    mountinfo = "20 1 0:1 / / rw - ext4 /dev/root rw\n21 20 0:2 / /mnt/remote\\012name rw - nfs4 server:/export rw\n"
+    assert _mount_type_for_path("/mnt/remote\nname/logs", mountinfo) == "nfs4"
+
+
 @pytest.mark.parametrize("filesystem", ["fuseblk", "fuse.sshfs", "fuse.other"])
 @pytest.mark.skipif(os.name == "nt", reason="Linux mount table filesystem types")
 def test_fuse_mount_types_are_rejected(filesystem, monkeypatch):
@@ -650,13 +658,31 @@ def test_log_reader_denies_symlinks_inside_and_outside_root(ctx, tmp_path, monke
         asyncio.run(admin.read_logs(ctx))
 
 
-def test_log_reader_denies_nonregular_and_reparse_identity():
+def test_log_reader_denies_nonregular_and_reparse_identity(tmp_path):
     import stat
-    from plugins.arteta_agent.developer_logs import _is_plain_file, _same_file
+    from plugins.arteta_agent.developer_logs import _is_plain_file, _same_file, read_log_tail
 
     assert not _is_plain_file(SimpleNamespace(st_mode=stat.S_IFREG, st_file_attributes=0x400))
     assert not _is_plain_file(SimpleNamespace(st_mode=stat.S_IFIFO))
     assert not _same_file(SimpleNamespace(st_ino=0, st_dev=1), SimpleNamespace(st_ino=0, st_dev=1))
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(str(tmp_path / "arteta_bot.log"))
+        with pytest.raises((ValueError, OSError)):
+            read_log_tail(tmp_path, "arteta_bot.log", 10)
+
+
+def test_log_reader_itself_rejects_symlink(tmp_path):
+    from plugins.arteta_agent.developer_logs import read_log_tail
+
+    outside = tmp_path / "outside.log"
+    outside.write_text("outside secret", encoding="utf-8")
+    link = tmp_path / "arteta_bot.log"
+    try:
+        link.symlink_to(outside)
+    except OSError:
+        pytest.skip("host cannot create a symlink")
+    with pytest.raises((ValueError, OSError)):
+        read_log_tail(tmp_path, link.name, 10)
 
 
 @pytest.mark.parametrize("replacement_kind", ["file", "symlink"])

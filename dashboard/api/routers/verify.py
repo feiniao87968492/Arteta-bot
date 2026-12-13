@@ -28,7 +28,7 @@ def start_run(request: StartVerifyRequest):
         raise HTTPException(status_code=403, detail="readonly mode")
     try:
         run_id = service.start_run(request.suites, request.cases, request.online, request.allow_side_effects)
-    except ArtifactStorageUnavailable:
+    except OSError:
         raise HTTPException(status_code=503, detail="Verification artifact storage unavailable")
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))

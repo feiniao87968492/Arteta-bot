@@ -43,8 +43,12 @@ class LogsService:
                 continue
             try:
                 info = controlled_file_stat(self.logs_dir, name)
-            except (OSError, ValueError):
+            except ValueError:
                 continue
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise LogsUnavailable("log storage unavailable") from exc
             logs.append({"name": name, "size": info.st_size, "mtime": info.st_mtime})
         return logs
 
@@ -59,5 +63,7 @@ class LogsService:
             return [redact_operational_text(line) for line in lines]
         except FileNotFoundError:
             return []
-        except OSError:
-            raise ValueError("log file unavailable")
+        except ValueError:
+            raise
+        except OSError as exc:
+            raise LogsUnavailable("log storage unavailable") from exc

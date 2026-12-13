@@ -550,7 +550,7 @@ def test_latest_report_uses_creation_order_and_skips_incomplete_reports(tmp_path
         run = Path(service.runs_root) / run_id
         report = run / "reports" / "20261213-000000" / "report.json"
         report.parent.mkdir(parents=True)
-        (run / "run.json").write_text(json.dumps({"created_at": created_at}), encoding="utf-8")
+        (run / "run.json").write_text(json.dumps({"owner": "arteta-verify-v1", "run_id": run_id, "created_at": created_at}), encoding="utf-8")
         report.write_text(json.dumps({"number": number}) if number < 3 else '{"partial":', encoding="utf-8")
         os.utime(report, (400 - created_at, 400 - created_at))
     assert service.latest_report() == {"number": 2}
@@ -703,8 +703,38 @@ def test_latest_report_bounds_directories_even_without_report_candidates(tmp_pat
 
     monkeypatch.setattr(verify_service, "_child_directory", count_scanned)
 
-    assert service.latest_report() is None
+    with pytest.raises(verify_service.ArtifactStorageUnavailable):
+        service.latest_report()
     assert len(scanned) == 3
+
+
+def test_latest_report_ignores_uuid_report_with_mismatched_owner(tmp_path):
+    service = VerifyService(str(tmp_path))
+    run_id = "20261214-000000-" + "d" * 32
+    run = Path(service.runs_root) / run_id
+    run.mkdir(parents=True)
+    (run / "run.json").write_text(json.dumps({"owner": "other", "run_id": run_id, "created_at": 5}), encoding="utf-8")
+    (run / "report.json").write_text('{"private":true}', encoding="utf-8")
+
+    assert service.latest_report() is None
+
+
+def test_latest_report_propagates_discovery_io_errors(tmp_path, monkeypatch):
+    from dashboard.api.services import verify_service
+
+    service = VerifyService(str(tmp_path))
+    service.runs_root = str(tmp_path / "runs")
+    Path(service.runs_root).mkdir()
+    original_scandir = verify_service.os.scandir
+
+    def fail_scandir(path):
+        if path == service.runs_root:
+            raise PermissionError("private report path")
+        return original_scandir(path)
+
+    monkeypatch.setattr(verify_service.os, "scandir", fail_scandir)
+    with pytest.raises(verify_service.ArtifactStorageUnavailable):
+        service.latest_report()
 
 
 def test_retention_only_removes_verified_owned_finished_runs(tmp_path, monkeypatch):

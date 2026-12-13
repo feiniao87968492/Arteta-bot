@@ -29,7 +29,8 @@ def _mount_type_for_path(path, mountinfo):
         fields = line.split()
         try:
             separator = fields.index("-")
-            mount_point = fields[4].replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\")
+            mount_point = (fields[4].replace("\\040", " ").replace("\\011", "\t")
+                           .replace("\\012", "\n").replace("\\134", "\\"))
             filesystem_type = fields[separator + 1].lower()
         except (IndexError, ValueError):
             continue

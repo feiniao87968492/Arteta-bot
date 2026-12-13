@@ -11,6 +11,7 @@ from dashboard.api.services.chroma_service import ChromaService
 from dashboard.api.services.env_service import EnvService
 from dashboard.api.services.logs_service import LogsService, LogsUnavailable
 from dashboard.api.services.sqlite_service import SQLiteService
+from plugins.arteta_agent.developer_tools import redact_operational_text
 from plugins.arteta_power import get_state as get_power_state
 
 router = APIRouter(prefix="/api/overview", tags=["overview"], dependencies=[Depends(require_auth)])
@@ -65,6 +66,10 @@ def overview():
         logs_error = "Log storage is unavailable"
     try:
         keys = EnvService(settings.env_file, ENV_WHITELIST).list_masked()
+        keys = [
+            dict(item, masked=redact_operational_text(item.get("masked", ""), key=item.get("name", "")))
+            for item in keys
+        ]
         config_error = None
     except (OSError, ValueError):
         keys = []

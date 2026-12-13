@@ -16,3 +16,11 @@ def test_logs_page_loads_selected_tail_by_default():
     assert "await tail(nextSelected)" in source
     assert "const nextSelected" in source
     assert "setSelected(nextSelected)" in source
+
+
+def test_logs_page_displays_storage_unavailable_state():
+    source = read_logs_page()
+
+    assert "setUnavailable(true)" in source
+    assert 'role="alert"' in source
+    assert "Log storage is unavailable" in source
