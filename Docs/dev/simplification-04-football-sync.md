@@ -738,6 +738,25 @@ service 在进入 orchestrator 前也转换了 null，已在实际服务边界�
 限额副本及原 request 未被改写。最终完整选择全部通过。没有执行真实 Chroma、
 来源网络、QQ、Python 3.8 runtime 或部署验证。
 
+### 9bf6ad3 后续复审核验
+
+新增空字符串/纯空格 Chroma ID 的真实 retry 回归：从 ready 行开始，经公开异步维护入口
+生成替代 ID 并实际写入向量，保留事实列、时间和 URL，第二次 retry 不重复修复。
+当前 `ensure_repair_identities` 已将替代 ID 行改为 pending；无需另加生产补丁。
+摘要重建测试补齐重建后的两个成员断言，不能只验证重建前的完整快照。
+
+schema 三处 SQL 拼接只接收模块内固定 `INDEX_STATUSES` 元组构造的 SQL 字面量列表，
+不接收用户、来源或数据库中的字符串；同一轮重复的 OpenGrep 告警使用此调用链证据回复。
+这不是 SQLAlchemy 调用，也不需要新增 ORM。状态写入已有 store 校验和数据库触发器。
+
+新证据诱导写入意见仍需共享权限边界协调：足球证据的 JSON 包装、限长和信任声明不会
+证明模型不受诱导。离线复现使用真实 `remember_user_preference` 注册和 executor，替换
+memory store 为假实现；用户只问新闻时，模型构造的 safe_write 调用仍得到 ok 并触发一次
+假写入。现有确认仅约束 confirm_write/admin_action。此为有效未解决问题，不能把已有
+受控工具拒绝测试当作 safe_write 修复。Task06 正在修改共享策略和工具集成；需要协调其
+授权契约及运行时证据来源处理，避免本工作区并发重写共享权限或全局改变普通用户偏好流程。
+交接保留该 review thread 未解决，待中央分派此共享边界修复；不声称 bot 批准或可合并。
+
 ### 66d71f5 三条复审修复
 
 索引状态在 store 与 SQLite 两层统一限制为 `pending`、`ready`、`failed`、

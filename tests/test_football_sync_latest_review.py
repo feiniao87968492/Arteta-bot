@@ -51,6 +51,29 @@ def test_old_v2_schema_with_triggers_is_upgraded_before_current_queries(tmp_path
     assert store.has_unknown_running_sync_runs() is False
 
 
+@pytest.mark.parametrize("blank_id", ["", "   "])
+def test_retry_replaces_blank_ready_identity_and_writes_actual_vector(tmp_path, blank_id):
+    module = load_module()
+    service = make_service(module, tmp_path)
+    store, chroma = service.sqlite_store, service.chroma_store
+    item = news_item(module, "legacy-ready-with-blank-identity", NOW)
+    assert store.insert_item(item, blank_id)
+    before = store.list_recent_items(90, now=NOW)[0]
+    assert before["index_status"] == "ready"
+    assert chroma.collection.added == []
+    result = asyncio.run(service.maintain_index("retry"))
+    assert result["repaired"] == 1 and result["failed"] == 0
+    after = store.list_recent_items(90, now=NOW)[0]
+    assert after["chroma_id"].startswith("football_news_repair_")
+    assert after["index_status"] == "ready"
+    for field in ("id", "title", "url", "summary", "fetched_at", "published_at", "content_hash"):
+        assert after[field] == before[field]
+    vector = next(value for value in chroma.collection.added if value["id"] == after["chroma_id"])
+    assert "Title: " + item.title in vector["document"]
+    assert vector["metadata"]["url"] == item.url
+    assert asyncio.run(service.maintain_index("retry"))["repaired"] == 0
+
+
 def test_collision_retry_rewrites_both_original_and_reassigned_vector_with_correct_facts(tmp_path):
     module = load_module()
     service = make_service(module, tmp_path)

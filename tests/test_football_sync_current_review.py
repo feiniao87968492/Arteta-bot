@@ -525,7 +525,8 @@ def test_repaired_partial_bucket_overwrites_same_digest_and_preserves_unrelated_
     assert next(value for value in chroma.collection.added if value["id"] == legacy_id) == legacy
     matching[0]["document"] = "corrupt"
     assert asyncio.run(service.maintain_index("rebuild"))["failed"] == 0
-    assert "bucket-1" in next(value for value in chroma.collection.added if value["id"] == digest["id"])["document"]
+    restored = next(value for value in chroma.collection.added if value["id"] == digest["id"])["document"]
+    assert "bucket-0" in restored and "bucket-1" in restored
     assert chroma.contains_item(legacy_id)
 
 
