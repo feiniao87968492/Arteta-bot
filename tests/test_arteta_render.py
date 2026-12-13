@@ -573,6 +573,90 @@ def test_cancel_resistant_browser_start_blocks_retries_until_late_cleanup(monkey
     asyncio.run(exercise())
 
 
+def test_cancel_resistant_browser_stop_blocks_new_launch_until_cleanup_finishes(monkeypatch):
+    import sys
+    import types
+
+    stop_started = asyncio.Event()
+    cancel_received = asyncio.Event()
+    release_stop = asyncio.Event()
+    stop_finished = asyncio.Event()
+    start_calls = []
+    launch_calls = []
+
+    class Browser:
+        def is_connected(self):
+            return True
+
+        async def close(self):
+            return None
+
+    browser = Browser()
+
+    class Playwright:
+        chromium = None
+
+        def __init__(self):
+            self.stop_calls = 0
+
+        async def stop(self):
+            self.stop_calls += 1
+            if self.stop_calls == 1:
+                stop_started.set()
+                try:
+                    await release_stop.wait()
+                except asyncio.CancelledError:
+                    cancel_received.set()
+                    await release_stop.wait()
+                stop_finished.set()
+
+    playwright = Playwright()
+
+    async def launch(**kwargs):
+        launch_calls.append(kwargs)
+        if len(launch_calls) == 1:
+            raise RuntimeError("launch failed")
+        return browser
+
+    playwright.chromium = types.SimpleNamespace(launch=launch)
+
+    async def start():
+        start_calls.append(True)
+        return playwright
+
+    monkeypatch.setattr(arteta_render, "_playwright", None)
+    monkeypatch.setattr(arteta_render, "_playwright_browser", None)
+    monkeypatch.setattr(arteta_render, "_browser_lock", None)
+    monkeypatch.setattr(arteta_render, "_browser_cleanup_task", None)
+    monkeypatch.setattr(arteta_render, "_browser_start_pending", False)
+    monkeypatch.setattr(arteta_render, "_BROWSER_CLEANUP_TIMEOUT_SECONDS", 0.01)
+    api = types.ModuleType("playwright.async_api")
+    api.async_playwright = lambda: types.SimpleNamespace(start=start)
+    monkeypatch.setitem(sys.modules, "playwright", types.ModuleType("playwright"))
+    monkeypatch.setitem(sys.modules, "playwright.async_api", api)
+
+    async def exercise():
+        with pytest.raises(RuntimeError, match="launch failed"):
+            await arteta_render._get_browser()
+        await stop_started.wait()
+        await cancel_received.wait()
+        with pytest.raises(RuntimeError, match="pending cleanup"):
+            await arteta_render._get_browser()
+        assert start_calls == [True]
+        release_stop.set()
+        await asyncio.wait_for(stop_finished.wait(), timeout=1)
+        for unused in range(10):
+            if not arteta_render._browser_start_pending:
+                break
+            await asyncio.sleep(0)
+        assert not arteta_render._browser_start_pending
+        assert await arteta_render._get_browser() is browser
+        assert len(start_calls) == 2 and len(launch_calls) == 2
+        await arteta_render.close_browser()
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("cancel_close", [False, True])
 def test_browser_close_overlaps_acquire_and_preserves_cleanup_on_cancellation(monkeypatch, cancel_close):
     import sys

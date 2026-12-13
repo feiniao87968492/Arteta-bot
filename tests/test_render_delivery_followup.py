@@ -94,6 +94,7 @@ def test_scheduled_report_rechecks_permission_between_actual_image_and_chunks(mo
         path = tmp_path / "daily.db"
         with sqlite3.connect(path) as conn:
             conn.execute("CREATE TABLE daily_messages (user_id TEXT, group_id TEXT, nickname TEXT, message TEXT, timestamp INTEGER)")
+            conn.execute("CREATE TABLE daily_assistant_ids (user_id TEXT PRIMARY KEY)")
             conn.execute("INSERT INTO daily_messages VALUES ('player-id','123','player','hello',?)", (int(time.time()),))
         async def summary(messages):
             return body
@@ -115,17 +116,19 @@ def test_daily_summary_selection_excludes_bot_by_sender_id_but_keeps_arteta_nick
     now = int(time.time())
     with sqlite3.connect(path) as conn:
         conn.execute("CREATE TABLE daily_messages (user_id TEXT, group_id TEXT, nickname TEXT, message TEXT, timestamp INTEGER)")
+        conn.execute("CREATE TABLE daily_assistant_ids (user_id TEXT PRIMARY KEY)")
         conn.executemany(
             "INSERT INTO daily_messages VALUES (?, 'group', ?, ?, ?)",
             [("human-id", "Arteta", "human message", now), ("bot-id", "Arteta", "assistant reply", now + 1)],
         )
+        conn.execute("INSERT INTO daily_assistant_ids VALUES ('bot-id')")
 
     namespace = {"aiosqlite": aiosqlite}
     selected_functions(str(root / "plugins/arteta_daily.py"), ["_fetch_human_summary_messages"], namespace)
 
     async def read_summary_input():
         async with aiosqlite.connect(str(path)) as db:
-            return await namespace["_fetch_human_summary_messages"](db, "group", now - 1, now + 2, ["bot-id"])
+            return await namespace["_fetch_human_summary_messages"](db, "group", now - 1, now + 2, [])
 
     rows = asyncio.run(read_summary_input())
     assert [tuple(row) for row in rows] == [("Arteta", "human message", now)]
@@ -458,7 +461,9 @@ def test_daily_user_event_and_explicit_history_writer_timestamps_are_preserved(t
     asyncio.run(store_both())
     with sqlite3.connect(path) as db:
         rows = db.execute("SELECT user_id,message,timestamp FROM daily_messages ORDER BY timestamp,id").fetchall()
+        assistant_ids = db.execute("SELECT user_id FROM daily_assistant_ids").fetchall()
     assert rows == [("user", "prompt", 100), ("bot", "answer", 100)]
+    assert assistant_ids == [("bot",)]
 
 
 def test_reversed_generation_completion_keeps_actual_delivery_order_and_association(tmp_path, monkeypatch):
@@ -482,8 +487,12 @@ def test_reversed_generation_completion_keeps_actual_delivery_order_and_associat
                 ("bot", "g", "Arteta", text, timestamp),
             )
 
+    released = asyncio.Event()
+
     async def send_text(text):
         sent.append(text)
+        if text == "answer two":
+            released.set()
         return None
 
     async def deliver_answer(user_id, timestamp, answer, ready, released):
@@ -509,12 +518,10 @@ def test_reversed_generation_completion_keeps_actual_delivery_order_and_associat
             context, answer, [], [], send_main, send_text, send_text, lambda _: None,
             lambda: True, record_history, record_memory,
         )
-        if user_id == "u2":
-            released.set()
         return result
 
     async def run():
-        ready, released = asyncio.Event(), asyncio.Event()
+        ready = asyncio.Event()
         results = await asyncio.gather(
             deliver_answer("u1", 101, "answer one", ready, released),
             deliver_answer("u2", 102, "answer two", ready, released),

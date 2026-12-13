@@ -124,17 +124,33 @@ def _schedule_late_browser_cleanup(task, cleanup):
 
 
 async def _bounded_browser_cleanup(awaitable):
+    global _browser_start_pending
     task = asyncio.ensure_future(awaitable)
+
+    def allow_restart_after_cleanup(done):
+        global _browser_start_pending
+        if done.cancelled():
+            _browser_start_pending = False
+            return
+        try:
+            done.result()
+        except Exception:
+            logger.exception("Timed-out browser cleanup did not finish successfully")
+            return
+        _browser_start_pending = False
+
     try:
         done, _ = await asyncio.wait({task}, timeout=_BROWSER_CLEANUP_TIMEOUT_SECONDS)
         if not done:
+            _browser_start_pending = True
             task.cancel()
-            task.add_done_callback(_consume_async_task)
+            task.add_done_callback(allow_restart_after_cleanup)
         else:
             task.result()
     except asyncio.CancelledError:
+        _browser_start_pending = True
         task.cancel()
-        task.add_done_callback(_consume_async_task)
+        task.add_done_callback(allow_restart_after_cleanup)
         raise
     except Exception:
         logger.exception("浏览器启动失败后的清理异常")

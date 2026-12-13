@@ -1352,6 +1352,7 @@ async def save_bot_reply_to_daily_messages(bot_id: str, group_id: str, nickname:
         return False
 
     now = int(time.time()) if timestamp is None else int(timestamp)
+    assistant_id = str(bot_id or "arteta_bot")
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("""CREATE TABLE IF NOT EXISTS daily_messages (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1361,16 +1362,23 @@ async def save_bot_reply_to_daily_messages(bot_id: str, group_id: str, nickname:
             message TEXT NOT NULL,
             timestamp INTEGER NOT NULL
         )""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS daily_assistant_ids (
+            user_id TEXT PRIMARY KEY
+        )""")
+        await db.execute(
+            "INSERT OR IGNORE INTO daily_assistant_ids (user_id) VALUES (?)",
+            (assistant_id,),
+        )
         if not row_id:
             cursor = await db.execute(
                 "INSERT INTO daily_messages (user_id, group_id, nickname, message, timestamp) VALUES (?, ?, ?, ?, ?)",
-                (str(bot_id or "arteta_bot"), str(group_id), str(nickname or "Arteta"), clean_message, now),
+                (assistant_id, str(group_id), str(nickname or "Arteta"), clean_message, now),
             )
             row_id = cursor.lastrowid
         else:
             await db.execute(
                 "UPDATE daily_messages SET message = message || ? WHERE id = ? AND group_id = ? AND user_id = ?",
-                (clean_message, row_id, str(group_id), str(bot_id or "arteta_bot")),
+                (clean_message, row_id, str(group_id), assistant_id),
             )
         await db.commit()
     return row_id

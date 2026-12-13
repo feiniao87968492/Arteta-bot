@@ -851,3 +851,24 @@ retirement attempts every image cleanup even if one continuation release fails.
 Inline formula spans are preserved through the HTML style converter and escaped
 once at the template's safe placeholder reinsertion boundary, so entities such
 as `&`, `<`, and `>` remain valid TeX input without exposing markup.
+
+## Review follow-up: bounded stop and offline bot identity
+
+If Playwright stop exceeds its cleanup deadline, the shared browser-start latch
+now remains set until that exact stop task ends. A cancellation-resistant stop
+therefore cannot overlap a new Chromium launch; failed late cleanup keeps the
+renderer unavailable rather than assuming cleanup succeeded.
+
+Assistant sender IDs are persisted in `daily_assistant_ids` when accepted bot
+replies are written to `daily_messages`. Scheduled and manual summaries combine
+that registry with currently connected bot IDs, so a previously observed bot
+still cannot be attributed as a human while offline, without excluding a human
+whose display nickname is `Arteta`. Existing unclassified history is not
+retroactively guessed from display names.
+
+The concurrency witness releases the waiting first request from the second
+request's actual send while it owns the group delivery scope; it now verifies
+physical send/history/memory ordering without requiring an impossible lock
+acquisition. The sender-path AST regression checks each primary live delivery
+entrypoint individually rather than allowing one helper call elsewhere in a
+module to satisfy the assertion.

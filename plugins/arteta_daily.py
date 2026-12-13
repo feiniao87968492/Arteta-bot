@@ -41,6 +41,9 @@ def init_db():
         timestamp INTEGER NOT NULL
     )""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_daily_ts ON daily_messages(group_id, timestamp)")
+    conn.execute("""CREATE TABLE IF NOT EXISTS daily_assistant_ids (
+        user_id TEXT PRIMARY KEY
+    )""")
     conn.commit()
     conn.close()
 
@@ -178,6 +181,8 @@ async def generate_summary(messages: list) -> str:
 
 async def _fetch_human_summary_messages(db, group_id, start, end, bot_ids):
     assistant_ids = {str(bot_id) for bot_id in bot_ids if bot_id} | {"arteta_bot"}
+    async with db.execute("SELECT user_id FROM daily_assistant_ids") as cursor:
+        assistant_ids.update(str(row[0]) for row in await cursor.fetchall())
     query = """SELECT user_id, nickname, message, timestamp FROM daily_messages
                WHERE group_id = ? AND timestamp >= ? AND timestamp < ?
                ORDER BY timestamp ASC"""

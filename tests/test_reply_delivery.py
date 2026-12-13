@@ -136,18 +136,30 @@ def test_render_artifacts_preserve_full_omitted_text_as_utf8_sidecar(monkeypatch
 
 
 def test_live_qq_senders_do_not_use_preview_only_compatibility_api():
-    for filename in ("arteta_chat.py", "arteta_help.py", "arteta_daily.py", "arteta_weekly.py"):
+    expected_delivery_calls = {
+        ("arteta_chat.py", "send_agent_answer_message"): {"send_reply_parts"},
+        ("arteta_chat.py", "process_chat"): {"deliver_chat_reply"},
+        ("arteta_help.py", "handle_help"): {"finish_cream_reply"},
+        ("arteta_daily.py", "daily_summary_job"): {"send_cream_reply"},
+        ("arteta_daily.py", "handle_manual_summary"): {"send_cream_reply"},
+        ("arteta_weekly.py", "publish_to_groups"): {"send_reply_parts"},
+    }
+    for (filename, function_name), expected_calls in expected_delivery_calls.items():
         tree = ast.parse((Path("plugins") / filename).read_text(encoding="utf-8"))
-        calls = []
-        for node in ast.walk(tree):
+        function = next(
+            node for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == function_name
+        )
+        calls = set()
+        for node in ast.walk(function):
             if not isinstance(node, ast.Call):
                 continue
             if isinstance(node.func, ast.Name):
-                calls.append(node.func.id)
+                calls.add(node.func.id)
             elif isinstance(node.func, ast.Attribute):
-                calls.append(node.func.attr)
-        assert not {"text_to_tactical_board", "text_to_reply_bubble"}.intersection(calls), filename
-        assert {"send_reply_parts", "send_cream_reply", "finish_cream_reply"}.intersection(calls), filename
+                calls.add(node.func.attr)
+        assert not {"text_to_tactical_board", "text_to_reply_bubble"}.intersection(calls), (filename, function_name)
+        assert expected_calls.intersection(calls), (filename, function_name)
 
 
 def test_weekly_report_delivers_complete_long_continuation_in_separate_messages():
