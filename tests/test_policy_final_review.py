@@ -179,14 +179,25 @@ def test_permission_race_still_denies_atomically_and_maps_to_permission_result(m
     clear_registry()
     tools.register_tools()
     original = tools.update_behavior_policy
+    policy.set_group_policy("one", "render.reply_body", {"bold": True}, ttl_turns=3)
+    with sqlite3.connect(str(store.sqlite_path())) as connection:
+        initial = connection.execute("SELECT * FROM behavior_policies WHERE group_id='one' AND policy_key='render.reply_body'").fetchall()
+    assert len(initial) == 1
+    assert policy.get_group_policy("one", "render.reply_body")["value"] == {"bold": True}
+    before_denied_write = []
 
     def become_hard(ctx, **args):
-        policy.set_group_policy("one", "render.reply_body", {"bold": True}, mode="hard")
+        policy.set_group_policy("one", "render.reply_body", {"bold": True}, mode="hard", allow_hard_override=True)
+        with sqlite3.connect(str(store.sqlite_path())) as connection:
+            before_denied_write.extend(connection.execute("SELECT * FROM behavior_policies WHERE group_id='one' AND policy_key='render.reply_body'").fetchall())
         return original(ctx, **args)
 
     monkeypatch.setattr(tools, "update_behavior_policy", become_hard)
     result = asyncio.run(executor.execute_tool_call_result(call({"key": "render.reply_body", "value_json": '{"color":"red"}'}), context()))
     assert result.status == "permission_required"
+    assert len(before_denied_write) == 1
+    with sqlite3.connect(str(store.sqlite_path())) as connection:
+        assert connection.execute("SELECT * FROM behavior_policies WHERE group_id='one' AND policy_key='render.reply_body'").fetchall() == before_denied_write
     assert policy.get_group_policy("one", "render.reply_body")["value"] == {"bold": True}
 
 

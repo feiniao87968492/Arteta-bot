@@ -260,8 +260,10 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
         _record_executor_audit(ctx, name, result.status, "permission_denied", spec.permission, {})
         return result
 
+    from .context import is_context_free_public_read
+
     try:
-        disabled = await read_policy(partial(get_disabled_tools, ctx.group_id))
+        disabled = set() if is_context_free_public_read(ctx) else await read_policy(partial(get_disabled_tools, ctx.group_id))
     except (policy_store.sqlite3.Error, OSError, asyncio.TimeoutError):
         result = _make_result(trace, name, spec.permission, {}, TOOL_STATUS_UNAVAILABLE,
                               "[ToolUnavailable] Policy store unavailable; no tool executed.", error_code="policy_store_unavailable")

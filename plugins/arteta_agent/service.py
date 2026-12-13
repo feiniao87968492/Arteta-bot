@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import List, Optional, Set
 
-from .context import ToolContext
+from .context import ToolContext, is_context_free_public_read
 from .behavior_policy import (
     MAX_POLICY_METADATA_CHARS,
     snapshot_policy_state,
@@ -51,6 +51,18 @@ class PreparedAgentRun:
     artifact_markers: List[str] = field(default_factory=list)
     expiring_policy_snapshot: dict = field(default_factory=dict)
     policy_snapshot: dict = field(default_factory=dict)
+    policy_turn: object = None
+
+
+@dataclass
+class PolicyTurnCompletion:
+    group_id: str
+    user_id: str
+    snapshot: Optional[dict] = None
+    deferred: bool = False
+    attempted: bool = False
+    status: str = "not_needed"
+    write_actions: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -71,6 +83,7 @@ class AgentRequest:
     chat_model_call: object
     progress_observer: object = None
     policy_snapshot: Optional[dict] = None
+    policy_turn: Optional[PolicyTurnCompletion] = None
 
 
 def validate_request_policy_snapshot(snapshot):
@@ -125,6 +138,28 @@ def validate_request_policy_snapshot(snapshot):
     return snapshot
 
 
+async def load_request_policy_snapshot(ctx, snapshot=None, policy_turn=None):
+    group_id = str(ctx.group_id or "global")
+    if policy_turn is not None:
+        if policy_turn.group_id != str(ctx.group_id) or policy_turn.user_id != str(ctx.user_id):
+            raise ValueError("Policy completion state belongs to another request scope")
+        snapshot = policy_turn.snapshot if policy_turn.snapshot is not None else snapshot
+    if snapshot is None:
+        if is_context_free_public_read(ctx):
+            snapshot = {"group_id": group_id, "items": {}, "phrase_styles": [], "expiring": {"policies": [], "phrases": []}}
+        else:
+            snapshot = await read_policy(partial(snapshot_policy_state, ctx.group_id))
+    if (not isinstance(snapshot, dict) or snapshot.get("group_id") != group_id
+            or not isinstance(snapshot.get("items"), dict)
+            or not isinstance(snapshot.get("phrase_styles"), list)
+            or not isinstance(snapshot.get("expiring"), dict)):
+        raise ValueError("Invalid internal request policy snapshot")
+    snapshot = validate_request_policy_snapshot(snapshot)
+    if policy_turn is not None:
+        policy_turn.snapshot = snapshot
+    return snapshot
+
+
 def prepare_agent_run(
     messages,
     ctx: ToolContext,
@@ -172,28 +207,46 @@ def finish_agent_run(value: str, ctx: ToolContext, prepared: PreparedAgentRun, c
 
 
 async def complete_agent_run(value: str, ctx: ToolContext, prepared: PreparedAgentRun) -> str:
+    if prepared.policy_turn is not None and prepared.policy_turn.deferred:
+        return finish_agent_run(value, ctx, prepared, consume=False)
+    await complete_policy_turn(ctx, prepared.policy_snapshot, prepared.policy_turn)
+    return finish_agent_run(value, ctx, prepared, consume=False)
+
+
+async def complete_policy_turn(ctx, snapshot, policy_turn=None):
     ctx.extra = dict(ctx.extra or {})
+    if policy_turn is not None:
+        if policy_turn.group_id != str(ctx.group_id) or policy_turn.user_id != str(ctx.user_id):
+            raise ValueError("Policy completion state belongs to another request scope")
+        if policy_turn.attempted:
+            ctx.extra["policy_turn_consumption"] = policy_turn.status
+            return
+        policy_turn.attempted = True
     ctx.extra["policy_turn_consumption"] = "not_needed"
-    if prepared.consume_policy_turn:
+    expiring = snapshot["expiring"]
+    if expiring["policies"] or expiring["phrases"]:
         guard = WriteGuard()
 
         def consume():
             with guarded_write(guard):
-                consume_policy_turn_if_needed(ctx.group_id, True, snapshot=prepared.expiring_policy_snapshot)
+                consume_policy_turn_if_needed(ctx.group_id, True, snapshot=expiring)
 
         try:
             await read_policy(consume)
             ctx.extra["policy_turn_consumption"] = "consumed"
         except (asyncio.TimeoutError, asyncio.CancelledError) as error:
             guard.cancelled.set()
+            ctx.extra["policy_turn_consumption"] = "not_confirmed_cancelled" if isinstance(error, asyncio.CancelledError) else "not_confirmed_timeout"
+            if policy_turn is not None:
+                policy_turn.status = ctx.extra["policy_turn_consumption"]
             if isinstance(error, asyncio.CancelledError):
                 raise
-            ctx.extra["policy_turn_consumption"] = "not_confirmed_timeout"
             logger.warning("Policy consumption outcome unknown (%s); generated reply retained, no automatic replay", type(error).__name__)
         except (store.sqlite3.Error, OSError) as error:
             ctx.extra["policy_turn_consumption"] = "not_consumed_busy" if store.is_busy_error(error) else "not_consumed_unavailable"
             logger.warning("Policy turn not consumed (%s); generated reply retained", type(error).__name__)
-    return finish_agent_run(value, ctx, prepared, consume=False)
+    if policy_turn is not None:
+        policy_turn.status = ctx.extra["policy_turn_consumption"]
 
 
 def required_current_information_call_ids(plan, planned_calls) -> List[str]:
@@ -216,22 +269,12 @@ async def run_agent_request(request: AgentRequest) -> str:
     allowed = {"safe_read", "safe_write", "confirm_write", "admin_action"}
     ctx = request.ctx
     ctx.extra = dict(ctx.extra or {})
-    ctx._policy_write_actions = {}
+    ctx._policy_write_actions = request.policy_turn.write_actions if request.policy_turn is not None else {}
     empty_snapshot = {"group_id": str(ctx.group_id or "global"), "items": {}, "phrase_styles": [], "expiring": {"policies": [], "phrases": []}}
     ctx.extra["policy_request_snapshot"] = empty_snapshot
     ctx.extra["render_policy_snapshot"] = {"group_id": str(ctx.group_id), "rules": [], "body": {}}
     try:
-        policy_snapshot = request.policy_snapshot
-        if policy_snapshot is None:
-            policy_snapshot = await read_policy(partial(snapshot_policy_state, ctx.group_id))
-        if (not isinstance(policy_snapshot, dict)
-                or policy_snapshot.get("group_id") != empty_snapshot["group_id"]
-                or not isinstance(policy_snapshot.get("items"), dict)
-                or not isinstance(policy_snapshot.get("phrase_styles"), list)
-                or not isinstance(policy_snapshot.get("expiring"), dict)
-                or not all(isinstance(policy_snapshot["expiring"].get(key), list) for key in ("policies", "phrases"))):
-            raise ValueError("Invalid internal request policy snapshot")
-        policy_snapshot = validate_request_policy_snapshot(policy_snapshot)
+        policy_snapshot = await load_request_policy_snapshot(ctx, request.policy_snapshot, request.policy_turn)
         render_snapshot = snapshot_text_preferences(ctx.group_id, policy_snapshot)
     except (store.sqlite3.Error, OSError, asyncio.TimeoutError, ValueError, TypeError, OverflowError, RecursionError) as error:
         ctx.extra["policy_store_status"] = "unavailable"
@@ -254,13 +297,17 @@ async def run_agent_request(request: AgentRequest) -> str:
             if tool.permission != "safe_read" or tool.category not in {"web", "football"}
         }
     prepared = prepare_agent_run(request.messages, ctx, request.trace, disabled_tools, policy_snapshot=policy_snapshot)
+    prepared.policy_turn = request.policy_turn
     state = prepared.state
     trace = prepared.trace
     disabled_tools = prepared.disabled_tools
 
     confirmed_action_id = detect_pending_action_confirmation_id(state)
     if confirmed_action_id:
-        return await execute_explicit_pending_action_confirmation(confirmed_action_id, ctx, trace)
+        if is_context_free_public_read(ctx):
+            return "[PermissionDenied] Public-information callers cannot confirm scoped actions."
+        result = await execute_explicit_pending_action_confirmation(confirmed_action_id, ctx, trace)
+        return await complete_agent_run(result, ctx, prepared)
 
     schema_excluded_tools = set(disabled_tools) | detect_contextual_tool_exclusions(state, ctx)
 

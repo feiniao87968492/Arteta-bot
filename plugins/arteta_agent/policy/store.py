@@ -17,6 +17,10 @@ def is_busy_error(error):
 def sqlite_path() -> Path:
     configured = os.environ.get("ARTETA_AGENT_BEHAVIOR_POLICY_DB_PATH")
     if configured:
+        lowered = str(configured).strip().lower()
+        if lowered == ":memory:" or (lowered.startswith("file:") and (
+                lowered.startswith("file::memory:") or "mode=memory" in lowered)):
+            raise OSError("in-memory policy databases are unsupported")
         candidate = Path(configured)
     elif os.environ.get("ARTETA_AGENT_BEHAVIOR_POLICY_PATH"):
         legacy = Path(os.environ["ARTETA_AGENT_BEHAVIOR_POLICY_PATH"])

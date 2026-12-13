@@ -389,10 +389,12 @@ own bounded snapshot. A supplied invalid or differently scoped snapshot fails
 closed. A concurrent renewal after chat preparation cannot be consumed under the
 older snapshot revision. Actual effect/permission checks still read current
 safety state at execution; a snapshot does not authorize revoked effects.
-The existing explicit no-reply retry starts another AgentRequest using the same
-prepared preferences; each completed service invocation can consume matching
-TTL revisions and resets its logical-write cache. This is not a claim of one
-consumption or persistent idempotency per outer chat turn.
+The explicit no-reply retry shares a trusted request-local completion state and
+the original revision snapshot with its outer QQ turn. Inner invocations defer
+TTL consumption until the outer turn obtains its final answer or accepted silence.
+Their policy-write action cache is shared for that logical turn, so retrying the
+same explicit renewal does not execute it twice. This is not persistent
+idempotency across new user requests or process restarts.
 
 Both initial chat preparation and service entry stop before model/tool execution
 on policy outage. Service entry installs an empty group-bound render snapshot
@@ -464,12 +466,12 @@ revision shapes inside the guarded fail-closed boundary. SQLite exception
 handling uses the driver selected by the policy store, including after the
 application's SQLite compatibility patch.
 
-Focused new witnesses are in `tests/test_policy_review_six_findings.py`; they
+Earlier review witnesses are in `tests/test_policy_review_six_findings.py`; they
 cover audited versus injected metadata, path collisions, nested payload
 rejection, malformed snapshots, legacy group/private dispatch scope/block/outage, TTL
 migration distinctions, and the store driver's exception class. These remain
-within task 06; per-outer-QQ-turn NO_REPLY TTL accounting remains owned by task
-14.
+within task 06. The subsequent completion change also closes per-outer-QQ-turn
+NO_REPLY accounting here, with actual legacy and registry QQ caller regressions.
 
 Final review-repair verification: the complete focused Agent/policy/legacy
 selection passed **702 tests** (`tests/test_policy_review_six_findings.py` plus
@@ -478,3 +480,104 @@ related Python files passed the Python 3.8 AST/annotation check. The isolated
 registry, permission, and loop verifier suites passed all three selected
 cases; generated artifacts are under the worktree's ignored
 `artifacts/task06-isolated/` directory.
+
+## Eight-finding review on 05f8089
+
+The divergence check covered writable/model-visible data, new/existing hard
+policies, legacy rollback and public API callers, pending confirmations, explicit
+NO_REPLY retries, request temperature, completion outage/timeout and retained
+invalid/expired SQLite evidence. The changes keep the existing store, bounded
+I/O pool, transactional hard revalidation and revision-based lifetime contract.
+
+Generic prefixes no longer permit fictional policy keys. The central consumer
+contract in `behavior_policy` accepts the following non-render preferences:
+
+| Keys | Value contract |
+| --- | --- |
+| `emoji.enabled`, `progress.enabled`, `progress.show_observations`, `trace.enabled` | Boolean |
+| `reply.temperature` | Finite JSON number in 0..2; boolean/text rejected |
+| `reply.default_detail_mode` | `compact`, `concise`, `expanded`, `deep` |
+| `route.public_current_fact.preferred_tool` | `web_search`, `verify_recent_claim`, `grok_search` |
+| `tool.<name>.disabled` | Boolean, existing permanent/weakening/admin rules |
+| Operational keys listed above | Existing boolean or bounded interval contract |
+| Existing `render.*` targets, phrases and highlight aliases | Existing validated styles/selection contract |
+
+Progress compatibility keys do not revive removed QQ pre-reply broadcasts.
+Extensions add their consumer and validation in this single contract, rather
+than accepting arbitrary `reply.instruction` prose or registering policy through
+user data. Unknown/invalid legacy entries remain in their exact JSON source and
+backup and are excluded from active context. Unsupported/invalid SQLite rows
+likewise remain on disk for operator repair. Automatic model policy context is
+an explicitly delimited JSON data envelope, excludes free-form reason/source
+metadata and states text fields are data rather than instructions. Explicit
+`show_behavior_policy` retains its human audit display. JSON quoting does not
+claim to prevent every semantic injection; executor permission checks remain
+independent. New hard rows now require explicit trusted `allow_hard_override`,
+including public storage setters; canonical admin handlers already pass it.
+
+Request revision snapshots contain only validated active policies/phrase rules.
+Invalid values, unknown keys/modes, bad phrase shapes and invalid TTLs are not
+decremented or deleted by normal completion, including the compatibility consume
+API. Raw-SQL before/after regressions verify evidence preservation. Deleting the
+names alias does not rewrite a retained zero/negative-TTL combined highlight as
+permanent; the inactive row and its revision remain unchanged. `:memory:` and
+memory URI DB settings fail before any SQLite connection, since the canonical
+store promises persistence. Ordinary file paths and legacy-source collision
+checks remain supported; no singleton in-memory database subsystem is added.
+
+The legacy rollback loop obtains its snapshot through the same bounded policy
+I/O boundary (or explicit trusted server argument from QQ), and uses it for
+temperature, preparation, delegation, final rendering and revision consumption.
+Actual dispatch still rereads live group tool blocks before backend execution.
+Current-info delegation passes the same snapshot and completion state to the
+registry path; it cannot double-consume or adopt a different temperature/window.
+Dashboard's real supplied non-admin/public-only context remains intact. Scope
+or identity is never replaced merely because another context would allow a tool.
+
+Genuinely context-free legacy API callers get a server-created
+`PublicInformationContext` with **empty user/group identity**, no admin/group
+authority and public-read-only capability. Current-info routing and verification
+still use the registry. This constrained path loads no global/group policy and
+cannot read group members/relations, write memory/policies, or confirm pending
+actions; schemas and direct executor dispatch enforce its public category and
+safe-read restriction. A real bound caller continues to use its own group
+blocks, including storage-outage denial. This is a compatibility context, not
+a general authorization system or substitute for task07's Dashboard boundary.
+
+Completed legacy answers and pending-confirmation results now pass through the
+same bounded async consumption boundary. Returned success, permission denial,
+expired/missing confirmation and handler-error messages count as handled user
+turns; uncaught/cancelled model/effect execution does not replay effects or
+promise successful completion. Original request revisions are consumed once;
+policies newly written or explicitly renewed during that turn survive. The
+actual QQ delayed caller shares a small group/user-bound `PolicyTurnCompletion`
+through registry or legacy invocations, including explicit NO_REPLY retry. Inner
+runs defer completion; the outer caller consumes once after its final answer or
+accepted silent outcome, before final transport. This tracks handled logical
+turns, not transport acknowledgements. Policy state is not loaded from client
+`extra`, and no persistent idempotency/job platform is introduced.
+
+Generated replies and the request-start render snapshot remain available on
+completion contention, I/O failure or timeout. Completion is marked attempted
+before awaiting, so the same logical state never automatically replays an
+unknown in-flight mutation. A cancelled/timed-out worker retains pool capacity
+until it really finishes; the existing guard requests rollback before COMMIT.
+The final guard/COMMIT race is still unknown, not a promise of thread termination
+or rollback of effects. New intentional requests may consume/renew normally.
+
+New witnesses are in `tests/test_policy_eight_findings.py`. They use actual
+legacy/registry entry points, real temporary SQLite and pending actions, the
+extracted production QQ delayed caller and real executor/model-schema filtering,
+plus controlled fake model/backend responses. No network provider, live QQ,
+runtime data or ECS operation is used. Full prior702 selection, command suite,
+isolated verifier results, final Python3.8 check and review status are recorded
+in PRIMARY result-06.json. The old permission-race test now explicitly authorizes
+its simulated concurrent admin hard write; its ordinary-member rejection and
+exact hard-row assertions are preserved. It first confirms the supported initial
+policy is present, then compares the complete raw SQLite row (including revision
+and lifetime) immediately before and after the denied member mutation.
+
+Final expanded prior702 plus new regression selection: **774 passed in 104.89s**.
+After strengthening the permission-race witness with raw before/after evidence,
+that witness is rerun independently. Final commands, isolated verifier evidence,
+AST results and exact-head review state are recorded in PRIMARY result-06.json.

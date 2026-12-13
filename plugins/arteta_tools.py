@@ -238,7 +238,10 @@ async def _legacy_disabled_tools(ctx):
     from functools import partial
     from plugins.arteta_agent.tool_policy import get_disabled_tools
     from plugins.arteta_agent.policy.io import read_policy
+    from plugins.arteta_agent.context import is_context_free_public_read
 
+    if is_context_free_public_read(ctx):
+        return set()
     if ctx is None or not str(ctx.group_id or "").strip() or not str(ctx.user_id or "").strip():
         raise OSError("legacy tools require server-bound conversation and user scope")
     return await read_policy(partial(get_disabled_tools, ctx.group_id))
@@ -249,6 +252,12 @@ async def execute_tool_call(tc: dict, ctx=None) -> str:
     name = tc["function"]["name"]
     if name not in {"get_arsenal_result", "get_pl_table", "get_arsenal_injuries", "search_news", "get_football_knowledge", "get_group_members", "get_member_relations"}:
         return f"未知工具: {name}"
+    from plugins.arteta_agent.context import PublicInformationContext, is_context_free_public_read
+
+    if ctx is None:
+        ctx = PublicInformationContext()
+    if (is_context_free_public_read(ctx) or (ctx.extra or {}).get("public_information_only")) and name in {"get_group_members", "get_member_relations"}:
+        return "该入口仅支持公开信息查询，不能读取群成员或关系。"
     from plugins.arteta_agent.policy import store
     try:
         if name in await _legacy_disabled_tools(ctx):
@@ -286,7 +295,33 @@ async def execute_tool_call(tc: dict, ctx=None) -> str:
         return f"未知工具: {name}"
 
 
-async def run_tool_loop(user_messages: List[dict], ctx=None) -> str:
+async def run_tool_loop(user_messages: List[dict], ctx=None, policy_snapshot=None, policy_turn=None) -> str:
+    from plugins.arteta_agent.context import PublicInformationContext, is_context_free_public_read
+    from plugins.arteta_agent.service import (
+        PolicyTurnCompletion, load_request_policy_snapshot, prepare_agent_run, complete_agent_run,
+    )
+    from plugins.arteta_agent.policy import store
+
+    if ctx is None:
+        ctx = PublicInformationContext()
+    if policy_turn is None:
+        policy_turn = PolicyTurnCompletion(str(ctx.group_id), str(ctx.user_id))
+    ctx.extra = dict(ctx.extra or {})
+    ctx.extra["render_policy_snapshot"] = {"group_id": str(ctx.group_id), "rules": [], "body": {}}
+    try:
+        if not is_context_free_public_read(ctx) and (not str(ctx.group_id or "").strip() or not str(ctx.user_id or "").strip()):
+            raise OSError("legacy tools require server-bound conversation and user scope")
+        snapshot = await load_request_policy_snapshot(ctx, policy_snapshot, policy_turn)
+    except (store.sqlite3.Error, OSError, asyncio.TimeoutError, ValueError, TypeError, OverflowError, RecursionError):
+        return "行为策略暂时不可用，此次未执行工具或生成回复。"
+    ctx.extra["policy_request_snapshot"] = snapshot
+    prepared = prepare_agent_run(user_messages, ctx, None, policy_snapshot=snapshot)
+    prepared.policy_turn = policy_turn
+    result = await _run_legacy_tool_loop(user_messages, ctx, snapshot, policy_turn)
+    return await complete_agent_run(result, ctx, prepared)
+
+
+async def _run_legacy_tool_loop(user_messages, ctx, policy_snapshot, policy_turn):
     """完整的 function calling 循环：
     1. 发送消息 + tools
     2. 如果返回 tool_calls，执行工具
@@ -294,23 +329,22 @@ async def run_tool_loop(user_messages: List[dict], ctx=None) -> str:
     4. 重复直到 LLM 返回自然语言回复
     """
     from plugins.arteta_agent.routing.heuristic_router import route_message
-    from plugins.arteta_agent.policy import store
+    from plugins.arteta_agent.behavior_policy import policy_read_snapshot
 
-    if ctx is not None:
-        try:
-            await _legacy_disabled_tools(ctx)
-        except (store.sqlite3.Error, OSError, asyncio.TimeoutError):
-            return "行为策略暂时不可用，此次未执行工具或生成回复。"
-    decision = route_message(user_messages, ctx) if ctx is not None else None
+    decision = route_message(user_messages, ctx)
     if decision is not None and decision.constraints.get("current_information_required"):
         from plugins.arteta_agent.planner import run_agent_loop
         from plugins.arteta_agent.tools import register_all_tools
 
         register_all_tools()
+        with policy_read_snapshot(policy_snapshot):
+            temperature = effective_temperature(ctx.group_id, DEEPSEEK_TEMPERATURE)
         return await run_agent_loop(
             user_messages, ctx, DEEPSEEK_MODEL, DEEPSEEK_API_KEY,
             api_url=DEEPSEEK_API_URL,
-            temperature=effective_temperature(ctx.group_id, DEEPSEEK_TEMPERATURE),
+            temperature=temperature,
+            policy_snapshot=policy_snapshot,
+            policy_turn=policy_turn,
         )
     messages = append_reply_contract(user_messages)
     style_repair_attempted = False

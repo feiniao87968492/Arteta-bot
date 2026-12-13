@@ -2058,6 +2058,9 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
     # 立即发送提示消息（不阻塞心跳）
     async def delayed_response():
         nonlocal lvl, fav
+        from plugins.arteta_agent.service import PolicyTurnCompletion, complete_policy_turn
+
+        policy_turn = PolicyTurnCompletion(str(group_id), str(user_id), snapshot=initial_policy_snapshot, deferred=True)
         print(f"[delayed_response] 后台任务开始 group={group_id} user={user_id}")
         trace = None
         show_trace = agent_visual_trace_enabled(group_id)
@@ -2086,6 +2089,7 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                         request_timeout=AGENT_RESPONSE_TIMEOUT,
                         model_call_timeout=AGENT_MODEL_CALL_TIMEOUT,
                         policy_snapshot=initial_policy_snapshot,
+                        policy_turn=policy_turn,
                     ),
                     timeout=AGENT_RESPONSE_TIMEOUT,
                 )
@@ -2095,7 +2099,8 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
             if trace is None:
                 trace = new_trace("legacy_run_tool_loop") if show_trace else None
                 set_fallback(trace, "legacy_run_tool_loop")
-            return await asyncio.wait_for(run_tool_loop(active_messages, ctx=tool_context), timeout=AGENT_RESPONSE_TIMEOUT)
+            return await asyncio.wait_for(run_tool_loop(active_messages, ctx=tool_context,
+                policy_snapshot=initial_policy_snapshot, policy_turn=policy_turn), timeout=AGENT_RESPONSE_TIMEOUT)
 
         try:
             answer = await call_answer_model(messages)
@@ -2111,6 +2116,8 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                     ),
                 })
                 answer = await call_answer_model(retry_messages)
+            if policy_turn.snapshot is not None:
+                await complete_policy_turn(tool_context, policy_turn.snapshot, policy_turn)
         except asyncio.TimeoutError:
             print(f"[delayed_response] timeout group={group_id} user={user_id}")
             await bot.send(event, Message("连接中断：LLM 通道响应超时，请稍后再试。"))
