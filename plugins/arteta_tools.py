@@ -334,7 +334,9 @@ async def _run_legacy_tool_loop(user_messages, ctx, policy_snapshot, policy_turn
     with policy_read_snapshot(policy_snapshot):
         temperature = effective_temperature(ctx.group_id, DEEPSEEK_TEMPERATURE)
     decision = route_message(user_messages, ctx)
-    if decision is not None and decision.constraints.get("current_information_required"):
+    if decision is not None and (decision.constraints.get("current_information_required") or any(
+            call.forced and call.name in {"update_behavior_policy", "show_behavior_policy"}
+            for call in decision.required_tools)):
         from plugins.arteta_agent.planner import run_agent_loop
         from plugins.arteta_agent.tools import register_all_tools
 

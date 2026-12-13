@@ -321,7 +321,9 @@ def _import_legacy_groups(conn, kind, groups):
         if not isinstance(group, dict):
             rejected += 1
             continue
-        for key, item in _legacy_entries(kind, group):
+        entries = list(_legacy_entries(kind, group))
+        has_canonical_names = any(key == "render.reply_body.target_names" for key, item in entries)
+        for key, item in entries:
             try:
                 if not isinstance(item, dict):
                     raise ValueError("invalid legacy policy record")
@@ -340,6 +342,11 @@ def _import_legacy_groups(conn, kind, groups):
                         (group_id, phrase, value_json, remaining_turns, mode) VALUES (?, ?, ?, ?, ?)""",
                         (_group_id(group_id), value["phrase"], json.dumps(value, ensure_ascii=False, allow_nan=False), ttl or None, mode))
                     continue
+                if safe_key == "render.reply_body.name_highlight" and "target_names" in value:
+                    names = value.pop("target_names")
+                    if not has_canonical_names:
+                        _insert_policy(conn, group_id, "render.reply_body.target_names", names, mode,
+                                       item.get("reason"), item.get("source") or "legacy_" + kind, ttl, replace=False)
                 _insert_policy(conn, group_id, safe_key, value, mode,
                                item.get("reason"), item.get("source") or "legacy_" + kind, ttl, replace=False)
             except (ValueError, TypeError, OverflowError):
@@ -469,6 +476,13 @@ def set_group_policy(group_id: str, key: str, value: Any, mode=None, ttl_turns=N
                 current = _repair_stored_name_highlight(row[0])
                 if canonical_names:
                     current["target_names"] = _normalize_value("render.reply_body.target_names", json.loads(canonical_names[0]))
+                elif "target_names" in current and not alias:
+                    try:
+                        _normalize_value(key, json.loads(row[0]))
+                    except (ValueError, TypeError, OverflowError, RecursionError):
+                        alias = "render.reply_body.target_names"
+                    else:
+                        current.pop("target_names", None)
             else:
                 current = _repair_stored_style(row[0]) if row else {}
             value = _normalize_value(key, merge_style(current, value))
@@ -514,8 +528,10 @@ def set_group_policy(group_id: str, key: str, value: Any, mode=None, ttl_turns=N
 def _resolve_highlight_names(items):
     highlight = items.get("render.reply_body.name_highlight", {})
     names = items.get("render.reply_body.target_names")
-    if names and isinstance(highlight.get("value"), dict):
-        highlight["value"] = dict(highlight["value"], target_names=names["value"])
+    if isinstance(highlight.get("value"), dict):
+        highlight["value"] = {key: value for key, value in highlight["value"].items() if key != "target_names"}
+        if names:
+            highlight["value"]["target_names"] = names["value"]
     return items
 
 
@@ -558,6 +574,7 @@ def get_group_policy(group_id: str, key: str) -> Dict[str, Any]:
                 FROM behavior_policies WHERE group_id=? AND policy_key='render.reply_body.target_names'
                 AND (remaining_turns IS NULL OR remaining_turns>0)""", (_group_id(group_id),)).fetchone()
             names = _policy_item_from_sqlite_row(names_row)
+            item["value"] = {name: value for name, value in item["value"].items() if name != "target_names"}
             if names:
                 item["value"] = dict(item["value"], target_names=names["value"])
         return item

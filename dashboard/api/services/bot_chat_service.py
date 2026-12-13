@@ -398,6 +398,11 @@ class BotChatService:
         favor_notice = format_favorability_notice(favor_delta, old_level, level, favor)
         if favor_notice:
             rendered_answer += "\n\n" + favor_notice
+        from plugins.arteta_agent.ui_preferences import apply_text_preferences
+
+        render_snapshot = tool_context.extra.get("render_policy_snapshot")
+        if render_snapshot is not None:
+            rendered_answer = apply_text_preferences(rendered_answer, clean_group_id, snapshot=render_snapshot)
         reply_image = await self._render_reply_image(rendered_answer)
         return {
             "reply": answer,

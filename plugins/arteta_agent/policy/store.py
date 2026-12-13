@@ -52,11 +52,17 @@ def sqlite_path() -> Path:
 
 def legacy_paths():
     root = Path(__file__).resolve().parents[3] / "config"
-    return [
+    paths = [
         ("behavior", Path(os.environ.get("ARTETA_AGENT_BEHAVIOR_POLICY_PATH") or root / "agent_behavior_policy.json")),
         ("ui", Path(os.environ.get("ARTETA_AGENT_UI_PREFS_PATH") or root / "agent_ui_preferences.json")),
         ("tool", Path(os.environ.get("ARTETA_AGENT_TOOL_POLICY_PATH") or root / "agent_tool_policy.json")),
     ]
+    if not any(os.environ.get(variable) for variable in (
+            "ARTETA_AGENT_BEHAVIOR_POLICY_PATH", "ARTETA_AGENT_UI_PREFS_PATH", "ARTETA_AGENT_TOOL_POLICY_PATH")):
+        former_default = Path.cwd() / "config" / "agent_behavior_policy.json"
+        if str(former_default.resolve()).casefold() != str(paths[0][1].resolve()).casefold():
+            paths.append(("behavior", former_default))
+    return paths
 
 
 def legacy_primary_path():

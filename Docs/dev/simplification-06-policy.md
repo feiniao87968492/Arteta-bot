@@ -664,3 +664,59 @@ Final four-item validation: expanded full regression selection **909 passed in
 verifier **3 passed**; Python3.8 AST/annotation checks **44 complete-PR Python
 files passed**. Current-head bot review and coordinator approval remain separate
 gates from these tests and from the security check.
+
+The b911520 review follow-up keeps the rollback mode usable for explicit policy
+requests. Forced canonical policy updates now delegate to the same registered
+planner/executor as current-information requests, with the real request context,
+snapshot and logical completion state. Member hard-policy denials, temporary
+tool blocks, admin authorization and group isolation still apply; the legacy
+model is not asked to simulate a successful policy write.
+
+Dashboard legacy replies apply the render snapshot captured by that request to
+the image input. The API reply and memory keep the original answer. A preference
+renewal during generation cannot restyle the in-flight answer or drain the live
+group's TTL. Task07 must preserve this snapshot-to-render boundary when replacing
+the legacy Dashboard loop with the shared service.
+
+Migration additionally discovers the old cwd/config/agent_behavior_policy.json
+default when no legacy-source overrides are configured. The stable package-root
+source retains precedence, followed by the former working-directory source;
+each source uses its own existing migration marker and verified backup. Existing
+SQLite rows retain precedence and deleted imported values do not resurrect.
+Explicit source overrides do not trigger unrelated cwd discovery.
+
+Legacy combined highlight dictionaries move their embedded target names into
+the canonical names row at import, retaining their TTL/mode when no explicit
+canonical selection exists. An explicit canonical selection, including an
+inactive one, wins independently of JSON entry order. Read snapshots and direct
+getters exclude stale embedded names in already-migrated SQLite rows; raw rows
+remain intact. Expiry/deletion of canonical names therefore cannot reactivate
+the old embedded selection, including after a color-only edit of a valid old
+style. An explicit authorized repair of a malformed combined style can still
+recover its valid names into the canonical row, preserving the existing repair
+contract and hard-mode checks. Stacked polite request prefixes such as
+“请帮我把” now target the exact requested phrase.
+
+Two review claims required evidence rather than altered behavior: both retired
+football direct/prefetch helpers already return an empty string without backend
+work, and both Supervisor processes already configure the identical explicit
+SQLite path. The former remains covered by direct helper tests; the latter by
+the existing isolated two-process/different-cwd deployment regression. Task05
+owns search alias expansion; no news shortcut or duplicate policy store is added.
+Behavior-record JSON ttl_turns=0 remains permanent under the actual old
+get_group_policy `value or 1` and setter contract, including render.phrase_style
+stored as a behavior record. Explicit zero on legacy phrase_styles list rows
+remains inactive, matching the earlier agreed import contract; negative expiries
+and SQLite remaining_turns=0 remain inactive. Both representations now have
+separate regressions with unchanged source/backup bytes. No stored zero row is
+converted into an active permanent row by this follow-up.
+
+Final b911520-follow-up validation: full previous909 plus27 new witnesses
+**936 passed in129.02s**; focused latest/final review selection **61 passed
+in18.43s**; isolated verifier **3 passed**; **45** complete-PR Python files
+passed Python3.8 AST/annotation checks on the host Python3.10 parser. The first
+full run exposed two existing corrupt-row repair expectations; the repair now
+preserves those valid fields without reactivating names during ordinary reads
+or valid color-only patches. The final full run includes both repaired cases.
+No claim of actual Python3.8 runtime, live QQ, ECS deployment or bot approval is
+made from these checks.
