@@ -313,13 +313,13 @@ async def handle_manual_summary(bot: Bot, event: GroupMessageEvent):
     delivery = await send_cream_reply(
         lambda message: bot.call_api("send_group_msg", group_id=int(group_id), message=message), final_text,
         group_id=group_id,
-        can_send=lambda: is_bot_enabled() and not is_muted(group_id),
+        can_send=lambda: is_bot_enabled() and not is_muted(str(group_id)),
     )
     if not delivery:
         logger.warning(f"[DailySummary] 群 {group_id} 手动总结未完整送达，不重发已发送内容")
         await report_incomplete_delivery(
             lambda text: bot.call_api("send_group_msg", group_id=int(group_id), message=MessageSegment.text(text)),
-            delivery, can_send=lambda: is_bot_enabled() and not is_muted(group_id),
+            delivery, can_send=lambda: is_bot_enabled() and not is_muted(str(group_id)),
         )
 
     await manual_cmd.finish()

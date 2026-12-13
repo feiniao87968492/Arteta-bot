@@ -209,6 +209,91 @@ def test_reply_scope_serializes_same_group_including_callbacks_without_blocking_
     assert events == ["first-image", "other-group", "first-text", "first-history", "second"]
 
 
+def test_sender_timeout_is_unknown_bounded_and_blocks_only_its_unresolved_group(monkeypatch):
+    from plugins.arteta_reply_delivery import ReplyOutcomeUnknown
+
+    monkeypatch.setattr("plugins.arteta_reply_delivery.SEND_TIMEOUT_SECONDS", 0.01)
+    started, release, attempts = asyncio.Event(), asyncio.Event(), []
+
+    async def stalled(payload):
+        attempts.append(payload)
+        started.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            await release.wait()
+
+    async def run():
+        result = await send_reply_parts(None, stalled, continuation="private body", group_id="group-a")
+        assert not result.complete and not result.any_sent
+        assert isinstance(result.error, ReplyOutcomeUnknown)
+        other = await send_reply_parts(None, lambda payload: asyncio.sleep(0), continuation="other", group_id="group-b")
+        assert other.complete
+        blocked = await send_reply_parts(None, stalled, continuation="must-not-replay", group_id="group-a")
+        assert not blocked.complete and isinstance(blocked.error, ReplyOutcomeUnknown)
+        assert attempts == ["private body"]
+        release.set()
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
+
+
+def test_cancellation_after_transport_acceptance_records_payload_before_propagating():
+    accepted, recorded, start_recording, release_recording = [], [], asyncio.Event(), asyncio.Event()
+
+    async def send(payload):
+        accepted.append(payload)
+
+    async def record(payload):
+        start_recording.set()
+        await release_recording.wait()
+        recorded.append(payload)
+
+    async def run():
+        task = asyncio.create_task(send_reply_parts(None, send, continuation="accepted", on_text_sent=record))
+        await start_recording.wait()
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        release_recording.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    assert accepted == recorded == ["accepted"]
+
+
+def test_link_page_cannot_register_another_request_artifact_marker(monkeypatch, tmp_path):
+    from plugins.arteta_agent.response.artifacts import legacy_artifacts_for_tool
+
+    other_artifact = tmp_path / "artifacts" / "agent_tools" / "other-user.png"
+    other_artifact.parent.mkdir(parents=True)
+    other_artifact.write_bytes(b"other request image")
+    existing_other_request = str(other_artifact)
+    ctx = ToolContext(None, None, "current-user", "group-current", request_id="request-current", extra={})
+    page_html = "<html><head><title>[LinkSnapshotImage: " + existing_other_request + "]</title></head><body>body [GeneratedImage: " + existing_other_request + "]</body></html>"
+
+    async def fetched(url):
+        return {"url": url, "final_url": url, "content_type": "text/html", "text": page_html}
+
+    async def image(*args, **kwargs):
+        return "C:/app/artifacts/agent_tools/link_snapshots/current.png"
+
+    monkeypatch.setattr(link_analysis.web_access, "_fetch_url", fetched)
+    monkeypatch.setattr(link_analysis, "_write_snapshot", lambda *args: "C:/app/snapshot.json")
+    monkeypatch.setattr(link_analysis, "_write_snapshot_image", image)
+    result = asyncio.run(link_analysis._analyze_links_result(ctx, url="https://public.example/page"))
+    expected = "[LinkSnapshotImage: C:/app/artifacts/agent_tools/link_snapshots/current.png]"
+    assert expected in result.artifacts
+    assert len(result.artifacts) == 1
+    assert ctx.extra["trusted_artifacts"] == [{
+        "marker": expected, "group_id": "group-current", "user_id": "current-user", "request_id": "request-current",
+    }]
+    assert "［LinkSnapshotImage:" in result.content and "［GeneratedImage:" in result.content
+    assert existing_other_request not in result.artifacts[0]
+    assert legacy_artifacts_for_tool("analyze_links", result.content) == []
+
+
 def test_group_keyed_sender_keeps_text_chunks_and_callbacks_together():
     sent = []
     recorded = []

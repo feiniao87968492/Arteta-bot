@@ -3,6 +3,7 @@ import inspect
 import logging
 import weakref
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Optional
 
@@ -10,6 +11,11 @@ from typing import Optional
 MAX_REPLY_TEXT_BYTES = 1600
 logger = logging.getLogger(__name__)
 _reply_locks = weakref.WeakValueDictionary()
+_delivery_key = ContextVar("reply_delivery_key", default=None)
+_inflight_sends = weakref.WeakKeyDictionary()
+SEND_TIMEOUT_SECONDS = 20.0
+RECORD_TIMEOUT_SECONDS = 1.0
+MAX_INFLIGHT_SENDS = 32
 
 
 class _ReplyLock:
@@ -31,9 +37,11 @@ async def reply_delivery_scope(group_id):
         return
     async with entry.lock:
         entry.owner = task
+        token = _delivery_key.set(str(group_id))
         try:
             yield
         finally:
+            _delivery_key.reset(token)
             entry.owner = None
 
 
@@ -43,6 +51,38 @@ class ReplyRateLimited(RuntimeError):
 
 class ReplyRejected(RuntimeError):
     pass
+
+
+class ReplyOutcomeUnknown(TimeoutError):
+    pass
+
+
+async def _bounded_send(sender, payload):
+    loop = asyncio.get_running_loop()
+    pending = _inflight_sends.setdefault(loop, {})
+    key = _delivery_key.get()
+    if len(pending) >= MAX_INFLIGHT_SENDS or (key is not None and key in pending):
+        raise ReplyOutcomeUnknown("previous send outcome unresolved")
+    task = asyncio.ensure_future(sender(payload))
+    slot = key if key is not None else task
+    pending[slot] = task
+
+    def finished(done):
+        if pending.get(slot) is done:
+            pending.pop(slot, None)
+        if not done.cancelled():
+            done.exception()
+
+    task.add_done_callback(finished)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=SEND_TIMEOUT_SECONDS)
+        if task in done:
+            return task.result()
+        task.cancel()
+        raise ReplyOutcomeUnknown("send deadline exceeded; acceptance unknown")
+    except asyncio.CancelledError:
+        task.cancel()
+        raise
 
 
 @dataclass
@@ -105,7 +145,7 @@ async def send_reply_parts(
             if not await allowed():
                 return False
             try:
-                response = await sender(payload)
+                response = await _bounded_send(sender, payload)
                 if response is False or (
                     isinstance(response, dict) and (
                         response.get("status") == "failed"
@@ -122,7 +162,23 @@ async def send_reply_parts(
     async def record(callback, *args):
         if callback is not None:
             try:
-                await callback(*args)
+                value = callback(*args)
+                if inspect.isawaitable(value):
+                    task = asyncio.ensure_future(value)
+                    cancelled = None
+                    deadline = asyncio.get_running_loop().time() + RECORD_TIMEOUT_SECONDS
+                    while not task.done():
+                        try:
+                            done, _ = await asyncio.wait({task}, timeout=max(0, deadline - asyncio.get_running_loop().time()))
+                            if not done:
+                                task.cancel()
+                                task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+                                raise TimeoutError("accepted callback deadline exceeded")
+                        except asyncio.CancelledError as error:
+                            cancelled = error
+                    task.result()
+                    if cancelled is not None:
+                        raise cancelled
             except Exception as exc:
                 result.recording_failures += 1
                 logger.warning("Reply recording failed after acceptance: %s", type(exc).__name__)

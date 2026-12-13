@@ -12,7 +12,6 @@ LEGACY_ARTIFACT_TOOL_NAMES = {
     "render_markdown_to_image",
     "render_text_to_tactical_board",
     "generate_image",
-    "analyze_links",
 }
 MAX_RENDER_CONTINUATION_BYTES = 1024 * 1024
 MAX_RENDER_CONTINUATION_STORAGE_BYTES = 8 * MAX_RENDER_CONTINUATION_BYTES

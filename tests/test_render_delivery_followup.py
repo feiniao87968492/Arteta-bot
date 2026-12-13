@@ -107,15 +107,18 @@ def test_snapshot_reuses_actual_safe_root_and_css_with_private_canonical_and_red
     root = "https://public.example/article"
     css = "https://public.example/style.css"
     redirect = "https://public.example/private.css"
+    pinned_root = "https://93.184.216.34/article"
+    pinned_css = "https://93.184.216.34/style.css"
+    pinned_redirect = "https://93.184.216.34/private.css"
     calls, routes = [], []
     handlers = []
 
     class Client:
         def stream(self, method, url, **arguments):
             calls.append(url)
-            if url == redirect:
+            if url == pinned_redirect:
                 return _FakeStreamResponse(url, 302, {"location": "http://127.0.0.1/private.css"})
-            content_type = "text/css; charset=utf-8" if url == css else "text/html"
+            content_type = "text/css; charset=utf-8" if url == pinned_css else "text/html"
             body = b"body { color: green; }" if url == css else b'<html><link rel="canonical" href="http://127.0.0.1/secret"><link rel="stylesheet" href="style.css"><p>root evidence</p></html>'
             return _FakeStreamResponse(url, headers={"content-type": content_type}, body=body)
 
@@ -140,11 +143,15 @@ def test_snapshot_reuses_actual_safe_root_and_css_with_private_canonical_and_red
     page.goto.side_effect = navigate
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(socket, "getaddrinfo", _public_dns)
-    monkeypatch.setattr(link_analysis.web_access, "_http_client", lambda: Client())
+    from plugins.arteta_agent.tools.web import fetch
+    monkeypatch.setattr(fetch, "_http_client", lambda: Client())
     monkeypatch.setattr(arteta_render, "_get_browser", AsyncMock(return_value=browser))
     result = asyncio.run(link_analysis.analyze_links(ToolContext(None, None, "user", "group"), url=root))
     assert "root evidence" in result
-    assert calls == [root, css, redirect]
+    assert calls == [
+        "https://93.184.216.34/article", "https://93.184.216.34/style.css",
+        "https://93.184.216.34/private.css",
+    ]
     assert routes[0].fulfill.call_args.kwargs["body"].startswith("<html>")
     assert routes[1].fulfill.call_args.kwargs["content_type"] == "text/css; charset=utf-8"
     routes[2].abort.assert_awaited_once()

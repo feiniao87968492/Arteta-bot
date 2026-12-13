@@ -1,5 +1,6 @@
 import ast
 import asyncio
+import inspect
 import re
 import sys
 from pathlib import Path
@@ -61,7 +62,9 @@ def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_
 
     async def send_answer(*args, **kwargs):
         events.append("final")
-        await kwargs["on_text_sent"](args[2])
+        result = kwargs["on_text_sent"](args[2])
+        if inspect.isawaitable(result):
+            await result
         return SimpleNamespace(mode="image", reason="default_ui_image", delivery=ReplyDeliveryResult(images_sent=1))
 
     async def unexpected_send(*args, **kwargs):

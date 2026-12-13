@@ -233,9 +233,16 @@ async def send_agent_answer_message(
 
     render_mode = "compact" if decision.reason == "user_requested_image" else "full"
     render_error = None
+    image_complete = False
     try:
         img_bytes = await html_to_image(style_tags_to_html(answer), render_mode=render_mode)
         continuation = html_reply_continuation(answer, img_bytes)
+        if render_mode == "full":
+            try:
+                from plugins.arteta_render import html_reply_image_is_complete
+                image_complete = html_reply_image_is_complete(img_bytes, style_tags_to_html(answer))
+            except ImportError:
+                image_complete = False
     except Exception:
         try:
             img_bytes, continuation = await asyncio.get_running_loop().run_in_executor(
@@ -245,11 +252,12 @@ async def send_agent_answer_message(
             img_bytes, continuation, render_error = None, answer, exc
             logger.warning("Cream renderers failed; delivering bounded original text: %s", type(exc).__name__)
 
-    async def image_sent():
-        if continuation is None and on_text_sent is not None:
-            await on_text_sent(answer)
+    def image_sent():
+        if (continuation is None or image_complete) and on_text_sent is not None:
+            return on_text_sent(answer)
 
-    scope = str(getattr(event, "group_id", "private:" + str(getattr(event, "user_id", ""))))
+    event_group_id = getattr(event, "group_id", None)
+    scope = str(event_group_id) if event_group_id is not None else "private:" + str(getattr(event, "user_id", ""))
     async with reply_delivery_scope(scope):
         delivery = await send_reply_parts(
             lambda image: bot.send(event, MessageSegment.image(image)),
@@ -2419,9 +2427,15 @@ async def handle_algo(bot: Bot, event: MessageEvent):
 
             html_answer = style_tags_to_html(answer)
             render_error = None
+            image_complete = False
             try:
                 img_bytes = await html_to_image(html_answer)
                 continuation = html_reply_continuation(answer, img_bytes)
+                try:
+                    from plugins.arteta_render import html_reply_image_is_complete
+                    image_complete = html_reply_image_is_complete(img_bytes, html_answer)
+                except ImportError:
+                    image_complete = False
             except Exception:
                 try:
                     img_bytes, continuation = await asyncio.get_running_loop().run_in_executor(
@@ -2442,7 +2456,7 @@ async def handle_algo(bot: Bot, event: MessageEvent):
                 tool_context, answer, img_bytes, continuation,
                 lambda image: bot.send(event, MessageSegment.image(image)),
                 lambda text: bot.send(event, MessageSegment.text(text)), can_send,
-                record_memory, render_error=render_error,
+                record_memory, render_error=render_error, image_complete=image_complete,
             )
             await algo_cmd.finish()
         except FinishedException:

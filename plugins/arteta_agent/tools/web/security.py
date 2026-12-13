@@ -1,8 +1,11 @@
 """URL and response safety helpers for Web access tools."""
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import ipaddress
 import re
 import socket
+import threading
 from dataclasses import dataclass
 from typing import Optional, Set, Tuple
 from urllib.parse import parse_qs, urlparse
@@ -11,6 +14,10 @@ from urllib.parse import parse_qs, urlparse
 MAX_URL_CHARS = 2048
 ALLOWED_FETCH_PORTS = set([80, 443])
 MAX_FETCH_REDIRECTS = 5
+DNS_LOOKUP_TIMEOUT_SECONDS = 3.0
+MAX_DNS_LOOKUPS = 16
+_dns_capacity = threading.BoundedSemaphore(MAX_DNS_LOOKUPS)
+_dns_executor = ThreadPoolExecutor(max_workers=MAX_DNS_LOOKUPS, thread_name_prefix="arteta-public-dns")
 ALLOWED_TEXT_CONTENT_TYPES = (
     "text/html",
     "text/plain",
@@ -172,6 +179,35 @@ def _validate_public_http_url(url: str, allowed_ports: Optional[Set[int]] = None
         port=port,
         resolved_ips=_resolve_public_ips(hostname, port),
     )
+
+
+async def _validate_public_http_url_async(url: str, allowed_ports: Optional[Set[int]] = None) -> _ValidatedURL:
+    if not _dns_capacity.acquire(False):
+        raise ValueError("[UnsafeURL] public DNS lookup capacity reached")
+
+    def resolve():
+        return _validate_public_http_url(url, allowed_ports)
+
+    try:
+        concurrent_future = _dns_executor.submit(resolve)
+    except Exception:
+        _dns_capacity.release()
+        raise ValueError("[UnsafeURL] public DNS lookup unavailable")
+
+    concurrent_future.add_done_callback(lambda _future: _dns_capacity.release())
+    try:
+        async_future = asyncio.wrap_future(concurrent_future)
+        def consume_async_result(done):
+            if not done.cancelled():
+                done.exception()
+        async_future.add_done_callback(consume_async_result)
+        return await asyncio.wait_for(asyncio.shield(async_future), timeout=DNS_LOOKUP_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        concurrent_future.cancel()
+        raise ValueError("[UnsafeURL] public DNS lookup timed out")
+    except asyncio.CancelledError:
+        concurrent_future.cancel()
+        raise
 
 
 def _is_allowed_text_content_type(content_type: str) -> bool:

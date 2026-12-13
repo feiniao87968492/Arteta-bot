@@ -64,7 +64,7 @@ from .security import (
     _is_allowed_text_content_type,
     _safe_url,
     _unsafe_url_message,
-    _validate_public_http_url,
+    _validate_public_http_url_async,
 )
 from .x_reader import (
     MetaExtractor,
@@ -686,7 +686,6 @@ async def _fetch_url(
         timeout_seconds=timeout_seconds,
         max_bytes=max_bytes,
         max_redirects=max_redirects,
-        http_client_factory=_http_client,
     )
 
 # ---------------------------------------------------------------------------
@@ -1059,7 +1058,7 @@ async def web_fetch(ctx: ToolContext, url: str, max_chars: int = MAX_EXCERPT_CHA
 
     if _remote_fetch_proxy_enabled() and _groksearch_enabled() and not _has_sensitive_remote_query(safe_url):
         try:
-            _validate_public_http_url(safe_url)
+            await _validate_public_http_url_async(safe_url)
             grok_text = await asyncio.wait_for(_groksearch_fetch(safe_url), timeout=_groksearch_timeout() + 2.0)
             if grok_text:
                 page = {

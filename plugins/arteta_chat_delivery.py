@@ -11,6 +11,12 @@ from .arteta_reply_delivery import (
 logger = logging.getLogger(__name__)
 
 
+def conversation_delivery_key(ctx):
+    if str(ctx.group_id) == "private":
+        return "private:" + str(ctx.user_id)
+    return str(ctx.group_id)
+
+
 class AcceptedReplyReceipt:
     def __init__(self, ctx, answer, record_memory, record_history=None, log=None):
         self.group_id = ctx.group_id
@@ -38,15 +44,15 @@ class AcceptedReplyReceipt:
         self.result.error = self.result.error or delivery.error
         self.result.render_error = self.result.render_error or delivery.render_error
 
-    async def record_text(self, text):
+    def record_text(self, text):
         if self.record_history is not None:
             self.parts.append(text)
 
-    async def record_main(self, text):
+    def record_main(self, text):
         accepted = text[:max(0, len(self.answer) - self.main_chars)]
         self.main_chars += len(accepted)
         if accepted:
-            await self.record_text(accepted)
+            self.record_text(accepted)
 
     async def flush(self):
         history_saved = self.record_history is None
@@ -71,7 +77,7 @@ async def deliver_chat_reply(
     ctx, context_answer, image_artifacts, text_artifacts, send_main,
     send_image, send_text, resolve_image, can_send, record_history, record_memory, log=None,
 ):
-    async with reply_delivery_scope(ctx.group_id):
+    async with reply_delivery_scope(conversation_delivery_key(ctx)):
         receipt = AcceptedReplyReceipt(ctx, context_answer, record_memory, record_history, log)
         try:
             decision = await send_main(receipt.record_main)
@@ -111,14 +117,14 @@ async def deliver_chat_reply(
 
 async def deliver_algorithm_reply(
     ctx, answer, image_bytes, continuation, send_image, send_text, can_send,
-    record_memory, render_error=None,
+    record_memory, render_error=None, image_complete=False,
 ):
-    async with reply_delivery_scope(ctx.group_id):
+    async with reply_delivery_scope(conversation_delivery_key(ctx)):
         receipt = AcceptedReplyReceipt(ctx, answer, record_memory)
 
-        async def record_image():
-            if continuation is None:
-                await receipt.record_main(answer)
+        def record_image():
+            if continuation is None or image_complete:
+                receipt.record_main(answer)
 
         try:
             delivery = await send_reply_parts(

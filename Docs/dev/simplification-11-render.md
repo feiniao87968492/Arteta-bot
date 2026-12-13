@@ -314,3 +314,56 @@ Offline template/tactical-board verifier: **2 passed, 0 failed, 0 skipped**, rep
 passes for **24 complete-PR Python files** on Python 3.10 (not a Python 3.8 runtime
 test). Both whitespace checks pass. Fetched `origin/main` is still
 `db89601404f40913ddea1d81ce61cf3f4e285752`, already included by this branch.
+
+## Current-head transport and artifact trust repair
+
+Public web/document reads resolve DNS asynchronously on a dedicated bounded
+`ThreadPoolExecutor`, not the event loop or asyncio's shared default executor.
+The slot remains reserved until the underlying resolver future completes, even
+after caller timeout/cancellation; queued cancellation and submit failure release
+only their own reservation. This uses `asyncio.wrap_future`, `wait_for` and
+`concurrent.futures` APIs available in Python 3.8. The compatibility audit also
+rejects post-3.8 asyncio APIs (`to_thread`, `TaskGroup`, `timeout`, `timeout_at`)
+in changed production modules; AST grammar/annotation validation remains a
+separate check.
+
+The public fetch boundary creates an owned `httpx.AsyncClient(trust_env=False)`
+per request and closes only that owned instance. It does not reuse or close the
+shared LLM/provider client and does not honor environment proxy variables for
+untrusted public URLs. Each hop connects to an IP returned by public-only DNS,
+sets the original URL Host header and `sni_hostname`, disables automatic
+redirects, and validates the next logical URL before following it. The final URL
+remains the original logical hostname. `httpx>=0.27,<0.29` and
+`httpcore>=1.0,<1.1` are constrained because this implementation relies on
+httpcore's `sni_hostname` request extension for direct TLS connections; HTTPS
+proxy tunneling is intentionally not used for this safety boundary. An offline
+custom `AsyncNetworkBackend` regression verifies actual httpcore connect host,
+TLS server name, and Host header without external requests. This host is Python
+3.10/httpcore 1.0.9; Python 3.8 compatibility is established by syntax and API
+audit rather than claiming a Python 3.8 runtime run.
+
+`analyze_links` now returns explicit producer-registered artifact fields. External
+page title/snippet markers are escaped as content and are never parsed from the
+complete human-readable result as trusted artifacts. The regression creates a
+real PNG belonging to a different request and verifies the attacker-controlled
+marker cannot register it. Existing request/group/user registration remains the
+authority for actual snapshots; task07 must preserve these structured fields and
+scope checks when integrating its executor.
+
+Complete-image history accounting now requires a PNG metadata digest matching
+the exact source text; merely choosing the full HTML render path is insufficient.
+PIL previews and compact/omitting renders do not receive this marker. Browser
+cleanup is bounded and retains one pending cleanup task; timed-out cleanup makes
+the renderer fail-fast rather than launching unbounded replacement browsers.
+
+The final rerun of the selected render/chat/memory/Agent/Dashboard regression
+set passes **440 tests**. The previously observed delayed-chat failure was a
+stale test sender that unconditionally awaited the now-synchronous accepted-text
+receipt; the test adapter now supports either synchronous or awaitable callbacks
+and the actual history/delivery assertions remain unchanged. Targeted current
+security/review regressions pass **54 tests**, including direct-client ownership,
+offline httpcore TLS/IP pinning, hostile marker rejection and the single
+delayed-chat witness. The offline render verifier passes **2/2**, and the
+Python-3.8 AST/annotation plus asyncio-API audit passes for **28 changed Python
+files** on the available Python 3.10 interpreter. No external network, Playwright
+browser, QQ send or production data was used.

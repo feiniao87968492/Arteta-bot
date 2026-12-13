@@ -14,7 +14,7 @@ from ..response.artifacts import write_render_text_artifact
 from . import web_access
 
 
-SNAPSHOT_DIR = os.path.join("artifacts", "agent_tools", "link_snapshots")
+SNAPSHOT_DIR = str(Path(__file__).resolve().parents[3] / "artifacts" / "agent_tools" / "link_snapshots")
 MAX_LINKS = 3
 MAX_SNAPSHOT_TEXT_CHARS = 6000
 DOCUMENT_EXTENSIONS = (".pdf", ".docx")
@@ -169,14 +169,17 @@ async def _write_snapshot_image(page: dict, source_url: str, ctx=None, fetched=N
 
 
 def _format_link_result(index: int, total: int, page: dict, source_url: str, snapshot_path: str, snapshot_image_path: str) -> str:
-    text = web_access._clean_text(page.get("text") or "")[:1800]
+    def external(value):
+        return str(value).replace("[", "［").replace("]", "］")
+
+    text = external(web_access._clean_text(page.get("text") or "")[:1800])
     lines = [
         "链接 {0}/{1}".format(index, total),
-        "标题：{0}".format(page.get("title") or "(无标题)"),
-        "链接：{0}".format(page.get("url") or source_url),
+        "标题：{0}".format(external(page.get("title") or "(无标题)")),
+        "链接：{0}".format(external(page.get("url") or source_url)),
     ]
     if page.get("published_time"):
-        lines.append("发布时间：{0}".format(page.get("published_time")))
+        lines.append("发布时间：{0}".format(external(page.get("published_time"))))
     lines.append("摘录：{0}".format(text or "未提取到正文。"))
     lines.append("快照：{0}".format(snapshot_path))
     lines.append("[LinkSnapshotImage: {0}]".format(snapshot_image_path))
@@ -199,10 +202,21 @@ async def _analyze_one(url: str, index: int, total: int, ctx=None) -> str:
     page = web_access._parse_page(fetched.get("final_url") or url, fetched.get("text") or "")
     snapshot_path = _write_snapshot(page, url)
     snapshot_image_path = await _write_snapshot_image(page, url, ctx=ctx, fetched=fetched)
+    if ctx is not None:
+        image_marker = "[LinkSnapshotImage: {0}]".format(snapshot_image_path)
+        ctx.extra.setdefault("link_snapshot_artifacts", []).append(image_marker)
+        ctx.extra.setdefault("trusted_artifacts", []).append({
+            "marker": image_marker,
+            "group_id": str(ctx.group_id),
+            "user_id": str(ctx.user_id),
+            "request_id": str(ctx.request_id),
+        })
     result = _format_link_result(index, total, page, url, snapshot_path, snapshot_image_path)
     text_path = str(Path(snapshot_image_path + ".txt").resolve())
     if ctx is not None and text_path in ctx.extra.get("render_text_artifacts", {}):
-        result += "\n[TextArtifact: {0}]".format(text_path)
+        marker = "[TextArtifact: {0}]".format(text_path)
+        ctx.extra["link_snapshot_artifacts"].append(marker)
+        result += "\n" + marker
     return result
 
 
@@ -227,6 +241,19 @@ async def analyze_links(ctx: ToolContext, url: str = "", max_links: int = MAX_LI
     return "\n\n".join(results)
 
 
+async def _analyze_links_result(ctx: ToolContext, **kwargs):
+    from ..result import ToolResult, TOOL_STATUS_OK
+    from ..result import TOOL_STATUS_ERROR
+
+    existing = len(ctx.extra.get("link_snapshot_artifacts", []))
+    content = await analyze_links(ctx, **kwargs)
+    artifacts = ctx.extra.get("link_snapshot_artifacts", [])[existing:]
+    if content.startswith(("URL 不安全", "当前消息或引用里没有")):
+        return ToolResult("analyze_links", "safe_read", TOOL_STATUS_ERROR, content)
+    return ToolResult("analyze_links", "safe_read", TOOL_STATUS_OK, content,
+                      artifacts=artifacts)
+
+
 def register_tools() -> None:
     ensure_tool(ToolSpec(
         name="analyze_links",
@@ -239,7 +266,7 @@ def register_tools() -> None:
             },
             "required": [],
         },
-        handler=analyze_links,
+        handler=_analyze_links_result,
         permission="safe_read",
         category="web",
         timeout_seconds=30.0,

@@ -5,12 +5,13 @@ import tempfile
 import zipfile
 from io import BytesIO
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 from xml.etree import ElementTree
 
 from ..context import ToolContext
-from ..providers.http_client import get_shared_async_client
 from ..registry import ToolSpec, ensure_tool
+from .web.fetch import stream_public_url
+from .web.security import MAX_FETCH_REDIRECTS, _validate_public_http_url_async
 from . import web_access
 
 
@@ -22,7 +23,8 @@ DOCUMENT_FALLBACK_DIR = os.path.join(tempfile.gettempdir(), "arteta_agent_tools"
 
 
 def _http_client():
-    return get_shared_async_client()
+    from .web.fetch import _http_client as create_pinned_fetch_client
+    return create_pinned_fetch_client()
 
 
 def _clean_text(text: str) -> str:
@@ -72,21 +74,32 @@ def _document_type_from_content(content: bytes) -> str:
 async def _fetch_binary(url: str, timeout_seconds: float = 20.0, max_bytes: int = MAX_DOCUMENT_BYTES) -> dict:
     url = web_access._ensure_safe_fetch_url(url)
     headers = {"User-Agent": USER_AGENT, "Accept": "application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,*/*;q=0.5"}
-    async with _http_client().stream(
-        "GET",
-        url,
-        headers=headers,
-        timeout=timeout_seconds,
-        follow_redirects=True,
-    ) as response:
-        response.raise_for_status()
-        final_url = web_access._ensure_safe_fetch_url(str(response.url))
-        return {
-            "url": url,
-            "final_url": final_url,
-            "content_type": response.headers.get("content-type", ""),
-            "content": await web_access._read_limited_response(response, max_bytes),
-        }
+    current_url = url
+    for redirect_index in range(MAX_FETCH_REDIRECTS + 1):
+        validated = await _validate_public_http_url_async(current_url)
+        client = _http_client()
+        try:
+            async with stream_public_url(validated, headers, timeout_seconds, lambda: client) as response:
+                status_code = int(getattr(response, "status_code", 0) or 0)
+                if status_code in (301, 302, 303, 307, 308):
+                    location = response.headers.get("location", "")
+                    if not location or redirect_index >= MAX_FETCH_REDIRECTS:
+                        raise ValueError("[DocumentError] Invalid or excessive redirects.")
+                    current_url = urljoin(validated.url, location)
+                    await _validate_public_http_url_async(current_url)
+                    continue
+                response.raise_for_status()
+                return {
+                    "url": url,
+                    "final_url": validated.url,
+                    "content_type": response.headers.get("content-type", ""),
+                    "content": await web_access._read_limited_response(response, max_bytes),
+                }
+        finally:
+            close = getattr(client, "aclose", None)
+            if close is not None:
+                await close()
+    raise ValueError("[DocumentError] Invalid or excessive redirects.")
 
 
 def _write_document_file_to_dir(directory: str, name: str, content: bytes) -> str:

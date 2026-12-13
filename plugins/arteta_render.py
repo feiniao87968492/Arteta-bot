@@ -4,6 +4,7 @@ import io
 import os
 import html
 import base64
+import hashlib
 import random
 import math
 from functools import lru_cache
@@ -11,7 +12,7 @@ from html.parser import HTMLParser
 import jinja2
 import asyncio
 import logging
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, PngImagePlugin
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +31,8 @@ RENDER_ASSET_DIR = os.path.join(TEMPLATE_DIR, os.pardir, "assets", "render", "ve
 _playwright = None
 _playwright_browser = None
 _browser_lock = None
+_browser_cleanup_task = None
+_BROWSER_CLEANUP_TIMEOUT_SECONDS = 5.0
 
 # 缓存的 Jinja2 环境
 _TEMPLATE_ENV = None
@@ -69,10 +72,12 @@ async def _get_browser():
 
 
 async def _close_browser_locked():
-    global _playwright, _playwright_browser
+    global _playwright, _playwright_browser, _browser_cleanup_task
     browser, playwright = _playwright_browser, _playwright
     if browser is None and playwright is None:
         return
+    if _browser_cleanup_task is not None and not _browser_cleanup_task.done():
+        raise RuntimeError("previous browser cleanup is still pending")
 
     async def cleanup():
         try:
@@ -89,17 +94,34 @@ async def _close_browser_locked():
                     logger.exception("停止 Playwright 失败")
 
     task = asyncio.create_task(cleanup())
+    _browser_cleanup_task = task
+
+    def clear_closed_instance(done):
+        global _playwright, _playwright_browser, _browser_cleanup_task
+        if done.cancelled():
+            return
+        done.exception()
+        if _browser_cleanup_task is done:
+            _browser_cleanup_task = None
+        if _playwright_browser is browser and _playwright is playwright:
+            _playwright_browser = None
+            _playwright = None
+
+    task.add_done_callback(clear_closed_instance)
+    deadline = asyncio.get_running_loop().time() + _BROWSER_CLEANUP_TIMEOUT_SECONDS
     cancellation = None
-    try:
-        while not task.done():
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError as exc:
-                cancellation = exc
-        task.result()
-    finally:
-        _playwright_browser = None
-        _playwright = None
+    while not task.done():
+        try:
+            done, _ = await asyncio.wait({task}, timeout=max(0, deadline - asyncio.get_running_loop().time()))
+            if not done:
+                if cancellation is not None:
+                    raise cancellation
+                raise RuntimeError("browser cleanup deadline exceeded; renderer unavailable")
+        except asyncio.CancelledError as exc:
+            cancellation = exc
+            if asyncio.get_running_loop().time() >= deadline:
+                raise
+    task.result()
     if cancellation is not None:
         raise cancellation
 
@@ -599,10 +621,32 @@ def html_reply_continuation(text, image):
     return text if len(text) > HTML_RECOVERY_INPUT_CHARS else None
 
 
+def _mark_complete_reply_png(image, source):
+    digest = hashlib.sha256(str(source).encode("utf-8")).hexdigest()
+    with Image.open(io.BytesIO(image)) as source_image:
+        output = io.BytesIO()
+        metadata = PngImagePlugin.PngInfo()
+        metadata.add_text("arteta_complete_reply_sha256", digest)
+        source_image.save(output, format="PNG", pnginfo=metadata)
+    return _validate_reply_png(output.getvalue())
+
+
+def html_reply_image_is_complete(image, source):
+    if not image:
+        return False
+    try:
+        with Image.open(io.BytesIO(image)) as rendered:
+            expected = hashlib.sha256(str(source).encode("utf-8")).hexdigest()
+            return rendered.info.get("arteta_complete_reply_sha256") == expected
+    except (OSError, ValueError):
+        return False
+
+
 async def html_to_image(markdown_text: str, render_mode: str = "full") -> bytes:
     """将 Markdown 文本渲染为图片（支持 KaTeX 公式 + 代码高亮）"""
     if len(markdown_text) > MAX_FALLBACK_INPUT_CHARS:
         raise ValueError("HTML input exceeds bounded preview")
+    source_text = markdown_text
     markdown_text = normalize_math_delimiters(markdown_text)
     env = _get_template_env()
     template = env.get_template(TEMPLATE_FILE)
@@ -639,7 +683,10 @@ async def html_to_image(markdown_text: str, render_mode: str = "full") -> bytes:
         if len(screenshot) > MAX_REPLY_IMAGE_BYTES:
             raise ValueError("HTML image exceeds delivery byte budget")
         loop = asyncio.get_running_loop()
-        return _validate_reply_png(await loop.run_in_executor(None, _compress_reply_png, screenshot))
+        image = _validate_reply_png(await loop.run_in_executor(None, _compress_reply_png, screenshot))
+        if render_mode == "full":
+            image = _mark_complete_reply_png(image, source_text)
+        return image
     finally:
         await page.close()
 
