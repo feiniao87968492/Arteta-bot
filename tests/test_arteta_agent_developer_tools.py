@@ -1,5 +1,8 @@
 import asyncio
+import inspect
 import json
+import os
+import sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -13,8 +16,15 @@ from plugins.arteta_agent.tools import admin
 
 
 @pytest.fixture(autouse=True)
-def isolated_tools(monkeypatch):
+def isolated_tools(monkeypatch, tmp_path):
     monkeypatch.delenv(DEVELOPER_MODE_ENV, raising=False)
+    for key, filename in (
+        ("ARTETA_AGENT_BEHAVIOR_POLICY_PATH", "behavior.json"),
+        ("ARTETA_AGENT_UI_PREFS_PATH", "ui.json"),
+        ("ARTETA_AGENT_TOOL_POLICY_PATH", "tools.json"),
+    ):
+        monkeypatch.setenv(key, str(tmp_path / filename))
+    monkeypatch.delenv("ARTETA_AGENT_BEHAVIOR_POLICY_DB_PATH", raising=False)
     clear_registry()
     admin.register_tools()
     yield
@@ -42,6 +52,11 @@ def schema_names(ctx=None):
     return {item["function"]["name"] for item in build_openai_tools(tool_context=ctx)}
 
 
+def invoke_handler(name, ctx, **kwargs):
+    result = getattr(admin, name)(ctx, **kwargs)
+    return asyncio.run(result) if inspect.isawaitable(result) else result
+
+
 @pytest.mark.parametrize("mode", [None, "false", "1", "yes", "garbage", ""])
 def test_default_and_invalid_modes_hide_and_deny(mode, ctx, monkeypatch):
     if mode is not None:
@@ -53,7 +68,7 @@ def test_default_and_invalid_modes_hide_and_deny(mode, ctx, monkeypatch):
         assert result.error_code == "developer_tools_denied"
         assert not result.pending_action_id
         with pytest.raises(PermissionError):
-            getattr(admin, name)(ctx)
+            invoke_handler(name, ctx)
     assert store_from_context(ctx).list_actions() == []
 
 
@@ -80,7 +95,7 @@ def test_dev_mode_alone_never_grants_access(boundary, ctx, monkeypatch):
         assert result.status in {"disabled", "error"}
         assert not result.pending_action_id
         with pytest.raises(PermissionError):
-            getattr(admin, name)(ctx)
+            invoke_handler(name, ctx)
 
 
 def test_contextless_schemas_fail_closed_even_in_dev_mode(monkeypatch, ctx):
@@ -112,7 +127,7 @@ def test_confirmation_rejects_changed_identity(name, changed_field, ctx, monkeyp
     assert not DEVELOPER_TOOLS & schema_names(ctx)
     assert asyncio.run(execute_tool_call_result(call(name), ctx)).error_code == "developer_tools_denied"
     with pytest.raises(PermissionError):
-        getattr(admin, name)(ctx)
+        invoke_handler(name, ctx)
     assert not calls
     assert store_from_context(ctx).get_action(pending.pending_action_id)
 
@@ -290,7 +305,7 @@ def test_log_output_redacts_historical_secrets_and_limits_paths(ctx, tmp_path, m
         "Authorization: Bearer bearer-value-000\nnormal runtime-value-123\nlast\n",
         encoding="utf-8",
     )
-    result = admin.read_logs(ctx, limit=5)
+    result = asyncio.run(admin.read_logs(ctx, limit=5))
     for secret in ("file-value-456", "historical-value-789", "bearer-value-000", "runtime-value-123", "old"):
         assert secret not in result
     assert "<masked>" in result
@@ -298,12 +313,15 @@ def test_log_output_redacts_historical_secrets_and_limits_paths(ctx, tmp_path, m
     (tmp_path / "private.env").write_text("private", encoding="utf-8")
     for path in ("private.env", "../private.env", str(tmp_path / "private.env")):
         with pytest.raises(ValueError):
-            admin.read_logs(ctx, name=path)
+            asyncio.run(admin.read_logs(ctx, name=path))
 
 
-def test_behavior_policy_cannot_enable_developer_mode(ctx):
+@pytest.mark.parametrize("store", ["json", "sqlite"])
+def test_behavior_policy_cannot_enable_developer_mode(ctx, store, monkeypatch, tmp_path):
     from plugins.arteta_agent.tools.behavior_policy import update_behavior_policy
 
+    if store == "sqlite":
+        monkeypatch.setenv("ARTETA_AGENT_BEHAVIOR_POLICY_DB_PATH", str(tmp_path / "policy.db"))
     with pytest.raises(ValueError):
         update_behavior_policy(ctx, key="developer.enabled", value="true")
     update_behavior_policy(ctx, key="reply.developer_mode", value="true")
@@ -313,12 +331,213 @@ def test_behavior_policy_cannot_enable_developer_mode(ctx):
     assert asyncio.run(execute_tool_call_result(call("read_logs"), ctx)).error_code == "developer_tools_denied"
 
 
-def test_dev_admin_does_not_bypass_group_tool_block(ctx, monkeypatch):
+@pytest.mark.parametrize("store", ["json", "sqlite"])
+def test_dev_admin_does_not_bypass_group_tool_block(ctx, monkeypatch, tmp_path, store):
     from plugins.arteta_agent.tool_policy import set_group_tool_block
 
     monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
+    if store == "sqlite":
+        monkeypatch.setenv("ARTETA_AGENT_BEHAVIOR_POLICY_DB_PATH", str(tmp_path / "policy.db"))
     set_group_tool_block(ctx.group_id, "read_logs", turns=2)
     result = asyncio.run(execute_tool_call_result(call("read_logs"), ctx))
     assert result.status == "disabled"
     assert not result.pending_action_id
     assert "ToolDisabled" in result.content
+    if store == "sqlite":
+        with sqlite3.connect(str(tmp_path / "policy.db")) as connection:
+            assert connection.execute("SELECT group_id, policy_key FROM behavior_policies").fetchall() == [("g1", "tool.read_logs.disabled")]
+
+
+@pytest.mark.parametrize("name", sorted(DEVELOPER_TOOLS))
+def test_late_revocation_has_no_handler_effect_and_consumption_stays_one_shot(name, ctx, monkeypatch):
+    monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
+    pending = asyncio.run(execute_tool_call_result(call(name), ctx))
+    ctx.extra["confirmed_action_id"] = pending.pending_action_id
+    store_class = type(store_from_context(ctx))
+    original = store_class.consume_matching_action
+    effects = []
+
+    def consume_and_revoke(self, *args, **kwargs):
+        action = original(self, *args, **kwargs)
+        monkeypatch.setenv(DEVELOPER_MODE_ENV, "false")
+        return action
+
+    monkeypatch.setattr(store_class, "consume_matching_action", consume_and_revoke)
+    monkeypatch.setattr(admin, "_settings", lambda: effects.append("settings"))
+    monkeypatch.setattr(admin, "_get_verify_service", lambda *args: effects.append("verify"))
+    monkeypatch.setattr(admin, "read_log_tail", lambda *args: effects.append("logs"))
+    monkeypatch.setattr(admin, "EnvService", lambda *args: effects.append("config"))
+    result = asyncio.run(execute_tool_call_result(call(name), ctx))
+    assert result.error_code == "PermissionError"
+    assert effects == []
+    assert store_from_context(ctx).get_action(pending.pending_action_id) is None
+    monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
+    assert asyncio.run(execute_tool_call_result(call(name), ctx)).status == "permission_required"
+    with sqlite3.connect(ctx.extra["pending_action_db_path"]) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM pending_agent_actions WHERE id=?", (pending.pending_action_id,)).fetchone()[0] == 0
+
+
+def test_redaction_longest_secret_first_and_historical_credential_forms(monkeypatch):
+    from plugins.arteta_agent.developer_tools import redact_operational_text
+
+    monkeypatch.setenv("TEST_KEY", "fixture-short")
+    monkeypatch.setenv("TEST_SECRET", "fixture-short-plus-hidden-suffix")
+    monkeypatch.setenv("DATABASE_URL", "postgres://dbuser:dbpassword@example/db")
+    monkeypatch.setenv("TEST_COOKIE", "session-cookie-value")
+    source = '\n'.join([
+        "free text fixture-short-plus-hidden-suffix!",
+        "database postgres://dbuser:dbpassword@example/db session-cookie-value",
+        "Authorization: Basic dXNlcjpwYXNz", '"Authorization": "Digest username=admin, response=hidden"',
+        "Proxy-Authorization: Custom opaque-value", "Cookie: session=old-cookie; csrf=hidden",
+        "Set-Cookie: private-cookie=historical; HttpOnly", "credentials=historical-credential",
+        'DATABASE_URL="postgres://old:oldpass@host/db"', "url postgresql://historical-user:historical-password@host/db",
+    ])
+    result = redact_operational_text(source)
+    for secret in ("hidden", "fixture-short", "dbuser", "dbpassword", "session-cookie-value", "dXNlcjpwYXNz", "opaque-value", "old-cookie", "historical", "oldpass"):
+        assert secret not in result
+    assert "<masked>" in result
+
+
+@pytest.mark.parametrize("signature_error", [None, ValueError, TypeError])
+def test_runtime_kwargs_and_uninspectable_callbacks_forward_to_real_provider(ctx, monkeypatch, signature_error):
+    from plugins.arteta_agent.providers import chat_completion
+    from plugins.arteta_agent.runtime.service import _runtime_model_call, build_runtime_state
+
+    monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
+    seen = []
+
+    class Provider:
+        def __init__(self, **kwargs):
+            pass
+
+        async def chat(self, **kwargs):
+            seen.append({item["function"]["name"] for item in kwargs["tools"]})
+            return {"content": "done", "tool_calls": []}
+
+    async def wrapper(*args, **kwargs):
+        assert kwargs["tool_context"] is ctx
+        return await chat_completion.call_llm_with_tools(*args, **kwargs)
+
+    class Uninspectable:
+        @property
+        def __signature__(self):
+            raise signature_error("not inspectable")
+
+        async def __call__(self, *args, **kwargs):
+            return await wrapper(*args, **kwargs)
+
+    monkeypatch.setattr(chat_completion, "OpenAICompatibleProvider", Provider)
+    monkeypatch.setattr(chat_completion, "get_shared_async_client", lambda: object())
+    state = build_runtime_state([], ctx, "test", "unused", "", {"admin_action"}, set(), set(), None, 0.5, 10.0)
+    callback = Uninspectable() if signature_error else wrapper
+    assert asyncio.run(_runtime_model_call([], state, callback))["content"] == "done"
+    assert DEVELOPER_TOOLS <= seen[0]
+
+
+def test_fully_uninspectable_callback_uses_original_contract_once(ctx, monkeypatch):
+    from plugins.arteta_agent.runtime import service
+
+    calls = []
+
+    async def legacy(messages, model, key, api_url, allowed_permissions, disabled_tools, temperature, request_timeout):
+        calls.append(messages)
+        return {"content": "done"}
+
+    def unavailable(*args, **kwargs):
+        raise ValueError("no signature metadata")
+
+    monkeypatch.setattr(service.inspect, "signature", unavailable)
+    state = service.build_runtime_state([], ctx, "test", "unused", "", set(), set(), set(), None, 0.5, 10.0)
+    assert asyncio.run(service._runtime_model_call([], state, legacy))["content"] == "done"
+    assert calls == [[]]
+
+
+def test_bounded_log_tail_reads_no_more_than_cap_and_omits_partial_first_line(ctx, tmp_path, monkeypatch):
+    from plugins.arteta_agent import developer_logs
+
+    monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
+    (tmp_path / "arteta_bot.log").write_bytes(b"prefix" * developer_logs.MAX_LOG_TAIL_BYTES + b"\nlast\n")
+    original_read = developer_logs.os.read
+    sizes = []
+
+    def tracked_read(descriptor, size):
+        sizes.append(size)
+        return original_read(descriptor, size)
+
+    monkeypatch.setattr(developer_logs.os, "read", tracked_read)
+    assert asyncio.run(admin.read_logs(ctx)) == "last"
+    assert sizes == [developer_logs.MAX_LOG_TAIL_BYTES]
+
+
+def test_log_read_io_runs_off_event_loop(ctx, tmp_path, monkeypatch):
+    import threading
+
+    monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
+    owner = threading.get_ident()
+
+    def read_tail(*args):
+        assert threading.get_ident() != owner
+        return ["safe log"]
+
+    monkeypatch.setattr(admin, "read_log_tail", read_tail)
+    assert asyncio.run(admin.read_logs(ctx)) == "safe log"
+
+
+@pytest.mark.parametrize("inside", [False, True])
+def test_log_reader_denies_symlinks_inside_and_outside_root(ctx, tmp_path, monkeypatch, inside):
+    monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
+    target = tmp_path / "private.env" if inside else tmp_path.parent / (tmp_path.name + "-outside.env")
+    target.write_text("private data", encoding="utf-8")
+    try:
+        (tmp_path / "arteta_bot.log").symlink_to(target)
+    except OSError:
+        pytest.skip("host does not permit creating symlinks")
+    with pytest.raises((ValueError, OSError)):
+        asyncio.run(admin.read_logs(ctx))
+
+
+def test_log_reader_denies_nonregular_and_reparse_identity():
+    import stat
+    from plugins.arteta_agent.developer_logs import _is_plain_file, _same_file
+
+    assert not _is_plain_file(SimpleNamespace(st_mode=stat.S_IFREG, st_file_attributes=0x400))
+    assert not _is_plain_file(SimpleNamespace(st_mode=stat.S_IFIFO))
+    assert not _same_file(SimpleNamespace(st_ino=0, st_dev=1), SimpleNamespace(st_ino=0, st_dev=1))
+
+
+@pytest.mark.parametrize("replacement_kind", ["file", "symlink"])
+def test_log_reader_rejects_path_replacement_before_open(tmp_path, monkeypatch, replacement_kind):
+    from contextlib import contextmanager
+    from plugins.arteta_agent import developer_logs
+
+    path = tmp_path / "arteta_bot.log"
+    path.write_text("approved", encoding="utf-8")
+    replacement = tmp_path / "private.env"
+    replacement.write_text("unapproved", encoding="utf-8")
+    if os.name == "nt":
+        original = developer_logs._windows_fd
+
+        @contextmanager
+        def swapped(target, directory=False):
+            if not directory:
+                path.unlink()
+                if replacement_kind == "symlink":
+                    path.symlink_to(replacement)
+                else:
+                    replacement.rename(path)
+            with original(target, directory) as descriptor:
+                yield descriptor
+
+        monkeypatch.setattr(developer_logs, "_windows_fd", swapped)
+    else:
+        original = developer_logs.os.open
+
+        def swapped(target, flags, *args, **kwargs):
+            if kwargs.get("dir_fd") is not None:
+                path.unlink()
+                path.symlink_to(replacement)
+            return original(target, flags, *args, **kwargs)
+
+        monkeypatch.setattr(developer_logs.os, "open", swapped)
+    with pytest.raises((ValueError, OSError)):
+        developer_logs.read_log_tail(tmp_path, path.name, 10)

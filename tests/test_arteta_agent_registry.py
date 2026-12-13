@@ -5889,7 +5889,7 @@ def test_phase5_update_favor_tool_rejects_invalid_args():
     assert "delta 不能为 0" in admin.update_favor(ctx, user_id="u1", delta=0)
 
 
-def test_phase5_read_logs_uses_logs_service(tmp_path, monkeypatch):
+def test_phase5_read_logs_uses_bounded_reader(tmp_path, monkeypatch):
     from plugins.arteta_agent.tools import admin
 
     logs_dir = tmp_path / "logs"
@@ -5898,7 +5898,7 @@ def test_phase5_read_logs_uses_logs_service(tmp_path, monkeypatch):
     monkeypatch.setenv("ARTETA_AGENT_DEVELOPER_MODE", "true")
     ctx = make_context(bot=object(), event=types.SimpleNamespace(user_id="user-1", group_id="group-1"), is_admin=True, extra={"logs_dir": str(logs_dir), "audit_db_path": str(tmp_path / "audit.db")})
 
-    result = admin.read_logs(ctx, name="arteta_bot.log", limit=2)
+    result = asyncio.run(admin.read_logs(ctx, name="arteta_bot.log", limit=2))
 
     assert "two" in result
     assert "three" in result

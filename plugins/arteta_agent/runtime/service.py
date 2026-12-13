@@ -69,7 +69,14 @@ async def _runtime_model_call(
     chat_model_call: ChatModelCall,
 ) -> dict:
     context_kwargs = {}
-    if "tool_context" in inspect.signature(chat_model_call).parameters:
+    try:
+        parameters = inspect.signature(chat_model_call).parameters
+    except (TypeError, ValueError):
+        try:
+            parameters = inspect.signature(chat_model_call.__call__).parameters
+        except (AttributeError, TypeError, ValueError):
+            parameters = {}
+    if "tool_context" in parameters or any(parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()):
         context_kwargs["tool_context"] = runtime_state.ctx
     return await chat_model_call(
         state_messages,

@@ -1,15 +1,15 @@
+import asyncio
 import json
-import os
 
 from dashboard.api.config import ENV_WHITELIST, REPO_ROOT, get_settings
 from dashboard.api.services.env_service import EnvService
-from dashboard.api.services.logs_service import LogsService
 from dashboard.api.services.verify_service import VerifyService
 from dashboard.api.services.sqlite_service import SQLiteService
 
 from ..audit import record_tool_audit
 from ..context import ToolContext
 from ..developer_tools import redact_operational_text, require_developer_tools
+from ..developer_logs import read_log_tail
 from ..registry import ToolSpec, ensure_tool
 
 
@@ -44,20 +44,20 @@ async def delete_message(ctx: ToolContext, message_id: str) -> str:
     return "Deleted message {0}.".format(target_message)
 
 
-def read_logs(ctx: ToolContext, name: str = "arteta_bot.log", limit: int = 100) -> str:
+def _read_logs(ctx: ToolContext, name: str, limit: int) -> str:
     require_developer_tools(ctx)
     logs_dir = (ctx.extra or {}).get("logs_dir") or _settings().logs_dir
-    service = LogsService(str(logs_dir))
-    root = os.path.realpath(str(logs_dir))
-    target = os.path.realpath(os.path.join(root, str(name)))
-    if str(name) not in {item["name"] for item in service.list_logs()} or os.path.commonpath([root, target]) != root:
-        raise ValueError("log name not allowed")
-    lines = service.tail(str(name), limit=max(1, min(int(limit or 100), 500)))
+    lines = read_log_tail(logs_dir, name, limit)
     detail = "read log {0} ({1} lines)".format(name, len(lines))
     record_tool_audit(ctx, "read_logs", "ok", detail)
     if not lines:
         return "日志为空或不存在。"
     return redact_operational_text("\n".join(lines))
+
+
+async def read_logs(ctx: ToolContext, name: str = "arteta_bot.log", limit: int = 100) -> str:
+    require_developer_tools(ctx)
+    return await asyncio.get_running_loop().run_in_executor(None, _read_logs, ctx, name, limit)
 
 
 def run_verify_suite(ctx: ToolContext, suite: str = "agent_registry", cases=None, online: bool = False, allow_side_effects: bool = False) -> str:

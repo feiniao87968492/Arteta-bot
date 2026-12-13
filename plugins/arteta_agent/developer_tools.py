@@ -36,16 +36,23 @@ def require_developer_tools(ctx) -> None:
 
 def redact_operational_text(text: str) -> str:
     value = str(text)
-    for key, secret in os.environ.items():
-        if secret and any(part in key.upper() for part in ("KEY", "TOKEN", "SECRET", "PASSWORD")):
-            value = value.replace(secret, "<masked>")
+    sensitive_names = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "COOKIE", "DATABASE_URL", "AUTHORIZATION")
+    secrets = {secret for key, secret in os.environ.items() if secret and any(part in key.upper() for part in sensitive_names)}
+    for secret in sorted(secrets, key=len, reverse=True):
+        value = value.replace(secret, "<masked>")
+    value = re.sub(
+        r"(?im)([\"']?\b(?:authorization|proxy-authorization|cookie|set-cookie)[\"']?\s*[:=]\s*)[^\r\n]+",
+        r"\1<masked>",
+        value,
+    )
+    value = re.sub(r"(?i)(\b[a-z][a-z0-9+.-]*://)[^\s/]+@", r"\1<masked>@", value)
     value = re.sub(
         r"(?i)(\b(?:authorization\s*[:=]\s*)?bearer\s+)[^\s,'\"}]+",
         r"\1<masked>",
         value,
     )
     return re.sub(
-        r"(?i)([\"']?\b[\w.-]*(?:key|token|secret|password|cookie)[\w.-]*[\"']?\s*[:=]\s*)(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;}]+)",
+        r"(?i)([\"']?\b[\w.-]*(?:key|token|secret|password|cookie|credential|database_url)[\w.-]*[\"']?\s*[:=]\s*)(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;}]+)",
         r"\1<masked>",
         value,
     )

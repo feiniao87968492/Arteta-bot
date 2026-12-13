@@ -22,7 +22,9 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from io import BytesIO
 from types import ModuleType
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from unittest.mock import patch
 
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
@@ -1059,17 +1061,46 @@ def agent_registry_phase5_admin_tools(ctx: RunContext) -> CaseResult:
     env_file = ctx.run_path("agent_registry", "phase5_%s.env" % unique)
     write_text(env_file, "ARTETA_MAGPIE_URL=http://127.0.0.1:3425/v1\n")
     audit_db = ctx.run_path("agent_registry", "agent_audit_%s.db" % unique)
+    pending_db = ctx.run_path("agent_registry", "agent_pending_%s.db" % unique)
     tool_ctx = context_mod.ToolContext(
-        bot=None,
-        event=None,
+        bot=object(),
+        event=SimpleNamespace(user_id="admin-user", group_id="admin-group"),
         user_id="admin-user",
         group_id="admin-group",
         is_admin=True,
-        extra={"env_file": env_file, "audit_db_path": audit_db},
+        extra={"env_file": env_file, "audit_db_path": audit_db, "pending_action_db_path": pending_db},
     )
-    config_result = admin_tools.check_config(tool_ctx)
+    developer = import_module("plugins.arteta_agent.developer_tools")
+    executor = import_module("plugins.arteta_agent.executor")
+    isolated_environment = {
+        developer.DEVELOPER_MODE_ENV: "false",
+        "ARTETA_AGENT_BEHAVIOR_POLICY_PATH": ctx.run_path("agent_registry", "policy_%s.json" % unique),
+        "ARTETA_AGENT_BEHAVIOR_POLICY_DB_PATH": ctx.run_path("agent_registry", "policy_%s.db" % unique),
+        "ARTETA_AGENT_UI_PREFS_PATH": ctx.run_path("agent_registry", "ui_%s.json" % unique),
+        "ARTETA_AGENT_TOOL_POLICY_PATH": ctx.run_path("agent_registry", "tools_%s.json" % unique),
+    }
+    denied = []
+    with patch.dict(os.environ, isolated_environment):
+        hidden = {item["function"]["name"] for item in registry.build_openai_tools(tool_context=tool_ctx)}
+        for name in sorted(developer.DEVELOPER_TOOLS):
+            request = {"id": "verify-dev-gate", "function": {"name": name, "arguments": "{}"}}
+            denied.append(asyncio.run(executor.execute_tool_call_result(request, tool_ctx)).error_code == "developer_tools_denied")
+            try:
+                if name == "read_logs":
+                    asyncio.run(admin_tools.read_logs(tool_ctx))
+                else:
+                    getattr(admin_tools, name)(tool_ctx)
+            except PermissionError:
+                denied.append(True)
+            else:
+                denied.append(False)
+        os.environ[developer.DEVELOPER_MODE_ENV] = "true"
+        visible = {item["function"]["name"] for item in registry.build_openai_tools(tool_context=tool_ctx)}
+        config_result = admin_tools.check_config(tool_ctx)
     records = audit.AuditStore(audit_db).list_records()
-    if missing or wrong_permission or "ARTETA_MAGPIE_URL" not in config_result or "update_config" in specs or not records:
+    gate_ok = all(denied) and not developer.DEVELOPER_TOOLS.intersection(hidden) and developer.DEVELOPER_TOOLS.issubset(visible)
+    config_audited = any(record["tool_name"] == "check_config" and record["status"] == "ok" for record in records)
+    if missing or wrong_permission or "ARTETA_MAGPIE_URL" not in config_result or "update_config" in specs or not config_audited or not gate_ok:
         return fail_result(
             "agent_registry",
             "phase5_admin_tools",
@@ -1082,15 +1113,16 @@ def agent_registry_phase5_admin_tools(ctx: RunContext) -> CaseResult:
                 "config_result": config_result[:200],
                 "records": records,
                 "registered": sorted(specs.keys()),
+                "gate_ok": gate_ok,
             },
         )
     return pass_result(
         "agent_registry",
         "phase5_admin_tools",
-        "Agent registry exposes phase-5 admin tools and writes audit logs",
+        "Operational tools default off; live dev admin can read masked config with audit",
         start,
         artifacts=[relative(env_file), relative(audit_db)],
-        details={"names": expected, "audit_tool": records[0]["tool_name"]},
+        details={"names": expected, "gate_ok": gate_ok, "audit_tool": "check_config"},
     )
 
 
