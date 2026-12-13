@@ -199,6 +199,9 @@ class BuildHelpTextTests(unittest.TestCase):
             )
             sent_message = arteta_help.help_cmd.finish.await_args.args[0]
             if expected is None:
+                self.assertIn("阿森纳", sent_message)
+                self.assertIn("帮助", sent_message)
+                self.assertIn("weeklynews", sent_message)
                 self.assertNotRegex(sent_message, r"\[/?(?:red|blue)\]")
                 self.assertNotIn("*", sent_message)
                 self.assertGreaterEqual(arteta_help.logger.warning.call_count, 1)

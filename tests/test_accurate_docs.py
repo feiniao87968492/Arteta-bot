@@ -8,6 +8,8 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from plugins.arteta_model_gateway import get_model_gateway
+
 
 ROOT = Path(__file__).resolve().parents[1]
 COMMANDS_PATH = ROOT / "Docs/user/commands.md"
@@ -172,6 +174,55 @@ def weekly_function(name, namespace):
     function.decorator_list = []
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)
     return namespace[name]
+
+
+@pytest.mark.parametrize("module,function_name,payload,expected", [
+    ("arteta_daily", "generate_summary", [("player", "hello", 0)], "summary"),
+    ("arteta_weekly", "generate_weekly_report", [("title", "https://example.test")], "report"),
+])
+@pytest.mark.parametrize("remote", [False, True])
+def test_reports_use_magpie_without_legacy_provider_credentials(monkeypatch, module, function_name, payload, expected, remote):
+    for name in ("DEEPSEEK_API_KEY", "DEEPSEEK_API_URL", "DEEPSEEK_MODEL", "ARTETA_MAGPIE_URL", "ARTETA_MAGPIE_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    config = {
+        "arteta_magpie_url": "https://gateway.example.test/v1" if remote else "http://127.0.0.1:3425/v1",
+        "arteta_magpie_api_key": "test-gateway-key" if remote else "",
+    }
+    path = ROOT / "plugins" / (module + ".py")
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    names = {"MODEL_GATEWAY", "DEEPSEEK_API_KEY", "DEEPSEEK_API_URL", "DEEPSEEK_MODEL"}
+    statements = [
+        node for node in tree.body if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id in names for target in node.targets)
+    ]
+    response = SimpleNamespace(status_code=200, json=lambda: {"choices": [{"message": {"content": expected}}]})
+    client = SimpleNamespace(post=AsyncMock(return_value=response))
+    context = AsyncMock()
+    context.__aenter__.return_value = client
+    namespace = {
+        "config": config, "get_model_gateway": get_model_gateway,
+        "httpx": SimpleNamespace(AsyncClient=Mock(return_value=context)),
+        "get_prompt": Mock(return_value="prompt"), "SUMMARY_PROMPT": "summary",
+        "WEEKLY_PROMPT": "report", "datetime": __import__("datetime").datetime,
+        "fetch_article_content": AsyncMock(return_value="article"),
+        "_clean_color_tags": lambda text: text, "logger": Mock(),
+        "asyncio": SimpleNamespace(sleep=AsyncMock()),
+    }
+    exec(compile(ast.Module(body=statements, type_ignores=[]), str(path), "exec"), namespace)
+    function = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == function_name)
+    exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)
+    generate = namespace[function_name]
+    assert asyncio.run(generate(payload)) == expected
+    request = client.post.await_args
+    assert request.args == (config["arteta_magpie_url"] + "/chat/completions",)
+    assert request.kwargs["headers"]["Authorization"] == "Bearer " + (config["arteta_magpie_api_key"] or "magpie-artetabot")
+    assert request.kwargs["json"]["model"] == "group/artetabot"
+    client.post.reset_mock()
+    assert not asyncio.run(generate([]))
+    client.post.assert_not_awaited()
+    response.status_code = 401
+    assert not asyncio.run(generate(payload))
+    assert client.post.await_count == 2
 
 
 def test_chat_scoring_uses_current_deterministic_pipeline_not_historical_helpers():
