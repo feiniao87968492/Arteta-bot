@@ -44,7 +44,7 @@ def extract_font_scale_from_text(text: str) -> float:
     return 0.0
 
 
-def set_group_preference(group_id: str, target: str, color: str = "", bold=None, font_size: str = "", font_scale=None) -> dict:
+def set_group_preference(group_id: str, target: str, color: str = "", bold=None, font_size: str = "", font_scale=None, allow_hard_override=False) -> dict:
     target = str(target or "").strip()
     color = normalize_color(color)
     font_size, parsed_scale = normalize_font_size(font_size)
@@ -63,10 +63,10 @@ def set_group_preference(group_id: str, target: str, color: str = "", bold=None,
     if scale:
         current["font_scale"] = scale
         current.pop("font_size", None)
-    return behavior_policy.set_render_preference(group_id, target, current)["value"]
+    return behavior_policy.set_render_preference(group_id, target, current, allow_hard_override=allow_hard_override)["value"]
 
 
-def set_phrase_preference(group_id: str, phrase: str, color: str = "", bold=None, font_size: str = "", font_scale=None) -> dict:
+def set_phrase_preference(group_id: str, phrase: str, color: str = "", bold=None, font_size: str = "", font_scale=None, allow_hard_override=False) -> dict:
     phrase = str(phrase or "").strip()
     if not phrase:
         raise ValueError("empty ui phrase")
@@ -85,16 +85,23 @@ def set_phrase_preference(group_id: str, phrase: str, color: str = "", bold=None
     if scale:
         rule["font_scale"] = scale
         rule.pop("font_size", None)
-    return behavior_policy.set_phrase_style(group_id, phrase, rule)
+    return behavior_policy.set_phrase_style(group_id, phrase, rule, allow_hard_override=allow_hard_override)
 
 
 def detect_phrase_style_preference(text: str) -> dict:
     value = str(text or "").strip()
-    if not value or "回复" not in value:
+    if not value:
+        return {}
+    explicit_style_request = re.search(r"(?:把|将|让)\s*([^，,。；;！？?\n]{1,40}?)\s*(?:这个名字|这个词|这个短语|这句话)\s*(?:改成|换成|设为|设置为|标成|显示为|加粗|放大)", value)
+    if "回复" not in value and not explicit_style_request:
+        return {}
+    if "回复" not in value and any(marker in value for marker in ("?", "？", "为什么", "为何", "是否")):
         return {}
     phrase_match = re.search(r"[，,、]\s*([^，,。；;]+?)\s*(?:这个名字|这个词|这个短语|这句话)", value)
     if not phrase_match:
         phrase_match = re.search(r"[\"“']([^\"”']+)[\"”']\s*(?:这个名字|这个词|这个短语|这句话)?", value)
+    if not phrase_match:
+        phrase_match = explicit_style_request
     if not phrase_match:
         return {}
     phrase = phrase_match.group(1).strip()

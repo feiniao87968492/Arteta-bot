@@ -6,7 +6,7 @@ import time
 from .audit import record_tool_audit
 from .context import ToolContext
 from .pending import store_from_context
-from .permissions import check_permission, group_scope_allowed
+from .permissions import check_permission, group_scope_allowed, policy_tool_recovery_allowed
 from .registry import ToolArgumentError, get_tool, parse_and_validate_arguments
 from .response.artifacts import legacy_artifacts_for_tool
 from .result import (
@@ -247,7 +247,7 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
         _record_executor_audit(ctx, name, result.status, "permission_denied", spec.permission, {})
         return result
 
-    if name in get_disabled_tools(ctx.group_id):
+    if name in get_disabled_tools(ctx.group_id) and not policy_tool_recovery_allowed(ctx, name):
         content = "[ToolDisabled] tool {0} is temporarily disabled for this group.".format(name)
         result = _make_result(trace, name, spec.permission, {}, TOOL_STATUS_DISABLED, content)
         _record_executor_audit(ctx, name, result.status, "disabled_tool", spec.permission, {})

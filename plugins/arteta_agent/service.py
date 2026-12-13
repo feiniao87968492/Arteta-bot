@@ -2,6 +2,7 @@ from dataclasses import dataclass, field
 from typing import List, Optional, Set
 
 from .context import ToolContext
+from .permissions import policy_tool_recovery_allowed
 from .planning.execution import (
     initial_tool_calls_from_plan,
     initial_tool_dependencies_from_plan,
@@ -102,7 +103,7 @@ async def run_agent_request(request: AgentRequest) -> str:
     allowed = {"safe_read", "safe_write", "confirm_write", "admin_action"}
     ctx = request.ctx
     request.temperature = effective_temperature(ctx.group_id, request.temperature)
-    disabled_tools = get_disabled_tools(ctx.group_id)
+    disabled_tools = {name for name in get_disabled_tools(ctx.group_id) if not policy_tool_recovery_allowed(ctx, name)}
     if (ctx.extra or {}).get("public_information_only"):
         allowed = {"safe_read"}
         disabled_tools = set(disabled_tools) | {

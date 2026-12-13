@@ -18,10 +18,10 @@ def update_behavior_policy(
     mode: str = "soft",
 ) -> str:
     is_policy_admin = policy_admin_allowed(ctx)
-    if behavior_policy.policy_requires_admin(key, mode=mode) and not is_policy_admin:
-        raise PermissionError("operational and hard policies require administrator permission")
     key = behavior_policy.validate_policy_key(key)
     parsed_value = behavior_policy.parse_policy_value(value=value, value_json=value_json, key=key)
+    if behavior_policy.policy_requires_admin(key, mode=mode, ttl_turns=ttl_turns, value=parsed_value) and not is_policy_admin:
+        raise PermissionError("operational, hard and permanent tool-disable policies require administrator permission")
     item = behavior_policy.set_group_policy(
         ctx.group_id,
         key,
@@ -57,7 +57,7 @@ def register_tools() -> None:
             "更新当前群的可持久化行为策略。只用于软行为偏好，不用于绕过权限。"
             "例如 emoji.enabled=false、progress.enabled=true、reply.default_detail_mode=expanded、"
             "tool.send_mood_emoji.disabled=true、render.reply_body={...}、"
-            "render.phrase_style={phrase,color,bold,font_scale}。运营开关和 hard 模式仅管理员可改。"
+            "render.phrase_style={phrase,color,bold,font_scale}。运营开关、hard 模式和永久禁用工具仅管理员可改。"
         ),
         parameters={
             "type": "object",
@@ -76,7 +76,7 @@ def register_tools() -> None:
                 },
                 "ttl_turns": {
                     "type": "integer",
-                    "description": "可选：策略保留的对话轮数，最多 100；不传表示长期保留",
+                    "description": "可选：策略保留的对话轮数，最多 100；普通成员禁用工具必须指定有限轮数，不传的永久禁用仅管理员可设。",
                 },
                 "reason": {
                     "type": "string",

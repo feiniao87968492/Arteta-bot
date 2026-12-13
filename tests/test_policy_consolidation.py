@@ -88,15 +88,11 @@ def test_backup_failure_rolls_back_import_and_retry_succeeds(tmp_path, monkeypat
     source = tmp_path / "policy.json"
     monkeypatch.setenv("ARTETA_AGENT_BEHAVIOR_POLICY_PATH", str(source))
     write_json(source, {"groups": {"one": {"policies": {"emoji.enabled": {"value": False}}}}})
-    original_open = Path.open
-
-    def fail_backup(path, *args, **kwargs):
-        if path.name.endswith(".bak"):
-            raise PermissionError("forced backup failure")
-        return original_open(path, *args, **kwargs)
+    def fail_backup(*args, **kwargs):
+        raise PermissionError("forced backup failure")
 
     with monkeypatch.context() as local_patch:
-        local_patch.setattr(Path, "open", fail_backup)
+        local_patch.setattr(store, "preserve_legacy_backup", fail_backup)
         with pytest.raises(PermissionError):
             policy.get_group_policy("one", "emoji.enabled")
     with sqlite3.connect(str(store.sqlite_path())) as conn:

@@ -48,9 +48,14 @@ def validate_policy_key(key: str) -> str:
     return value
 
 
-def policy_requires_admin(key: str, mode: str = "soft") -> bool:
-    value = str(key or "").strip().lower()
-    return str(mode or "soft").strip().lower() == "hard" or value in OPERATIONAL_KEYS or value.startswith(("reports.", "entertainment.", "reply.autonomous_activation.", "reply.profile_refresh."))
+def policy_requires_admin(key: str, mode: str = "soft", ttl_turns=None, value=None) -> bool:
+    policy_key = str(key or "").strip().lower()
+    return (
+        str(mode or "soft").strip().lower() == "hard"
+        or policy_key in OPERATIONAL_KEYS
+        or policy_key.startswith(("reports.", "entertainment.", "reply.autonomous_activation.", "reply.profile_refresh."))
+        or (policy_key.startswith("tool.") and value is not False and not _normalize_ttl(ttl_turns))
+    )
 
 
 def _normalize_mode(mode: str) -> str:
@@ -63,11 +68,11 @@ def _normalize_mode(mode: str) -> str:
 def _normalize_ttl(ttl_turns) -> int:
     if isinstance(ttl_turns, bool):
         raise ValueError("ttl_turns must be an integer")
-    if ttl_turns is None or ttl_turns == "" or ttl_turns == 0:
+    if ttl_turns is None or ttl_turns == "":
         return 0
-    if not isinstance(ttl_turns, int):
-        raise ValueError("ttl_turns must be an integer")
-    return max(1, min(ttl_turns, 100))
+    if not isinstance(ttl_turns, int) or ttl_turns < 0:
+        raise ValueError("ttl_turns must be a nonnegative integer")
+    return min(ttl_turns, 100)
 
 
 def _normalize_value(key, value):
@@ -103,10 +108,12 @@ def validate_policy_value(key: str, value):
 
 
 def _insert_policy(conn, group_id, key, value, mode, reason, source, ttl, replace=True):
-    statement = "INSERT OR REPLACE" if replace else "INSERT OR IGNORE"
-    conn.execute(statement + """ INTO behavior_policies
+    statement = """INSERT OR REPLACE INTO behavior_policies
         (group_id, policy_key, value_json, mode, reason, source, remaining_turns)
-        VALUES (?, ?, ?, ?, ?, ?, ?)""", (
+        VALUES (?, ?, ?, ?, ?, ?, ?)""" if replace else """INSERT OR IGNORE INTO behavior_policies
+        (group_id, policy_key, value_json, mode, reason, source, remaining_turns)
+        VALUES (?, ?, ?, ?, ?, ?, ?)"""
+    conn.execute(statement, (
             _group_id(group_id), key, json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False),
             mode, str(reason or ""), str(source or "agent"), ttl or None,
         ))
@@ -138,87 +145,105 @@ def _migrate_json_to_sqlite_if_needed(conn):
     for kind, path in store.legacy_paths():
         if not path.exists():
             continue
-        identity = str(path.resolve())
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            if conn.execute("SELECT 1 FROM behavior_policy_migrations WHERE source_path=?", (identity,)).fetchone():
-                conn.execute("COMMIT")
-                continue
-            try:
-                content = path.read_bytes()
-                data = json.loads(content.decode("utf-8-sig"))
-                if not isinstance(data, dict) or not isinstance(data.get("groups"), dict):
-                    raise ValueError("invalid legacy policy document")
-            except (OSError, UnicodeError, ValueError):
-                conn.execute("ROLLBACK")
-                logger.warning("Legacy policy source unavailable or malformed; SQLite retained, migration will retry")
-                continue
-            rejected = 0
-            for group_id, group in data["groups"].items():
-                if not isinstance(group, dict):
-                    rejected += 1
-                    continue
-                for key, item in _legacy_entries(kind, group):
-                    try:
-                        if not isinstance(item, dict):
-                            raise ValueError("invalid legacy policy record")
-                        safe_key = validate_policy_key(key)
-                        value = _normalize_value(safe_key, item.get("value"))
-                        remaining = item.get("ttl_turns")
-                        if remaining is not None and (isinstance(remaining, bool) or not isinstance(remaining, int)):
-                            raise ValueError("invalid legacy expiry")
-                        if remaining is not None and remaining <= 0:
-                            continue
-                        ttl = _normalize_ttl(remaining)
-                        mode = _normalize_mode(item.get("mode"))
-                        if safe_key == "render.phrase_style":
-                            value.update(mode=mode, source=item.get("source") or "legacy_" + kind)
-                            conn.execute("""INSERT OR IGNORE INTO behavior_phrase_styles
-                                (group_id, phrase, value_json, remaining_turns) VALUES (?, ?, ?, ?)""",
-                                (_group_id(group_id), value["phrase"], json.dumps(value, ensure_ascii=False, allow_nan=False), ttl or None))
-                            continue
-                        _insert_policy(conn, group_id, safe_key, value, mode,
-                                       item.get("reason"), item.get("source") or "legacy_" + kind, ttl, replace=False)
-                    except (ValueError, TypeError, OverflowError):
-                        rejected += 1
-                rules = group.get("phrase_styles", [])
-                if isinstance(rules, list):
-                    for rule in rules:
-                        try:
-                            if not isinstance(rule, dict):
-                                raise ValueError("invalid legacy phrase style")
-                            value = _normalize_value("render.phrase_style", {
-                                name: field for name, field in rule.items() if name not in ("source", "mode", "reason", "ttl_turns")
-                            })
-                            for name in ("source", "reason"):
-                                if name in rule:
-                                    value[name] = str(rule[name])
-                            if "mode" in rule:
-                                value["mode"] = _normalize_mode(rule["mode"])
-                            remaining = rule.get("ttl_turns")
-                            if remaining is not None and (isinstance(remaining, bool) or not isinstance(remaining, int)):
-                                raise ValueError("invalid legacy expiry")
-                            if remaining is not None and remaining <= 0:
-                                continue
-                            ttl = _normalize_ttl(remaining)
-                            conn.execute("""INSERT OR IGNORE INTO behavior_phrase_styles
-                                (group_id, phrase, value_json, remaining_turns) VALUES (?, ?, ?, ?)""",
-                                (_group_id(group_id), value["phrase"], json.dumps(value, ensure_ascii=False, allow_nan=False), ttl or None))
-                        except (ValueError, TypeError, OverflowError):
-                            rejected += 1
-            backup = path.with_name(path.name + ".bak")
-            try:
-                with backup.open("xb") as stream:
-                    stream.write(content)
-            except FileExistsError:
-                pass
-            conn.execute("INSERT INTO behavior_policy_migrations (source_path, rejected_count) VALUES (?, ?)", (identity, rejected))
+        identity = kind + ":" + str(path.resolve())
+        if _migration_complete(conn, identity, path):
+            continue
+        for attempt in range(3):
+            if _migrate_source(conn, kind, path, identity):
+                break
+        else:
+            raise OSError("legacy source changed repeatedly during migration; stop legacy writers before cutover")
+
+
+def _migration_complete(conn, identity, path):
+    return bool(conn.execute("SELECT 1 FROM behavior_policy_migrations WHERE source_path IN (?, ?)",
+                             (identity, str(path.resolve()))).fetchone())
+
+
+def _migrate_source(conn, kind, path, identity):
+    try:
+        content = path.read_bytes()
+        data = json.loads(content.decode("utf-8-sig"))
+        if not isinstance(data, dict) or not isinstance(data.get("groups"), dict):
+            raise ValueError("invalid legacy policy document")
+    except (OSError, UnicodeError, ValueError):
+        logger.warning("Legacy policy source unavailable or malformed; SQLite retained, migration will retry")
+        return True
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if _migration_complete(conn, identity, path):
             conn.execute("COMMIT")
-            if rejected:
-                logger.warning("Legacy policy migration preserved %d rejected entries in its source/backup", rejected)
-        except BaseException:
+            return True
+        rejected = _import_legacy_groups(conn, kind, data["groups"])
+        store.preserve_legacy_backup(path, content)
+        conn.execute("INSERT INTO behavior_policy_migrations (source_path, rejected_count) VALUES (?, ?)", (identity, rejected))
+        if path.read_bytes() != content:
             conn.execute("ROLLBACK")
-            raise
+            return False
+        conn.execute("COMMIT")
+        if rejected:
+            logger.warning("Legacy policy migration preserved %d rejected entries in its source/backup", rejected)
+        return True
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def _import_legacy_groups(conn, kind, groups):
+    rejected = 0
+    for group_id, group in groups.items():
+        if not isinstance(group, dict):
+            rejected += 1
+            continue
+        for key, item in _legacy_entries(kind, group):
+            try:
+                if not isinstance(item, dict):
+                    raise ValueError("invalid legacy policy record")
+                safe_key = validate_policy_key(key)
+                value = _normalize_value(safe_key, item.get("value"))
+                remaining = item.get("ttl_turns")
+                if remaining is not None and (isinstance(remaining, bool) or not isinstance(remaining, int)):
+                    raise ValueError("invalid legacy expiry")
+                if remaining is not None and remaining <= 0:
+                    continue
+                ttl = _normalize_ttl(remaining)
+                mode = _normalize_mode(item.get("mode"))
+                if safe_key == "render.phrase_style":
+                    value.update(mode=mode, source=item.get("source") or "legacy_" + kind)
+                    conn.execute("""INSERT OR IGNORE INTO behavior_phrase_styles
+                        (group_id, phrase, value_json, remaining_turns, mode) VALUES (?, ?, ?, ?, ?)""",
+                        (_group_id(group_id), value["phrase"], json.dumps(value, ensure_ascii=False, allow_nan=False), ttl or None, mode))
+                    continue
+                _insert_policy(conn, group_id, safe_key, value, mode,
+                               item.get("reason"), item.get("source") or "legacy_" + kind, ttl, replace=False)
+            except (ValueError, TypeError, OverflowError):
+                rejected += 1
+        rules = group.get("phrase_styles", [])
+        if isinstance(rules, list):
+            for rule in rules:
+                try:
+                    if not isinstance(rule, dict):
+                        raise ValueError("invalid legacy phrase style")
+                    value = _normalize_value("render.phrase_style", {
+                        name: field for name, field in rule.items() if name not in ("source", "mode", "reason", "ttl_turns")
+                    })
+                    for name in ("source", "reason"):
+                        if name in rule:
+                            value[name] = str(rule[name])
+                    if "mode" in rule:
+                        value["mode"] = _normalize_mode(rule["mode"])
+                    remaining = rule.get("ttl_turns")
+                    if remaining is not None and (isinstance(remaining, bool) or not isinstance(remaining, int)):
+                        raise ValueError("invalid legacy expiry")
+                    if remaining is not None and remaining <= 0:
+                        continue
+                    ttl = _normalize_ttl(remaining)
+                    conn.execute("""INSERT OR IGNORE INTO behavior_phrase_styles
+                        (group_id, phrase, value_json, remaining_turns, mode) VALUES (?, ?, ?, ?, ?)""",
+                        (_group_id(group_id), value["phrase"], json.dumps(value, ensure_ascii=False, allow_nan=False), ttl or None, value.get("mode", "soft")))
+                except (ValueError, TypeError, OverflowError):
+                    rejected += 1
+    return rejected
 
 
 def _connect_sqlite():
@@ -265,9 +290,10 @@ def _policy_item_from_sqlite_row(row):
 
 
 def set_group_policy(group_id: str, key: str, value: Any, mode: str = "soft", ttl_turns=None,
-                     reason: str = "", source: str = "agent", merge=False, allow_hard_override=True) -> Dict[str, Any]:
+                     reason: str = "", source: str = "agent", merge=False, allow_hard_override=False) -> Dict[str, Any]:
     key = validate_policy_key(key)
     value = _normalize_value(key, value)
+    preserve_mode = mode is None
     mode = _normalize_mode(mode)
     ttl = _normalize_ttl(ttl_turns)
     if key == "render.phrase_style":
@@ -279,12 +305,14 @@ def set_group_policy(group_id: str, key: str, value: Any, mode: str = "soft", tt
         return item
     with _transaction() as conn:
         existing = conn.execute("SELECT mode FROM behavior_policies WHERE group_id=? AND policy_key=? AND (remaining_turns IS NULL OR remaining_turns>0)", (_group_id(group_id), key)).fetchone()
-        if existing and existing[0] == "hard" and not allow_hard_override:
+        if existing and existing[0] != "soft" and not allow_hard_override:
             raise PermissionError("hard policy requires administrator permission")
+        if existing and preserve_mode:
+            mode = _normalize_mode(existing[0])
         if merge:
             row = conn.execute("SELECT value_json FROM behavior_policies WHERE group_id=? AND policy_key=? AND (remaining_turns IS NULL OR remaining_turns>0)", (_group_id(group_id), key)).fetchone()
-            current = json.loads(row[0]) if row else {}
-            value = merge_style(current if isinstance(current, dict) else {}, value)
+            current = _repair_stored_style(row[0]) if row else {}
+            value = _normalize_value(key, merge_style(current, value))
         _insert_policy(conn, group_id, key, value, mode, reason, source, ttl)
     item = {"key": key, "value": value, "mode": mode, "reason": reason, "source": source}
     if ttl:
@@ -327,23 +355,24 @@ def delete_group_policy(group_id: str, key: str) -> bool:
 
 def consume_group_policy_turn(group_id: str) -> None:
     with _transaction() as conn:
-        for table in ("behavior_policies", "behavior_phrase_styles"):
-            conn.execute("DELETE FROM " + table + " WHERE group_id=? AND remaining_turns IS NOT NULL AND remaining_turns<=1", (_group_id(group_id),))
-            conn.execute("UPDATE " + table + " SET remaining_turns=remaining_turns-1 WHERE group_id=? AND remaining_turns>1", (_group_id(group_id),))
+        conn.execute("DELETE FROM behavior_policies WHERE group_id=? AND remaining_turns IS NOT NULL AND remaining_turns<=1", (_group_id(group_id),))
+        conn.execute("UPDATE behavior_policies SET remaining_turns=remaining_turns-1 WHERE group_id=? AND remaining_turns>1", (_group_id(group_id),))
+        conn.execute("DELETE FROM behavior_phrase_styles WHERE group_id=? AND remaining_turns IS NOT NULL AND remaining_turns<=1", (_group_id(group_id),))
+        conn.execute("UPDATE behavior_phrase_styles SET remaining_turns=remaining_turns-1 WHERE group_id=? AND remaining_turns>1", (_group_id(group_id),))
 
 
 def has_expiring_policies(group_id: str) -> bool:
     conn = _with_sqlite()
     try:
-        return any(conn.execute("SELECT 1 FROM " + table + " WHERE group_id=? AND remaining_turns>0 LIMIT 1", (_group_id(group_id),)).fetchone()
-                   for table in ("behavior_policies", "behavior_phrase_styles"))
+        return bool(conn.execute("SELECT 1 FROM behavior_policies WHERE group_id=? AND remaining_turns>0 LIMIT 1", (_group_id(group_id),)).fetchone()
+                    or conn.execute("SELECT 1 FROM behavior_phrase_styles WHERE group_id=? AND remaining_turns>0 LIMIT 1", (_group_id(group_id),)).fetchone())
     finally:
         conn.close()
 
 
-def set_render_preference(group_id: str, target: str, value: Dict[str, Any], reason: str = "") -> Dict[str, Any]:
+def set_render_preference(group_id: str, target: str, value: Dict[str, Any], reason: str = "", allow_hard_override=False) -> Dict[str, Any]:
     return set_group_policy(group_id, "render." + str(target or "").strip(), value,
-                            reason=reason, source="ui_preferences", merge=True)
+                            mode=None, reason=reason, source="ui_preferences", merge=True, allow_hard_override=allow_hard_override)
 
 
 def get_render_preference(group_id: str, target: str) -> Dict[str, Any]:
@@ -351,24 +380,48 @@ def get_render_preference(group_id: str, target: str) -> Dict[str, Any]:
     return dict(value) if isinstance(value, dict) else {}
 
 
+def _repair_stored_style(value_json, allow_metadata=False):
+    try:
+        current = json.loads(value_json)
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(current, dict):
+        return {}
+    result = {}
+    for name, field in current.items():
+        try:
+            result.update(normalize_style({name: field}, allow_metadata=allow_metadata))
+        except (ValueError, TypeError, OverflowError):
+            continue
+    return normalize_style(result, allow_metadata=allow_metadata)
+
+
 def set_phrase_style(group_id: str, phrase: str, value: Dict[str, Any], reason: str = "", ttl_turns=None,
-                     allow_hard_override=True) -> Dict[str, Any]:
+                     allow_hard_override=False) -> Dict[str, Any]:
     phrase = str(phrase or "").strip()
     if not phrase:
         raise ValueError("empty behavior policy phrase")
     patch = normalize_style(value, allow_metadata=True)
+    if "mode" in patch:
+        patch["mode"] = _normalize_mode(patch["mode"])
     ttl = _normalize_ttl(ttl_turns)
     with _transaction() as conn:
-        row = conn.execute("SELECT value_json FROM behavior_phrase_styles WHERE group_id=? AND phrase=? AND (remaining_turns IS NULL OR remaining_turns>0)", (_group_id(group_id), phrase)).fetchone()
-        current = json.loads(row[0]) if row else {}
-        if current.get("mode") == "hard" and not allow_hard_override:
+        row = conn.execute("SELECT value_json, mode FROM behavior_phrase_styles WHERE group_id=? AND phrase=? AND (remaining_turns IS NULL OR remaining_turns>0)", (_group_id(group_id), phrase)).fetchone()
+        current = _repair_stored_style(row[0], allow_metadata=True) if row else {}
+        current_mode = row[1] if row else "soft"
+        if (current_mode != "soft" or current.get("mode", "soft") != "soft") and not allow_hard_override:
             raise PermissionError("hard phrase style requires administrator permission")
+        if row and ("mode" in current or current_mode != "soft"):
+            current["mode"] = current_mode
         rule = merge_style(current, patch)
         rule["phrase"] = phrase
         if reason:
             rule["reason"] = str(reason)
-        conn.execute("""INSERT OR REPLACE INTO behavior_phrase_styles (group_id, phrase, value_json, remaining_turns)
-            VALUES (?, ?, ?, ?)""", (_group_id(group_id), phrase, json.dumps(rule, ensure_ascii=False, allow_nan=False), ttl or None))
+        rule = normalize_style(rule, allow_metadata=True)
+        if "mode" in rule:
+            rule["mode"] = _normalize_mode(rule["mode"])
+        conn.execute("""INSERT OR REPLACE INTO behavior_phrase_styles (group_id, phrase, value_json, remaining_turns, mode)
+            VALUES (?, ?, ?, ?, ?)""", (_group_id(group_id), phrase, json.dumps(rule, ensure_ascii=False, allow_nan=False), ttl or None, rule.get("mode", "soft")))
         return dict(rule)
 
 
@@ -376,13 +429,15 @@ def get_phrase_styles(group_id: str):
     conn = _with_sqlite()
     try:
         result = []
-        for value_json, remaining in conn.execute("SELECT value_json, remaining_turns FROM behavior_phrase_styles WHERE group_id=? AND (remaining_turns IS NULL OR remaining_turns>0) ORDER BY phrase", (_group_id(group_id),)):
+        for value_json, remaining, mode in conn.execute("SELECT value_json, remaining_turns, mode FROM behavior_phrase_styles WHERE group_id=? AND (remaining_turns IS NULL OR remaining_turns>0) ORDER BY phrase", (_group_id(group_id),)):
             try:
                 rule = normalize_style(json.loads(value_json), allow_metadata=True)
                 if not isinstance(rule.get("phrase"), str) or not rule["phrase"].strip():
                     continue
                 if "mode" in rule:
-                    rule["mode"] = _normalize_mode(rule["mode"])
+                    rule["mode"] = _normalize_mode(mode)
+                elif mode != "soft":
+                    rule["mode"] = _normalize_mode(mode)
             except (ValueError, TypeError, OverflowError):
                 continue
             if remaining is not None:

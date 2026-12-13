@@ -1,5 +1,8 @@
+import hashlib
+import json
 import os
 import sqlite3
+import tempfile
 import time
 from pathlib import Path
 
@@ -45,14 +48,60 @@ def _enable_wal(conn):
             time.sleep(0.02)
 
 
+def _schema_ready(conn):
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not {"behavior_policies", "behavior_phrase_styles", "behavior_policy_migrations"} <= tables:
+        return False
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(behavior_phrase_styles)")}
+    return {"remaining_turns", "mode"} <= columns
+
+
+def preserve_legacy_backup(path, content):
+    backup = path.with_name(path.name + ".bak")
+    if backup.exists():
+        if backup.read_bytes() == content:
+            return backup
+        backup = path.with_name(path.name + ".bak." + hashlib.sha256(content).hexdigest())
+        if backup.exists():
+            if backup.read_bytes() != content:
+                raise OSError("legacy content-addressed backup does not match source")
+            return backup
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=str(path.parent), prefix=path.name + ".backup-", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if temporary.read_bytes() != content:
+            raise OSError("legacy backup verification failed")
+        try:
+            os.link(str(temporary), str(backup))
+        except FileExistsError:
+            if backup.read_bytes() != content:
+                return preserve_legacy_backup(path, content)
+        if backup.read_bytes() != content:
+            raise OSError("legacy backup verification failed")
+        return backup
+    finally:
+        if temporary is not None:
+            temporary.unlink()
+
+
 def connect():
     path = sqlite_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=30.0, isolation_level=None)
     try:
         conn.execute("PRAGMA busy_timeout=30000")
-        _enable_wal(conn)
+        if conn.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
+            _enable_wal(conn)
+        if _schema_ready(conn):
+            return conn
         conn.execute("BEGIN IMMEDIATE")
+        if _schema_ready(conn):
+            conn.execute("COMMIT")
+            return conn
         had_policies = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='behavior_policies'").fetchone())
         had_migrations = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='behavior_policy_migrations'").fetchone())
         conn.execute("""CREATE TABLE IF NOT EXISTS behavior_policies (
@@ -61,12 +110,22 @@ def connect():
             remaining_turns INTEGER NULL, PRIMARY KEY (group_id, policy_key))""")
         conn.execute("""CREATE TABLE IF NOT EXISTS behavior_phrase_styles (
             group_id TEXT NOT NULL, phrase TEXT NOT NULL, value_json TEXT NOT NULL,
-            remaining_turns INTEGER NULL, PRIMARY KEY (group_id, phrase))""")
+            remaining_turns INTEGER NULL, mode TEXT NOT NULL DEFAULT 'soft', PRIMARY KEY (group_id, phrase))""")
         conn.execute("""CREATE TABLE IF NOT EXISTS behavior_policy_migrations (
             source_path TEXT PRIMARY KEY, rejected_count INTEGER NOT NULL DEFAULT 0)""")
         columns = {row[1] for row in conn.execute("PRAGMA table_info(behavior_phrase_styles)")}
         if "remaining_turns" not in columns:
             conn.execute("ALTER TABLE behavior_phrase_styles ADD COLUMN remaining_turns INTEGER NULL")
+        if "mode" not in columns:
+            conn.execute("ALTER TABLE behavior_phrase_styles ADD COLUMN mode TEXT NOT NULL DEFAULT 'soft'")
+            for group_id, phrase, value_json in conn.execute("SELECT group_id, phrase, value_json FROM behavior_phrase_styles").fetchall():
+                try:
+                    value = json.loads(value_json)
+                    mode = value.get("mode", "soft") if isinstance(value, dict) else "hard"
+                    mode = "soft" if mode == "soft" else "hard"
+                except (ValueError, TypeError):
+                    mode = "hard"
+                conn.execute("UPDATE behavior_phrase_styles SET mode=? WHERE group_id=? AND phrase=?", (mode, group_id, phrase))
         source = legacy_primary_path()
         if had_policies and not had_migrations and source.with_name(source.name + ".bak").exists():
             conn.execute("INSERT OR IGNORE INTO behavior_policy_migrations (source_path) VALUES (?)", (str(source.resolve()),))

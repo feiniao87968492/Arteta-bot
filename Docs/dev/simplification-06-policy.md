@@ -28,11 +28,15 @@ registration. The database path is resolved in this order:
 4. `config/agent_behavior_policy.db`.
 
 These reuse existing environment variables; there is no new independent switch.
-SQLite uses WAL, a 30-second busy timeout, bounded first-WAL lock retries, and `BEGIN IMMEDIATE` for schema,
-migration, merge, and TTL mutations. Render/phrase patches read and merge within
-the same transaction. The schema retains `behavior_policies` and
-`behavior_phrase_styles`, adds nullable phrase `remaining_turns`, and records
-individual source paths in `behavior_policy_migrations`.
+SQLite uses WAL, a 30-second busy timeout, bounded first-WAL lock retries, and
+`BEGIN IMMEDIATE` only for actual schema upgrades, migrations, merges and TTL
+mutations. Initialized connections check schema and migration markers through
+ordinary autocommit reads; a WAL writer does not block unrelated policy reads.
+Schema and migration checks are repeated under the write lock before mutation.
+Render/phrase patches read and merge within the same transaction. The schema
+retains `behavior_policies` and `behavior_phrase_styles`, adds nullable phrase
+`remaining_turns` and an independent phrase `mode` column, and records each
+source kind plus resolved path in `behavior_policy_migrations`.
 
 Behavior, UI, and tool JSON paths are independent read-only migration sources.
 Supported records include generic `groups.*.policies`, direct or `targets` UI
@@ -40,6 +44,10 @@ maps, direct or `tools` temporary-block maps, and `phrase_styles`. Sources that
 appear later are imported even when the database already has policies. Existing
 SQLite records win conflicts. Each completed source is marked in the same
 transaction as its import; later deletion/expiry cannot resurrect its records.
+When several environment variables select the same file, behavior/UI/tool shapes
+each import once under separate kind-qualified identities. Existing path-only
+markers remain evidence of a previous import for every kind at that path, so an
+upgrade cannot resurrect previously deleted or expired data.
 
 For databases created by the previous opt-in SQLite implementation, the old
 selected JSON source's `.bak` is treated as evidence of an already completed
@@ -47,12 +55,31 @@ import when the new migration table is first created. Only that source is marked
 other newly discovered sources still migrate. This prevents previously expired
 or deleted old SQLite policies from returning after upgrade.
 
-Sources remain untouched, and a non-overwriting `.bak` copy is created before
-committing migration. Malformed/unreadable documents remain unmarked and retry
-later. Invalid individual records remain in the source/backup, are counted in the
-source marker, and never become active policies. Backup failure rolls back both
-imports and the marker. Existing invalid SQLite policy rows are preserved on disk
-and excluded from active reads. An existing backup is never replaced.
+Sources remain untouched. A backup is written to a same-directory temporary file,
+flushed/fsynced and byte-verified, then published atomically through a
+non-overwriting hard link before migration commits. A matching `.bak` is reused;
+if `.bak` contains different or partial bytes, it remains untouched and the new
+snapshot uses `.bak.<sha256>`. A mismatching content-addressed backup causes an
+error and rollback. Filesystems must support same-directory hard-link creation;
+publication failure rolls back the import and marker without publishing a
+partially written backup. Temporary files are cleaned after ordinary failures.
+
+Source bytes are read again immediately before committing the marker. Observed
+changes roll back imported rows and retry at most three times; repeated edits
+raise an error and leave the source unmarked. This detects overlapping edits but
+cannot make an unrelated legacy JSON writer participate in SQLite transactions.
+The supported cutover requires stopping old JSON-writing processes/operator edits
+before the new process migrates. A write after the final source check/commit is
+outside that boundary and is not promised automatic reconciliation. Once marked,
+JSON remains a preserved snapshot, never a live secondary authority.
+
+Malformed/unreadable documents remain unmarked and retry later without acquiring
+a writer lock merely to reject parsing. Invalid individual records remain in the
+source/backup, are counted in the marker, and never become active policies.
+Existing invalid SQLite rows stay on disk and are excluded from active reads.
+Partial style updates discard invalid stored style fields, preserve valid fields,
+merge the validated patch, and validate the saved result. Malformed JSON can be
+repaired without losing independent hard-policy metadata.
 
 Finite TTLs expire atomically; permanent policies use SQL NULL. Runtime consumes
 temporary generic policies and phrase styles once at the existing completed
@@ -88,10 +115,32 @@ context. NoneBot configuration is consulted only during a permission check.
 Both the executor and direct tool handler enforce this boundary.
 
 Ordinary soft updates cannot overwrite an existing hard generic or phrase
-policy. Tool policies can only disable preferences; setting a soft policy never
-grants an `admin_action`, confirmation, cross-group, or developer permission.
+policy, including through UI/behavior compatibility setters. Hard override defaults
+to denied; canonical authorized calls explicitly pass trusted authorization.
+Compatibility render patches with explicit authorization retain the stored mode;
+an administrator can intentionally change mode through the canonical tool.
+Phrase mode is retained independently of style JSON. Schema upgrades recover it
+from old valid JSON; unreadable old phrase metadata is conservatively hard until
+an authorized repair. This does not delete the original row.
+
+Permanent group-wide tool disabling (missing/zero TTL) is admin-only at both the
+executor permission check and direct policy-tool handler. Ordinary users retain
+finite temporary disables (1–100 turns), and invalid boolean/negative/fractional
+TTLs are rejected. Trusted direct storage/legacy APIs may intentionally set a
+permanent block; those are internal APIs, not actor-authorizing Agent handlers.
+The show/update policy tools remain available to authorized administrators through
+service planning, model schemas and executor even if canonical or retired UI-tool
+blocks hide them from members. The exemption is limited to those two tools; other
+disabled tools, public-information-only restrictions, admin/confirmation checks
+and hard server boundaries remain effective.
+
+Tool policies can only disable preferences; setting a soft policy never grants
+an `admin_action`, confirmation, cross-group, or developer permission.
 Group-role and superuser recognition here applies only to policy administration;
-general tool permissions retain their existing requirements.
+general tool permissions retain their existing requirements. Unquoted explicit
+style requests such as “把飞鸟这个名字改成深绿” also force the canonical policy
+tool. Detection requires a phrase designator plus a style change and keeps
+nickname changes and unrelated questions out of that route.
 
 ## Verification
 
@@ -102,7 +151,7 @@ phrase routing, memory fact preservation, TTL runtime consumption, retired-tool
 blocks, hard-policy overwrite refusal, spoofed roles, superusers, protected
 boolean values, interval bounds, and leading-zero colors.
 
-The focused pytest selection passed **466 tests** across consolidation, existing
+The original focused pytest selection passed **466 tests** across consolidation, existing
 policy-store, routing, registry, runtime, science, planning, long-form policy,
 and runtime-progress tests. The first expanded run exposed a real first-WAL
 initialization race; the final run includes its bounded-retry fix and failure
@@ -115,6 +164,44 @@ Exact commands and results are recorded in the PR and primary coordinator
 legacy source paths; its stable UI case names now assert canonical policy
 routing. Python 3.8 AST/annotation compatibility is checked over every changed
 Python file.
+
+## Follow-up review coverage
+
+`tests/test_policy_consolidation_review.py` adds hard-setter and corrupt-style
+repair cases, independent mode migration, actual WAL reads while another
+connection holds `BEGIN IMMEDIATE`, shared-file kind identities and old marker
+preservation, stale/partial backups, backup publication rollback, edited-source
+rollback/bounded retries, finite/permanent tool-disable actor checks, and narrowly
+broadened phrase routing. Admin recovery is tested through the actual
+AgentRequest/service/runtime and provider schema construction, followed by real
+show/update handlers that restore canonical and retired blocks. The same model
+requests from ordinary members remain excluded/disabled; another blocked tool
+stays blocked for the administrator too. The memory regression records and checks
+the exact group/user/fact/reply/nickname/aliases passed to `add_memory`.
+
+All SQL values are bound parameters. Former SQL composition selected only fixed
+INSERT variants and fixed table names; the follow-up uses complete static INSERT,
+DELETE, UPDATE and SELECT statements for straightforward auditing. No SQLAlchemy
+dependency or user-supplied SQL is introduced. Final commands and observed counts
+are recorded in `result-06.json` after the final verification run.
+
+Final follow-up verification on 2026-12-13:
+
+```text
+python -m pytest tests/test_policy_consolidation_review.py tests/test_policy_consolidation.py tests/test_arteta_agent_behavior_policy_store.py tests/test_arteta_agent_routing.py tests/test_arteta_agent_registry.py tests/test_arteta_agent_runtime.py tests/test_arteta_agent_science.py tests/test_arteta_agent_planning.py tests/test_arteta_agent_long_form_policy.py tests/test_arteta_agent_runtime_progress.py -q --tb=short
+505 passed in 17.35s (original 466-test selection plus 39 review regressions)
+
+python tools/verify_features.py --suite agent_registry --suite agent_permissions --suite agent_loop --case phase3_safe_write_tools --case forces_ui_preference_tool --case forces_reply_body_ui_preference_tool
+3 selected cases passed; artifacts/verify/20261213-144947/report.json
+
+python artifacts/task06_check_py38.py
+Python 3.8 AST and annotation checks passed: 23 files
+```
+
+The compatibility check targets Python 3.8 syntax/annotations under the installed
+Python 3.10 interpreter; it is not a Python 3.8 runtime execution. The first
+focused follow-up run exposed the compatibility render setter dropping hard mode
+during authorized repair; that was fixed before the final passing suite.
 
 ## Integration notes
 

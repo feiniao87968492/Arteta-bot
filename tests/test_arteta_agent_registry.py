@@ -5088,10 +5088,11 @@ def test_memory_tool_extracts_deep_green_reply_phrase_style(tmp_path, monkeypatc
 
     prefs_path = tmp_path / "ui_preferences.json"
     monkeypatch.setenv("ARTETA_AGENT_UI_PREFS_PATH", str(prefs_path))
+    calls = []
 
     class FakeMemoryStore(object):
         def add_memory(self, group_id, user_id, user_msg, assistant_reply, nickname="", aliases=None):
-            pass
+            calls.append((group_id, user_id, user_msg, assistant_reply, nickname, aliases))
 
     monkeypatch.setattr(memory_actions, "_get_arteta_memory", lambda: types.SimpleNamespace(memory_store=FakeMemoryStore()))
 
@@ -5103,6 +5104,8 @@ def test_memory_tool_extracts_deep_green_reply_phrase_style(tmp_path, monkeypatc
 
     assert "已写入长期记忆" in result
     assert "已同步回复样式" not in result
+    memory = "以后在回复里，飞鸟这个名字改成深绿，颜色是006400"
+    assert calls == [("g1", "u1", memory, "用户明确要求长期记住：" + memory, "Nick", [])]
     assert styled == "飞鸟。现在应该是深绿。"
 
 

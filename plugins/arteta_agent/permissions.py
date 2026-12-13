@@ -29,6 +29,10 @@ def policy_admin_allowed(ctx: ToolContext) -> bool:
                 and str(getattr(sender, "role", "")).lower() in ("admin", "owner"))
 
 
+def policy_tool_recovery_allowed(ctx: ToolContext, tool_name: str) -> bool:
+    return tool_name in {"show_behavior_policy", "update_behavior_policy"} and policy_admin_allowed(ctx)
+
+
 def check_permission(spec: ToolSpec, ctx: ToolContext, args: dict) -> Tuple[bool, str]:
     # Permission levels are intentionally coarse: read/generate tools can run,
     # state-changing tools need confirmation, and admin tools require admin +
@@ -37,10 +41,15 @@ def check_permission(spec: ToolSpec, ctx: ToolContext, args: dict) -> Tuple[bool
         return True, ""
     if spec.permission == "safe_write":
         if spec.name == "update_behavior_policy":
-            from .behavior_policy import policy_requires_admin
+            from .behavior_policy import parse_policy_value, policy_requires_admin
 
-            if policy_requires_admin(args.get("key"), args.get("mode", "soft")) and not policy_admin_allowed(ctx):
-                return False, "运营开关和 hard 行为策略需要管理员权限。"
+            try:
+                value = parse_policy_value(args.get("value", ""), args.get("value_json", ""), key=args.get("key", ""))
+                requires_admin = policy_requires_admin(args.get("key"), args.get("mode", "soft"), args.get("ttl_turns"), value=value)
+            except (ValueError, TypeError):
+                return False, "行为策略值或有效轮数无效。"
+            if requires_admin and not policy_admin_allowed(ctx):
+                return False, "运营开关、hard 行为策略和永久禁用工具需要管理员权限。"
         return True, ""
     if spec.permission == "confirm_write":
         return False, "工具 {0} 会改变状态，需要用户确认。".format(spec.name)
