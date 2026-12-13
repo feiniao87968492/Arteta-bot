@@ -59,9 +59,10 @@ def legacy_paths():
     ]
     if not any(os.environ.get(variable) for variable in (
             "ARTETA_AGENT_BEHAVIOR_POLICY_PATH", "ARTETA_AGENT_UI_PREFS_PATH", "ARTETA_AGENT_TOOL_POLICY_PATH")):
-        former_default = Path.cwd() / "config" / "agent_behavior_policy.json"
-        if str(former_default.resolve()).casefold() != str(paths[0][1].resolve()).casefold():
-            paths.append(("behavior", former_default))
+        for kind, primary in list(paths):
+            former_default = Path.cwd() / "config" / primary.name
+            if str(former_default.resolve()).casefold() != str(primary.resolve()).casefold():
+                paths.append((kind, former_default))
     return paths
 
 

@@ -3,10 +3,68 @@ import sqlite3
 
 import pytest
 
-from plugins.arteta_agent import behavior_policy as policy, ui_preferences
+from plugins.arteta_agent import behavior_policy as policy, tool_policy, ui_preferences
 from plugins.arteta_agent.policy import store
 from plugins.arteta_agent.service import finish_agent_run, prepare_agent_run
 from test_policy_consolidation import context, write_json
+
+
+@pytest.mark.parametrize("package_sources", [False, True])
+def test_cwd_ui_and_tool_migrate_with_package_precedence_and_no_resurrection(tmp_path, monkeypatch, package_sources):
+    for variable in ("ARTETA_AGENT_BEHAVIOR_POLICY_PATH", "ARTETA_AGENT_UI_PREFS_PATH", "ARTETA_AGENT_TOOL_POLICY_PATH"):
+        monkeypatch.delenv(variable, raising=False)
+    package = tmp_path / "package"
+    monkeypatch.setattr(store, "__file__", str(package / "plugins/arteta_agent/policy/store.py"))
+    launch = tmp_path / "launch"
+    (launch / "config").mkdir(parents=True)
+    monkeypatch.chdir(launch)
+    monkeypatch.setenv("ARTETA_AGENT_BEHAVIOR_POLICY_DB_PATH", str(tmp_path / "shared.db"))
+    ui_source = launch / "config/agent_ui_preferences.json"
+    tool_source = launch / "config/agent_tool_policy.json"
+    write_json(ui_source, {"groups": {"one": {"reply_body": {"color": "red", "bold": True}}}})
+    write_json(tool_source, {"groups": {"one": {"tools": {
+        "solve_math_question": {"remaining_turns": 2}, "send_mood_emoji": {"remaining_turns": 1},
+    }}}})
+    originals = {path: path.read_bytes() for path in (ui_source, tool_source)}
+    if package_sources:
+        (package / "config").mkdir(parents=True)
+        write_json(package / "config/agent_ui_preferences.json", {"groups": {"one": {"reply_body": {"color": "blue"}}}})
+        write_json(package / "config/agent_tool_policy.json", {"groups": {"one": {"tools": {
+            "solve_math_question": {"remaining_turns": 3},
+        }}}})
+    assert ui_preferences.get_group_preference("one", "reply_body")["color"] == ("blue" if package_sources else "red")
+    assert tool_policy.get_disabled_tools("one") == {"solve_math_question", "solve_science_question", "send_mood_emoji"}
+    assert tool_policy.get_group_tool_blocks("one")["solve_math_question"]["remaining_turns"] == (3 if package_sources else 2)
+    assert ui_preferences.get_group_preference("two", "reply_body") == {}
+    assert tool_policy.get_disabled_tools("two") == set()
+    with sqlite3.connect(str(store.sqlite_path())) as conn:
+        markers = {row[0] for row in conn.execute("SELECT source_path FROM behavior_policy_migrations")}
+    for path, original in originals.items():
+        assert path.read_bytes() == path.with_name(path.name + ".bak").read_bytes() == original
+        assert any(str(path.resolve()) in marker for marker in markers)
+    assert policy.delete_group_policy("one", "render.reply_body")
+    for _ in range(3):
+        policy.consume_group_policy_turn("one")
+    for _ in range(2):
+        assert ui_preferences.get_group_preference("one", "reply_body") == {}
+        assert tool_policy.get_disabled_tools("one") == set()
+
+
+@pytest.mark.parametrize("source_override", [False, True])
+def test_cwd_source_discovery_deduplicates_root_and_respects_explicit_source(tmp_path, monkeypatch, source_override):
+    for variable in ("ARTETA_AGENT_BEHAVIOR_POLICY_PATH", "ARTETA_AGENT_UI_PREFS_PATH", "ARTETA_AGENT_TOOL_POLICY_PATH"):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setattr(store, "__file__", str(tmp_path / "plugins/arteta_agent/policy/store.py"))
+    launch = tmp_path / "launch" if source_override else tmp_path
+    launch.mkdir(exist_ok=True)
+    monkeypatch.chdir(launch)
+    if source_override:
+        monkeypatch.setenv("ARTETA_AGENT_UI_PREFS_PATH", str(tmp_path / "explicit-ui.json"))
+    paths = store.legacy_paths()
+    assert len(paths) == 3
+    assert len({(kind, str(path.resolve())) for kind, path in paths}) == 3
+    if source_override:
+        assert paths[1][1] == tmp_path / "explicit-ui.json"
 
 
 @pytest.mark.parametrize("phrase", [False, True])

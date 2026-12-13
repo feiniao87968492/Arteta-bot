@@ -762,3 +762,29 @@ pass in the full run. Isolated verifier **3 passed** at
 annotation checks **46 complete-PR files passed** using the host Python3.10
 parser. This is not actual Python3.8 execution or bot code approval. No real
 provider/QQ calls, runtime-data edits, deployment or merge occurred.
+
+## Review repair on b25ae94: former cwd UI/tool sources
+
+When no legacy source-path override is configured, migration now discovers all
+three former `config/` defaults under the current launch working directory:
+behavior, UI preferences and temporary tool blocks. Package-root sources are
+processed first and keep precedence on conflicting policy keys; missing keys
+can still migrate from the launch directory. Identical package/launch paths
+are not added twice. Existing explicit source overrides retain their isolated
+source-discovery contract; this does not search arbitrary previous directories.
+
+All additional paths use the existing source-kind/path migration markers,
+verified byte-preserving backups and once-only migration. Deleted styles and
+expired tool blocks do not return on later reads. The actual UI/tool adapter
+tests cover both package-source presence cases, retired science-tool block
+enforcement, group isolation, remaining lifetime, backup bytes and raw migration
+markers, plus identical-root deduplication and explicit override behavior.
+
+Final validation: full previous955 selection plus4 new cases **959 passed in
+131.68s**; focused latest/three-findings **50 passed in14.98s**; isolated verifier
+**3 passed**, report `artifacts/task06-cwd-isolated/20261213-222925/report.json`;
+**46** full-PR Python files passed Python3.8 AST/annotation checks on the host
+parser. Initial focused48/2 failure was an overly narrow expected disabled-tool
+set: compatibility preserves the old science alias alongside its canonical
+tool. The corrected assertions verify both aliases and the stored legacy TTL;
+production alias behavior was unchanged. No live operations or deployment.
