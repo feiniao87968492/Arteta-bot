@@ -168,6 +168,7 @@ def read_log_tail(logs_dir, name, limit):
         offset = max(0, length - MAX_LOG_TAIL_BYTES)
         os.lseek(descriptor, max(0, offset - 1), os.SEEK_SET)
         starts_mid_line = offset > 0 and os.read(descriptor, 1) != b"\n"
+        os.lseek(descriptor, offset, os.SEEK_SET)
         data = os.read(descriptor, length - offset)
     if starts_mid_line:
         data = data.partition(b"\n")[2]

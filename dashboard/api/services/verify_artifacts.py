@@ -59,8 +59,15 @@ def admission_lock(root):
         return
     import fcntl
 
-    name = ".admission.lock"
-    with artifact_root(root, create=True) as descriptor:
+    root = os.path.abspath(root)
+    parent = os.path.dirname(root)
+    while not os.path.lexists(parent):
+        next_parent = os.path.dirname(parent)
+        if next_parent == parent:
+            raise OSError("verification admission parent is unavailable")
+        parent = next_parent
+    name = ".arteta-verify-admission-" + hashlib.sha256(root.encode("utf-8")).hexdigest() + ".lock"
+    with _directory_fd(parent) as descriptor:
         lock_fd = os.open(
             name,
             os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,

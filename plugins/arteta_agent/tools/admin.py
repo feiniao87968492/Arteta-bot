@@ -266,8 +266,13 @@ def register_tools() -> None:
         parameters={
             "type": "object",
             "properties": {
-                "suite": {"type": "string", "description": "验证 suite"},
-                "cases": {"type": "array", "items": {"type": "string"}, "description": "可选 case 列表"},
+                "suite": {"type": "string", "maxLength": 64, "description": "验证 suite"},
+                "cases": {
+                    "type": "array",
+                    "maxItems": 100,
+                    "items": {"type": "string", "maxLength": 256},
+                    "description": "可选 case 列表",
+                },
                 "online": {"type": "boolean", "description": "是否允许 online checks", "default": False},
                 "allow_side_effects": {"type": "boolean", "description": "是否允许副作用验证", "default": False},
             },

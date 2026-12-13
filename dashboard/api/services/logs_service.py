@@ -6,6 +6,7 @@ from plugins.arteta_agent.developer_tools import redact_operational_text
 
 
 MAX_LOG_TAIL_LINES = 500
+MAX_LOG_ENTRIES = 200
 
 
 class LogsUnavailable(OSError):
@@ -35,12 +36,15 @@ class LogsService:
             with _directory_fd(self.logs_dir) as descriptor:
                 source = self.logs_dir if os.name == "nt" else descriptor
                 with os.scandir(source) as entries:
-                    names = sorted(entry.name for entry in entries)
+                    names = []
+                    for entry in entries:
+                        if entry.name.startswith(("arteta_bot", "dashboard_audit")):
+                            names.append(entry.name)
+                        if len(names) >= MAX_LOG_ENTRIES:
+                            break
         except (OSError, ValueError) as exc:
             raise LogsUnavailable("log storage unavailable") from exc
-        for name in names:
-            if not name.startswith("arteta_bot") and not name.startswith("dashboard_audit"):
-                continue
+        for name in sorted(names):
             try:
                 info = controlled_file_stat(self.logs_dir, name)
             except ValueError:
@@ -58,10 +62,14 @@ class LogsService:
             require_local_controlled_path(self.logs_dir)
         except (OSError, ValueError) as exc:
             raise LogsUnavailable("log storage unavailable") from exc
+        if not os.path.isdir(self.logs_dir):
+            raise LogsUnavailable("log storage unavailable")
         try:
             lines = read_log_tail(self.logs_dir, name, max(1, min(int(limit or 200), MAX_LOG_TAIL_LINES)))
             return [redact_operational_text(line) for line in lines]
         except FileNotFoundError:
+            if not os.path.isdir(self.logs_dir):
+                raise LogsUnavailable("log storage unavailable")
             return []
         except ValueError:
             raise

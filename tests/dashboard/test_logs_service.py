@@ -1,6 +1,6 @@
 import pytest
 
-from dashboard.api.services.logs_service import LogsService
+from dashboard.api.services.logs_service import LogsService, LogsUnavailable
 
 
 
@@ -119,6 +119,37 @@ def test_log_directory_failure_is_not_reported_as_empty(tmp_path, monkeypatch):
         service.list_logs()
     with pytest.raises(logs_service.LogsUnavailable, match="log storage unavailable"):
         service.tail("arteta_bot.log")
+
+
+def test_missing_log_directory_is_not_reported_as_empty(tmp_path):
+    service = LogsService(str(tmp_path / "missing-logs"))
+
+    with pytest.raises(LogsUnavailable):
+        service.list_logs()
+
+    with pytest.raises(LogsUnavailable):
+        service.tail("arteta_bot.log")
+
+
+def test_log_listing_is_bounded(tmp_path, monkeypatch):
+    from dashboard.api.services import logs_service
+
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    for index in range(logs_service.MAX_LOG_ENTRIES + 20):
+        (logs / "arteta_bot_{0:03d}.log".format(index)).write_text("line\n", encoding="utf-8")
+    observed = []
+    original_stat = logs_service.controlled_file_stat
+
+    def tracked_stat(root, name):
+        observed.append(name)
+        return original_stat(root, name)
+
+    monkeypatch.setattr(logs_service, "controlled_file_stat", tracked_stat)
+    result = LogsService(str(logs)).list_logs()
+
+    assert len(result) == logs_service.MAX_LOG_ENTRIES
+    assert len(observed) == logs_service.MAX_LOG_ENTRIES
 
 
 def test_per_file_io_failure_is_unavailable_not_incomplete_success(tmp_path, monkeypatch):

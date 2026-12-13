@@ -1,4 +1,5 @@
 import asyncio
+import time
 
 import httpx
 import pytest
@@ -30,6 +31,34 @@ def test_configuration_io_failure_is_sanitized_connectivity_error(tmp_path, monk
     with pytest.raises(ConnectivityError, match="连接失败") as error:
         asyncio.run(ConnectivityService(service).test("magpie"))
     assert "private-config-path" not in str(error.value)
+
+
+def test_configuration_parse_runs_off_event_loop(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text("", encoding="utf-8")
+    service = EnvService(str(env_file), [])
+    ticks = []
+
+    def slow_parse():
+        time.sleep(0.08)
+        return {}
+
+    async def probe(_provider_id, _values):
+        return None
+
+    monkeypatch.setattr(service, "_parse", slow_parse)
+    connectivity = ConnectivityService(service)
+    monkeypatch.setattr(connectivity, "_probe", probe)
+
+    async def exercise():
+        task = asyncio.create_task(connectivity.test("magpie"))
+        while not task.done():
+            ticks.append(time.monotonic())
+            await asyncio.sleep(0.01)
+        await task
+
+    asyncio.run(exercise())
+    assert len(ticks) >= 3
 
 
 @pytest.mark.parametrize("provider", [

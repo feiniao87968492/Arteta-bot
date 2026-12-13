@@ -1,5 +1,7 @@
 import base64
 import time
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List
 
 import httpx
@@ -23,6 +25,7 @@ _ONE_PIXEL_PNG = "data:image/png;base64," + base64.b64encode(
     b"\x00\x00\x00\rIDAT\x08\xd7c\xf8\xcf\xc0\xf0\x1f\x00\x05"
     b"\x00\x01\xff\x89\x99=\x1d\x00\x00\x00\x00IEND\xaeB`\x82"
 ).decode("ascii")
+_ENV_READ_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="arteta-env-read")
 
 
 class ConnectivityError(Exception):
@@ -52,7 +55,8 @@ class ConnectivityService:
             raise ConnectivityError("未知连通性测试")
         started = time.monotonic()
         try:
-            values = self.env_service._parse()
+            loop = asyncio.get_running_loop()
+            values = await loop.run_in_executor(_ENV_READ_EXECUTOR, self.env_service._parse)
             await self._probe(provider_id, values)
         except ConnectivityError:
             raise

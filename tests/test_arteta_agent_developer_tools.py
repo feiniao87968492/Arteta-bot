@@ -74,6 +74,18 @@ def test_default_and_invalid_modes_hide_and_deny(mode, ctx, monkeypatch):
     assert store_from_context(ctx).list_actions() == []
 
 
+def test_oversized_verify_cases_rejected_before_pending_action(ctx, monkeypatch):
+    monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
+    result = asyncio.run(execute_tool_call_result(call(
+        "run_verify_suite",
+        {"cases": ["x" * 257]},
+    ), ctx))
+
+    assert result.status == "invalid_arguments"
+    assert not result.pending_action_id
+    assert store_from_context(ctx).list_actions() == []
+
+
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFO is unavailable")
 def test_config_fifo_rejection_does_not_occupy_operational_worker(ctx, monkeypatch, tmp_path):
     monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
