@@ -1,4 +1,5 @@
 import pytest
+from types import SimpleNamespace
 
 from dashboard.api.services.logs_service import LogsService, LogsUnavailable
 
@@ -150,6 +151,30 @@ def test_log_listing_is_bounded(tmp_path, monkeypatch):
 
     assert len(result) == logs_service.MAX_LOG_ENTRIES
     assert len(observed) == logs_service.MAX_LOG_ENTRIES
+
+
+def test_log_listing_bounds_unrelated_directory_entries(tmp_path, monkeypatch):
+    from dashboard.api.services import logs_service
+
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    inspected = []
+
+    class Entries:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def __iter__(self):
+            for index in range(logs_service.MAX_LOG_SCAN_ENTRIES * 10):
+                inspected.append(index)
+                yield SimpleNamespace(name="unrelated-{0}".format(index))
+
+    monkeypatch.setattr(logs_service.os, "scandir", lambda _source: Entries())
+    assert LogsService(str(logs)).list_logs() == []
+    assert len(inspected) == logs_service.MAX_LOG_SCAN_ENTRIES
 
 
 def test_per_file_io_failure_is_unavailable_not_incomplete_success(tmp_path, monkeypatch):

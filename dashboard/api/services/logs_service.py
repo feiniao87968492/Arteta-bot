@@ -7,6 +7,7 @@ from plugins.arteta_agent.developer_tools import redact_operational_text
 
 MAX_LOG_TAIL_LINES = 500
 MAX_LOG_ENTRIES = 200
+MAX_LOG_SCAN_ENTRIES = 1000
 
 
 class LogsUnavailable(OSError):
@@ -37,10 +38,12 @@ class LogsService:
                 source = self.logs_dir if os.name == "nt" else descriptor
                 with os.scandir(source) as entries:
                     names = []
-                    for entry in entries:
+                    for index, entry in enumerate(entries):
                         if entry.name.startswith(("arteta_bot", "dashboard_audit")):
                             names.append(entry.name)
                         if len(names) >= MAX_LOG_ENTRIES:
+                            break
+                        if index + 1 >= MAX_LOG_SCAN_ENTRIES:
                             break
         except (OSError, ValueError) as exc:
             raise LogsUnavailable("log storage unavailable") from exc
