@@ -556,18 +556,19 @@ def test_retention_only_removes_verified_owned_finished_runs(tmp_path, monkeypat
 
     service = VerifyService(str(tmp_path))
     roots = []
+    now = 1_000_000
     for number, owner, finished in [(1, verify_service.RUN_OWNER, True), (2, verify_service.RUN_OWNER, True), (3, verify_service.RUN_OWNER, False), (4, "old-unowned", True)]:
         run_id = "20261213-000000-" + str(number) * 32
         run = Path(service.runs_root) / run_id
         run.mkdir(parents=True)
         (run / "run.json").write_text(json.dumps({"run_id": run_id, "owner": owner}), encoding="utf-8")
         if finished:
-            (run / "result.json").write_text(json.dumps({"finished_at": number, "returncode": 0}), encoding="utf-8")
+            (run / "result.json").write_text(json.dumps({"finished_at": now - (3 - number), "returncode": 0}), encoding="utf-8")
         roots.append(run)
     legacy = Path(service.runs_root) / "20260101-000000"
     legacy.mkdir()
     monkeypatch.setattr(verify_service, "FINISHED_RUNS_TO_KEEP", 1)
-    monkeypatch.setattr(verify_service.time, "time", lambda: 10)
+    monkeypatch.setattr(verify_service.time, "time", lambda: now)
     service._prune_finished_runs()
     assert not roots[0].exists()
     assert all(root.exists() for root in roots[1:])
