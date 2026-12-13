@@ -16,10 +16,12 @@ def update_behavior_policy(
     ttl_turns=None,
     reason: str = "",
     mode=None,
+    renew: bool = False,
 ) -> str:
     is_policy_admin = policy_admin_allowed(ctx)
     key = behavior_policy.validate_policy_key(key)
     parsed_value = behavior_policy.parse_policy_value(value=value, value_json=value_json, key=key)
+    behavior_policy.validate_policy_renewal(renew, ttl_turns)
     if behavior_policy.policy_update_requires_admin(ctx.group_id, key, mode=mode, ttl_turns=ttl_turns, value=parsed_value) and not is_policy_admin:
         raise PermissionError("operational, hard and permanent tool-disable policies require administrator permission")
     item = behavior_policy.set_group_policy(
@@ -32,6 +34,7 @@ def update_behavior_policy(
         source="agent_tool",
         merge=key in {"render." + target for target in behavior_policy.ALLOWED_TARGETS},
         allow_hard_override=is_policy_admin,
+        renew=renew,
     )
     ttl = " ttl={0}".format(item["ttl_turns"]) if item.get("ttl_turns") else ""
     return "已更新本群行为策略：{0}={1}{2}".format(
@@ -77,6 +80,11 @@ def register_tools() -> None:
                 "ttl_turns": {
                     "type": "integer",
                     "description": "可选：策略保留的对话轮数，最多 100；普通成员禁用工具必须指定有限轮数，不传的永久禁用仅管理员可设。",
+                },
+                "renew": {
+                    "type": "boolean",
+                    "description": "显式续期：true 时必须提供正数 ttl_turns，并开始新的有效期；默认 false 保留同值策略的剩余轮数。不能绕过 hard/运营/工具禁用权限。",
+                    "default": False,
                 },
                 "reason": {
                     "type": "string",

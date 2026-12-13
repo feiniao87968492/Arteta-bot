@@ -10,13 +10,20 @@ def group_scope_allowed(ctx: ToolContext, args: dict) -> bool:
 
 
 def policy_admin_allowed(ctx: ToolContext) -> bool:
+    if (ctx.extra or {}).get("dashboard_simulation"):
+        return False
+    event = ctx.event
+    if event is None:
+        return bool(ctx.is_admin)
+    if not str(ctx.user_id or "") or str(getattr(event, "user_id", "")) != str(ctx.user_id):
+        return False
+    event_group = str(getattr(event, "group_id", "") or "")
+    if ctx.is_group and (not event_group or event_group != str(ctx.group_id)):
+        return False
+    if not ctx.is_group and (event_group or str(ctx.group_id or "") not in {"", "private"}):
+        return False
     if ctx.is_admin:
         return True
-    event = ctx.event
-    if event is None or str(getattr(event, "user_id", "")) != str(ctx.user_id):
-        return False
-    if ctx.is_group and str(getattr(event, "group_id", "")) != str(ctx.group_id):
-        return False
     try:
         from nonebot import get_driver
 
@@ -41,10 +48,11 @@ def check_permission(spec: ToolSpec, ctx: ToolContext, args: dict) -> Tuple[bool
         return True, ""
     if spec.permission == "safe_write":
         if spec.name == "update_behavior_policy":
-            from .behavior_policy import parse_policy_value, policy_update_requires_admin
+            from .behavior_policy import parse_policy_value, policy_update_requires_admin, validate_policy_renewal
 
             try:
                 value = parse_policy_value(args.get("value", ""), args.get("value_json", ""), key=args.get("key", ""))
+                validate_policy_renewal(args.get("renew", False), args.get("ttl_turns"))
                 requires_admin = policy_update_requires_admin(ctx.group_id, args.get("key"), args.get("mode"), args.get("ttl_turns"), value=value)
             except (ValueError, TypeError):
                 return False, "行为策略值或有效轮数无效。"

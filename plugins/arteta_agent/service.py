@@ -2,7 +2,7 @@ from dataclasses import dataclass, field
 from typing import List, Optional, Set
 
 from .context import ToolContext
-from .behavior_policy import snapshot_expiring_policies
+from .behavior_policy import snapshot_policy_state, policy_read_snapshot
 from .ui_preferences import snapshot_text_preferences
 from .permissions import policy_tool_recovery_allowed
 from .planning.execution import (
@@ -34,6 +34,7 @@ class PreparedAgentRun:
     consume_policy_turn: bool
     artifact_markers: List[str] = field(default_factory=list)
     expiring_policy_snapshot: dict = field(default_factory=dict)
+    policy_snapshot: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -59,27 +60,34 @@ def prepare_agent_run(
     messages,
     ctx: ToolContext,
     trace,
-    disabled_tools,
+    disabled_tools=None,
+    policy_snapshot=None,
 ) -> PreparedAgentRun:
     state = append_reply_contract(messages)
+    ctx.extra = dict(ctx.extra or {})
+    policy_snapshot = policy_snapshot or snapshot_policy_state(ctx.group_id)
     if trace is None:
         trace = (getattr(ctx, "extra", {}) or {}).get("agent_trace")
     if trace is not None:
         ctx.extra = dict(ctx.extra or {})
         ctx.extra["agent_trace"] = trace
         trace.setdefault("group_id", ctx.group_id)
-    disabled = set(disabled_tools or set())
+    with policy_read_snapshot(policy_snapshot):
+        disabled = {name for name in get_disabled_tools(ctx.group_id) if not policy_tool_recovery_allowed(ctx, name)}
+    disabled.update(disabled_tools or set())
     return PreparedAgentRun(
         state=state,
         trace=trace,
         disabled_tools=disabled,
-        consume_policy_turn=should_consume_policy_turn(ctx.group_id, disabled),
-        expiring_policy_snapshot=snapshot_expiring_policies(ctx.group_id),
+        consume_policy_turn=bool(policy_snapshot["expiring"]["policies"] or policy_snapshot["expiring"]["phrases"]),
+        expiring_policy_snapshot=policy_snapshot["expiring"],
+        policy_snapshot=policy_snapshot,
     )
 
 
 def finish_agent_run(value: str, ctx: ToolContext, prepared: PreparedAgentRun) -> str:
-    ctx.extra["render_policy_snapshot"] = snapshot_text_preferences(ctx.group_id)
+    ctx.extra = dict(ctx.extra or {})
+    ctx.extra["render_policy_snapshot"] = snapshot_text_preferences(ctx.group_id, prepared.policy_snapshot)
     consume_policy_turn_if_needed(ctx.group_id, prepared.consume_policy_turn, snapshot=prepared.expiring_policy_snapshot)
     return compose_final_response(
         value,
@@ -107,15 +115,17 @@ def required_current_information_call_ids(plan, planned_calls) -> List[str]:
 async def run_agent_request(request: AgentRequest) -> str:
     allowed = {"safe_read", "safe_write", "confirm_write", "admin_action"}
     ctx = request.ctx
-    request.temperature = effective_temperature(ctx.group_id, request.temperature)
-    disabled_tools = {name for name in get_disabled_tools(ctx.group_id) if not policy_tool_recovery_allowed(ctx, name)}
+    policy_snapshot = snapshot_policy_state(ctx.group_id)
+    with policy_read_snapshot(policy_snapshot):
+        request.temperature = effective_temperature(ctx.group_id, request.temperature)
+    disabled_tools = set()
     if (ctx.extra or {}).get("public_information_only"):
         allowed = {"safe_read"}
         disabled_tools = set(disabled_tools) | {
             tool.name for tool in list_enabled_tools()
             if tool.permission != "safe_read" or tool.category not in {"web", "football"}
         }
-    prepared = prepare_agent_run(request.messages, ctx, request.trace, disabled_tools)
+    prepared = prepare_agent_run(request.messages, ctx, request.trace, disabled_tools, policy_snapshot=policy_snapshot)
     state = prepared.state
     trace = prepared.trace
     disabled_tools = prepared.disabled_tools
@@ -128,12 +138,13 @@ async def run_agent_request(request: AgentRequest) -> str:
 
     route_decision = route_message(state, ctx)
     is_tool_available = lambda name: get_tool(name) is not None
-    initial_plan = build_plan(
-        route_decision,
-        ctx,
-        disabled_tools=disabled_tools,
-        is_tool_available=is_tool_available,
-    )
+    with policy_read_snapshot(policy_snapshot):
+        initial_plan = build_plan(
+            route_decision,
+            ctx,
+            disabled_tools=disabled_tools,
+            is_tool_available=is_tool_available,
+        )
     planned_initial_calls = initial_tool_calls_from_plan(initial_plan, disabled_tools, is_tool_available)
     planned_tool_dependencies = initial_tool_dependencies_from_plan(initial_plan, planned_initial_calls)
     required_current_call_ids = required_current_information_call_ids(initial_plan, planned_initial_calls)

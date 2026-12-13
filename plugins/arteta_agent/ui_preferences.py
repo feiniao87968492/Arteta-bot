@@ -208,12 +208,14 @@ def _wrap_with_preference(text: str, pref: dict) -> str:
     return styled
 
 
-def snapshot_text_preferences(group_id: str) -> dict:
-    return {
-        "group_id": str(group_id),
-        "rules": get_phrase_preferences(group_id) + _name_highlight_rules(group_id),
-        "body": get_group_preference(group_id, "reply_body"),
-    }
+def snapshot_text_preferences(group_id: str, policy_snapshot=None) -> dict:
+    policy_snapshot = policy_snapshot or behavior_policy.snapshot_policy_state(group_id)
+    with behavior_policy.policy_read_snapshot(policy_snapshot):
+        return {
+            "group_id": str(group_id),
+            "rules": get_phrase_preferences(group_id) + _name_highlight_rules(group_id),
+            "body": get_group_preference(group_id, "reply_body"),
+        }
 
 
 def apply_text_preferences(text: str, group_id: str, snapshot=None) -> str:

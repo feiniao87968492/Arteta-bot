@@ -7,6 +7,9 @@ import time
 from pathlib import Path
 
 
+LOCK_TIMEOUT_SECONDS = 0.05
+
+
 def sqlite_path() -> Path:
     configured = os.environ.get("ARTETA_AGENT_BEHAVIOR_POLICY_DB_PATH")
     if configured:
@@ -37,7 +40,7 @@ def legacy_primary_path():
 
 
 def _enable_wal(conn):
-    deadline = time.monotonic() + 30.0
+    deadline = time.monotonic() + 0.25
     while True:
         try:
             conn.execute("PRAGMA journal_mode=WAL")
@@ -50,7 +53,7 @@ def _enable_wal(conn):
 
 def _schema_ready(conn):
     tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    if not {"behavior_policies", "behavior_phrase_styles", "behavior_policy_migrations"} <= tables:
+    if not {"behavior_policies", "behavior_phrase_styles", "behavior_policy_migrations", "behavior_policy_pending_sources"} <= tables:
         return False
     columns = {row[1] for row in conn.execute("PRAGMA table_info(behavior_phrase_styles)")}
     policy_columns = {row[1] for row in conn.execute("PRAGMA table_info(behavior_policies)")}
@@ -92,9 +95,9 @@ def preserve_legacy_backup(path, content):
 def connect():
     path = sqlite_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), timeout=30.0, isolation_level=None)
+    conn = sqlite3.connect(str(path), timeout=LOCK_TIMEOUT_SECONDS, isolation_level=None)
     try:
-        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA busy_timeout=50")
         if conn.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
             _enable_wal(conn)
         if _schema_ready(conn):
@@ -103,8 +106,6 @@ def connect():
         if _schema_ready(conn):
             conn.execute("COMMIT")
             return conn
-        had_policies = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='behavior_policies'").fetchone())
-        had_migrations = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='behavior_policy_migrations'").fetchone())
         conn.execute("""CREATE TABLE IF NOT EXISTS behavior_policies (
             group_id TEXT NOT NULL, policy_key TEXT NOT NULL, value_json TEXT NOT NULL,
             mode TEXT NOT NULL, reason TEXT NOT NULL, source TEXT NOT NULL,
@@ -114,6 +115,8 @@ def connect():
             remaining_turns INTEGER NULL, mode TEXT NOT NULL DEFAULT 'soft', PRIMARY KEY (group_id, phrase))""")
         conn.execute("""CREATE TABLE IF NOT EXISTS behavior_policy_migrations (
             source_path TEXT PRIMARY KEY, rejected_count INTEGER NOT NULL DEFAULT 0)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS behavior_policy_pending_sources (
+            source_path TEXT PRIMARY KEY, backup_path TEXT NOT NULL, content_hash TEXT NOT NULL)""")
         policy_columns = {row[1] for row in conn.execute("PRAGMA table_info(behavior_policies)")}
         if "revision" not in policy_columns:
             conn.execute("ALTER TABLE behavior_policies ADD COLUMN revision TEXT NOT NULL DEFAULT ''")
@@ -132,9 +135,6 @@ def connect():
                 except (ValueError, TypeError):
                     mode = "hard"
                 conn.execute("UPDATE behavior_phrase_styles SET mode=? WHERE group_id=? AND phrase=?", (mode, group_id, phrase))
-        source = legacy_primary_path()
-        if had_policies and not had_migrations and source.with_name(source.name + ".bak").exists():
-            conn.execute("INSERT OR IGNORE INTO behavior_policy_migrations (source_path) VALUES (?)", (str(source.resolve()),))
         conn.execute("COMMIT")
         return conn
     except BaseException:

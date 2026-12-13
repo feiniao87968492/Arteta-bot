@@ -51,7 +51,7 @@ def test_three_sources_migrate_once_into_nonempty_store_and_keep_exact_backups(t
     }}})
     write_json(paths[2], {"groups": {"one": {"tools": {
         "solve_math_question": {"remaining_turns": 1, "reason": "legacy ban"},
-        "expired_tool": {"remaining_turns": 0},
+        "expired_tool": {"remaining_turns": -1},
     }}}})
     originals = [path.read_bytes() for path in paths]
 
@@ -139,6 +139,9 @@ def test_invalid_policy_values_never_write(key, value):
     with pytest.raises(ValueError):
         policy.set_group_policy("one", key, value)
     assert policy.list_group_policies("one") == {}
+    with sqlite3.connect(str(store.sqlite_path())) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM behavior_policies").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM behavior_phrase_styles").fetchone()[0] == 0
 
 
 @pytest.mark.parametrize("key", sorted(policy.OPERATIONAL_KEYS) + ["progress.enabled"])
@@ -244,6 +247,9 @@ def test_protected_key_variants_and_injected_phrase_metadata_are_rejected(key, v
         policy.set_group_policy("one", key, value)
     assert policy.list_group_policies("one") == {}
     assert policy.get_phrase_styles("one") == []
+    with sqlite3.connect(str(store.sqlite_path())) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM behavior_policies").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM behavior_phrase_styles").fetchone()[0] == 0
 
 
 def event_context(role="member", event_user="user", sender_user="user", event_group="one"):
@@ -360,7 +366,7 @@ def test_existing_sqlite_phrase_table_is_upgraded_without_losing_data(tmp_path, 
     assert policy.get_phrase_styles("one") == [{"phrase": "focus", "color": "red"}]
 
 
-def test_previous_sqlite_import_backup_marks_only_previously_imported_source(tmp_path, monkeypatch):
+def test_previous_sqlite_backup_alone_does_not_skip_unimported_source(tmp_path, monkeypatch):
     database = tmp_path / "existing.db"
     source = tmp_path / "policy.json"
     ui_source = tmp_path / "ui.json"
@@ -375,7 +381,7 @@ def test_previous_sqlite_import_backup_marks_only_previously_imported_source(tmp
             group_id TEXT NOT NULL, policy_key TEXT NOT NULL, value_json TEXT NOT NULL,
             mode TEXT NOT NULL, reason TEXT NOT NULL, source TEXT NOT NULL,
             remaining_turns INTEGER NULL, PRIMARY KEY (group_id, policy_key))""")
-    assert policy.get_group_policy("one", "emoji.enabled") == {}
+    assert policy.get_group_policy("one", "emoji.enabled")["value"] is False
     assert policy.get_render_preference("one", "reply_body") == {"color": "red"}
     with sqlite3.connect(str(database)) as conn:
         assert conn.execute("SELECT COUNT(*) FROM behavior_policy_migrations").fetchone()[0] == 2

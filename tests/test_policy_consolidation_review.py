@@ -126,6 +126,8 @@ def test_direct_tool_handler_rejects_invalid_tool_disable_expiry(ttl):
     with pytest.raises(ValueError):
         tools.update_behavior_policy(context(), "tool.send_mood_emoji.disabled", value_json="true", ttl_turns=ttl)
     assert policy.list_group_policies("one") == {}
+    with sqlite3.connect(str(store.sqlite_path())) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM behavior_policies").fetchone()[0] == 0
 
 
 def test_ordinary_finite_tool_disable_expires_and_admin_can_recover_self_disabled_policy_tool():
@@ -180,6 +182,17 @@ def test_runtime_model_schema_can_show_and_restore_canonical_and_retired_policy_
     from plugins.arteta_agent import planner
     from plugins.arteta_agent.providers import chat_completion
     from plugins.arteta_agent.registry import ToolSpec, register_tool
+    from plugins.arteta_agent import service
+
+    service_requests = []
+    original_service = service.run_agent_request
+
+    async def traced_service(request):
+        assert isinstance(request, service.AgentRequest)
+        service_requests.append(request)
+        return await original_service(request)
+
+    monkeypatch.setattr(planner, "run_agent_request", traced_service)
 
     clear_registry()
     tools.register_tools()
@@ -217,6 +230,8 @@ def test_runtime_model_schema_can_show_and_restore_canonical_and_retired_policy_
         [{"role": "user", "content": "查看并恢复本群的行为策略"}], ctx, "unused", "unused", max_rounds=6,
     ))
     assert answer == "已检查本群策略。"
+    assert len(service_requests) == 1
+    assert service_requests[0].ctx is ctx
     assert len(requests) == 5
     if authorized:
         assert any("当前群行为策略" in observation for observation in observations)

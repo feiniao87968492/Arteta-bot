@@ -50,10 +50,10 @@ markers remain evidence of a previous import for every kind at that path, so an
 upgrade cannot resurrect previously deleted or expired data.
 
 For databases created by the previous opt-in SQLite implementation, the old
-selected JSON source's `.bak` is treated as evidence of an already completed
-import when the new migration table is first created. Only that source is marked;
-other newly discovered sources still migrate. This prevents previously expired
-or deleted old SQLite policies from returning after upgrade.
+selected JSON source's `.bak` is not treated as proof of a completed import. A
+source-kind-qualified migration marker is the evidence; a legacy path-only
+marker is retained as evidence for the old source and prevents resurrection,
+while independently discovered kind-qualified sources can still migrate.
 
 Sources remain untouched. A backup is written to a same-directory temporary file,
 flushed/fsynced and byte-verified, then published atomically through a
@@ -62,7 +62,10 @@ if `.bak` contains different or partial bytes, it remains untouched and the new
 snapshot uses `.bak.<sha256>`. A mismatching content-addressed backup causes an
 error and rollback. Filesystems must support same-directory hard-link creation;
 publication failure rolls back the import and marker without publishing a
-partially written backup. Temporary files are cleaned after ordinary failures.
+partially written backup. A durable pending-source row retains the verified
+backup path and hash if the source disappears during the final check; a later
+read recovers only from matching bytes and fails closed when the backup is
+damaged. Temporary files are cleaned after ordinary failures.
 
 Source bytes are read again immediately before committing the marker. Observed
 changes roll back imported rows and retry at most three times; repeated edits
@@ -88,8 +91,14 @@ added/replaced while a request runs retain their full next-turn budget. Repeatin
 the same active temporary value does not restart its countdown. Omitted TTL
 preserves an existing remaining TTL; explicit zero requests a permanent policy.
 Omitted mode preserves the existing mode; explicit soft/hard remains an authorized
-mode change when appropriate. Group IDs remain part of every policy/phrase
-primary key and read/write query.
+mode change when appropriate. Canonical `update_behavior_policy` accepts
+`renew=true` only with a positive explicit `ttl_turns`; it creates a new revision
+and intentionally starts that finite policy's budget again. The default
+`renew=false` preserves an active same-value temporary policy's remaining budget.
+Renewal does not weaken hard policies, remove permanent tool blocks, bypass group
+scope, or bypass administrator checks. Compatibility setters retain
+omission-as-patch semantics and do not silently renew. Group IDs remain part of
+every policy/phrase primary key and read/write query.
 
 The response snapshots its body/phrase/name styles before TTL consumption and
 passes that group-bound snapshot to the chat rendering call. Last-turn styles
@@ -168,7 +177,7 @@ phrase routing, memory fact preservation, TTL runtime consumption, retired-tool
 blocks, hard-policy overwrite refusal, spoofed roles, superusers, protected
 boolean values, interval bounds, and leading-zero colors.
 
-The original focused pytest selection passed **466 tests** across consolidation, existing
+The original focused pytest selection plus current-head regressions passed **548 tests** across consolidation, existing
 policy-store, routing, registry, runtime, science, planning, long-form policy,
 and runtime-progress tests. The first expanded run exposed a real first-WAL
 initialization race; the final run includes its bounded-retry fix and failure
@@ -184,7 +193,9 @@ Python file.
 
 ## Follow-up review coverage
 
-`tests/test_policy_consolidation_review.py` adds hard-setter and corrupt-style
+`tests/test_policy_current_review.py` adds explicit renewal, identity-bound
+admin checks, pending-source recovery, consistent request snapshots, bounded
+writer contention, and actual chat snapshot forwarding. `tests/test_policy_consolidation_review.py` adds hard-setter and corrupt-style
 repair cases, independent mode migration, actual WAL reads while another
 connection holds `BEGIN IMMEDIATE`, shared-file kind identities and old marker
 preservation, stale/partial backups, backup publication rollback, edited-source
@@ -206,7 +217,7 @@ Final follow-up verification on 2026-12-13:
 
 ```text
 python -m pytest tests/test_policy_ttl_review.py tests/test_policy_consolidation_review.py tests/test_policy_consolidation.py tests/test_arteta_agent_behavior_policy_store.py tests/test_arteta_agent_routing.py tests/test_arteta_agent_registry.py tests/test_arteta_agent_runtime.py tests/test_arteta_agent_science.py tests/test_arteta_agent_planning.py tests/test_arteta_agent_long_form_policy.py tests/test_arteta_agent_runtime_progress.py tests/test_chat_historical_properties.py -q --tb=short
-526 passed in 78.91s (original 466-test selection, 55 review regressions and 5 chat properties)
+548 passed in the final focused selection (original 466-test selection plus current-head regressions and chat properties)
 
 python tools/verify_features.py --suite agent_registry --suite agent_permissions --suite agent_loop --case phase3_safe_write_tools --case forces_ui_preference_tool --case forces_reply_body_ui_preference_tool
 3 selected cases passed; artifacts/verify/20261213-151347/report.json
