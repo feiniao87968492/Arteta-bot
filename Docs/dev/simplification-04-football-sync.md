@@ -561,3 +561,19 @@ fixture，修正后为 160 passed / 1 failed（新证据测试未计入口 strip
 首轮 231 passed / 2 failed，差异是正常摘要状态 pending→written，fixture 在
 快照前明确完成摘要以隔离清理行为，保留完整行相等断言；聚焦 8 项通过，最后
 完整 235 项通过。未删去失败用例或放宽清理失败、恢复和交错写入断言。
+
+### 长时间存储阻塞的恢复边界
+
+同步与 write-through 的 SQLite/Chroma 阶段在 executor 工作线程运行。取消等待会
+继续排空已开始的线程，并在其结束前保留共享文件租约；Python 无法安全强杀一个
+仍可能写数据库的线程，因此不会用超时假称底层写入已停止，也不会提前解锁。
+若后端操作永久挂起，运维应停止并排空所有旧版及新版写入进程；必要时终止持有
+卡住线程的进程，确认进程退出后再启动服务，核对 sync 审计、SQLite 恢复行及
+Chroma 一致性，并运行受权限保护的 retry/rebuild。操作系统会在进程关闭文件句柄
+后释放租约。不要仅删除锁文件或在旧 worker 仍运行时手动重试。
+
+`test_actual_sync_storage_keeps_heartbeats_provider_loop_and_lease_until_worker_done`
+实际阻塞初始化、清理、摄入、摘要与审计阶段，验证 heartbeat 持续、provider 仍在
+原事件循环、竞争同步/维护被拒，并在重复取消后确认线程完成前任务及租约仍存活；
+线程恢复后验证审计/事实/向量并确认租约可重新获取。本次针对该测试单项 10 passed，
+相关同步、恢复、审计与编排测试 146 passed；这不是 Python 3.8 运行时环境测试。
