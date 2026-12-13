@@ -1,4 +1,6 @@
 import asyncio
+import copy
+import sqlite3
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -246,15 +248,25 @@ def test_empty_explicit_requests_are_audited_noop_without_index_or_source_access
     module = load_module()
     service = make_service(module, tmp_path)
     assert asyncio.run(service.run_sync(now=NOW)).inserted_items == 1
-    rows = service.sqlite_store.list_recent_items(90, now=NOW)
-    vectors = list(service.chroma_store.collection.added)
+    old_time = NOW - (service.retention_days + 1) * 86400
+    expired = news_item(module, "expired-noop", old_time)
+    expired_id = service.chroma_store.add_item(expired)
+    assert service.sqlite_store.insert_pending_item(expired, expired_id)
+    digest_id = service.chroma_store.add_digest([expired], old_time)
+    with sqlite3.connect(service.sqlite_store.db_path) as conn:
+        rows = conn.execute("SELECT * FROM football_news_items ORDER BY id").fetchall()
+    vectors = copy.deepcopy(service.chroma_store.collection.added)
     monkeypatch.setattr(service.chroma_store, "initialize", lambda: pytest.fail("no-op index initialization"))
+    monkeypatch.setattr(service, "discover", lambda *unused: pytest.fail("no-op source access"))
     result = asyncio.run(service.run_sync(requests=[], now=NOW + 60))
     assert result.run.status == "success" and result.run.query_count == 0
     assert result.sources_attempted == 0 and result.inserted_items == 0
     assert service.sqlite_store.latest_sync_run()["run_id"] == result.run.run_id
-    assert service.sqlite_store.list_recent_items(90, now=NOW + 60) == rows
+    with sqlite3.connect(service.sqlite_store.db_path) as conn:
+        assert conn.execute("SELECT * FROM football_news_items ORDER BY id").fetchall() == rows
     assert service.chroma_store.collection.added == vectors
+    assert service.chroma_store.contains_item(expired_id)
+    assert service.chroma_store.contains_item(digest_id)
 
 
 def test_direct_structured_import_applies_sqlite_compat_before_lazy_chroma_import():

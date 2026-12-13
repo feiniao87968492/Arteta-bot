@@ -6,13 +6,66 @@ import pytest
 
 from plugins.arteta_football_intelligence.schema import (
     FOOTBALL_NEWS_NEW_COLUMNS,
+    INDEX_STATUSES,
     MIGRATION_VERSION,
     ensure_football_intelligence_schema,
 )
+from plugins.arteta_football_intelligence.storage import FootballNewsSQLiteStore
 
 
 def _columns(conn, table_name):
     return {row[1] for row in conn.execute("PRAGMA table_info(%s)" % table_name)}
+
+
+@pytest.mark.parametrize("invalid_status", [None, "", "unknown", "READY", 0])
+def test_v4_index_state_upgrade_preserves_facts_and_enforces_store_and_sql_writes(tmp_path, invalid_status):
+    path = str(tmp_path / "index-states.db")
+    store = FootballNewsSQLiteStore(path)
+    store.initialize()
+    with sqlite3.connect(path) as conn:
+        conn.execute("DROP TRIGGER football_news_index_status_insert")
+        conn.execute("DROP TRIGGER football_news_index_status_update")
+        conn.execute("UPDATE football_schema_migrations SET version='football_intelligence_v4'")
+        for identity, status in [("invalid", invalid_status)] + [(status, status) for status in INDEX_STATUSES]:
+            conn.execute(
+                "INSERT INTO football_news_items "
+                "(chroma_id,url,title,source,category,summary,published_at,fetched_at,content_hash,index_status,digest_status,updated_at) "
+                "VALUES (?,?,?,'source','other','original summary',100,200,?,?,'written',300)",
+                (identity, "https://example.test/" + identity, identity, identity, status),
+            )
+        conn.commit()
+        fields = "id,chroma_id,url,title,source,category,summary,published_at,fetched_at,content_hash,digest_status,updated_at"
+        before = conn.execute("SELECT " + fields + " FROM football_news_items ORDER BY id").fetchall()
+        ensure_football_intelligence_schema(conn)
+        ensure_football_intelligence_schema(conn)
+        assert conn.execute("SELECT " + fields + " FROM football_news_items ORDER BY id").fetchall() == before
+        assert conn.execute("SELECT index_status FROM football_news_items ORDER BY id").fetchall() == [
+            ("pending",), *[(status,) for status in INDEX_STATUSES],
+        ]
+        for retry_attempt in (False, True):
+            with pytest.raises(ValueError, match="invalid football index status"):
+                store.mark_index_status("invalid", invalid_status, retry_attempt=retry_attempt)
+        assert conn.execute("SELECT index_status,updated_at FROM football_news_items WHERE chroma_id='invalid'").fetchone() == ("pending", 300)
+        with pytest.raises(sqlite3.IntegrityError, match="invalid football index status"):
+            conn.execute("UPDATE football_news_items SET index_status=? WHERE chroma_id='invalid'", (invalid_status,))
+        conn.rollback()
+        with pytest.raises(sqlite3.IntegrityError, match="invalid football index status"):
+            conn.execute(
+                "INSERT INTO football_news_items "
+                "(chroma_id,url,title,source,category,published_at,fetched_at,content_hash,index_status) "
+                "VALUES ('new','https://example.test/new','new','source','other',100,200,'new',?)",
+                (invalid_status,),
+            )
+        conn.rollback()
+        for status in INDEX_STATUSES:
+            store.mark_index_status("invalid", status)
+            assert conn.execute("SELECT index_status FROM football_news_items WHERE chroma_id='invalid'").fetchone() == (status,)
+        conn.execute("DROP TRIGGER football_news_index_status_update")
+        conn.execute("UPDATE football_news_items SET index_status=? WHERE chroma_id='invalid'", (invalid_status,))
+        conn.commit()
+        ensure_football_intelligence_schema(conn)
+        assert conn.execute("SELECT index_status FROM football_news_items WHERE chroma_id='invalid'").fetchone() == ("pending",)
+    assert "invalid" in [row["chroma_id"] for row in store.list_index_repair_items()]
 
 
 def _indexes(conn):

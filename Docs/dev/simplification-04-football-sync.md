@@ -737,3 +737,31 @@ service 在进入 orchestrator 前也转换了 null，已在实际服务边界�
 `60 passed / 1 failed` 是旧测试仍要求来源接收同一个 null request，已改验真实
 限额副本及原 request 未被改写。最终完整选择全部通过。没有执行真实 Chroma、
 来源网络、QQ、Python 3.8 runtime 或部署验证。
+
+### 66d71f5 三条复审修复
+
+索引状态在 store 与 SQLite 两层统一限制为 `pending`、`ready`、`failed`、
+`cleanup_pending`。`mark_index_status` 对空值、未知值等直接拒绝，不改状态或
+重试时间；数据库 insert/update 触发器使用相同的模块常量。schema v5 经现有
+串行迁移把历史无效状态改成可修复的 pending，保留其他事实列、ID、时间、
+digest 状态和合法 cleanup_pending，不重建事实表。缺失触发器也会修复；完整
+已迁移库仍走只读快速返回。旧 v2 测试 fixture 去掉新触发器以保持真实旧版形态。
+
+write-through 的实际 executor future 现在经 shield 等待，并注册完成观察回调。
+调用方取消或超时后，worker 仍在原有 finally 中释放租约；晚到的失败会记录一次
+净化、限长的异常类型，不输出异常正文、URL、来源内容或凭据。没有强杀线程、
+提前释放租约或重放已开始的写入。真实线程测试覆盖取消/超时与晚到成功/失败：
+暂停 default-store 初始化时竞争租约失败；释放线程后成功事实可见或失败安全
+日志可见，并可重新取锁，无未观察 future 异常。
+
+空显式请求测试加入真实过期 SQLite 事实、对应向量和过期 digest 向量，且事实
+仍有 pending digest 义务。执行后逐列比较全部事实、深拷贝比较全部向量并核验
+两种过期向量仍存在，同时禁止初始化索引和访问来源。这样即使错误链路先清理
+过期数据再返回，也无法通过该测试；空请求仍只新增审计 run。
+
+本轮聚焦 `33 passed in 2.25s`，完整足球选择 `295 passed in 29.06s`（上一轮
+286 加 9 个新参数化用例），相关 tools/help/registry/零限额选择
+`209 passed in 3.79s`；54 个文件通过 Python 3.8 grammar/annotation 静态检查，
+不是原生 Python 3.8 执行。测试均首跑通过，使用临时 SQLite/fake Chroma/本机
+线程，无实际来源网络、QQ、生产数据或部署。Task05/07 合并须保留 v5 状态迁移、
+cleanup_pending 语义及 worker 自持租约；当前 head 实质 bot review 仍需独立通过。

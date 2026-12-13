@@ -32,6 +32,8 @@ def test_old_v2_schema_with_triggers_is_upgraded_before_current_queries(tmp_path
             conn.execute("ALTER TABLE football_sync_runs DROP COLUMN lease_owner")
         else:
             conn.execute("DROP INDEX idx_football_news_digest_retry")
+        conn.execute("DROP TRIGGER football_news_index_status_insert")
+        conn.execute("DROP TRIGGER football_news_index_status_update")
         assert conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger'").fetchone()[0] == 4
         before = conn.execute("SELECT title,url,chroma_id,fetched_at,published_at,content_hash,index_status,digest_status FROM football_news_items").fetchall()
     store.initialize()

@@ -3,7 +3,9 @@ import time
 from typing import Iterable, Set, Tuple
 
 
-MIGRATION_VERSION = "football_intelligence_v4"
+MIGRATION_VERSION = "football_intelligence_v5"
+INDEX_STATUSES = ("pending", "ready", "failed", "cleanup_pending")
+INDEX_STATUS_SQL = "(" + ", ".join("'%s'" % status for status in INDEX_STATUSES) + ")"
 
 FOOTBALL_NEWS_NEW_COLUMNS = [
     ("canonical_url", "TEXT DEFAULT ''"),
@@ -158,6 +160,23 @@ def _ensure_digest_status(conn: sqlite3.Connection, normalize_existing: bool) ->
     )
 
 
+def _ensure_index_status(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "UPDATE football_news_items SET index_status = 'pending' "
+        "WHERE index_status IS NULL OR index_status NOT IN " + INDEX_STATUS_SQL
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS football_news_index_status_insert BEFORE INSERT ON football_news_items "
+        "WHEN NEW.index_status IS NULL OR NEW.index_status NOT IN " + INDEX_STATUS_SQL + " "
+        "BEGIN SELECT RAISE(ABORT, 'invalid football index status'); END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS football_news_index_status_update BEFORE UPDATE OF index_status ON football_news_items "
+        "WHEN NEW.index_status IS NULL OR NEW.index_status NOT IN " + INDEX_STATUS_SQL + " "
+        "BEGIN SELECT RAISE(ABORT, 'invalid football index status'); END"
+    )
+
+
 def _create_indexes(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_football_news_index_repair "
@@ -216,9 +235,10 @@ def ensure_football_intelligence_schema(conn: sqlite3.Connection) -> None:
         triggers = conn.execute(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name IN "
             "('football_news_digest_status_insert', 'football_news_digest_status_update', "
-            "'football_news_dedupe_content', 'football_news_dedupe_content_update')",
+            "'football_news_dedupe_content', 'football_news_dedupe_content_update', "
+            "'football_news_index_status_insert', 'football_news_index_status_update')",
         ).fetchone()[0]
-        if triggers == 4:
+        if triggers == 6:
             return
     if not conn.in_transaction:
         conn.execute("BEGIN IMMEDIATE")
@@ -229,6 +249,7 @@ def ensure_football_intelligence_schema(conn: sqlite3.Connection) -> None:
     ).fetchone() is not None
     _add_missing_columns(conn, FOOTBALL_NEWS_NEW_COLUMNS)
     _ensure_digest_status(conn, normalize_existing=not migrated)
+    _ensure_index_status(conn)
     _create_story_table(conn)
     _create_sync_tables(conn)
     _create_indexes(conn)

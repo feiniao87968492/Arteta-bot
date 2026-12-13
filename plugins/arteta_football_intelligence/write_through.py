@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
@@ -175,8 +176,17 @@ async def ingest_tool_observation(
         entity_catalog = load_entity_catalog(settings.entity_config_path)
 
     items = [candidate_to_item(candidate, source_config, entity_catalog, fetched_at=current) for candidate in candidates]
+    def report_completion(done):
+        if not done.cancelled():
+            error = done.exception()
+            if error is not None:
+                cause = re.sub(r"[^A-Za-z0-9_]", "", type(error).__name__)[:64]
+                LOGGER.warning("[FootballWriteThrough] worker failed cause=%s", cause)
+
     for attempt in range(WRITE_LEASE_ATTEMPTS):
-        completed = await asyncio.get_running_loop().run_in_executor(None, _ingest_under_lease, sqlite_store, chroma_store, items, current)
+        worker = asyncio.get_running_loop().run_in_executor(None, _ingest_under_lease, sqlite_store, chroma_store, items, current)
+        worker.add_done_callback(report_completion)
+        completed = await asyncio.shield(worker)
         if completed is not None:
             completed.rejected += result.rejected
             for reason in result.reason_codes:

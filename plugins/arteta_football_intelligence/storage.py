@@ -9,7 +9,7 @@ from contextlib import closing
 from typing import Dict, List, Optional
 
 from .models import FootballSyncRun
-from .schema import ensure_football_intelligence_schema
+from .schema import INDEX_STATUSES, ensure_football_intelligence_schema
 from .run_lease import SyncRunLease
 from .config import load_settings
 
@@ -124,18 +124,20 @@ class FootballNewsSQLiteStore(object):
             conn.close()
 
     def mark_index_status(self, chroma_id: str, status: str, retry_attempt: bool = False) -> None:
+        if status not in INDEX_STATUSES:
+            raise ValueError("invalid football index status")
         conn = sqlite3.connect(self.db_path)
         try:
             if retry_attempt:
                 conn.execute(
                     "UPDATE football_news_items SET index_status = ?, updated_at = MAX(?, "
                     "COALESCE((SELECT MAX(updated_at) + 1 FROM football_news_items), 0)) WHERE chroma_id = ?",
-                    (str(status or "pending"), int(time.time()), chroma_id),
+                    (status, int(time.time()), chroma_id),
                 )
             else:
                 conn.execute(
                     "UPDATE football_news_items SET index_status = ?, updated_at = ? WHERE chroma_id = ?",
-                    (str(status or "pending"), int(time.time()), chroma_id),
+                    (status, int(time.time()), chroma_id),
                 )
             conn.commit()
         finally:

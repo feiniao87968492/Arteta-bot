@@ -1,6 +1,8 @@
 import asyncio
 import inspect
 import json
+import logging
+import threading
 from dataclasses import replace
 from pathlib import Path
 
@@ -56,6 +58,73 @@ def source_result(url="https://www.arsenal.com/news/saka-update"):
             }],
         },
     )
+
+
+@pytest.mark.parametrize("interruption", ["cancel", "timeout"])
+@pytest.mark.parametrize("fails", [False, True])
+def test_cancelled_write_through_observes_worker_outcome_and_keeps_lease(tmp_path, monkeypatch, caplog, interruption, fails):
+    from plugins.arteta_football_intelligence import write_through
+    from plugins.arteta_football_intelligence.run_lease import SyncRunLease
+
+    store = FootballNewsSQLiteStore(str(tmp_path / "news.db"))
+    store.initialize()
+    chroma = RecordingChromaStore()
+    entered, release = threading.Event(), threading.Event()
+    secret = "token=private-test-secret https://private.example/path"
+
+    def default_stores():
+        entered.set()
+        assert release.wait(timeout=5)
+        if fails:
+            raise RuntimeError(secret)
+        return store, chroma
+
+    monkeypatch.setattr(write_through, "storage_paths", lambda: (store.db_path, "unused"))
+    monkeypatch.setattr(write_through, "_default_stores", default_stores)
+    loop_errors = []
+
+    async def run():
+        asyncio.get_running_loop().set_exception_handler(lambda loop, context: loop_errors.append(context))
+        task = asyncio.create_task(write_through.ingest_tool_observation(
+            "web_search", source_result(), {"is_football": True, "is_group": True}, now=1780000000,
+        ))
+        try:
+            async def started():
+                while not entered.is_set():
+                    await asyncio.sleep(0.001)
+
+            await asyncio.wait_for(started(), 2)
+            if interruption == "cancel":
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(task, 0.01)
+            assert not SyncRunLease(store.db_path).acquire()
+        finally:
+            release.set()
+
+        async def completed():
+            while True:
+                outcome = any("worker failed" in record.message for record in caplog.records) if fails else bool(chroma.items)
+                lease = SyncRunLease(store.db_path)
+                if lease.acquire():
+                    lease.release()
+                    if outcome:
+                        return
+                await asyncio.sleep(0.001)
+
+        await asyncio.wait_for(completed(), 2)
+        await asyncio.sleep(0)
+
+    with caplog.at_level(logging.WARNING, logger=write_through.__name__):
+        asyncio.run(run())
+    messages = [record.message for record in caplog.records if "worker failed" in record.message]
+    assert messages == (["[FootballWriteThrough] worker failed cause=RuntimeError"] if fails else [])
+    assert "private-test-secret" not in caplog.text and secret not in caplog.text
+    assert store.count_news_items() == (0 if fails else 1)
+    assert loop_errors == []
 
 
 def test_write_through_ingests_structured_football_web_source(tmp_path):
