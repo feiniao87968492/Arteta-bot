@@ -1,0 +1,138 @@
+# Task 10 — per-group report subscriptions
+
+## Divergence check and convergence
+
+The audit covered daily message collection, scheduled daily/weekly jobs, manual
+aliases, Agent draft tools, policy writes, multi-bot memberships, power changes
+during generation/delivery, renderer fallbacks, daily calendar windows, shared
+knowledge writes, and failure preservation. Previously enabled schedules sent to
+all discovered groups; daily could generate/send once per bot, and weekly
+overwrote each bot's membership list before a bot-by-group send loop. The weekly
+knowledge save result was ignored, and its direct overwrite could damage the
+previous knowledge file on failure.
+
+`plugins.arteta_reports` now supplies pure shared settings, SQLite draft storage,
+calendar windows, member routing, authorization and guarded delivery. Importing
+it neither registers matchers nor calls `get_driver`. Existing daily collection
+and generation, weekly sources and model routing remain in their owning modules.
+The old weekly `publish_to_groups` function is a compatibility adapter to guarded
+delivery; the unused `_generate_and_save` chain is removed. There is no second
+configuration file or replacement policy database.
+
+## Policy and permissions
+
+The canonical behavior policy API owns exactly these boolean keys:
+
+- `reports.daily.subscribed`, default false.
+- `reports.weekly.subscribed`, default false.
+- `reports.daily.draft_only`, default false.
+- `reports.weekly.draft_only`, default false.
+
+Only literal boolean true subscribes a group. Malformed stored draft-only values
+fail closed for publication. Unknown report keys and nonboolean writes are
+rejected. Settings are read for the exact current group without global fallback.
+Both the generic policy tool's direct handler and executor permission layer
+enforce administrator identity. The report settings command uses the same
+`policy_admin_allowed` contract: trusted server admin, NoneBot superuser, or a
+matching current-group event and matching sender with owner/admin role. Report
+writes require an actual group scope; ordinary users can show settings and
+generate Agent text drafts but cannot opt in a group or manually publish.
+
+`/报告设置` (alias `/报表设置`) shows both report kinds. Updates accept, for
+example, `/报告设置 日报 订阅 true` or `/报告设置 周报 仅草稿 true`.
+These settings are independent of the global `daily_summary_enabled` and
+`weekly_news_enabled` scheduler kill switches, which remain effective.
+
+## Draft and publish behavior
+
+`report_drafts` is an additive SQLite table in `ARTETA_DB_PATH` (existing default
+`arsenal_data.db`), keyed by group and daily/weekly kind. It retains the latest
+successful full text, including across restarts; failed generation leaves the
+previous draft intact. No old messages, profiles, policy values or knowledge
+files are migrated or deleted by this change. Existing seven-day message
+retention remains, with local calendar boundaries instead of fixed 86400-second
+days. Collection is independent of report subscription and power.
+
+Subscribed scheduled groups generate drafts. A draft-only group receives no
+report delivery. Weekly sources/model run once for the eligible group set, and
+each group's copy is saved independently. Daily reads only the selected group's
+messages. Unsubscribed or nonmember groups cause no report generation. Bot
+memberships are unioned, selecting one actual member bot per group; failed
+membership lookups do not discard other bots' groups. No second bot retries a
+partially delivered report.
+
+Manual aliases stay `/今日总结`, `/日报`, `/daily` and `/周报`, `/weekly`,
+`/weeklynews`. Without arguments they generate and publish only to the requesting
+group. `草稿` generates/saves without publishing report content; the command
+returns a short saved-status acknowledgement. `发布` sends the current group's
+previous draft without regenerating it. Explicit manual publication is an
+administrator action independent of subscription/draft-only schedule preferences;
+it neither subscribes a group nor changes its setting. The compatibility publish
+adapter requires an authorized context for this manual exception and rejects any
+target list other than that single current group. Calls without a context always
+use scheduled subscription gates, including calls with an explicit target list.
+
+Agent summary tools save the current group's draft and return its text only;
+they do not send or change the shared knowledge file. Their existing model
+inputs and current-group message query remain bounded. Power is checked before
+provider work and report publication; every image/continuation chunk rechecks
+power and scheduled subscription/draft-only or current manual authorization.
+
+Delivery uses task11's continuation-aware `send_cream_reply` contract, with an
+additional check in the sender itself. Until that shared module is present, the
+baseline-safe adapter emits the full answer as escaped text segments of at most
+200 Unicode characters (at most 1200 UTF-8 bytes after OneBot escaping). It does
+not truncate the answer, create unbounded images, or retry a failed image/text
+send as a second whole report. Once task11 is merged its Cream primary/PIL
+fallback and full continuation are used automatically. This task does not edit
+the renderer or copy its implementation.
+
+Weekly publication requires an atomic knowledge save: write a unique temporary
+file in the same directory, flush/fsync, then `os.replace`. Failure preserves the
+old file, cleans the temporary file where possible, does not invalidate cache or
+claim knowledge success, and keeps saved group drafts for an explicit retry.
+Draft-only generation never changes shared knowledge. Knowledge saving and QQ
+publication cannot be one transaction: a send failure can follow a successful
+knowledge update and is reported without claiming successful delivery. An
+interrupted multi-chunk send can leave a partial report; no automatic replay is
+performed.
+
+## Verification and integration
+
+Focused executable tests cover default-off independent persistence, current-group
+isolation, administrator/role/superuser permissions, direct-policy and executor
+bypasses, scheduled/manual power guards, draft-only no-send, current-group manual
+publication without subscription, membership union/deduplication, source/provider
+failure, strict knowledge replacement failure, full escaped fallback recovery,
+and revocation between image and continuation. Calendar tests include 23-hour
+and 25-hour DST days through an injected local calendar. Relevant historical
+weekly properties retain their witness names and now exercise the guarded
+compatibility adapter and manual current-group behavior.
+
+Exact final commands and results are recorded in the PR and primary coordinator
+`result-10.json`. Validation is local with isolated SQLite/policy paths and fake
+bots/providers; no live QQ send, NapCat startup, deployment or user runtime-data
+mutation is performed. Python 3.8 AST/annotation checks apply to all changed
+Python files; an actual Python 3.8 runtime is not assumed available.
+
+Final focused pytest selection passed **242 tests** (report subscriptions,
+Agent registry and help). The five selected historical weekly/recorder property
+tests passed separately. The registry verifier's `phase3_safe_write_tools` and
+`phase3_read_tools` cases both passed. All **10 changed Python files** passed
+Python 3.8 AST/annotation checks; CRLF-aware diff whitespace checks passed. Report
+tests also import the real plugins under initialized NoneBot in a subprocess and
+verify command handlers and both scheduled jobs are registered, without starting
+the bot or making any network call.
+
+Merge coupling: task06 owns the authoritative SQLite policy-store migration and
+already includes the four operational report keys and `policy_requires_admin` /
+`policy_admin_allowed` contracts. Preserve its broader validations and store;
+this task only adds the baseline's minimal report key/boolean guards and uses
+the public API. Task09 owns broader power/mute enforcement; keep the per-send
+power/subscription predicate and shared transport argument compatibility.
+Task11 owns Cream rendering/continuation delivery; preserve its full-text recovery
+and public helper interface. Task07 also refactors Agent summary runtime imports;
+retain its pure runtime preparation alongside current-group draft persistence.
+User/help edits affect only report behavior; task14
+owns the integrated documentation audit. Baseline unrelated memory-render and
+historical-witness failures are not changed.

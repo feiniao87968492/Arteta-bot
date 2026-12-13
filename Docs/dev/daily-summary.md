@@ -1,5 +1,12 @@
 # 每日群聊总结 —— 阿尔特塔的更衣室日报
 
+> Task10 更新：以下保留原链路背景；当前订阅/草稿/发布语义以
+> [simplification-10-reports.md](simplification-10-reports.md) 为准。
+> 定时日报默认不订阅，仅明确订阅的群参与；仅草稿设置不发送。
+> `/日报` 只在当前群生成并发布，`/日报 草稿` 只保存，`/日报 发布`
+> 发送本群已存草稿。发布使用统一带逐段权限复查的回复 helper；不再调用
+> tactical-board 作为日报主渲染入口。消息收集和七天保留清理继续工作。
+
 > 日报模型调用现统一走 Magpie `group/artetabot`，不再读取独立 DeepSeek
 > 密钥和模型。接入配置见 [模型路由说明](dashboard-provider-configuration.md)。
 

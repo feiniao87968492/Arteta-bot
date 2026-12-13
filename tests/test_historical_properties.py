@@ -170,6 +170,9 @@ def test_bridge_env_loader_preserves_existing_values(value, existing, quote):
     body=st.text(alphabet="abc中文 *\n", min_size=1, max_size=200),
 )
 def test_weekly_publish_targets_and_text_fallback(groups, manual, fallback, body):
+    from plugins import arteta_reports as reports
+    from nonebot.adapters.onebot.v11 import MessageSegment
+
     sent = []
     queried = []
 
@@ -180,31 +183,38 @@ def test_weekly_publish_targets_and_text_fallback(groups, manual, fallback, body
                 return [{"group_id": group} for group in groups]
             sent.append(kwargs)
 
-    def render(text):
-        if fallback:
-            raise RuntimeError("render unavailable")
-        return b"image"
+    async def cream(sender, text, can_send):
+        if can_send():
+            await sender(MessageSegment.image(b"image"))
+        return can_send()
 
     namespace = selected_functions("plugins/arteta_weekly.py", ["publish_to_groups"], {
         "nonebot": SimpleNamespace(get_bots=lambda: {"bot": Bot()}),
         "date": date, "logger": logging.getLogger("weekly-property"),
-        "text_to_tactical_board": render,
-        "MessageSegment": SimpleNamespace(image=lambda data: ("image", data)),
+        "reports": reports, "is_bot_enabled": lambda: True,
     })
     targets = [groups[0]] if manual else None
-    asyncio.run(namespace["publish_to_groups"](body, group_ids=targets))
-    assert [message["group_id"] for message in sent] == (targets if manual else groups)
+    ctx = ToolContext(bot=Bot(), event=None, group_id=str(groups[0]), user_id="admin", is_admin=True) if manual else None
+    delivery = None if fallback else SimpleNamespace(send_cream_reply=cream)
+    with patch.dict(sys.modules, {"plugins.arteta_reply_delivery": delivery}), \
+            patch.object(reports, "is_bot_enabled", return_value=True), \
+            patch.object(reports, "report_settings", return_value={"subscribed": True, "draft_only": False}):
+        asyncio.run(namespace["publish_to_groups"](body, group_ids=targets, ctx=ctx))
+    expected = targets if manual else groups
+    assert list(dict.fromkeys(message["group_id"] for message in sent)) == expected
     assert len(queried) == (0 if manual else 1)
-    for message in sent:
+    for group in expected:
+        messages = [entry["message"] for entry in sent if entry["group_id"] == group]
         if fallback:
-            assert "[red]" not in message["message"]
-            assert "[blue]" not in message["message"]
+            assert "".join(message.data["text"] for message in messages) == reports.format_report("weekly", body)
         else:
-            assert message["message"] == ("image", b"image")
+            assert all(message.type == "image" for message in messages)
 
 
 @given(group=st.integers(1, 100000), authorized=st.booleans())
 def test_manual_weekly_handler_can_only_publish_to_the_requesting_group(group, authorized):
+    from plugins import arteta_reports as reports
+
     class Finished(Exception):
         pass
 
@@ -216,21 +226,24 @@ def test_manual_weekly_handler_can_only_publish_to_the_requesting_group(group, a
     async def finish(message):
         raise Finished()
 
-    async def report():
+    async def report(group_id):
         return "report"
 
-    async def publish(body, group_ids=None):
+    async def publish(body, group_ids=None, ctx=None):
         published.append((body, group_ids))
+        return 1
 
     namespace = selected_functions("plugins/arteta_weekly.py", ["handle_weekly_manual"], {
         "Bot": object, "GroupMessageEvent": object, "ADMIN_QQ": "admin",
         "weekly_cmd": SimpleNamespace(send=no_op, finish=finish),
-        "_generate_and_save": report, "publish_to_groups": publish,
+        "generate_weekly_draft": report, "publish_to_groups": publish,
+        "CommandArg": lambda: None, "reports": reports, "is_bot_enabled": lambda: True,
+        "save_to_knowledge_base": lambda body: True, "clear_cache": lambda: None,
     })
     event = SimpleNamespace(group_id=group, get_user_id=lambda: "admin" if authorized else "other")
-    with pytest.raises(Finished):
-        asyncio.run(namespace["handle_weekly_manual"](None, event))
-    assert published == ([("report", [group])] if authorized else [])
+    with patch.object(reports, "is_bot_enabled", return_value=True), pytest.raises(Finished):
+        asyncio.run(namespace["handle_weekly_manual"](None, event, SimpleNamespace(extract_plain_text=lambda: "")))
+    assert published == ([("report", [str(group)])] if authorized else [])
 
 
 @given(text=st.text(min_size=1), command=st.sampled_from(["", "/周报 ", "/日报 ", "A ", "塔子 "]))

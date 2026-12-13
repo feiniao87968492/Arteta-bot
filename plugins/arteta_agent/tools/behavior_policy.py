@@ -1,6 +1,7 @@
 from .. import behavior_policy
 from ..context import ToolContext
 from ..registry import ToolSpec, ensure_tool
+from ..permissions import policy_admin_allowed
 
 
 def show_behavior_policy(ctx: ToolContext) -> str:
@@ -16,6 +17,12 @@ def update_behavior_policy(
     reason: str = "",
     mode: str = "soft",
 ) -> str:
+    if behavior_policy.policy_requires_admin(key, mode) and not policy_admin_allowed(ctx):
+        raise PermissionError("报告运营开关和 hard 行为策略需要管理员权限。")
+    if str(key).strip().lower().startswith("reports."):
+        from plugins.arteta_reports import require_current_group
+
+        require_current_group(ctx, admin=True)
     parsed_value = behavior_policy.parse_policy_value(value=value, value_json=value_json)
     item = behavior_policy.set_group_policy(
         ctx.group_id,
@@ -47,16 +54,17 @@ def register_tools() -> None:
     ensure_tool(ToolSpec(
         name="update_behavior_policy",
         description=(
-            "更新当前群的可持久化行为策略。只用于软行为偏好，不用于绕过权限。"
+            "更新当前群的可持久化行为偏好及受管理员控制的报告运营策略，不用于绕过权限。"
             "例如 emoji.enabled=false、progress.enabled=true、reply.default_detail_mode=expanded、"
             "tool.send_mood_emoji.disabled=true、render.reply_body={...}。"
+            "管理员可设置 reports.daily/weekly.subscribed 和 draft_only（布尔值，仅当前群）。"
         ),
         parameters={
             "type": "object",
             "properties": {
                 "key": {
                     "type": "string",
-                    "description": "策略键；允许 emoji.*、progress.*、render.*、reply.*、trace.*、tool.* 这类软行为策略",
+                    "description": "软行为策略键，或管理员 reports.daily/weekly.subscribed、reports.daily/weekly.draft_only 布尔运营设置",
                 },
                 "value": {
                     "type": "string",

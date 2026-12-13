@@ -9,6 +9,26 @@ def group_scope_allowed(ctx: ToolContext, args: dict) -> bool:
     return bool(ctx.is_admin) or target_group == str(ctx.group_id)
 
 
+def policy_admin_allowed(ctx: ToolContext) -> bool:
+    if ctx.is_admin:
+        return True
+    event = ctx.event
+    if event is None or str(getattr(event, "user_id", "")) != str(ctx.user_id):
+        return False
+    if ctx.is_group and str(getattr(event, "group_id", "")) != str(ctx.group_id):
+        return False
+    try:
+        from nonebot import get_driver
+
+        if str(ctx.user_id) in {str(user_id) for user_id in get_driver().config.superusers}:
+            return True
+    except (ImportError, AttributeError, ValueError):
+        pass
+    sender = getattr(event, "sender", None)
+    return bool(ctx.is_group and str(getattr(sender, "user_id", "")) == str(ctx.user_id)
+                and str(getattr(sender, "role", "")).lower() in ("admin", "owner"))
+
+
 def check_permission(spec: ToolSpec, ctx: ToolContext, args: dict) -> Tuple[bool, str]:
     # Permission levels are intentionally coarse: read/generate tools can run,
     # state-changing tools need confirmation, and admin tools require admin +
@@ -16,6 +36,11 @@ def check_permission(spec: ToolSpec, ctx: ToolContext, args: dict) -> Tuple[bool
     if spec.permission == "safe_read":
         return True, ""
     if spec.permission == "safe_write":
+        if spec.name == "update_behavior_policy":
+            from .behavior_policy import policy_requires_admin
+
+            if policy_requires_admin(args.get("key"), args.get("mode", "soft")) and not policy_admin_allowed(ctx):
+                return False, "报告运营开关和 hard 行为策略需要管理员权限。"
         return True, ""
     if spec.permission == "confirm_write":
         return False, "工具 {0} 会改变状态，需要用户确认。".format(spec.name)

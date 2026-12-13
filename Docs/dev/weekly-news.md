@@ -1,5 +1,13 @@
 # 阿森纳周报模块 — 技术文档
 
+> Task10 更新：以下保留原抓取与模型链路背景；当前订阅/草稿/发布语义以
+> [simplification-10-reports.md](simplification-10-reports.md) 为准。
+> 定时周报默认不订阅，仅明确订阅的群参与；仅草稿设置不发送也不更新共享知识库。
+> `/周报` 仅当前群生成并发布，`/周报 草稿` 只保存，`/周报 发布`
+> 发送本群已存草稿。旧 `publish_to_groups` 现为订阅受控适配器，不能隐式全群广播。
+> 正式发布前必须原子保存知识库成功；多 Bot 成员关系合并后每群只选一个成员 Bot，
+> 发送使用统一的逐段权限复查 helper。
+
 > 周报模型调用现统一走 Magpie `group/artetabot`，不再读取独立 DeepSeek
 > 密钥和模型。接入配置见 [模型路由说明](dashboard-provider-configuration.md)。
 

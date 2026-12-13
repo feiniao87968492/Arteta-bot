@@ -15,7 +15,11 @@ ALLOWED_PREFIXES = (
     "trace.",
     "tool.",
     "route.",
+    "reports.",
 )
+REPORT_POLICY_KEYS = frozenset("reports.{0}.{1}".format(kind, setting)
+                               for kind in ("daily", "weekly")
+                               for setting in ("subscribed", "draft_only"))
 FORBIDDEN_KEY_PARTS = (
     "api_key",
     "apikey",
@@ -243,7 +247,13 @@ def validate_policy_key(key: str) -> str:
         raise ValueError("unsupported behavior policy prefix: {0}".format(key))
     if any(part in lowered for part in FORBIDDEN_KEY_PARTS):
         raise ValueError("unsafe behavior policy key: {0}".format(key))
+    if lowered.startswith("reports.") and value not in REPORT_POLICY_KEYS:
+        raise ValueError("unsupported report policy key")
     return value
+
+
+def policy_requires_admin(key: str, mode: str = "soft") -> bool:
+    return str(key or "").strip().lower().startswith("reports.") or str(mode or "soft").lower() == "hard"
 
 
 def _normalize_mode(mode: str) -> str:
@@ -269,6 +279,11 @@ def set_group_policy(
     source: str = "agent",
 ) -> Dict[str, Any]:
     safe_key = validate_policy_key(key)
+    if safe_key in REPORT_POLICY_KEYS:
+        if type(value) is not bool:
+            raise ValueError("report policy values must be boolean")
+        if not str(group_id or "") or str(group_id) == "global":
+            raise ValueError("report policy requires a group")
     ttl = _normalize_ttl(ttl_turns)
     item = {
         "key": safe_key,
