@@ -332,7 +332,7 @@ def test_backup_publish_failure_rolls_back_without_partial_published_copy(tmp_pa
 
 
 @pytest.mark.parametrize("keep_editing", [False, True])
-def test_source_changes_before_marker_commit_roll_back_and_retry_boundedly(tmp_path, monkeypatch, keep_editing):
+def test_source_changes_before_marker_commit_preserve_pending_evidence(tmp_path, monkeypatch, keep_editing):
     source = tmp_path / "policy.json"
     monkeypatch.setenv("ARTETA_AGENT_BEHAVIOR_POLICY_PATH", str(source))
     write_json(source, {"groups": {"one": {"policies": {"emoji.enabled": {"value": False}}}}})
@@ -348,17 +348,13 @@ def test_source_changes_before_marker_commit_roll_back_and_retry_boundedly(tmp_p
         return result
 
     monkeypatch.setattr(store, "preserve_legacy_backup", edit_after_backup)
-    if keep_editing:
-        with pytest.raises(OSError, match="changed repeatedly"):
-            policy.list_group_policies("one")
-        assert len(calls) == 3
-        with sqlite3.connect(str(store.sqlite_path())) as conn:
-            assert conn.execute("SELECT COUNT(*) FROM behavior_policies").fetchone()[0] == 0
-            assert conn.execute("SELECT COUNT(*) FROM behavior_policy_migrations").fetchone()[0] == 0
-    else:
-        assert list(policy.list_group_policies("one")) == ["progress.enabled"]
-        assert len(calls) == 2
-        assert source.with_name(source.name + ".bak." + hashlib.sha256(source.read_bytes()).hexdigest()).read_bytes() == source.read_bytes()
+    with pytest.raises(OSError, match="conflicts with pending"):
+        policy.list_group_policies("one")
+    assert len(calls) == 1
+    with sqlite3.connect(str(store.sqlite_path())) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM behavior_policies").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM behavior_policy_migrations").fetchone()[0] == 0
+        assert conn.execute("SELECT content_hash FROM behavior_policy_pending_sources").fetchone()[0] == hashlib.sha256(original).hexdigest()
     assert source.with_name(source.name + ".bak").read_bytes() == original
 
 

@@ -18,6 +18,7 @@ from .planning.plan_builder import build_plan
 from .policy.service import consume_policy_turn_if_needed, should_consume_policy_turn
 from .policy.service import mood_emoji_enabled
 from .policy import store
+from .policy.io import read_policy
 from .registry import get_tool, list_enabled_tools
 from .response.composer import compose_final_response, compose_trace_response
 from .response.contract import append_reply_contract, effective_temperature
@@ -100,11 +101,9 @@ def finish_agent_run(value: str, ctx: ToolContext, prepared: PreparedAgentRun, c
         try:
             consume_policy_turn_if_needed(ctx.group_id, prepared.consume_policy_turn, snapshot=prepared.expiring_policy_snapshot)
             ctx.extra["policy_turn_consumption"] = "consumed" if prepared.consume_policy_turn else "not_needed"
-        except sqlite3.OperationalError as error:
-            if not store.is_busy_error(error):
-                raise
-            ctx.extra["policy_turn_consumption"] = "not_consumed_busy"
-            logger.warning("Policy turn not consumed: store busy; generated reply retained")
+        except (sqlite3.Error, OSError) as error:
+            ctx.extra["policy_turn_consumption"] = "not_consumed_busy" if store.is_busy_error(error) else "not_consumed_unavailable"
+            logger.warning("Policy turn not consumed (%s); generated reply retained", type(error).__name__)
     return compose_final_response(
         value,
         artifacts=prepared.artifact_markers,
@@ -122,12 +121,11 @@ async def complete_agent_run(value: str, ctx: ToolContext, prepared: PreparedAge
                 await asyncio.get_running_loop().run_in_executor(None, consume)
                 ctx.extra["policy_turn_consumption"] = "consumed"
                 break
-            except sqlite3.OperationalError as error:
-                if not store.is_busy_error(error):
-                    raise
-                if attempt == 2:
-                    ctx.extra["policy_turn_consumption"] = "not_consumed_busy"
-                    logger.warning("Policy turn not consumed after bounded retries: store busy; generated reply retained")
+            except (sqlite3.Error, OSError) as error:
+                if not store.is_busy_error(error) or attempt == 2:
+                    ctx.extra["policy_turn_consumption"] = "not_consumed_busy" if store.is_busy_error(error) else "not_consumed_unavailable"
+                    logger.warning("Policy turn not consumed (%s); generated reply retained", type(error).__name__)
+                    break
                 else:
                     await asyncio.sleep(0.02 * (attempt + 1))
     return finish_agent_run(value, ctx, prepared, consume=False)
@@ -152,7 +150,14 @@ def required_current_information_call_ids(plan, planned_calls) -> List[str]:
 async def run_agent_request(request: AgentRequest) -> str:
     allowed = {"safe_read", "safe_write", "confirm_write", "admin_action"}
     ctx = request.ctx
-    policy_snapshot = snapshot_policy_state(ctx.group_id)
+    ctx.extra = dict(ctx.extra or {})
+    ctx._policy_write_actions = {}
+    try:
+        policy_snapshot = await read_policy(partial(snapshot_policy_state, ctx.group_id))
+    except (sqlite3.Error, OSError, asyncio.TimeoutError) as error:
+        ctx.extra["policy_store_status"] = "unavailable"
+        logger.warning("Policy snapshot unavailable (%s); request stopped before execution", type(error).__name__)
+        return "行为策略暂时不可用，请稍后重试。此次未执行工具或生成回复。"
     with policy_read_snapshot(policy_snapshot):
         request.temperature = effective_temperature(ctx.group_id, request.temperature)
     disabled_tools = set()

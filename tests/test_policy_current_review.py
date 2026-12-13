@@ -166,7 +166,7 @@ def test_pending_source_with_damaged_backup_fails_closed_until_repaired(tmp_path
             policy.list_group_policies("one")
     backup = source.with_name(source.name + ".bak")
     backup.write_bytes(b"damaged")
-    with pytest.raises(OSError, match="cannot recover"):
+    with pytest.raises(OSError, match="backup verification failed"):
         policy.list_group_policies("one")
     backup.write_bytes(content)
     assert policy.get_group_policy("one", "emoji.enabled")["value"] is False

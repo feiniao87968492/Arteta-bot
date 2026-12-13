@@ -9,6 +9,7 @@ from typing import Any, Dict, Set
 
 from .policy import store
 from .policy.styles import ALLOWED_TARGETS, merge_style, normalize_color, normalize_style
+from .policy.write_guard import check_write_allowed
 
 
 logger = logging.getLogger(__name__)
@@ -69,7 +70,15 @@ def _weakens_tool_block(key, value, ttl, current_value, remaining):
 
 
 def policy_update_requires_admin(group_id, key, mode=None, ttl_turns=None, value=None):
-    current = get_group_policy(group_id, key) if str(key or "").startswith("tool.") else {}
+    current = get_group_policy(group_id, key)
+    if key == "render.phrase_style":
+        phrase = (value or {}).get("phrase") if isinstance(value, dict) else None
+        return policy_requires_admin(key, mode, ttl_turns, value) or any(
+            rule.get("phrase") == phrase and rule.get("mode", "soft") != "soft"
+            for rule in current.get("value", [])
+        )
+    if current.get("mode", "soft") != "soft":
+        return True
     effective_ttl = current.get("ttl_turns") if current and ttl_turns is None else ttl_turns
     if policy_requires_admin(key, mode=mode, ttl_turns=effective_ttl, value=value):
         return True
@@ -188,6 +197,10 @@ def _migration_complete(conn, identity, path):
 
 def _migrate_source(conn, kind, path, identity):
     pending = conn.execute("SELECT backup_path, content_hash FROM behavior_policy_pending_sources WHERE source_path=?", (identity,)).fetchone()
+    if pending and hashlib.sha256(store.Path(pending[0]).read_bytes()).hexdigest() != pending[1]:
+        raise OSError("pending legacy backup verification failed")
+    if pending and path.exists() and hashlib.sha256(path.read_bytes()).hexdigest() != pending[1]:
+        raise OSError("legacy source conflicts with pending backup; reconcile source before cutover")
     recovering = not path.exists() and pending is not None
     try:
         if recovering:
@@ -211,9 +224,12 @@ def _migrate_source(conn, kind, path, identity):
         if _migration_complete(conn, identity, path):
             conn.execute("COMMIT")
             return True
-        conn.execute("""INSERT OR REPLACE INTO behavior_policy_pending_sources
+        conn.execute("""INSERT OR IGNORE INTO behavior_policy_pending_sources
             (source_path, backup_path, content_hash) VALUES (?, ?, ?)""",
             (identity, str(backup.resolve()), hashlib.sha256(content).hexdigest()))
+        recorded = conn.execute("SELECT content_hash FROM behavior_policy_pending_sources WHERE source_path=?", (identity,)).fetchone()
+        if recorded[0] != hashlib.sha256(content).hexdigest():
+            raise OSError("legacy source conflicts with pending backup; reconcile source before cutover")
         conn.execute("COMMIT")
     except BaseException:
         if conn.in_transaction:
@@ -319,6 +335,7 @@ def _transaction():
     try:
         conn.execute("BEGIN IMMEDIATE")
         yield conn
+        check_write_allowed()
         conn.execute("COMMIT")
     except BaseException:
         if conn.in_transaction:
@@ -376,7 +393,11 @@ def set_group_policy(group_id: str, key: str, value: Any, mode=None, ttl_turns=N
             mode = _normalize_mode(existing[0])
         if merge:
             row = conn.execute("SELECT value_json FROM behavior_policies WHERE group_id=? AND policy_key=? AND (remaining_turns IS NULL OR remaining_turns>0)", (_group_id(group_id), key)).fetchone()
-            current = _repair_stored_style(row[0]) if row else {}
+            if row and key == "render.reply_body.name_highlight":
+                current = _normalize_value(key, json.loads(row[0]))
+                current = current if isinstance(current, dict) else {"color": current}
+            else:
+                current = _repair_stored_style(row[0]) if row else {}
             value = _normalize_value(key, merge_style(current, value))
         revision = None
         if existing:
@@ -526,6 +547,10 @@ def _stored_value_matches(value_json, value):
         return False
 
 
+def _visible_phrase_style(value):
+    return {key: field for key, field in value.items() if key not in {"reason", "source"}}
+
+
 def set_phrase_style(group_id: str, phrase: str, value: Dict[str, Any], reason: str = "", ttl_turns=None,
                      allow_hard_override=False, renew=False) -> Dict[str, Any]:
     renew = validate_policy_renewal(renew, ttl_turns)
@@ -555,9 +580,12 @@ def set_phrase_style(group_id: str, phrase: str, value: Dict[str, Any], reason: 
         if row:
             if ttl_turns is None:
                 ttl = row[2] or 0
-            if not renew and ttl and row[2] and _stored_value_matches(row[0], rule):
-                ttl = min(ttl, row[2])
-                revision = row[3]
+            if not renew and current_mode == rule.get("mode", "soft") and _visible_phrase_style(current) == _visible_phrase_style(rule):
+                if ttl and row[2]:
+                    ttl = min(ttl, row[2])
+                    revision = row[3]
+                elif not ttl and row[2] is None:
+                    revision = row[3]
         conn.execute("""INSERT OR REPLACE INTO behavior_phrase_styles (group_id, phrase, value_json, remaining_turns, mode, revision)
             VALUES (?, ?, ?, ?, ?, ?)""", (_group_id(group_id), phrase, json.dumps(rule, ensure_ascii=False, allow_nan=False), ttl or None, rule.get("mode", "soft"), revision))
         result = dict(rule)

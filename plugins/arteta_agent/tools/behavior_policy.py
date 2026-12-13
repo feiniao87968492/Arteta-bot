@@ -1,9 +1,12 @@
 import asyncio
+import json
 import sqlite3
 from functools import partial
 
 from .. import behavior_policy
 from ..policy import store
+from ..policy.io import read_policy
+from ..policy.write_guard import WriteGuard, guarded_write
 from ..context import ToolContext
 from ..permissions import policy_admin_allowed
 from ..registry import ToolSpec, ensure_tool
@@ -37,7 +40,7 @@ def update_behavior_policy(
         ttl_turns=ttl_turns,
         reason=reason,
         source="agent_tool",
-        merge=key in {"render." + target for target in behavior_policy.ALLOWED_TARGETS},
+        merge=isinstance(parsed_value, dict) and key in {"render." + target for target in behavior_policy.ALLOWED_TARGETS} | {"render.reply_body.name_highlight"},
         allow_hard_override=is_policy_admin,
         renew=renew,
     )
@@ -49,11 +52,17 @@ def update_behavior_policy(
     )
 
 
-async def update_behavior_policy_with_retry(ctx: ToolContext, **arguments) -> str:
+def _guarded_update(ctx, arguments, guard):
+    with guarded_write(guard):
+        return update_behavior_policy(ctx, **arguments)
+
+
+async def _update_with_retry(ctx, arguments, guard):
     for attempt in range(3):
+        guard.check()
         try:
             return await asyncio.get_running_loop().run_in_executor(
-                None, partial(update_behavior_policy, ctx, **arguments))
+                None, partial(_guarded_update, ctx, arguments, guard))
         except sqlite3.OperationalError as error:
             if not store.is_busy_error(error):
                 raise
@@ -62,12 +71,35 @@ async def update_behavior_policy_with_retry(ctx: ToolContext, **arguments) -> st
             await asyncio.sleep(0.02 * (attempt + 1))
 
 
+async def update_behavior_policy_with_retry(ctx: ToolContext, **arguments) -> str:
+    identity = (str(ctx.request_id or ""), json.dumps(arguments, sort_keys=True, ensure_ascii=False))
+    actions = getattr(ctx, "_policy_write_actions", None)
+    if actions is None:
+        actions = {}
+        ctx._policy_write_actions = actions
+    if identity not in actions:
+        guard = WriteGuard()
+        task = asyncio.create_task(_update_with_retry(ctx, arguments, guard))
+        task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+        actions[identity] = (guard, task)
+    guard, task = actions[identity]
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        guard.cancelled.set()
+        raise
+
+
+async def show_behavior_policy_async(ctx: ToolContext) -> str:
+    return await read_policy(partial(show_behavior_policy, ctx))
+
+
 def register_tools() -> None:
     ensure_tool(ToolSpec(
         name="show_behavior_policy",
         description="查看当前群已生效的可持久化行为策略，例如表情、回复风格、trace、渲染样式和临时工具偏好。",
         parameters={"type": "object", "properties": {}, "required": []},
-        handler=show_behavior_policy,
+        handler=show_behavior_policy_async,
         permission="safe_read",
         category="behavior_policy",
         timeout_seconds=5.0,
@@ -75,7 +107,7 @@ def register_tools() -> None:
     ensure_tool(ToolSpec(
         name="update_behavior_policy",
         description=(
-            "更新当前群的可持久化行为策略。只用于软行为偏好，不用于绕过权限。"
+            "更新当前群的可持久化行为策略。普通成员可更新软行为偏好；管理员可更新 hard 策略及运营开关，所有更新均受权限校验。"
             "例如 emoji.enabled=false、progress.enabled=true、reply.default_detail_mode=expanded、"
             "tool.send_mood_emoji.disabled=true、render.reply_body={...}、"
             "render.phrase_style={phrase,color,bold,font_scale}。运营开关、hard 模式和永久禁用工具仅管理员可改。"

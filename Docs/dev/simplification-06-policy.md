@@ -28,7 +28,7 @@ registration. The database path is resolved in this order:
 4. `config/agent_behavior_policy.db`.
 
 These reuse existing environment variables; there is no new independent switch.
-SQLite uses WAL, a 30-second busy timeout, bounded first-WAL lock retries, and
+SQLite uses WAL, a 50 ms busy timeout, bounded first-WAL lock retries, and
 `BEGIN IMMEDIATE` only for actual schema upgrades, migrations, merges and TTL
 mutations. Initialized connections check schema and migration markers through
 ordinary autocommit reads; a WAL writer does not block unrelated policy reads.
@@ -68,8 +68,11 @@ read recovers only from matching bytes and fails closed when the backup is
 damaged. Temporary files are cleaned after ordinary failures.
 
 Source bytes are read again immediately before committing the marker. Observed
-changes roll back imported rows and retry at most three times; repeated edits
-raise an error and leave the source unmarked. This detects overlapping edits but
+changes roll back imported rows. A pending backup/hash is never replaced by a
+changed or recreated source: conflicts stop migration for explicit reconciliation
+and leave the source unmarked. Restore the verified original source (preserving
+the conflicting file separately) or recover it from the pending backup before
+retrying. This detects overlapping edits but
 cannot make an unrelated legacy JSON writer participate in SQLite transactions.
 The supported cutover requires stopping old JSON-writing processes/operator edits
 before the new process migrates. A write after the final source check/commit is
@@ -199,7 +202,7 @@ writer contention, and actual chat snapshot forwarding. `tests/test_policy_conso
 repair cases, independent mode migration, actual WAL reads while another
 connection holds `BEGIN IMMEDIATE`, shared-file kind identities and old marker
 preservation, stale/partial backups, backup publication rollback, edited-source
-rollback/bounded retries, finite/permanent tool-disable actor checks, and narrowly
+rollback/pending-evidence preservation, finite/permanent tool-disable actor checks, and narrowly
 broadened phrase routing. Admin recovery is tested through the actual
 AgentRequest/service/runtime and provider schema construction, followed by real
 show/update handlers that restore canonical and retired blocks. The same model
@@ -236,6 +239,64 @@ requests, repeated writes after elapsed turns, final-turn render snapshots,
 generic phrase read/delete scope and member attempts to weaken active blocks.
 
 ## Integration notes
+
+### Ten-finding follow-up after be8b20d
+
+Initial policy snapshot reads, executor disable checks and storage-dependent
+authorization run in worker threads. Reads have at most three attempts, a one
+second async wait per attempt, and 20/40 ms async delays only for SQLite busy
+errors. Initial snapshot failure stops the request before model/tool execution;
+executor lookup failure returns an unavailable result without executing a tool.
+There is no empty-policy fallback that could implicitly enable effects. A slow
+timed-out read may finish migration in its worker, but it cannot start the
+requested tool. No provider await holds a SQLite transaction.
+
+Completion failures, including disk I/O, read-only SQLite and migration I/O
+failures, preserve the generated answer and the request-start render snapshot.
+Metadata reports `not_consumed_busy` or `not_consumed_unavailable`; warnings
+contain only the exception class, not database paths or raw error text. Failed
+turn consumption does not claim success or schedule a delayed consumption.
+Existing hard body and phrase policies deny ordinary-member updates before the
+handler and remain protected by transaction-level checks if policy state changes
+between authorization and mutation. Race denials return `permission_required`.
+
+Registered policy writes carry a thread-safe cancellation flag checked before
+the mutation transaction commits. Cancellation while a worker is queued or
+blocked inside the write rolls the mutation back after it resumes. A cancellation
+that races past the final check can still overlap SQLite COMMIT; timeout results
+therefore explicitly report a potentially unknown outcome and forbid automatic
+replay. Successful writes and in-flight/failed attempts are retained under a
+server-owned request-local identity (request ID plus exact argument mapping).
+Repeating the same logical update in that request reuses its result/task instead
+of renewing twice. The AgentRequest boundary resets this cache; a new intentional
+request/context can renew again. This is bounded by the existing request tool
+budget, is not persistent idempotency across restarts, and does not promise
+cancellation of arbitrary external effects. Direct synchronous compatibility
+setters retain synchronous completion semantics.
+
+Dictionary `name_highlight` patches merge in the same transaction as their read,
+including `target_names`; color-only changes retain names and other valid fields.
+Phrase equality ignores `reason`/`source`, so metadata updates preserve the
+revision and remaining finite budget (and a permanent revision). Visible style,
+mode or lifetime changes and explicit authorized renewal retain their distinct
+semantics. Descriptive `显示为…吗？` questions do not force a mutation, while
+`把…改成…好吗？` and bare explicit requests remain supported. The advertised
+canonical tool accurately describes ordinary soft and administrator operational/
+hard updates.
+
+`tests/test_policy_final_review.py` exercises recreated-source recovery and
+no-resurrection, actual planner/service outage and completion behavior, atomic
+name patches, metadata revision preservation, direct/executor authority and race
+denials, first-migration/permission event-loop heartbeats, a blocked actual write
+released after timeout, and same-request versus new-request explicit renewal.
+The complete previous 601-case selection is rerun with these regressions; exact
+final commands/counts are recorded in the PR and primary `result-06.json`.
+
+Task08 will integrate its third privileged profile group-cooldown key and profile
+consumer after this canonical-store change merges. Preserve its bounds, daily/
+meaningful-fact semantics, richer failure statuses and verified-auth contracts;
+this task does not copy that unmerged branch. Tasks07/09 must preserve server-owned
+simulation/effect predicates alongside these offloaded permission checks.
 
 ### Eight-finding follow-up after 7b74e32
 

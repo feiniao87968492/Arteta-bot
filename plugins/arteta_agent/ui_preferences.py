@@ -106,6 +106,8 @@ def detect_phrase_style_preference(text: str) -> dict:
     if not phrase:
         return {}
     style_text = value[phrase_match.end():]
+    if re.match(r"\s*显示为", style_text) and re.search(r"[吗么嘛]|[?？]", style_text):
+        return {}
     if "回复" not in value and not re.match(r"\s*(?:改成|换成|设为|设置为|标成|显示为|加粗|放大|标红|标蓝)", style_text):
         return {}
     color = ""

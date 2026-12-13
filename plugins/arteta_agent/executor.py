@@ -1,11 +1,14 @@
 import asyncio
 import inspect
 import json
+import sqlite3
 import time
+from functools import partial
 
 from .audit import record_tool_audit
 from .context import ToolContext
 from .pending import store_from_context
+from .policy.io import read_policy
 from .permissions import check_permission, group_scope_allowed, policy_tool_recovery_allowed
 from .registry import ToolArgumentError, get_tool, parse_and_validate_arguments
 from .response.artifacts import legacy_artifacts_for_tool
@@ -202,6 +205,8 @@ async def _run_tool_handler(spec, args: dict, ctx: ToolContext, trace, name: str
         return _make_result(trace, name, spec.permission, args, TOOL_STATUS_OK, content, duration_ms=_elapsed_ms())
     except asyncio.TimeoutError:
         content = "[ToolTimeout] {0} execution timed out".format(name)
+        if name == "update_behavior_policy":
+            content += "; cancellation requested, commit outcome may be unknown; do not automatically replay this update."
         return _make_result(
             trace,
             name,
@@ -212,6 +217,14 @@ async def _run_tool_handler(spec, args: dict, ctx: ToolContext, trace, name: str
             duration_ms=_elapsed_ms(),
             error_code="TimeoutError",
         )
+    except PermissionError:
+        if name != "update_behavior_policy":
+            return _make_result(trace, name, spec.permission, args, TOOL_STATUS_ERROR,
+                                "[ToolError] {0} failed: PermissionError".format(name),
+                                duration_ms=_elapsed_ms(), error_code="PermissionError")
+        return _make_result(trace, name, spec.permission, args, TOOL_STATUS_PERMISSION_REQUIRED,
+                            "[PermissionRequired] This policy update requires administrator permission.",
+                            duration_ms=_elapsed_ms(), error_code="policy_permission_denied")
     except Exception as exc:
         content = "[ToolError] {0} failed: {1}".format(name, exc.__class__.__name__)
         return _make_result(
@@ -247,7 +260,14 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
         _record_executor_audit(ctx, name, result.status, "permission_denied", spec.permission, {})
         return result
 
-    if name in get_disabled_tools(ctx.group_id) and not policy_tool_recovery_allowed(ctx, name):
+    try:
+        disabled = await read_policy(partial(get_disabled_tools, ctx.group_id))
+    except (sqlite3.Error, OSError, asyncio.TimeoutError):
+        result = _make_result(trace, name, spec.permission, {}, TOOL_STATUS_UNAVAILABLE,
+                              "[ToolUnavailable] Policy store unavailable; no tool executed.", error_code="policy_store_unavailable")
+        _record_executor_audit(ctx, name, result.status, "policy_store_unavailable", spec.permission, {})
+        return result
+    if name in disabled and not policy_tool_recovery_allowed(ctx, name):
         content = "[ToolDisabled] tool {0} is temporarily disabled for this group.".format(name)
         result = _make_result(trace, name, spec.permission, {}, TOOL_STATUS_DISABLED, content)
         _record_executor_audit(ctx, name, result.status, "disabled_tool", spec.permission, {})
@@ -332,7 +352,16 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
 
     # Permission checks happen before the handler runs. Confirm/admin tools
     # return a pending/denied result instead of performing side effects.
-    allowed, reason = check_permission(spec, ctx, args)
+    try:
+        if name == "update_behavior_policy":
+            allowed, reason = await read_policy(partial(check_permission, spec, ctx, args))
+        else:
+            allowed, reason = check_permission(spec, ctx, args)
+    except (sqlite3.Error, OSError, asyncio.TimeoutError):
+        result = _make_result(trace, name, spec.permission, args, TOOL_STATUS_UNAVAILABLE,
+                              "[ToolUnavailable] Policy authorization unavailable; no update executed.", error_code="policy_store_unavailable")
+        _record_executor_audit(ctx, name, result.status, "policy_store_unavailable", spec.permission, args)
+        return result
     if not allowed:
         if spec.permission in ("confirm_write", "admin_action") and (
             spec.permission != "admin_action" or ctx.is_admin
