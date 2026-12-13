@@ -833,3 +833,13 @@ artifact parent must inherit a private account ACL. Releasing a registered
 continuation remains safe when it was not entered in the optional managed-file
 map. Daily summaries exclude assistant history by sender ID, not display name,
 so a human participant named `Arteta` remains eligible.
+
+Agent render-tool images also retain their bounded original input in the same
+request/group/user-scoped registration. If the image adapter definitely rejects
+the image, the shared sender uses that text as the bounded recovery; an image's
+linked continuation sidecar is then released rather than replayed. Accepted
+images still use their continuation sidecars normally, and ambiguous image
+outcomes are never replayed as text. Render PNGs use the same private directory
+and exclusive private-file helpers as other artifacts. Manual daily summaries
+exclude every currently connected bot ID, and date-sensitive report tests use
+fixed local dates and matching in-day database timestamps.

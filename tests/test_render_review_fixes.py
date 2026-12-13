@@ -661,6 +661,7 @@ def test_manual_daily_partial_notice_rechecks_current_permission(tmp_path, revok
     namespace = selected_functions("plugins/arteta_daily.py", ["init_db", "_fetch_human_summary_messages", "handle_manual_summary"], {
         "aiosqlite": aiosqlite, "sqlite3": sqlite3, "DB_PATH": str(path), "date": date, "datetime": datetime,
         "ADMIN_QQ": "admin", "Bot": object, "GroupMessageEvent": object,
+        "nonebot": SimpleNamespace(get_bots=lambda: {}),
         "manual_cmd": SimpleNamespace(finish=finish), "generate_summary": generate,
         "send_cream_reply": partial, "report_incomplete_delivery": report_incomplete_delivery,
         "is_bot_enabled": lambda: enabled[0],

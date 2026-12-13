@@ -7,6 +7,7 @@ from dataclasses import replace
 from ..context import ToolContext
 from ..registry import ToolSpec, ensure_tool
 from ..response.artifacts import (
+    create_private_artifact_file, ensure_private_artifact_directory,
     register_image_artifact, release_render_text_artifact, resolve_image_artifact,
     validate_render_continuation, write_render_text_artifact,
 )
@@ -23,12 +24,12 @@ def _get_arteta_render():
 
 
 def _write_artifact(prefix: str, content: bytes, extension: str = "png") -> str:
-    os.makedirs(ARTIFACT_DIR, exist_ok=True)
+    directory = ensure_private_artifact_directory(ARTIFACT_DIR)
     filename = "{0}_{1}.{2}".format(prefix, uuid.uuid4().hex, extension)
-    path = os.path.join(ARTIFACT_DIR, filename)
-    with open(path, "xb") as fh:
+    path = directory / filename
+    with create_private_artifact_file(path) as fh:
         fh.write(content)
-    return path
+    return str(path)
 
 
 async def render_markdown_to_image(ctx: ToolContext, markdown: str) -> str:
@@ -42,11 +43,12 @@ async def render_markdown_to_image(ctx: ToolContext, markdown: str) -> str:
     renderer = _get_arteta_render()
     image_bytes, continuation = await renderer.render_cream_reply(text)
     path = _write_artifact("render_markdown", image_bytes)
-    return _artifact_result(ctx, path, continuation)
+    return _artifact_result(ctx, path, continuation, text)
 
 
-def _artifact_result(ctx, image_path, continuation):
+def _artifact_result(ctx, image_path, continuation, recovery_text):
     result = "[RenderedImage: {0}]".format(image_path)
+    text_path = None
     if continuation is not None:
         try:
             text_path = write_render_text_artifact(ctx, continuation, ARTIFACT_DIR)
@@ -54,7 +56,10 @@ def _artifact_result(ctx, image_path, continuation):
             os.remove(image_path)
             return "[RenderContinuationUnavailable] 完整续篇未保存，未返回预览；请拆分文本或稍后重试。"
         result += "\n完整文本续篇：[TextArtifact: {0}]".format(text_path)
-    register_image_artifact(ctx, image_path, ARTIFACT_DIR)
+    register_image_artifact(
+        ctx, image_path, ARTIFACT_DIR, recovery_text=recovery_text,
+        recovery_artifact=text_path,
+    )
     return result
 
 
@@ -68,7 +73,7 @@ def render_text_to_tactical_board(ctx: ToolContext, text: str) -> str:
         return "[RenderContinuationLimit] 文本超过 1 MiB，请拆分后重试；未创建图片或续篇。"
     image_bytes, continuation = _get_arteta_render().render_reply_bubble_fallback(body)
     path = _write_artifact("tactical_board", image_bytes)
-    return _artifact_result(ctx, path, continuation)
+    return _artifact_result(ctx, path, continuation, body)
 
 
 async def _render_text_to_tactical_board_async(ctx: ToolContext, text: str) -> str:
@@ -95,7 +100,7 @@ async def _render_text_to_tactical_board_async(ctx: ToolContext, text: str) -> s
     except asyncio.CancelledError:
         worker.add_done_callback(retire)
         raise
-    for key in ("image_artifacts", "render_text_artifacts", "managed_render_text_artifacts"):
+    for key in ("image_artifacts", "image_recovery_artifacts", "render_text_artifacts", "managed_render_text_artifacts"):
         ctx.extra.setdefault(key, {}).update(worker_ctx.extra.get(key, {}))
     return result
 

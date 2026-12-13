@@ -289,11 +289,16 @@ async def handle_manual_summary(bot: Bot, event: GroupMessageEvent):
     today_start = int(datetime(today.year, today.month, today.day).timestamp())
     today_end = today_start + 86400
     group_id = str(event.group_id)
+    assistant_ids = [
+        getattr(connected_bot, "self_id", "")
+        for connected_bot in nonebot.get_bots().values()
+    ]
+    assistant_ids.append(getattr(bot, "self_id", ""))
 
     try:
         async with aiosqlite.connect(DB_PATH) as db:
                 messages = await _fetch_human_summary_messages(
-                    db, group_id, today_start, today_end, [getattr(bot, "self_id", "")]
+                    db, group_id, today_start, today_end, assistant_ids
                 )
     except Exception as e:
         await manual_cmd.finish(f"查询消息失败：{e}")

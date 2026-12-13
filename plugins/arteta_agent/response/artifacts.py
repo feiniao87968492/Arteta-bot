@@ -302,14 +302,24 @@ def register_render_text_artifact(ctx, path, root):
     )
 
 
-def register_image_artifact(ctx, path, root):
+def register_image_artifact(ctx, path, root, recovery_text=None, recovery_artifact=None):
     if ctx is None:
         raise ValueError("image artifacts require a request context")
     resolved = Path(path).resolve()
     resolved.relative_to(Path(root).resolve())
+    if recovery_text is not None:
+        validate_render_continuation(recovery_text)
+        if recovery_artifact is not None and resolve_render_text_artifact(ctx, recovery_artifact) is None:
+            raise ValueError("image recovery artifact is not registered in this request")
     ctx.extra.setdefault("image_artifacts", {})[str(resolved)] = (
         str(ctx.group_id), str(ctx.user_id), str(ctx.request_id), str(Path(root).resolve()),
     )
+    if recovery_text is not None:
+        ctx.extra.setdefault("image_recovery_artifacts", {})[str(resolved)] = (
+            (str(ctx.group_id), str(ctx.user_id), str(ctx.request_id)),
+            recovery_text,
+            str(Path(recovery_artifact).resolve()) if recovery_artifact is not None else None,
+        )
 
 
 def resolve_image_artifact(ctx, path):
@@ -325,6 +335,25 @@ def resolve_image_artifact(ctx, path):
         if candidate.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"} or not candidate.is_file():
             return None
         return candidate
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def resolve_image_recovery(ctx, path):
+    if resolve_image_artifact(ctx, path) is None:
+        return None
+    try:
+        candidate = Path(path).resolve()
+        registration = ctx.extra.get("image_recovery_artifacts", {}).get(str(candidate))
+        scope = (str(ctx.group_id), str(ctx.user_id), str(ctx.request_id))
+        if not isinstance(registration, (tuple, list)) or len(registration) != 3 or registration[0] != scope:
+            return None
+        text, artifact = registration[1], registration[2]
+        if not isinstance(text, str):
+            return None
+        if artifact is not None and resolve_render_text_artifact(ctx, artifact) is None:
+            return None
+        return text, artifact
     except (OSError, ValueError, RuntimeError):
         return None
 

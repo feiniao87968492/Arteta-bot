@@ -155,8 +155,13 @@ def test_weekly_report_delivers_complete_long_continuation_in_separate_messages(
     from datetime import date
     from test_historical_properties import selected_functions
 
+    class FrozenDate(date):
+        @classmethod
+        def today(cls):
+            return cls(2025, 1, 15)
+
     text = "报告🚀" * 3000 + "REPORT_END"
-    today = date.today()
+    today = FrozenDate.today()
     day_name = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"][today.weekday()]
     expected = "[red]阿尔特塔的更衣室周报[/red]\n[blue]%s %s[/blue]\n\n%s" % (today.strftime("%Y年%m月%d日"), day_name, text)
     sent = []
@@ -175,7 +180,7 @@ def test_weekly_report_delivers_complete_long_continuation_in_separate_messages(
 
     namespace = selected_functions("plugins/arteta_weekly.py", ["publish_to_groups"], {
         "nonebot": SimpleNamespace(get_bots=lambda: {"bot": SimpleNamespace(call_api=call_api)}),
-        "date": date, "logger": logging.getLogger("report-delivery"),
+        "date": FrozenDate, "logger": logging.getLogger("report-delivery"),
         "is_bot_enabled": lambda: True, "is_muted": lambda group: False,
         "render_cream_reply": render, "send_reply_parts": send_reply_parts,
         "MessageSegment": SimpleNamespace(image=lambda payload: ("image", payload), text=lambda payload: ("text", payload)),

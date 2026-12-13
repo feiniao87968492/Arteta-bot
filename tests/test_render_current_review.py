@@ -132,6 +132,18 @@ def test_all_uuid_image_writers_preserve_first_file_on_collision(tmp_path, monke
     assert path.read_bytes() == b"owned by first request"
 
 
+def test_render_image_artifact_uses_private_posix_modes(tmp_path, monkeypatch):
+    import os
+    import stat
+
+    if os.name == "nt":
+        pytest.skip("POSIX permission bits are not enforced on Windows")
+    monkeypatch.setattr(render, "ARTIFACT_DIR", str(tmp_path / "private-artifacts"))
+    path = Path(render._write_artifact("render", b"png"))
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
 @pytest.mark.parametrize("bound", ["files", "bytes"])
 def test_continuation_user_quota_survives_new_context_and_leaves_other_users_capacity(tmp_path, monkeypatch, bound):
     if bound == "files":
@@ -339,8 +351,8 @@ def test_abandoned_actual_tactical_worker_retires_png_and_continuation(tmp_path,
         assert release.wait(3)
         return b"png", body
 
-    def record(ctx, path, continuation):
-        result = original(ctx, path, continuation)
+    def record(ctx, path, continuation, recovery_text):
+        result = original(ctx, path, continuation, recovery_text)
         worker_contexts.append(ctx)
         wrote.set()
         return result
@@ -523,6 +535,11 @@ def test_actual_manual_daily_notice_stays_before_concurrent_group_reply(tmp_path
     from nonebot.adapters.onebot.v11 import MessageSegment
     from plugins.arteta_reply_delivery import reply_delivery_scope, report_incomplete_delivery
 
+    class FrozenDate(date):
+        @classmethod
+        def today(cls):
+            return cls(2025, 1, 15)
+
     sent = []
     events = {}
     async def partial(sender, text, **kwargs):
@@ -541,8 +558,12 @@ def test_actual_manual_daily_notice_stays_before_concurrent_group_reply(tmp_path
 
     path = tmp_path / "daily.db"
     namespace = selected_functions("plugins/arteta_daily.py", ["init_db", "_fetch_human_summary_messages", "handle_manual_summary"], {
-        "aiosqlite": aiosqlite, "sqlite3": sqlite3, "DB_PATH": str(path), "date": date, "datetime": datetime,
+        "aiosqlite": aiosqlite, "sqlite3": sqlite3, "DB_PATH": str(path), "date": FrozenDate, "datetime": datetime,
         "ADMIN_QQ": "admin", "Bot": object, "GroupMessageEvent": object,
+        "nonebot": SimpleNamespace(get_bots=lambda: {
+            "first": SimpleNamespace(self_id="bot-1"),
+            "second": SimpleNamespace(self_id="bot-2"),
+        }),
         "manual_cmd": SimpleNamespace(finish=AsyncMock()), "generate_summary": AsyncMock(return_value="full report body"),
         "send_cream_reply": partial, "report_incomplete_delivery": notice,
         "is_bot_enabled": lambda: True, "is_muted": lambda group: False,
@@ -550,7 +571,15 @@ def test_actual_manual_daily_notice_stays_before_concurrent_group_reply(tmp_path
     })
     namespace["init_db"]()
     with sqlite3.connect(path) as db:
-        db.execute("INSERT INTO daily_messages(user_id,group_id,nickname,message,timestamp) VALUES('u','1','p','hello',?)", (int(time.time()),))
+        timestamp = int(datetime(2025, 1, 15, 12).timestamp())
+        db.executemany(
+            "INSERT INTO daily_messages(user_id,group_id,nickname,message,timestamp) VALUES(?,?,?,?,?)",
+            [
+                ("u", "1", "p", "human message", timestamp),
+                ("bot-1", "1", "Arteta", "invoking bot reply", timestamp),
+                ("bot-2", "1", "Other", "other bot reply", timestamp),
+            ],
+        )
 
     async def run():
         events.update(partial=asyncio.Event(), notice=asyncio.Event(), continuing=asyncio.Event())
@@ -568,6 +597,7 @@ def test_actual_manual_daily_notice_stays_before_concurrent_group_reply(tmp_path
     asyncio.run(run())
     assert sent == ["accepted summary", "部分内容未能送达，请稍后重试或重新请求完整内容。", "other reply"]
     assert "full report body" not in "".join(sent)
+    namespace["generate_summary"].assert_awaited_once_with([("p", "human message", timestamp)])
 
 
 def test_registered_tactical_tool_runs_pil_offloop_and_registers_current_image(tmp_path, monkeypatch):
@@ -602,6 +632,57 @@ def test_registered_tactical_tool_runs_pil_offloop_and_registers_current_image(t
     result = asyncio.run(run())
     assert result.status == "ok"
     assert len(chat_artifact_functions()["extract_agent_image_artifacts"](result.content, ctx)) == 1
+
+
+@pytest.mark.parametrize("with_continuation", [False, True])
+def test_agent_render_image_rejection_recovers_source_once_without_duplicate_sidecar(monkeypatch, tmp_path, with_continuation):
+    from plugins.arteta_agent.response import artifacts
+    from plugins.arteta_chat_delivery import deliver_chat_reply
+    from plugins.arteta_reply_delivery import ReplyRejected, iter_reply_text_chunks
+
+    monkeypatch.setattr(render, "ARTIFACT_DIR", str(tmp_path))
+    ctx = ToolContext(None, None, "user", "group", request_id="render-request")
+    source = "complete rendered source\n" * 99 + "complete rendered source"
+
+    async def render_source(body):
+        return b"png", body if with_continuation else None
+
+    monkeypatch.setattr(render, "_get_arteta_render", lambda: SimpleNamespace(render_cream_reply=render_source))
+    tool_result = asyncio.run(render.render_markdown_to_image(ctx, source))
+    image_path = re.search(r"\[RenderedImage: (.+?)\]", tool_result).group(1)
+    text_match = re.search(r"\[TextArtifact: (.+?)\]", tool_result)
+    text_path = text_match.group(1) if text_match else None
+    sent = []
+    saved = []
+    attempts = []
+
+    async def send_image(_payload):
+        attempts.append("image")
+        raise ReplyRejected("image definitely rejected")
+
+    async def send_text(text):
+        sent.append(text)
+
+    async def send_main(_record, _started):
+        return SimpleNamespace(delivery=ReplyDeliveryResult())
+
+    async def record_history(text, _timestamp):
+        saved.append(text)
+
+    result = asyncio.run(deliver_chat_reply(
+        ctx, "render tool response", [image_path], [text_path] if text_path else [], send_main,
+        send_image, send_text, lambda path: artifacts.resolve_image_artifact(ctx, path),
+        lambda: True, record_history, AsyncMock(),
+    ))
+
+    chunk_count = len(list(iter_reply_text_chunks(source)))
+    assert not result.complete and isinstance(result.error, ReplyRejected)
+    assert attempts == ["image"]
+    assert "".join(sent[:chunk_count]) == source
+    assert len(sent) == chunk_count + 1
+    assert saved == [source]
+    if text_path:
+        assert artifacts.resolve_render_text_artifact(ctx, text_path) is None
 
 
 @pytest.mark.parametrize("filename", ["pyproject.toml", "deploy/Dockerfile", "deploy/deploy_ecs.sh", "deploy/deploy_remote.py"])

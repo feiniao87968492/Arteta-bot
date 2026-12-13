@@ -3,8 +3,8 @@ import logging
 import time
 
 from .arteta_reply_delivery import (
-    ReplyDeliveryResult, reply_delivery_scope, report_incomplete_delivery,
-    send_render_text_artifacts, send_reply_parts,
+    ReplyDeliveryResult, ReplyRateLimited, ReplyRejected, reply_delivery_scope,
+    report_incomplete_delivery, send_render_text_artifacts, send_reply_parts,
 )
 
 
@@ -89,6 +89,7 @@ async def deliver_chat_reply(
         try:
             decision = await send_main(receipt.record_main, receipt.mark_delivery_started)
             receipt.include(decision.delivery)
+            recovered_continuation_paths = set()
             for artifact in image_artifacts:
                 resolved = resolve_image(artifact)
                 if resolved is None:
@@ -96,17 +97,34 @@ async def deliver_chat_reply(
                     receipt.result.error = FileNotFoundError("image artifact unavailable")
                     break
                 try:
+                    from plugins.arteta_agent.response.artifacts import resolve_image_recovery
+
+                    recovery = resolve_image_recovery(ctx, artifact)
                     delivered = await send_reply_parts(
-                        send_image, None, resolved.read_bytes(), can_send=can_send,
+                        send_image, send_text, resolved.read_bytes(), can_send=can_send,
+                        image_recovery_text=recovery[0] if recovery is not None else None,
+                        on_text_sent=receipt.record_text,
                         on_delivery_start=receipt.mark_delivery_started,
                     )
                     receipt.include(delivered)
+                    if (
+                        recovery is not None
+                        and isinstance(delivered.error, (ReplyRejected, ReplyRateLimited))
+                        and recovery[1] is not None
+                    ):
+                        recovered_continuation_paths.add(recovery[1])
                     if not delivered:
                         break
                 except Exception as error:
                     receipt.result.complete = False
                     receipt.result.error = error
                     break
+            if recovered_continuation_paths:
+                from plugins.arteta_agent.response.artifacts import release_render_text_artifact
+
+                for path in recovered_continuation_paths:
+                    release_render_text_artifact(ctx, path)
+                text_artifacts = [path for path in text_artifacts if path not in recovered_continuation_paths]
             if text_artifacts:
                 delivered = await send_render_text_artifacts(
                     send_text, text_artifacts, ctx, send_allowed=can_send,

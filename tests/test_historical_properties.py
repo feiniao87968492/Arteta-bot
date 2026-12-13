@@ -289,6 +289,7 @@ def test_manual_daily_summary_sends_one_result_without_redundant_text(group, bod
         namespace = selected_functions("plugins/arteta_daily.py", ["init_db", "_fetch_human_summary_messages", "handle_manual_summary"], {
             "sqlite3": sqlite3, "aiosqlite": aiosqlite, "DB_PATH": db_path,
             "date": date, "datetime": datetime, "ADMIN_QQ": "admin", "Bot": object,
+            "nonebot": SimpleNamespace(get_bots=lambda: {}),
             "GroupMessageEvent": object, "generate_summary": generate, "Message": str,
             "manual_cmd": SimpleNamespace(finish=finish),
             "send_cream_reply": render, "send_reply_parts": send_reply_parts,
