@@ -45,7 +45,7 @@ def _mount_type_for_path(path, mountinfo):
 
 
 def require_local_controlled_path(path):
-    target = os.path.abspath(str(path))
+    target = os.path.realpath(os.path.abspath(str(path)))
     if os.name == "nt":
         import ctypes
 
@@ -171,3 +171,31 @@ def read_log_tail(logs_dir, name, limit):
     if starts_mid_line:
         data = data.partition(b"\n")[2]
     return data.decode("utf-8", errors="replace").splitlines()[-max(1, min(int(limit or 100), 500)):]
+
+
+def read_controlled_file(path, max_bytes):
+    absolute = os.path.abspath(str(path))
+    parent, name = os.path.dirname(absolute), os.path.basename(absolute)
+    if not name:
+        raise ValueError("file path not allowed")
+    with _log_fd(parent, name) as descriptor:
+        size = os.fstat(descriptor).st_size
+        if size > max_bytes:
+            raise ValueError("file exceeds size limit")
+        chunks = []
+        remaining = max_bytes + 1
+        while remaining:
+            chunk = os.read(descriptor, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+        if len(data) > max_bytes:
+            raise ValueError("file exceeds size limit")
+        return data
+
+
+def controlled_file_stat(root, name):
+    with _log_fd(root, name) as descriptor:
+        return os.fstat(descriptor)

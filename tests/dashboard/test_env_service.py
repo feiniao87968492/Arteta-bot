@@ -1,9 +1,16 @@
+import os
+
+import pytest
+
 from dashboard.api.services.env_service import EnvService
 
 
-def test_linked_configuration_reads_work_but_ops_inspection_rejects_links(tmp_path):
-    import pytest
+def test_ops_configuration_reader_treats_missing_file_as_empty(tmp_path):
+    service = EnvService(str(tmp_path / "missing.env"), ["DEEPSEEK_MODEL"], allow_linked=False)
+    assert service.list_masked() == [{"name": "DEEPSEEK_MODEL", "exists": False, "masked": ""}]
 
+
+def test_linked_configuration_reads_work_but_ops_inspection_rejects_links(tmp_path):
     actual = tmp_path / "actual.env"
     actual.write_text("DEEPSEEK_MODEL=linked-model\n", encoding="utf-8")
     linked = tmp_path / "configured.env"
@@ -12,9 +19,46 @@ def test_linked_configuration_reads_work_but_ops_inspection_rejects_links(tmp_pa
     except OSError:
         pytest.skip("host cannot create file links")
     assert EnvService(str(linked), ["DEEPSEEK_MODEL"]).get("DEEPSEEK_MODEL") == "linked-model"
-    with pytest.raises(ValueError, match="regular file"):
+    with pytest.raises(ValueError):
         EnvService(str(linked), ["DEEPSEEK_MODEL"], allow_linked=False).read_text()
     assert actual.read_text(encoding="utf-8") == "DEEPSEEK_MODEL=linked-model\n"
+
+
+def test_ops_configuration_reader_rejects_symlinked_parent(tmp_path):
+    actual = tmp_path / "outside"
+    actual.mkdir()
+    (actual / "settings.env").write_text("DEEPSEEK_MODEL=linked-model\n", encoding="utf-8")
+    linked = tmp_path / "linked"
+    try:
+        linked.symlink_to(actual, target_is_directory=True)
+    except OSError:
+        pytest.skip("host cannot create directory links")
+
+    with pytest.raises((OSError, ValueError)):
+        EnvService(str(linked / "settings.env"), ["DEEPSEEK_MODEL"], allow_linked=False).read_text()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="mount table validation is POSIX-specific")
+def test_local_storage_check_resolves_symlinked_ancestor_before_mount_check(tmp_path, monkeypatch):
+    from plugins.arteta_agent import developer_logs
+
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    linked = tmp_path / "linked"
+    try:
+        linked.symlink_to(remote, target_is_directory=True)
+    except OSError:
+        pytest.skip("host cannot create directory links")
+    checked = []
+
+    def mount_type(path, mountinfo):
+        checked.append(os.path.realpath(path))
+        return "nfs"
+
+    monkeypatch.setattr(developer_logs, "_mount_type_for_path", mount_type)
+    with pytest.raises(ValueError, match="local controlled"):
+        developer_logs.require_local_controlled_path(linked / "settings.env")
+    assert checked == [str(remote / "settings.env")]
 import os
 import pytest
 

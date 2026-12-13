@@ -3,6 +3,7 @@ import json
 import os
 import stat
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -145,26 +146,48 @@ def test_revoked_request_keeps_expired_owned_evidence(tmp_path, monkeypatch, rev
 @pytest.mark.parametrize("failure", ["file", "directory"])
 def test_failed_metadata_durability_never_spawns(tmp_path, monkeypatch, failure):
     service = VerifyService(str(tmp_path))
+    run_directories = []
+    original_create = verify_service.create_child_directory
 
-    def unavailable(*args):
-        raise OSError("durability unavailable")
+    @contextmanager
+    def observe_run_directory(root, descriptor, name):
+        with original_create(root, descriptor, name) as created:
+            run_directories.append(created[0])
+            yield created
+
+    monkeypatch.setattr(verify_service, "create_child_directory", observe_run_directory)
+
+    real_fsync = os.fsync
+    metadata_path = []
+
+    def unavailable_file_sync(descriptor):
+        info = os.fstat(descriptor)
+        if stat.S_ISREG(info.st_mode):
+            metadata_path.append(descriptor)
+            assert run_directories and Path(run_directories[0], "run.json").is_file()
+            raise OSError("durability unavailable")
+        return real_fsync(descriptor)
 
     if failure == "file":
-        monkeypatch.setattr(verify_service.os, "fsync", unavailable)
+        monkeypatch.setattr(verify_service.os, "fsync", unavailable_file_sync)
     else:
         if os.name == "nt":
             pytest.skip("directory fsync is not supported on Windows")
-        real_fsync = os.fsync
+
         def directory_sync_unavailable(descriptor):
-            if stat.S_ISDIR(os.fstat(descriptor).st_mode):
-                unavailable()
+            info = os.fstat(descriptor)
+            if stat.S_ISDIR(info.st_mode) and run_directories and os.path.samefile(descriptor, run_directories[0]):
+                assert Path(run_directories[0], "run.json").is_file()
+                metadata_path.append(descriptor)
+                raise OSError("durability unavailable")
             return real_fsync(descriptor)
 
         monkeypatch.setattr(verify_service.os, "fsync", directory_sync_unavailable)
     monkeypatch.setattr(verify_service.subprocess, "Popen", lambda *args, **kwargs: pytest.fail("non-durable receipt spawned"))
     with pytest.raises(OSError, match="durability"):
         service.start_run(["core"], [], False, False)
-    assert not Path(service.runs_root).exists() or list(Path(service.runs_root).iterdir()) == []
+    assert run_directories and metadata_path
+    assert list(Path(service.runs_root).iterdir()) == []
 
 
 def test_receipt_file_and_directory_flushes_precede_popen(tmp_path, monkeypatch):

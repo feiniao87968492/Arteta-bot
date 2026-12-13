@@ -30,6 +30,30 @@ def test_tail_returns_last_lines(tmp_path):
     assert service.tail("arteta_bot.log", limit=2) == ["two", "three"]
 
 
+def test_dashboard_tail_redacts_credentials_and_listing_excludes_rejected_links(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "arteta_bot.log").write_text(
+        "Authorization: Bearer private-token\npassword=private-password\n",
+        encoding="utf-8",
+    )
+    outside = tmp_path / "outside.log"
+    outside.write_text("private outside data", encoding="utf-8")
+    try:
+        (logs / "dashboard_audit_link.log").symlink_to(outside)
+    except OSError:
+        pytest.skip("host cannot create file links")
+    service = LogsService(str(logs))
+
+    listed = {item["name"] for item in service.list_logs()}
+    tail = "\n".join(service.tail("arteta_bot.log"))
+
+    assert listed == {"arteta_bot.log"}
+    assert "private-token" not in tail
+    assert "private-password" not in tail
+    assert "<masked>" in tail
+
+
 
 def test_path_traversal_rejected(tmp_path):
     logs = tmp_path / "logs"

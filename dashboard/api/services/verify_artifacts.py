@@ -188,29 +188,46 @@ def _remove_empty_at(path, descriptor, name, expected):
 
 
 def _clear_directory(path, descriptor, metadata_only=False, delete=True):
-    _clear_directory_bounded(path, descriptor, metadata_only, delete, [0], 0)
+    return _clear_directory_bounded(path, descriptor, metadata_only, delete, [0], 0)
 
 
-def _clear_directory_bounded(path, descriptor, metadata_only, delete, budget, depth):
+def _clear_directory_bounded(path, descriptor, metadata_only, delete, budget, depth, validated=None):
     if depth > MAX_ARTIFACT_DEPTH:
         raise ValueError("verification artifact depth limit reached; inspect incomplete artifacts")
-    names = []
-    with os.scandir(path if os.name == "nt" else descriptor) as children:
-        for entry in children:
-            budget[0] += 1
-            if budget[0] > MAX_ARTIFACT_ENTRIES:
-                raise ValueError("verification artifact entry capacity reached; inspect incomplete artifacts")
-            names.append(entry.name)
+    if validated is None:
+        names = []
+        validated_by_name = None
+        with os.scandir(path if os.name == "nt" else descriptor) as children:
+            for entry in children:
+                budget[0] += 1
+                if budget[0] > MAX_ARTIFACT_ENTRIES:
+                    raise ValueError("verification artifact entry capacity reached; inspect incomplete artifacts")
+                names.append(entry.name)
+    else:
+        validated_by_name = {item[0]: item for item in validated}
+        names = list(validated_by_name)
     if metadata_only and any(name != "run.json" for name in names):
         raise ValueError("incomplete verification artifact has unexpected data")
     names.sort(key=lambda name: (name in {"result.json", "run.json", "cleanup.json"}, name == "cleanup.json", name))
+    snapshot = []
     for name in names:
-        info = _stat_at(path, descriptor, name)
+        if validated is None:
+            info = _stat_at(path, descriptor, name)
+            children = None
+        else:
+            original = validated_by_name[name]
+            info, children = original[1], original[2]
+            current = _stat_at(path, descriptor, name)
+            if not _same_file(info, current) or info.st_nlink != current.st_nlink:
+                raise ValueError("verification artifact entry changed")
         if _is_plain_file(info, directory=True) and not metadata_only:
             if depth >= MAX_ARTIFACT_DEPTH:
                 raise ValueError("verification artifact depth limit reached; inspect incomplete artifacts")
             with _child_directory(path, descriptor, name) as child:
-                _clear_directory_bounded(os.path.join(path, name), child, False, delete, budget, depth + 1)
+                if validated is None:
+                    children = _clear_directory_bounded(os.path.join(path, name), child, False, delete, budget, depth + 1)
+                else:
+                    _clear_directory_bounded(os.path.join(path, name), child, False, delete, budget, depth + 1, children)
             if delete:
                 _remove_empty_at(path, descriptor, name, info)
         elif _is_plain_file(info) and info.st_nlink == 1:
@@ -221,6 +238,8 @@ def _clear_directory_bounded(path, descriptor, metadata_only, delete, budget, de
                     os.unlink(name, dir_fd=descriptor)
         else:
             raise ValueError("verification artifact link or file not allowed")
+        snapshot.append((name, info, children))
+    return snapshot
 
 
 def write_cleanup_receipt(path, descriptor, receipt):
@@ -237,6 +256,7 @@ def write_cleanup_receipt(path, descriptor, receipt):
     else:
         os.replace(name, "cleanup.json", src_dir_fd=descriptor, dst_dir_fd=descriptor)
         os.fsync(descriptor)
+    return "cleanup.json"
 
 
 def remove_artifact_tree(root, path, expected=None, metadata_only=False, validate=None, before_delete=None):
@@ -266,7 +286,12 @@ def _remove_artifact_tree_locked(path, child, expected, metadata_only, validate,
         raise ValueError("verification artifact directory changed")
     if validate is not None:
         validate(path, child)
-    _clear_directory(path, child, metadata_only=metadata_only, delete=False)
+    validated = _clear_directory(path, child, metadata_only=metadata_only, delete=False)
     if before_delete is not None:
-        before_delete(path, child)
-    _clear_directory(path, child, metadata_only=metadata_only)
+        receipt_name = before_delete(path, child)
+        if receipt_name:
+            info = _stat_at(path, child, receipt_name)
+            if not _is_plain_file(info) or info.st_nlink != 1:
+                raise ValueError("verification cleanup receipt is not a regular file")
+            validated.append((receipt_name, info, None))
+    _clear_directory_bounded(path, child, metadata_only, True, [0], 0, validated)

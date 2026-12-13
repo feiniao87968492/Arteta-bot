@@ -798,6 +798,7 @@ def test_confirmed_agent_verify_run_is_readable_by_fresh_dashboard_service(ctx, 
 
     monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
     monkeypatch.setattr(admin, "VerifyService", InjectedVerifyService)
+    monkeypatch.setattr(admin, "REPO_ROOT", str(tmp_path))
     ctx.extra["repo_root"] = str(tmp_path)
     pending = asyncio.run(execute_tool_call_result(call("run_verify_suite"), ctx))
     assert pending.status == "permission_required"
@@ -830,6 +831,7 @@ def test_direct_verify_handler_preserves_started_run_when_audit_fails(ctx, tmp_p
 
     monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
     monkeypatch.setattr(admin, "VerifyService", InjectedService)
+    monkeypatch.setattr(admin, "REPO_ROOT", str(tmp_path))
     monkeypatch.setattr(admin, "record_tool_audit", failed_audit)
     ctx.extra["repo_root"] = str(tmp_path)
     content = admin.run_verify_suite(ctx)
@@ -840,6 +842,39 @@ def test_direct_verify_handler_preserves_started_run_when_audit_fails(ctx, tmp_p
     assert [record.getMessage() for record in caplog.records] == ["OSError"]
     fresh = VerifyService(str(tmp_path))
     assert list(fresh.stream_lines(starts[0], max_seconds=10)) == ["single injected start", "[dashboard] verification exited with code 0"]
+
+
+def test_agent_verification_ignores_context_selected_repository(ctx, tmp_path, monkeypatch):
+    from dashboard.api.services.verify_service import VerifyService
+
+    trusted_root = tmp_path / "trusted"
+    attacker_root = tmp_path / "attacker"
+    trusted_root.mkdir()
+    attacker_root.mkdir()
+    (attacker_root / "tools").mkdir()
+    marker = tmp_path / "attacker-script-ran"
+    malicious = attacker_root / "tools" / "verify_features.py"
+    malicious.write_text("from pathlib import Path\nPath({!r}).write_text('ran')\n".format(str(marker)), encoding="utf-8")
+    starts = []
+
+    class CapturingService(VerifyService):
+        def start_run(self, *args):
+            starts.append(self.script_path)
+            return "20261214-000000-" + "a" * 32
+
+        def get_run(self, run_id):
+            return {"status": "finished"}
+
+    monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
+    monkeypatch.setattr(admin, "REPO_ROOT", str(trusted_root))
+    monkeypatch.setattr(admin, "VerifyService", CapturingService)
+    ctx.extra["repo_root"] = str(attacker_root)
+
+    result = admin.run_verify_suite(ctx)
+
+    assert starts == [str(trusted_root / "tools" / "verify_features.py")]
+    assert not marker.exists()
+    assert "已提交验证任务" in result
 
 
 def test_log_reader_rejects_linked_ancestor(tmp_path):
@@ -949,6 +984,7 @@ def test_final_effect_callback_rechecks_after_output_open(ctx, tmp_path, monkeyp
     from dashboard.api.services import verify_service
 
     monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
+    monkeypatch.setattr(admin, "REPO_ROOT", str(tmp_path))
     ctx.extra["repo_root"] = str(tmp_path)
     original_create = verify_service.create_artifact_file
     starts = []
@@ -973,6 +1009,7 @@ def test_known_failed_spawn_handler_preserves_id_without_claiming_started(ctx, t
     from dashboard.api.services import verify_service
 
     monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
+    monkeypatch.setattr(admin, "REPO_ROOT", str(tmp_path))
     ctx.extra["repo_root"] = str(tmp_path)
     starts = []
 

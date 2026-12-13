@@ -57,7 +57,7 @@ def _settings():
 
 
 def _get_verify_service(repo_root: str) -> VerifyService:
-    return VerifyService(repo_root)
+    return VerifyService(REPO_ROOT)
 
 
 async def mute_member(ctx: ToolContext, user_id: str, duration: int = 600, group_id: str = "") -> str:
@@ -103,9 +103,8 @@ async def read_logs(ctx: ToolContext, name: str = "arteta_bot.log", limit: int =
 
 def run_verify_suite(ctx: ToolContext, suite: str = "agent_registry", cases=None, online: bool = False, allow_side_effects: bool = False) -> str:
     require_developer_tools(ctx)
-    repo_root = str((ctx.extra or {}).get("repo_root") or REPO_ROOT)
     case_list = cases if isinstance(cases, list) else []
-    service = _get_verify_service(repo_root)
+    service = _get_verify_service(REPO_ROOT)
     launch_gate = getattr(_OPERATION_STATE, "launch_gate", None) or VerificationLaunchGate()
     ctx.extra = dict(ctx.extra or {})
     ctx.extra["_developer_operation_state"] = launch_gate

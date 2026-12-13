@@ -147,6 +147,31 @@ def test_cleanup_entry_budget_fails_closed_before_deleting(tmp_path, monkeypatch
     assert all(path.read_text(encoding="utf-8") == "preserve" for path in files)
 
 
+def test_cleanup_never_deletes_file_added_after_validated_snapshot(tmp_path, monkeypatch):
+    root = tmp_path / "runs"
+    run = root / ("20261213-000000-" + "b" * 32)
+    run.mkdir(parents=True)
+    known = run / "known.txt"
+    known.write_text("validated", encoding="utf-8")
+    late = run / "late.txt"
+    original_clear = verify_artifacts._clear_directory
+    injected = []
+
+    def add_after_validation(path, descriptor, **kwargs):
+        snapshot = original_clear(path, descriptor, **kwargs)
+        if path == str(run) and kwargs.get("delete") is False and not injected:
+            late.write_text("concurrent writer data", encoding="utf-8")
+            injected.append(True)
+        return snapshot
+
+    monkeypatch.setattr(verify_artifacts, "_clear_directory", add_after_validation)
+    with pytest.raises(OSError):
+        verify_artifacts.remove_artifact_tree(str(root), str(run))
+
+    assert injected == [True]
+    assert late.read_text(encoding="utf-8") == "concurrent writer data"
+
+
 def test_empty_interrupted_directories_do_not_exhaust_run_slots_or_get_deleted(tmp_path, monkeypatch):
     service = VerifyService(str(tmp_path))
     root = Path(service.runs_root)

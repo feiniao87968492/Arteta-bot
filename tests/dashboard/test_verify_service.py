@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -554,8 +555,20 @@ def test_latest_report_bounds_directories_even_without_report_candidates(tmp_pat
     for index in range(5):
         (root / "unrelated-{}".format(index)).mkdir()
     monkeypatch.setattr(verify_service, "MAX_ARTIFACT_ENTRIES", 3)
+    original_child = verify_service._child_directory
+    scanned = []
+
+    @contextmanager
+    def count_scanned(path, descriptor, name):
+        if os.path.abspath(path) == str(root):
+            scanned.append(name)
+        with original_child(path, descriptor, name) as child:
+            yield child
+
+    monkeypatch.setattr(verify_service, "_child_directory", count_scanned)
 
     assert service.latest_report() is None
+    assert len(scanned) == 3
 
 
 def test_retention_only_removes_verified_owned_finished_runs(tmp_path, monkeypatch):

@@ -223,3 +223,13 @@ Dashboard log tails now use the same opened-file identity boundary as Agent log 
 Verify capacity traversal opens every child directory without following links and scans through the held descriptor on POSIX; Windows holds identity-checked directory handles that deny replacement while scanned. Report discovery now visits at most `MAX_ARTIFACT_ENTRIES` actual directory entries, including non-report directories, and fails closed with a sanitized unavailable result when that budget or traversal safety is exceeded. Completed-run artifact readers and pruning coordinate through a per-run Windows semaphore held for the complete reader lifetime; pruning skips an active reader, then removes only the same validated directory after its handle is released. POSIX continues to use descriptor-backed `flock` coordination.
 
 The repeated static `Popen` warning was audited rather than mechanically escaped: the service constructs argv from `sys.executable`, the fixed repository `tools/verify_features.py`, allowlisted suite names, bounded case values, and a server-selected output path; the internal runner passes that argument vector directly with `shell=False`. Sequence arguments are not shell syntax, and applying `shlex` escaping to them would change Python/Windows argument semantics. No arbitrary command or executable is supplied by a request, and the existing metacharacter/no-shell and exact argv tests remain the evidence boundary.
+
+## 627537ce 后复审：根目录、日志与清理快照
+
+Agent 验证服务固定使用服务端 `REPO_ROOT`，不再接受 `ctx.extra.repo_root` 选择被执行的验证脚本。Dashboard `EnvService(allow_linked=False)` 沿每级父目录以 no-follow 目录句柄打开配置文件，并继续验证普通单链接文件、文件身份及 1 MiB 上限。运维路径的本地盘检查先解析父级链接别名，再依据实际目标所在卷/挂载检查；链接目录本身仍由 no-follow reader 拒绝。
+
+Dashboard 日志列表与尾读使用同一普通单链接文件边界；列表跳过尾读会拒绝的链接，尾读返回前逐行应用现有 operational redactor。完成产物清理先构建有界验证快照，删除只遍历已验证名称和身份；授权后的 `cleanup.json` 由回收代码显式加入快照。验证之后出现的新条目不会进入删除集，并会阻止最终空目录移除，留待人工检查。
+
+复审测试现在确认元数据 fsync 注入发生于运行目录和 `run.json` 已创建之后，再证明 Popen 未调用；报告扫描测试通过目录计数证明触及配置条目上限后停止。`verify_runner` 的 subprocess 告警经源路径审计：上游使用固定 Python 可执行文件、固定仓库脚本、allowlist suite、有界 case 和服务端输出路径组成参数列表，`shell=False`；runner 按参数列表启动 verifier，不接收请求提供的可执行路径或任意 shell 命令。保留元字符字面参数回归，不使用会改变参数语义的 `shlex`，也不抑制扫描器。
+
+本轮新增 EnvService 父级链接/真实挂载目标、Dashboard 日志凭据脱敏与链接一致性、回收快照竞态、耐久性失败注入及遍历计数测试。最终测试命令与结果记录在主协调器 `result-13.json`；本机 Windows 不执行 POSIX-only witness，未执行真实运维 suite、QQ 动作或部署。

@@ -1,7 +1,8 @@
 import os
 from typing import Dict, List
 
-from plugins.arteta_agent.developer_logs import read_log_tail
+from plugins.arteta_agent.developer_logs import _directory_fd, controlled_file_stat, read_log_tail
+from plugins.arteta_agent.developer_tools import redact_operational_text
 
 
 MAX_LOG_TAIL_LINES = 500
@@ -21,21 +22,29 @@ class LogsService:
         return target
 
     def list_logs(self) -> List[Dict[str, object]]:
-        if not os.path.isdir(self.logs_dir):
-            return []
         logs = []
-        for name in sorted(os.listdir(self.logs_dir)):
+        try:
+            with _directory_fd(self.logs_dir) as descriptor:
+                source = self.logs_dir if os.name == "nt" else descriptor
+                with os.scandir(source) as entries:
+                    names = sorted(entry.name for entry in entries)
+        except (OSError, ValueError):
+            return []
+        for name in names:
             if not name.startswith("arteta_bot") and not name.startswith("dashboard_audit"):
                 continue
-            full = os.path.join(self.logs_dir, name)
-            if os.path.isfile(full):
-                logs.append({"name": name, "size": os.path.getsize(full), "mtime": os.path.getmtime(full)})
+            try:
+                info = controlled_file_stat(self.logs_dir, name)
+            except (OSError, ValueError):
+                continue
+            logs.append({"name": name, "size": info.st_size, "mtime": info.st_mtime})
         return logs
 
     def tail(self, name: str, limit: int = 200) -> List[str]:
         self._resolve(name)
         try:
-            return read_log_tail(self.logs_dir, name, max(1, min(int(limit or 200), MAX_LOG_TAIL_LINES)))
+            lines = read_log_tail(self.logs_dir, name, max(1, min(int(limit or 200), MAX_LOG_TAIL_LINES)))
+            return [redact_operational_text(line) for line in lines]
         except FileNotFoundError:
             return []
         except OSError:

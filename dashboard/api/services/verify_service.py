@@ -382,7 +382,7 @@ class VerifyService:
             self.launch_gate.claim_prune(self.before_start)
         elif self.before_start is not None:
             self.before_start()
-        write_cleanup_receipt(path, descriptor, self._validate_finished(path, descriptor))
+        return write_cleanup_receipt(path, descriptor, self._validate_finished(path, descriptor))
 
     def _check_capacity(self) -> None:
         if not os.path.lexists(self.runs_root):

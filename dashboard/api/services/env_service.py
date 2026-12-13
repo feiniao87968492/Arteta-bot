@@ -4,6 +4,8 @@ import stat
 import tempfile
 from typing import Dict, List
 
+from plugins.arteta_agent.developer_logs import read_controlled_file
+
 
 MAX_ENV_FILE_BYTES = 1024 * 1024
 
@@ -19,6 +21,11 @@ class EnvService:
         return text.splitlines()
 
     def read_text(self) -> str:
+        if not self.allow_linked:
+            try:
+                return read_controlled_file(self.env_file, MAX_ENV_FILE_BYTES).decode("utf-8")
+            except FileNotFoundError:
+                return ""
         path = os.path.realpath(self.env_file) if self.allow_linked else self.env_file
         try:
             expected = os.lstat(path)
