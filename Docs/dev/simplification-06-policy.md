@@ -720,3 +720,45 @@ preserves those valid fields without reactivating names during ordinary reads
 or valid color-only patches. The final full run includes both repaired cases.
 No claim of actual Python3.8 runtime, live QQ, ECS deployment or bot approval is
 made from these checks.
+
+## Review repair on 38f239a
+
+Schema initialization backfills empty revisions once and installs two narrow
+SQLite insert triggers. A legacy `INSERT OR REPLACE` that omits `revision` now
+receives a fresh random revision for either policy or phrase rows. Current
+writers keep their explicit revisions, including deliberate no-op patches and
+turn consumption. A current request therefore cannot consume a replacement
+written by the old SQLite insert shape. Normal initialized reads still perform
+only schema/read checks and do not acquire a writer transaction. This is insert
+compatibility, not a promise that an old process's group-wide TTL decrement
+obeys the new snapshot contract; operational cutover still requires upgrading
+all policy consumers.
+
+Legacy canonical name selection suppresses embedded highlight names only when
+its record passes the same value, expiry-type, mode and metadata validation as
+import. An invalid canonical record is retained in the source/verified backup
+and rejection count, while valid embedded names retain their style and lifetime.
+Valid inactive canonical selections still win, so this does not revive expired
+names or rerun an already completed migration.
+
+Phrase reads now select the stored phrase key alongside the serialized rule.
+Direct getters, model/render snapshots and expiring-revision snapshots all
+exclude a rule whose embedded phrase disagrees with that key. Corrupt rows stay
+unchanged for operator repair; ordinary request completion does not consume
+them. Valid neighboring rules and other groups continue to work. No new policy
+store, permission boundary, configuration setting or public command is added.
+
+The focused witnesses in `tests/test_policy_three_findings.py` execute the old
+SQL insert shape followed by the real request-completion service, schema upgrade
+and stable reopen, both migration entry orders with invalid records and exact
+source/backup preservation, and key-mismatched phrase reads/rendering/expiry.
+
+Final validation: complete previous936-case selection plus19 new cases,
+**955 passed in131.06s**. The initial focused run passed98 and failed2 because
+the new test supplied a policy-state snapshot directly to the text-render API;
+the test now uses the actual `snapshot_text_preferences` adapter, and both cases
+pass in the full run. Isolated verifier **3 passed** at
+`artifacts/task06-three-isolated/20261213-220714/report.json`; Python3.8 AST and
+annotation checks **46 complete-PR files passed** using the host Python3.10
+parser. This is not actual Python3.8 execution or bot code approval. No real
+provider/QQ calls, runtime-data edits, deployment or merge occurred.

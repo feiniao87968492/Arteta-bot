@@ -90,7 +90,9 @@ def _schema_ready(conn):
         return False
     columns = {row[1] for row in conn.execute("PRAGMA table_info(behavior_phrase_styles)")}
     policy_columns = {row[1] for row in conn.execute("PRAGMA table_info(behavior_policies)")}
-    return {"remaining_turns", "mode", "revision"} <= columns and "revision" in policy_columns
+    triggers = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
+    return ({"remaining_turns", "mode", "revision"} <= columns and "revision" in policy_columns
+            and {"behavior_policy_insert_revision", "behavior_phrase_insert_revision"} <= triggers)
 
 
 def sync_backup_directory(directory):
@@ -181,6 +183,20 @@ def connect():
                 except (ValueError, TypeError):
                     mode = "hard"
                 conn.execute("UPDATE behavior_phrase_styles SET mode=? WHERE group_id=? AND phrase=?", (mode, group_id, phrase))
+        conn.execute("UPDATE behavior_policies SET revision=lower(hex(randomblob(16))) WHERE revision=''")
+        conn.execute("UPDATE behavior_phrase_styles SET revision=lower(hex(randomblob(16))) WHERE revision=''")
+        conn.execute("""CREATE TRIGGER IF NOT EXISTS behavior_policy_insert_revision
+            AFTER INSERT ON behavior_policies WHEN NEW.revision=''
+            BEGIN
+                UPDATE behavior_policies SET revision=lower(hex(randomblob(16)))
+                WHERE group_id=NEW.group_id AND policy_key=NEW.policy_key;
+            END""")
+        conn.execute("""CREATE TRIGGER IF NOT EXISTS behavior_phrase_insert_revision
+            AFTER INSERT ON behavior_phrase_styles WHEN NEW.revision=''
+            BEGIN
+                UPDATE behavior_phrase_styles SET revision=lower(hex(randomblob(16)))
+                WHERE group_id=NEW.group_id AND phrase=NEW.phrase;
+            END""")
         conn.execute("COMMIT")
         return conn
     except BaseException:

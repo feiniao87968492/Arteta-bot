@@ -322,7 +322,22 @@ def _import_legacy_groups(conn, kind, groups):
             rejected += 1
             continue
         entries = list(_legacy_entries(kind, group))
-        has_canonical_names = any(key == "render.reply_body.target_names" for key, item in entries)
+        has_canonical_names = False
+        for key, item in entries:
+            if key != "render.reply_body.target_names" or not isinstance(item, dict):
+                continue
+            try:
+                _normalize_value(key, item.get("value"))
+                remaining = item.get("ttl_turns")
+                if remaining is not None and (isinstance(remaining, bool) or not isinstance(remaining, int)):
+                    continue
+                _normalize_mode(item.get("mode"))
+                _metadata(item.get("reason"))
+                _metadata(item.get("source") or "legacy_" + kind)
+            except (ValueError, TypeError, OverflowError):
+                continue
+            has_canonical_names = True
+            break
         for key, item in entries:
             try:
                 if not isinstance(item, dict):
@@ -622,7 +637,7 @@ def snapshot_policy_state(group_id: str):
             ORDER BY policy_key""", (_group_id(group_id),)).fetchall()
         items = {row[0]: item for row in rows for item in [_policy_item_from_sqlite_row(row)] if item}
         _resolve_highlight_names(items)
-        phrase_rows = conn.execute("""SELECT value_json, remaining_turns, mode FROM behavior_phrase_styles
+        phrase_rows = conn.execute("""SELECT phrase, value_json, remaining_turns, mode FROM behavior_phrase_styles
             WHERE group_id=? AND (remaining_turns IS NULL OR remaining_turns>0) ORDER BY phrase""", (_group_id(group_id),)).fetchall()
         policies = []
         for row in conn.execute("""SELECT policy_key, value_json, mode, reason, source, remaining_turns, revision
@@ -632,8 +647,8 @@ def snapshot_policy_state(group_id: str):
         phrases = []
         for row in conn.execute("""SELECT phrase, value_json, remaining_turns, mode, revision
             FROM behavior_phrase_styles WHERE group_id=? AND remaining_turns>0""", (_group_id(group_id),)).fetchall():
-            rules = _phrase_styles_from_rows([row[1:4]])
-            if rules and rules[0]["phrase"] == row[0]:
+            rules = _phrase_styles_from_rows([row[:4]])
+            if rules:
                 phrases.append((row[0], row[4]))
         conn.execute("COMMIT")
         return {"group_id": _group_id(group_id), "items": items, "phrase_styles": _phrase_styles_from_rows(phrase_rows),
@@ -780,7 +795,7 @@ def set_phrase_style(group_id: str, phrase: str, value: Dict[str, Any], reason: 
 
 def _phrase_styles_from_rows(rows):
     result = []
-    for value_json, remaining, mode in rows:
+    for phrase, value_json, remaining, mode in rows:
         try:
             value = json.loads(value_json)
             _bounded_json(value)
@@ -788,6 +803,8 @@ def _phrase_styles_from_rows(rows):
                 continue
             rule = normalize_style(value, allow_metadata=True)
             if not isinstance(rule.get("phrase"), str) or not rule["phrase"].strip():
+                continue
+            if rule["phrase"] != phrase:
                 continue
             if remaining is not None and (type(remaining) is not int or not 1 <= remaining <= 100):
                 continue
@@ -810,7 +827,7 @@ def get_phrase_styles(group_id: str):
         return snapshot["phrase_styles"]
     conn = _with_sqlite()
     try:
-        return _phrase_styles_from_rows(conn.execute("SELECT value_json, remaining_turns, mode FROM behavior_phrase_styles WHERE group_id=? AND (remaining_turns IS NULL OR remaining_turns>0) ORDER BY phrase", (_group_id(group_id),)).fetchall())
+        return _phrase_styles_from_rows(conn.execute("SELECT phrase, value_json, remaining_turns, mode FROM behavior_phrase_styles WHERE group_id=? AND (remaining_turns IS NULL OR remaining_turns>0) ORDER BY phrase", (_group_id(group_id),)).fetchall())
     finally:
         conn.close()
 
