@@ -151,10 +151,10 @@ def test_known_start_failure_is_terminal_and_sanitized(tmp_path, monkeypatch, fa
 
     monkeypatch.setattr(builtins, "open", open_file)
     monkeypatch.setattr(verify_service.subprocess, "Popen", cannot_spawn)
-    with pytest.raises(OSError):
-        service.start_run(["core"], [], False, False)
+    returned_id = service.start_run(["core"], [], False, False)
     assert len(starts) == (1 if failure == "spawn" else 0)
     run_id = next(Path(service.runs_root).iterdir()).name
+    assert returned_id == run_id
     fresh = VerifyService(str(tmp_path))
     result = fresh.get_run(run_id)
     assert result["status"] == "failed_to_start"
@@ -454,19 +454,19 @@ def test_prune_disappearing_finished_candidate_does_not_block_requested_start(tm
     previous.mkdir(parents=True)
     (previous / "run.json").write_text(json.dumps({"owner": verify_service.RUN_OWNER, "run_id": run_id}), encoding="utf-8")
     (previous / "result.json").write_text(json.dumps({"finished_at": 1, "returncode": 0}), encoding="utf-8")
-    original_remove = verify_service.shutil.rmtree
+    original_remove = verify_service.remove_artifact_tree
     removed, started = [], []
 
-    def concurrently_removed(path):
+    def concurrently_removed(root, path, **kwargs):
         removed.append(path)
-        original_remove(path)
+        original_remove(root, path, **kwargs)
         raise FileNotFoundError("another pruner already removed the completed candidate")
 
     def injected_start(*args, **kwargs):
         started.append((args, kwargs))
         return object()
 
-    monkeypatch.setattr(verify_service.shutil, "rmtree", concurrently_removed)
+    monkeypatch.setattr(verify_service, "remove_artifact_tree", concurrently_removed)
     monkeypatch.setattr(verify_service.subprocess, "Popen", injected_start)
     current = service.start_run(["core"], [], False, False)
     assert len(removed) == len(started) == 1

@@ -3,6 +3,7 @@ import inspect
 import json
 import os
 import sqlite3
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -719,3 +720,198 @@ def test_log_reader_rejects_linked_ancestor(tmp_path):
         pytest.skip("host does not permit creating symlinks")
     with pytest.raises((ValueError, OSError)):
         read_log_tail(linked / "logs", "arteta_bot.log", 10)
+
+
+def test_registered_verify_handler_offloads_scan_with_bounded_admission(ctx, monkeypatch):
+    import threading
+
+    entered, release = threading.Event(), threading.Event()
+    loop_thread = threading.get_ident()
+
+    class BlockedService:
+        def start_run(self, *args):
+            assert threading.get_ident() != loop_thread
+            entered.set()
+            assert release.wait(5)
+            return "injected-run"
+
+    monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
+    monkeypatch.setattr(admin, "_get_verify_service", lambda root: BlockedService())
+
+    async def exercise():
+        first = asyncio.create_task(get_tool("run_verify_suite").handler(ctx))
+        try:
+            assert await asyncio.get_running_loop().run_in_executor(None, entered.wait, 3)
+            with pytest.raises(ValueError, match="busy"):
+                await get_tool("run_verify_suite").handler(ctx)
+            await asyncio.sleep(0.01)
+        finally:
+            release.set()
+        assert "injected-run" in await first
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("revocation", ["timeout", "off", "actor", "group"])
+def test_blocked_prune_then_cancel_or_revoke_cannot_spawn(ctx, tmp_path, monkeypatch, revocation):
+    import threading
+    from dashboard.api.services import verify_service
+
+    entered, release, done = threading.Event(), threading.Event(), threading.Event()
+    starts = []
+
+    class BlockedService(verify_service.VerifyService):
+        def _prune_finished_runs(self):
+            entered.set()
+            assert release.wait(5)
+
+        def start_run(self, *args):
+            try:
+                return super().start_run(*args)
+            finally:
+                done.set()
+
+    def no_spawn(*args, **kwargs):
+        starts.append(args)
+        pytest.fail("a revoked/cancelled request cannot spawn")
+
+    monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
+    monkeypatch.setattr(admin, "_get_verify_service", lambda root: BlockedService(str(tmp_path)))
+    monkeypatch.setattr(verify_service.subprocess, "Popen", no_spawn)
+
+    async def exercise():
+        task = asyncio.create_task(get_tool("run_verify_suite").handler(ctx))
+        try:
+            assert await asyncio.get_running_loop().run_in_executor(None, entered.wait, 3)
+            if revocation == "timeout":
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(task, 0.01)
+            elif revocation == "off":
+                monkeypatch.setenv(DEVELOPER_MODE_ENV, "false")
+            else:
+                setattr(ctx.event, "user_id" if revocation == "actor" else "group_id", "changed")
+        finally:
+            release.set()
+        assert await asyncio.get_running_loop().run_in_executor(None, done.wait, 3)
+        if revocation != "timeout":
+            with pytest.raises(PermissionError):
+                await task
+        for unused in range(100):
+            if admin._OPERATION_SLOT.acquire(blocking=False):
+                admin._OPERATION_SLOT.release()
+                break
+            await asyncio.sleep(0.01)
+        else:
+            pytest.fail("worker did not release admission slot")
+
+    asyncio.run(exercise())
+    assert starts == []
+    assert not (tmp_path / "artifacts" / "verify").exists()
+
+
+def test_final_effect_callback_rechecks_after_output_open(ctx, tmp_path, monkeypatch):
+    import builtins
+    from dashboard.api.services import verify_service
+
+    monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
+    ctx.extra["repo_root"] = str(tmp_path)
+    original_open = builtins.open
+    starts = []
+
+    def open_file(path, mode="r", *args, **kwargs):
+        source = original_open(path, mode, *args, **kwargs)
+        if str(path).endswith("output.log") and mode == "xb":
+            monkeypatch.setenv(DEVELOPER_MODE_ENV, "false")
+        return source
+
+    monkeypatch.setattr(builtins, "open", open_file)
+    monkeypatch.setattr(verify_service.subprocess, "Popen", lambda *args, **kwargs: starts.append(args))
+    content = admin.run_verify_suite(ctx)
+    run_id = content.rsplit("：", 1)[1]
+    assert "启动失败" in content
+    assert starts == []
+    assert verify_service.VerifyService(str(tmp_path)).get_run(run_id)["status"] == "failed_to_start"
+
+
+def test_known_failed_spawn_handler_preserves_id_without_claiming_started(ctx, tmp_path, monkeypatch):
+    from dashboard.api.services import verify_service
+
+    monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
+    ctx.extra["repo_root"] = str(tmp_path)
+    starts = []
+
+    def denied(*args, **kwargs):
+        starts.append(args)
+        raise OSError("private-spawn-failure")
+
+    monkeypatch.setattr(verify_service.subprocess, "Popen", denied)
+    content = admin.run_verify_suite(ctx)
+    run_id = content.rsplit("：", 1)[1]
+    assert "启动失败" in content
+    assert "已启动" not in content
+    assert "private-spawn" not in content
+    assert len(starts) == 1
+    fresh = verify_service.VerifyService(str(tmp_path))
+    assert fresh.get_run(run_id)["status"] == "failed_to_start"
+
+
+def test_confirmed_timeout_after_spawn_preserves_run_and_never_replays(ctx, tmp_path, monkeypatch):
+    import threading
+    from dashboard.api.services import verify_service
+
+    spawned, release, done = threading.Event(), threading.Event(), threading.Event()
+    script = tmp_path / "injected.py"
+    script.write_text("print('single post-timeout child')\n", encoding="utf-8")
+    original_spawn = verify_service.subprocess.Popen
+    starts = []
+
+    class InjectedService(verify_service.VerifyService):
+        def start_run(self, *args):
+            self.script_path = str(script)
+            try:
+                return super().start_run(*args)
+            finally:
+                done.set()
+
+    def started_then_blocked(*args, **kwargs):
+        child = original_spawn(*args, **kwargs)
+        starts.append(child.pid)
+        spawned.set()
+        assert release.wait(5)
+        return child
+
+    monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
+    monkeypatch.setattr(admin, "_get_verify_service", lambda root: InjectedService(str(tmp_path)))
+    monkeypatch.setattr(verify_service.subprocess, "Popen", started_then_blocked)
+    get_tool("run_verify_suite").timeout_seconds = 0.5
+
+    async def exercise():
+        pending = await execute_tool_call_result(call("run_verify_suite"), ctx)
+        assert pending.status == "permission_required"
+        ctx.extra["confirmed_action_id"] = pending.pending_action_id
+        task = asyncio.create_task(execute_tool_call_result(call("run_verify_suite"), ctx))
+        try:
+            assert await asyncio.get_running_loop().run_in_executor(None, spawned.wait, 3)
+            result = await task
+            assert result.status == "timeout"
+            with sqlite3.connect(ctx.extra["pending_action_db_path"]) as connection:
+                assert connection.execute("SELECT COUNT(*) FROM pending_agent_actions WHERE id = ?", (pending.pending_action_id,)).fetchone()[0] == 0
+            replay = await execute_tool_call_result(call("run_verify_suite"), ctx)
+            assert replay.status != "ok"
+            assert len(starts) == 1
+        finally:
+            release.set()
+        assert await asyncio.get_running_loop().run_in_executor(None, done.wait, 3)
+        for unused in range(100):
+            if admin._OPERATION_SLOT.acquire(blocking=False):
+                admin._OPERATION_SLOT.release()
+                break
+            await asyncio.sleep(0.01)
+        else:
+            pytest.fail("worker did not release admission slot")
+
+    asyncio.run(exercise())
+    assert len(starts) == 1
+    fresh = verify_service.VerifyService(str(tmp_path))
+    run_id = next(Path(fresh.runs_root).iterdir()).name
+    assert list(fresh.stream_lines(run_id, max_seconds=10)) == ["single post-timeout child", "[dashboard] verification exited with code 0"]

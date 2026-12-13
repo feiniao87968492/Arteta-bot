@@ -3,8 +3,6 @@ import json
 import logging
 import os
 import re
-import shutil
-import stat
 import subprocess
 import sys
 import time
@@ -13,11 +11,13 @@ from glob import glob
 from typing import Dict, Generator, List, Optional
 
 from .verify_runner import write_result
+from .verify_artifacts import open_artifact, read_metadata_at, remove_artifact_tree
 
 
 MAX_STORED_RUNS = 100
 MAX_STORED_BYTES = 256 * 1024 * 1024
 MAX_REPORT_BYTES = 16 * 1024 * 1024
+MAX_ARTIFACT_ENTRIES = 10000
 FINISHED_RUNS_TO_KEEP = 20
 FINISHED_RETENTION_SECONDS = 7 * 86400
 RUN_OWNER = "arteta-verify-v1"
@@ -42,6 +42,7 @@ class VerifyService:
         self.repo_root = os.path.abspath(repo_root)
         self.script_path = os.path.join(self.repo_root, "tools", "verify_features.py")
         self.runs_root = os.path.join(self.repo_root, "artifacts", "verify")
+        self.before_start = None
 
     def build_args(self, suites: List[str], cases: List[str], online: bool, allow_side_effects: bool) -> List[str]:
         if len(suites) > 20 or len(cases) > 100 or any(not isinstance(case, str) or len(case) > 256 for case in cases):
@@ -69,6 +70,8 @@ class VerifyService:
         metadata = json.dumps({"run_id": run_id, "owner": RUN_OWNER, "args": args, "created_at": time.time()})
         if len(metadata) > 65536:
             raise ValueError("verification metadata exceeds limits")
+        if self.before_start is not None:
+            self.before_start()
         os.makedirs(run_dir)
         created = os.lstat(run_dir)
         try:
@@ -84,6 +87,8 @@ class VerifyService:
         started = False
         try:
             with open(os.path.join(run_dir, "output.log"), "xb") as output:
+                if self.before_start is not None:
+                    self.before_start()
                 subprocess.Popen(
                     [sys.executable, runner, run_dir] + args,
                     cwd=self.repo_root,
@@ -101,28 +106,21 @@ class VerifyService:
             try:
                 write_result(run_dir, {"returncode": None, "error": type(exc).__name__})
             except OSError as receipt_error:
-                logging.getLogger(__name__).warning("%s", type(receipt_error).__name__)
-            raise
+                logging.getLogger(__name__).warning("Verification terminal receipt unavailable (%s); inspect run %s; reconcile manually, do not replay", type(receipt_error).__name__, run_id)
+            return run_id
         return run_id
 
     def _remove_incomplete_run(self, run_dir, created) -> None:
-        root = os.path.realpath(self.runs_root)
-        resolved = os.path.realpath(run_dir)
-        current = os.lstat(run_dir)
-        if (os.path.dirname(resolved) != root or resolved == root
-                or not stat.S_ISDIR(current.st_mode) or not os.path.samestat(current, created)
-                or os.path.islink(run_dir) or getattr(current, "st_file_attributes", 0) & 0x400):
-            raise ValueError("incomplete verification artifact path not allowed")
-        entries = os.listdir(run_dir)
-        if any(name != "run.json" for name in entries):
-            raise ValueError("incomplete verification artifact has unexpected data")
-        for name in entries:
-            path = os.path.join(run_dir, name)
-            info = os.lstat(path)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or getattr(info, "st_file_attributes", 0) & 0x400:
-                raise ValueError("incomplete verification artifact file not allowed")
-            os.unlink(path)
-        os.rmdir(run_dir)
+        remove_artifact_tree(self.runs_root, run_dir, expected=created, metadata_only=True)
+
+    @staticmethod
+    def _validate_finished(path, descriptor):
+        metadata = read_metadata_at(path, descriptor, "run.json")
+        result = read_metadata_at(path, descriptor, "result.json")
+        if metadata.get("owner") != RUN_OWNER or metadata.get("run_id") != os.path.basename(path):
+            raise ValueError("verification artifact owner changed")
+        if not isinstance(result.get("returncode"), int) and not (result.get("returncode") is None and isinstance(result.get("error"), str)):
+            raise ValueError("verification artifact not finished")
 
     def _prune_finished_runs(self) -> None:
         candidates = []
@@ -137,23 +135,14 @@ class VerifyService:
                     continue
                 if not isinstance(result.get("returncode"), int) and not (result.get("returncode") is None and isinstance(result.get("error"), str)):
                     continue
-                candidates.append((float(result["finished_at"]), path))
+                candidates.append((float(result["finished_at"]), path, os.lstat(path)))
             except (OSError, ValueError, KeyError, TypeError):
                 continue
-        for index, (finished_at, path) in enumerate(sorted(candidates, reverse=True)):
+        for index, (finished_at, path, expected) in enumerate(sorted(candidates, reverse=True)):
             if index < FINISHED_RUNS_TO_KEEP and finished_at >= time.time() - FINISHED_RETENTION_SECONDS:
                 continue
-            root = os.path.realpath(self.runs_root)
-            resolved = os.path.realpath(path)
-            if os.path.dirname(resolved) != root or resolved == root:
-                raise ValueError("verification artifact path not allowed")
             try:
-                for directory, subdirs, files in os.walk(path, followlinks=False):
-                    for name in [directory] + [os.path.join(directory, entry) for entry in subdirs + files]:
-                        info = os.lstat(name)
-                        if os.path.islink(name) or getattr(info, "st_file_attributes", 0) & 0x400:
-                            raise ValueError("verification artifact link not allowed")
-                shutil.rmtree(resolved)
+                remove_artifact_tree(self.runs_root, path, expected=expected, validate=self._validate_finished)
             except FileNotFoundError:
                 continue
 
@@ -162,9 +151,17 @@ class VerifyService:
             return
         total = 0
         count = 0
+        entries = 0
         for root, directories, files in os.walk(self.runs_root, followlinks=False):
             if root == self.runs_root:
-                count = len(directories)
+                for directory in directories:
+                    path = os.path.join(root, directory)
+                    if re.fullmatch(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{32}", directory) and not os.path.islink(path) and not os.listdir(path):
+                        continue
+                    count += 1
+            entries += len(directories) + len(files)
+            if entries >= MAX_ARTIFACT_ENTRIES:
+                raise ValueError("verification artifact entry capacity reached; inspect incomplete artifacts")
             if count >= MAX_STORED_RUNS:
                 raise ValueError("verification artifact capacity reached; archive completed runs before starting another")
             for name in files:
@@ -177,12 +174,14 @@ class VerifyService:
         if not re.fullmatch(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{32}", run_id):
             raise KeyError("unknown verification run: " + run_id)
         run_dir = os.path.join(self.runs_root, run_id)
-        if not os.path.isfile(os.path.join(run_dir, "run.json")):
+        try:
+            self._read_metadata(os.path.join(run_dir, "run.json"))
+        except FileNotFoundError:
             raise KeyError("unknown verification run: " + run_id)
         return run_dir
 
     def _read_metadata(self, path: str) -> Dict[str, object]:
-        with open(path, "rb") as source:
+        with open_artifact(self.runs_root, path) as source:
             data = source.read(65537)
         if len(data) > 65536:
             raise ValueError("verification metadata exceeds limits")
@@ -198,6 +197,7 @@ class VerifyService:
             completed = self._read_metadata(os.path.join(run_dir, "result.json"))
         except FileNotFoundError:
             result["status"] = "uncompleted"
+            result["diagnosis"] = "No terminal receipt: job may be active or outcome unknown. Inspect output and reconcile manually; do not automatically replay."
         else:
             result.update(completed)
             result["status"] = "finished" if isinstance(completed.get("returncode"), int) else "failed_to_start"
@@ -208,12 +208,14 @@ class VerifyService:
         deadline = time.monotonic() + max_seconds
         completed = None
         try:
-            source = open(os.path.join(run_dir, "output.log"), "r", encoding="utf-8", errors="replace")
+            source_context = open_artifact(self.runs_root, os.path.join(run_dir, "output.log"), text=True)
+            source = source_context.__enter__()
         except FileNotFoundError:
             if self.get_run(run_id)["status"] != "failed_to_start":
                 raise
-            source = io.StringIO("")
-        with source:
+            source_context = io.StringIO("")
+            source = source_context.__enter__()
+        try:
             while time.monotonic() < deadline:
                 line = source.readline(65536)
                 if line:
@@ -230,6 +232,8 @@ class VerifyService:
                         completed = status
                     else:
                         time.sleep(0.1)
+        finally:
+            source_context.__exit__(None, None, None)
         yield "[dashboard] stream time limit reached; reconnect for output and completion status"
 
     def latest_report(self) -> Optional[Dict[str, object]]:
@@ -251,7 +255,7 @@ class VerifyService:
             candidates.append((created_at, path))
         for _, path in sorted(candidates, reverse=True):
             try:
-                with open(path, "rb") as source:
+                with open_artifact(self.runs_root, path) as source:
                     data = source.read(MAX_REPORT_BYTES + 1)
                 if len(data) > MAX_REPORT_BYTES:
                     continue

@@ -11,11 +11,28 @@ MAX_OUTPUT_BYTES = 2 * 1024 * 1024
 def write_result(run_dir, result):
     result["finished_at"] = time.time()
     temporary = os.path.join(run_dir, "result.tmp")
-    with open(temporary, "x", encoding="utf-8") as output:
-        json.dump(result, output)
-        output.flush()
-        os.fsync(output.fileno())
-    os.replace(temporary, os.path.join(run_dir, "result.json"))
+    created = False
+    try:
+        with open(temporary, "x", encoding="utf-8") as output:
+            created = True
+            json.dump(result, output)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, os.path.join(run_dir, "result.json"))
+    except OSError:
+        if created:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+        raise
+
+
+def record_result(run_dir, result):
+    try:
+        write_result(run_dir, result)
+    except OSError as exc:
+        print("[dashboard] terminal receipt unavailable ({}); outcome unknown to Dashboard; inspect output and reconcile manually, do not replay".format(type(exc).__name__), file=sys.stderr, flush=True)
 
 
 def main():
@@ -23,7 +40,7 @@ def main():
     try:
         process = subprocess.Popen(sys.argv[2:], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, shell=False)
     except (OSError, ValueError) as exc:
-        write_result(run_dir, {"returncode": None, "error": type(exc).__name__})
+        record_result(run_dir, {"returncode": None, "error": type(exc).__name__})
         return
     try:
         remaining = MAX_OUTPUT_BYTES
@@ -44,7 +61,7 @@ def main():
     except Exception as exc:
         print(type(exc).__name__, file=sys.stderr)
         return
-    write_result(run_dir, result)
+    record_result(run_dir, result)
 
 
 if __name__ == "__main__":

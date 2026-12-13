@@ -69,31 +69,37 @@ def _directory_fd(root):
 
 
 @contextmanager
-def _log_fd(root, name):
+def _file_fd(root, root_fd, name):
     target = os.path.join(root, name)
+    root_info = os.fstat(root_fd)
+    if os.name == "nt":
+        expected = os.lstat(target)
+        if not _is_plain_file(expected):
+            raise ValueError("log name not allowed")
+        with _windows_fd(target) as descriptor:
+            opened = os.fstat(descriptor)
+            if not _is_plain_file(opened) or opened.st_nlink != 1 or not _same_file(expected, opened) or not _same_file(root_info, os.lstat(root)):
+                raise ValueError("log file changed")
+            yield descriptor
+    else:
+        expected = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+        if not _is_plain_file(expected):
+            raise ValueError("log name not allowed")
+        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root_fd)
+        try:
+            opened = os.fstat(descriptor)
+            if not _is_plain_file(opened) or opened.st_nlink != 1 or not _same_file(expected, opened):
+                raise ValueError("log name not allowed")
+            yield descriptor
+        finally:
+            os.close(descriptor)
+
+
+@contextmanager
+def _log_fd(root, name):
     with _directory_fd(root) as root_fd:
-        root_info = os.fstat(root_fd)
-        if os.name == "nt":
-            expected = os.lstat(target)
-            if not _is_plain_file(expected):
-                raise ValueError("log name not allowed")
-            with _windows_fd(target) as descriptor:
-                opened = os.fstat(descriptor)
-                if not _is_plain_file(opened) or opened.st_nlink != 1 or not _same_file(expected, opened) or not _same_file(root_info, os.lstat(root)):
-                    raise ValueError("log file changed")
-                yield descriptor
-        else:
-            expected = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
-            if not _is_plain_file(expected):
-                raise ValueError("log name not allowed")
-            descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root_fd)
-            try:
-                opened = os.fstat(descriptor)
-                if not _is_plain_file(opened) or opened.st_nlink != 1 or not _same_file(expected, opened):
-                    raise ValueError("log name not allowed")
-                yield descriptor
-            finally:
-                os.close(descriptor)
+        with _file_fd(root, root_fd, name) as descriptor:
+            yield descriptor
 
 
 def read_log_tail(logs_dir, name, limit):

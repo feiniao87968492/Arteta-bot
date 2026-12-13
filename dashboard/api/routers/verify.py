@@ -31,11 +31,15 @@ def start_run(request: StartVerifyRequest):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     try:
-        AuditService(get_settings().audit_log_path).record("verify.start", run_id, "ok")
+        status = service.get_run(run_id)["status"]
+    except (AttributeError, KeyError, OSError, ValueError):
+        status = "unknown"
+    try:
+        AuditService(get_settings().audit_log_path).record("verify.start", run_id, status)
     except Exception as exc:
         logging.getLogger(__name__).warning("%s", type(exc).__name__)
-        return ok({"run_id": run_id, "audit_status": "failed", "warning": "Verification started; audit persistence failed. Inspect this run; do not start again."})
-    return ok({"run_id": run_id, "audit_status": "recorded"})
+        return ok({"run_id": run_id, "status": status, "audit_status": "failed", "warning": "Verification run retained; audit persistence failed. Inspect this run; do not start again."})
+    return ok({"run_id": run_id, "status": status, "audit_status": "recorded"})
 
 
 @router.get("/runs/{run_id}/events")

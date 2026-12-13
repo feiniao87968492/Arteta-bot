@@ -68,6 +68,8 @@ def require_verified_auth(authorization: str = Header("")) -> Dict[str, str]:
 
 def require_verified_ops_auth(subject: Dict[str, str] = Depends(require_verified_auth)) -> Dict[str, str]:
     settings = get_settings()
-    if not settings.secret_key or settings.secret_key == DEV_SECRET_KEY:
-        raise HTTPException(status_code=503, detail="Verification operations require an explicitly configured non-default DASHBOARD_SECRET_KEY")
+    secret = settings.secret_key or ""
+    if (len(secret.encode("utf-8")) < 32 or secret == DEV_SECRET_KEY
+            or len(set(secret)) < 8 or secret.lower() in {"change-me" * 4, "changeme" * 4}):
+        raise HTTPException(status_code=503, detail="Verification operations require an explicitly configured non-default DASHBOARD_SECRET_KEY of at least 32 bytes; generate a random secret")
     return subject

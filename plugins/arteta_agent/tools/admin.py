@@ -1,6 +1,8 @@
 import asyncio
 import json
 import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 from dashboard.api.config import ENV_WHITELIST, REPO_ROOT, get_settings
 from dashboard.api.services.env_service import EnvService
@@ -12,6 +14,40 @@ from ..context import ToolContext
 from ..developer_tools import redact_operational_text, require_developer_tools
 from ..developer_logs import read_log_tail
 from ..registry import ToolSpec, ensure_tool
+
+
+_OPERATIONS = ThreadPoolExecutor(max_workers=1, thread_name_prefix="arteta-developer")
+_OPERATION_SLOT = threading.BoundedSemaphore(1)
+_OPERATION_STATE = threading.local()
+
+
+async def _offload_operation(ctx, operation, *args):
+    require_developer_tools(ctx)
+    if not _OPERATION_SLOT.acquire(blocking=False):
+        raise ValueError("Developer operation busy; inspect the existing operation before explicitly retrying")
+    cancelled = threading.Event()
+
+    def invoke():
+        try:
+            _OPERATION_STATE.cancelled = cancelled
+            require_developer_tools(ctx)
+            return operation(ctx, *args)
+        finally:
+            _OPERATION_STATE.cancelled = None
+            _OPERATION_SLOT.release()
+
+    try:
+        future = _OPERATIONS.submit(invoke)
+    except BaseException:
+        _OPERATION_SLOT.release()
+        raise
+    pending = asyncio.wrap_future(future)
+    pending.add_done_callback(lambda completed: completed.exception() if not completed.cancelled() else None)
+    try:
+        return await asyncio.shield(pending)
+    except asyncio.CancelledError:
+        cancelled.set()
+        raise
 
 
 def _settings():
@@ -57,22 +93,39 @@ def _read_logs(ctx: ToolContext, name: str, limit: int) -> str:
 
 
 async def read_logs(ctx: ToolContext, name: str = "arteta_bot.log", limit: int = 100) -> str:
-    require_developer_tools(ctx)
-    return await asyncio.get_running_loop().run_in_executor(None, _read_logs, ctx, name, limit)
+    return await _offload_operation(ctx, _read_logs, name, limit)
 
 
 def run_verify_suite(ctx: ToolContext, suite: str = "agent_registry", cases=None, online: bool = False, allow_side_effects: bool = False) -> str:
     require_developer_tools(ctx)
     repo_root = str((ctx.extra or {}).get("repo_root") or REPO_ROOT)
     case_list = cases if isinstance(cases, list) else []
-    run_id = _get_verify_service(repo_root).start_run([str(suite or "agent_registry")], case_list, bool(online), bool(allow_side_effects))
-    detail = "started verify run {0} suite={1}".format(run_id, suite)
+    service = _get_verify_service(repo_root)
+    cancelled = getattr(_OPERATION_STATE, "cancelled", None)
+
+    def before_start():
+        if cancelled is not None and cancelled.is_set():
+            raise PermissionError("Verification request cancelled before spawn; no automatic replay")
+        require_developer_tools(ctx)
+
+    service.before_start = before_start
+    run_id = service.start_run([str(suite or "agent_registry")], case_list, bool(online), bool(allow_side_effects))
     try:
-        record_tool_audit(ctx, "run_verify_suite", "ok", detail)
+        status = service.get_run(run_id)["status"]
+    except (AttributeError, KeyError, OSError, ValueError):
+        status = "unknown"
+    message = "验证任务启动失败，保留检查 ID：{0}".format(run_id) if status == "failed_to_start" else "已提交验证任务：{0}".format(run_id)
+    detail = "verify run {0} suite={1} status={2}".format(run_id, suite, status)
+    try:
+        record_tool_audit(ctx, "run_verify_suite", status, detail)
     except Exception as exc:
         logging.getLogger(__name__).warning("%s", type(exc).__name__)
-        return "已启动验证任务：{0}\n审计警告：audit_status=failed；审计未保存，请查看此任务，不要重复启动。".format(run_id)
-    return "已启动验证任务：{0}".format(run_id)
+        return message + "\n审计警告：audit_status=failed；审计未保存，请查看此任务，不要重复启动。"
+    return message
+
+
+async def run_verify_suite_async(ctx: ToolContext, suite: str = "agent_registry", cases=None, online: bool = False, allow_side_effects: bool = False) -> str:
+    return await _offload_operation(ctx, run_verify_suite, suite, cases, online, allow_side_effects)
 
 
 def check_config(ctx: ToolContext) -> str:
@@ -83,6 +136,10 @@ def check_config(ctx: ToolContext) -> str:
         item["masked"] = redact_operational_text(item["masked"], key=item["name"])
     record_tool_audit(ctx, "check_config", "ok", "checked config {0}".format(env_file))
     return json.dumps(items, ensure_ascii=False, indent=2)
+
+
+async def check_config_async(ctx: ToolContext) -> str:
+    return await _offload_operation(ctx, check_config)
 
 
 def update_favor(ctx: ToolContext, user_id: str, favor: int = None, delta: int = None, group_id: str = "", nickname: str = "") -> str:
@@ -177,7 +234,7 @@ def register_tools() -> None:
             },
             "required": [],
         },
-        handler=run_verify_suite,
+        handler=run_verify_suite_async,
         permission="admin_action",
         category="admin",
         timeout_seconds=10.0,
@@ -186,7 +243,7 @@ def register_tools() -> None:
         name="check_config",
         description="读取白名单配置的脱敏状态。管理员工具。",
         parameters={"type": "object", "properties": {}, "required": []},
-        handler=check_config,
+        handler=check_config_async,
         permission="admin_action",
         category="admin",
         timeout_seconds=10.0,

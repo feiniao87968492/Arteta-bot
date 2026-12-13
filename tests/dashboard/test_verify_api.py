@@ -1,4 +1,6 @@
 from dataclasses import replace
+import secrets
+import os
 
 import pytest
 from fastapi.testclient import TestClient
@@ -11,7 +13,7 @@ from dashboard.api.routers import verify as verify_router
 @pytest.fixture
 def verify_client(tmp_path, monkeypatch):
     monkeypatch.setenv("DASHBOARD_ADMIN_PASSWORD", "verify-test-password")
-    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "verify-test-signing-secret")
+    monkeypatch.setenv("DASHBOARD_SECRET_KEY", secrets.token_urlsafe(32))
     monkeypatch.setenv("DASHBOARD_PUBLIC", "false")
     monkeypatch.setenv("DASHBOARD_READONLY", "false")
     output = tmp_path / "output.log"
@@ -150,3 +152,44 @@ def test_default_key_forgery_fails_against_explicit_ops_secret(verify_client, me
     response = client.request(method, path, headers={"Authorization": "Bearer " + forged}, json={} if method == "POST" else None)
     assert response.status_code == 401
     assert calls == []
+
+
+@pytest.mark.parametrize("secret", ["short-but-nondefault", "a" * 64, "changeme" * 4])
+@pytest.mark.parametrize("path", ["/api/verify/runs", "/api/verify/latest-report", "/api/verify/runs/injected/events"])
+def test_weak_explicit_secret_denies_sensitive_operations_after_actual_login(verify_client, monkeypatch, secret, path):
+    client, _, calls = verify_client
+    monkeypatch.setenv("DASHBOARD_SECRET_KEY", secret)
+    login = client.post("/api/auth/login", json={"password": os.environ["DASHBOARD_ADMIN_PASSWORD"]})
+    assert login.status_code == 200
+    token = login.json()["data"]["token"]
+    headers = {"Authorization": "Bearer " + token}
+    response = client.post(path, headers=headers, json={}) if path.endswith("/runs") else client.get(path, headers=headers)
+    assert response.status_code == 503
+    assert "32 bytes" in response.json()["detail"]
+    assert calls == []
+
+
+def test_known_spawn_failure_returns_inspectable_id_and_truthful_route_status(verify_client, tmp_path, monkeypatch):
+    from dashboard.api.services import verify_service
+
+    client, headers, _ = verify_client
+    service = verify_service.VerifyService(str(tmp_path))
+    attempts = []
+
+    def cannot_spawn(*args, **kwargs):
+        attempts.append(args)
+        raise OSError("private-spawn-error")
+
+    monkeypatch.setattr(verify_router, "service", service)
+    monkeypatch.setattr(verify_service.subprocess, "Popen", cannot_spawn)
+    response = client.post("/api/verify/runs", headers=headers, json={})
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["status"] == "failed_to_start"
+    assert data["audit_status"] == "recorded"
+    assert len(attempts) == 1
+    fresh = verify_service.VerifyService(str(tmp_path))
+    assert fresh.get_run(data["run_id"])["status"] == "failed_to_start"
+    events = client.get("/api/verify/runs/" + data["run_id"] + "/events", headers=headers)
+    assert "failed to start (OSError)" in events.text
+    assert "private-spawn-error" not in response.text + events.text

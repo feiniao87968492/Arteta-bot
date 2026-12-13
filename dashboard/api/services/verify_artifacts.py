@@ -1,0 +1,102 @@
+import os
+from contextlib import contextmanager
+
+from plugins.arteta_agent.developer_logs import _directory_fd, _file_fd, _is_plain_file, _log_fd, _same_file, _windows_fd
+
+
+@contextmanager
+def open_artifact(root, path, text=False):
+    root = os.path.abspath(root)
+    path = os.path.abspath(path)
+    if os.path.commonpath([root, path]) != root or path == root:
+        raise ValueError("verification artifact path not allowed")
+    with _log_fd(os.path.dirname(path), os.path.basename(path)) as descriptor:
+        with os.fdopen(os.dup(descriptor), "r" if text else "rb", **({"encoding": "utf-8", "errors": "replace"} if text else {})) as source:
+            yield source
+
+
+def read_metadata_at(path, descriptor, name):
+    import json
+
+    with _file_fd(path, descriptor, name) as source:
+        data = os.read(source, 65537)
+    if len(data) > 65536:
+        raise ValueError("verification metadata exceeds limits")
+    value = json.loads(data.decode("utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError("invalid verification metadata")
+    return value
+
+
+def _stat_at(path, descriptor, name):
+    if os.name == "nt":
+        return os.lstat(os.path.join(path, name))
+    return os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+
+
+@contextmanager
+def _child_directory(path, descriptor, name):
+    target = os.path.join(path, name)
+    expected = _stat_at(path, descriptor, name)
+    if not _is_plain_file(expected, directory=True):
+        raise ValueError("verification artifact directory not allowed")
+    if os.name == "nt":
+        with _windows_fd(target, directory=True) as child:
+            if not _same_file(expected, os.fstat(child)):
+                raise ValueError("verification artifact directory changed")
+            yield child
+    else:
+        child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor)
+        try:
+            if not _same_file(expected, os.fstat(child)):
+                raise ValueError("verification artifact directory changed")
+            yield child
+        finally:
+            os.close(child)
+
+
+def _remove_empty_at(path, descriptor, name, expected):
+    if not _same_file(expected, _stat_at(path, descriptor, name)):
+        raise ValueError("verification artifact directory changed")
+    if os.name == "nt":
+        os.rmdir(os.path.join(path, name))
+    else:
+        os.rmdir(name, dir_fd=descriptor)
+
+
+def _clear_directory(path, descriptor, metadata_only=False, delete=True):
+    names = os.listdir(path if os.name == "nt" else descriptor)
+    if metadata_only and any(name != "run.json" for name in names):
+        raise ValueError("incomplete verification artifact has unexpected data")
+    for name in names:
+        info = _stat_at(path, descriptor, name)
+        if _is_plain_file(info, directory=True) and not metadata_only:
+            with _child_directory(path, descriptor, name) as child:
+                _clear_directory(os.path.join(path, name), child, delete=delete)
+            if delete:
+                _remove_empty_at(path, descriptor, name, info)
+        elif _is_plain_file(info) and info.st_nlink == 1:
+            if delete:
+                if os.name == "nt":
+                    os.unlink(os.path.join(path, name))
+                else:
+                    os.unlink(name, dir_fd=descriptor)
+        else:
+            raise ValueError("verification artifact link or file not allowed")
+
+
+def remove_artifact_tree(root, path, expected=None, metadata_only=False, validate=None):
+    root, path = os.path.abspath(root), os.path.abspath(path)
+    if os.path.dirname(path) != root or path == root:
+        raise ValueError("verification artifact path not allowed")
+    name = os.path.basename(path)
+    with _directory_fd(root) as parent:
+        with _child_directory(root, parent, name) as child:
+            opened = os.fstat(child)
+            if expected is not None and not _same_file(expected, opened):
+                raise ValueError("verification artifact directory changed")
+            if validate is not None:
+                validate(path, child)
+            _clear_directory(path, child, metadata_only=metadata_only, delete=False)
+            _clear_directory(path, child, metadata_only=metadata_only)
+        _remove_empty_at(root, parent, name, opened)
