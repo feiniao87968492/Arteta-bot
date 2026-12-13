@@ -466,7 +466,7 @@ def test_bounded_log_tail_reads_no_more_than_cap_and_omits_partial_first_line(ct
 
     monkeypatch.setattr(developer_logs.os, "read", tracked_read)
     assert asyncio.run(admin.read_logs(ctx)) == "last"
-    assert sizes == [developer_logs.MAX_LOG_TAIL_BYTES]
+    assert sizes == [1, developer_logs.MAX_LOG_TAIL_BYTES]
 
 
 def test_log_read_io_runs_off_event_loop(ctx, tmp_path, monkeypatch):
@@ -535,9 +535,123 @@ def test_log_reader_rejects_path_replacement_before_open(tmp_path, monkeypatch, 
         def swapped(target, flags, *args, **kwargs):
             if kwargs.get("dir_fd") is not None:
                 path.unlink()
-                path.symlink_to(replacement)
+                if replacement_kind == "symlink":
+                    path.symlink_to(replacement)
+                else:
+                    replacement.rename(path)
             return original(target, flags, *args, **kwargs)
 
         monkeypatch.setattr(developer_logs.os, "open", swapped)
     with pytest.raises((ValueError, OSError)):
         developer_logs.read_log_tail(tmp_path, path.name, 10)
+
+
+def test_config_redacts_url_userinfo_before_json_serialization(ctx, tmp_path, monkeypatch):
+    monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
+    path = tmp_path / ".env"
+    original = 'ARTETA_MAGPIE_URL=https://config-user:fixture-url-pass@example.test/api?note="quoted"&x=1\n'
+    path.write_text(original, encoding="utf-8")
+    result = admin.check_config(ctx)
+    items = {item["name"]: item for item in json.loads(result)}
+    assert items["ARTETA_MAGPIE_URL"]["masked"] == 'https://<masked>@example.test/api?note="quoted"&x=1'
+    assert "config-user" not in result
+    assert "fixture-url-pass" not in result
+    assert path.read_text(encoding="utf-8") == original
+
+
+def test_log_reader_rejects_opened_hardlink(tmp_path):
+    from plugins.arteta_agent.developer_logs import read_log_tail
+
+    outside = tmp_path / "private.env"
+    outside.write_text("outside data", encoding="utf-8")
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    os.link(outside, logs / "arteta_bot.log")
+    with pytest.raises(ValueError):
+        read_log_tail(logs, "arteta_bot.log", 10)
+
+
+def test_log_tail_retains_complete_first_line_at_cap_boundary(tmp_path, monkeypatch):
+    from plugins.arteta_agent import developer_logs
+
+    monkeypatch.setattr(developer_logs, "MAX_LOG_TAIL_BYTES", 12)
+    (tmp_path / "arteta_bot.log").write_bytes(b"earlier\nfirst\nlast!\n")
+    assert developer_logs.read_log_tail(tmp_path, "arteta_bot.log", 10) == ["first", "last!"]
+
+
+@pytest.mark.parametrize("initial", [b"", b"first\n", b"prefix\nfirst\nlast!\n"])
+def test_log_tail_stops_at_observed_end_under_append(tmp_path, monkeypatch, initial):
+    from plugins.arteta_agent import developer_logs
+
+    monkeypatch.setattr(developer_logs, "MAX_LOG_TAIL_BYTES", 12)
+    path = tmp_path / "arteta_bot.log"
+    path.write_bytes(initial)
+    original_read = developer_logs.os.read
+    appended = []
+
+    def append_before_read(descriptor, size):
+        if not appended:
+            with path.open("ab") as output:
+                output.write(b"after-snapshot\n")
+            appended.append(True)
+        return original_read(descriptor, size)
+
+    monkeypatch.setattr(developer_logs.os, "read", append_before_read)
+    expected = ["first", "last!"] if len(initial) > 12 else initial.decode().splitlines()
+    assert developer_logs.read_log_tail(tmp_path, path.name, 10) == expected
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows handle sharing test")
+def test_windows_held_log_directory_blocks_replacement_from_another_process(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    from contextlib import contextmanager
+    from plugins.arteta_agent import developer_logs
+
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "arteta_bot.log").write_text("approved", encoding="utf-8")
+    original = developer_logs._windows_fd
+    attempts = []
+
+    @contextmanager
+    def try_replacement(target, directory=False):
+        with original(target, directory) as descriptor:
+            if directory:
+                code = "import os,sys\ntry: os.rename(sys.argv[1],sys.argv[2])\nexcept OSError as exc: print(exc.winerror)\nelse: sys.exit(1)"
+                attempt = subprocess.run([sys.executable, "-c", code, str(logs), str(tmp_path / "moved")], capture_output=True, text=True, timeout=10)
+                assert attempt.returncode == 0, attempt.stderr
+                assert attempt.stdout.strip() in {"5", "32"}
+                attempts.append(attempt.stdout.strip())
+            yield descriptor
+
+    monkeypatch.setattr(developer_logs, "_windows_fd", try_replacement)
+    assert developer_logs.read_log_tail(logs, "arteta_bot.log", 10) == ["approved"]
+    assert len(attempts) == 1
+    assert not (tmp_path / "moved").exists()
+
+
+def test_confirmed_agent_verify_run_is_readable_by_fresh_dashboard_service(ctx, tmp_path, monkeypatch):
+    from dashboard.api.services.verify_service import VerifyService
+
+    script = tmp_path / "fake_verifier.py"
+    script.write_text("print('injected verifier completed')\n", encoding="utf-8")
+
+    class InjectedVerifyService(VerifyService):
+        def __init__(self, repo_root):
+            super().__init__(repo_root)
+            self.script_path = str(script)
+
+    monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
+    monkeypatch.setattr(admin, "VerifyService", InjectedVerifyService)
+    ctx.extra["repo_root"] = str(tmp_path)
+    pending = asyncio.run(execute_tool_call_result(call("run_verify_suite"), ctx))
+    assert pending.status == "permission_required"
+    assert not (tmp_path / "artifacts" / "verify").exists()
+    ctx.extra["confirmed_action_id"] = pending.pending_action_id
+    result = asyncio.run(execute_tool_call_result(call("run_verify_suite"), ctx))
+    assert result.status == "ok"
+    run_id = result.content.rsplit("：", 1)[1]
+    dashboard = VerifyService(str(tmp_path))
+    assert list(dashboard.stream_lines(run_id, max_seconds=10)) == ["injected verifier completed", "[dashboard] verification exited with code 0"]
+    assert dashboard.get_run(run_id)["status"] == "finished"

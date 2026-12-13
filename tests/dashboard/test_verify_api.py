@@ -1,0 +1,79 @@
+from dataclasses import replace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from dashboard.api.config import get_settings
+from dashboard.api.main import create_app
+from dashboard.api.routers import verify as verify_router
+
+
+@pytest.fixture
+def verify_client(tmp_path, monkeypatch):
+    monkeypatch.setenv("DASHBOARD_ADMIN_PASSWORD", "verify-test-password")
+    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "verify-test-signing-secret")
+    monkeypatch.setenv("DASHBOARD_PUBLIC", "false")
+    monkeypatch.setenv("DASHBOARD_READONLY", "false")
+    output = tmp_path / "output.log"
+    output.write_text("injected output\n", encoding="utf-8")
+    calls = []
+
+    class InjectedService:
+        def start_run(self, suites, cases, online, allow_side_effects):
+            calls.append(("start", suites, cases, online, allow_side_effects))
+            return "injected-run"
+
+        def stream_lines(self, run_id):
+            calls.append(("stream", run_id))
+            yield output.read_text(encoding="utf-8").strip()
+
+        def latest_report(self):
+            calls.append(("report",))
+            return {"fixture": True}
+
+    monkeypatch.setattr(verify_router, "service", InjectedService())
+    monkeypatch.setattr(verify_router, "get_settings", lambda: replace(get_settings(), audit_log_path=str(tmp_path / "audit.log")))
+    client = TestClient(create_app())
+    assert client.post("/api/auth/login", json={"password": "incorrect"}).status_code == 401
+    login = client.post("/api/auth/login", json={"password": "verify-test-password"})
+    assert login.status_code == 200
+    headers = {"Authorization": "Bearer " + login.json()["data"]["token"]}
+    return client, headers, calls
+
+
+@pytest.mark.parametrize("authorization", [None, "Bearer invalid.jwt.token", "Basic invalid"])
+@pytest.mark.parametrize("method,path", [
+    ("POST", "/api/verify/runs"),
+    ("GET", "/api/verify/runs/injected-run/events"),
+    ("GET", "/api/verify/latest-report"),
+])
+def test_verify_routes_require_real_login_before_any_service_access(verify_client, authorization, method, path):
+    client, _, calls = verify_client
+    headers = {} if authorization is None else {"Authorization": authorization}
+    response = client.request(method, path, headers=headers, json={} if method == "POST" else None)
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"] == "Bearer"
+    assert calls == []
+
+
+def test_readonly_blocks_start_but_authenticated_inspection_still_works(verify_client, tmp_path, monkeypatch):
+    client, headers, calls = verify_client
+    monkeypatch.setenv("DASHBOARD_READONLY", "true")
+    response = client.post("/api/verify/runs", headers=headers, json={"suites": ["core"]})
+    assert response.status_code == 403
+    assert calls == []
+    assert not (tmp_path / "audit.log").exists()
+    assert not (tmp_path / "artifacts").exists()
+    events = client.get("/api/verify/runs/injected-run/events", headers=headers)
+    assert events.status_code == 200
+    assert "injected output" in events.text
+    report = client.get("/api/verify/latest-report", headers=headers)
+    assert report.status_code == 200
+    assert report.json()["data"] == {"fixture": True}
+    assert calls == [("stream", "injected-run"), ("report",)]
+    monkeypatch.setenv("DASHBOARD_READONLY", "false")
+    started = client.post("/api/verify/runs", headers=headers, json={"suites": ["core"], "cases": ["fixture"]})
+    assert started.status_code == 200
+    assert started.json()["data"]["run_id"] == "injected-run"
+    assert calls[-1] == ("start", ["core"], ["fixture"], False, False)
+    assert "verify.start" in (tmp_path / "audit.log").read_text(encoding="utf-8")

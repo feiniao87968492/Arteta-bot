@@ -58,7 +58,7 @@ def _log_fd(root, name):
                 raise ValueError("log name not allowed")
             with _windows_fd(target) as descriptor:
                 opened = os.fstat(descriptor)
-                if not _is_plain_file(opened) or not _same_file(expected, opened) or not _same_file(root_info, os.lstat(root)):
+                if not _is_plain_file(opened) or opened.st_nlink != 1 or not _same_file(expected, opened) or not _same_file(root_info, os.lstat(root)):
                     raise ValueError("log file changed")
                 yield descriptor
     else:
@@ -74,7 +74,7 @@ def _log_fd(root, name):
             descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root_fd)
             try:
                 opened = os.fstat(descriptor)
-                if not _is_plain_file(opened) or not _same_file(expected, opened):
+                if not _is_plain_file(opened) or opened.st_nlink != 1 or not _same_file(expected, opened):
                     raise ValueError("log name not allowed")
                 yield descriptor
             finally:
@@ -93,8 +93,9 @@ def read_log_tail(logs_dir, name, limit):
     with _log_fd(root, name) as descriptor:
         length = os.fstat(descriptor).st_size
         offset = max(0, length - MAX_LOG_TAIL_BYTES)
-        os.lseek(descriptor, offset, os.SEEK_SET)
-        data = os.read(descriptor, MAX_LOG_TAIL_BYTES)
-    if offset:
+        os.lseek(descriptor, max(0, offset - 1), os.SEEK_SET)
+        starts_mid_line = offset > 0 and os.read(descriptor, 1) != b"\n"
+        data = os.read(descriptor, length - offset)
+    if starts_mid_line:
         data = data.partition(b"\n")[2]
     return data.decode("utf-8", errors="replace").splitlines()[-max(1, min(int(limit or 100), 500)):]
