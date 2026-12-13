@@ -123,6 +123,21 @@ def test_chroma_category_search_matches_legacy_display_form(tmp_path):
     assert "unrelated league item" not in result
 
 
+@pytest.mark.parametrize("failure", [False, True])
+def test_chroma_search_empty_and_count_failure_messages_are_readable(failure):
+    from plugins.arteta_football_intelligence.vector_index import FootballNewsChromaStore
+
+    collection = FakeFootballNewsCollection()
+    collection.query = lambda **kwargs: {"distances": [[]], "documents": [[]], "metadatas": [[]]}
+    if failure:
+        collection.count = lambda: (_ for _ in ()).throw(RuntimeError("count failed"))
+    store = FootballNewsChromaStore("unused", collection=collection)
+
+    result = store.search("Arsenal", now=NOW)
+
+    assert result == "没有找到符合时间范围的足球新闻。"
+
+
 def test_football_search_logs_only_sanitized_exception_category(monkeypatch, caplog, tmp_path):
     from plugins import arteta_tools
     from plugins.arteta_football_intelligence import storage
@@ -225,6 +240,73 @@ def test_small_global_budget_visits_every_source_topic_pair_across_restarts(tmp_
     assert seen == [(source["id"], request.query) for request in requests for source in sources]
     assert service.sqlite_store.count_news_items() == 6
     assert all(request.max_candidates == 4 for request in requests)
+
+
+def test_sync_consumes_lazy_source_iterables_off_event_loop(tmp_path):
+    module = load_module()
+    service = make_service(module, tmp_path)
+    entered, release = threading.Event(), threading.Event()
+    iterator_threads = []
+
+    async def discover(source, request, now):
+        def candidates():
+            iterator_threads.append(threading.get_ident())
+            entered.set()
+            assert release.wait(5)
+            yield news_item(module, "lazy candidate", now)
+        return candidates()
+
+    service.discover = discover
+
+    async def invoke():
+        task = asyncio.create_task(service.run_sync(now=NOW))
+        try:
+            async def started():
+                while not entered.is_set():
+                    await asyncio.sleep(0.001)
+            await asyncio.wait_for(started(), 2)
+            assert iterator_threads[0] != threading.get_ident()
+            ticks = []
+            for index in range(3):
+                ticks.append(index)
+                await asyncio.sleep(0)
+            assert ticks == [0, 1, 2] and not task.done()
+        finally:
+            release.set()
+        return await asyncio.wait_for(task, 2)
+
+    result = asyncio.run(invoke())
+
+    assert result.run.status == "success"
+    assert result.run.failed_source_count == 0
+    assert iterator_threads
+
+
+def test_item_cleanup_deletes_expired_backlog_in_bounded_vector_batches(tmp_path, monkeypatch):
+    from plugins.arteta_football_intelligence.sync_service import DIGEST_CLEANUP_PAGE_SIZE
+
+    module = load_module()
+    service = make_service(module, tmp_path)
+    identities = []
+    for index in range(DIGEST_CLEANUP_PAGE_SIZE * 2 + 7):
+        identity = "expired-item-%s" % index
+        item = news_item(module, identity, NOW - 130 * 86400)
+        assert service.sqlite_store.insert_item(item, identity)
+        identities.append(identity)
+    delete_ids = service.chroma_store.delete_ids
+    batches = []
+
+    def bounded_delete(batch):
+        batches.append(list(batch))
+        assert len(batch) <= DIGEST_CLEANUP_PAGE_SIZE
+        delete_ids(batch)
+
+    monkeypatch.setattr(service.chroma_store, "delete_ids", bounded_delete)
+
+    assert service._cleanup_expired(NOW) == len(identities)
+    assert sum(len(batch) for batch in batches) == len(identities)
+    assert max(map(len, batches)) <= DIGEST_CLEANUP_PAGE_SIZE
+    assert service.sqlite_store.count_news_items() == 0
 
 
 def test_digest_attempt_write_failure_stops_pass_and_later_retry_writes_digest(tmp_path, monkeypatch):

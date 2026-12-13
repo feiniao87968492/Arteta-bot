@@ -205,6 +205,8 @@ class FootballSyncService(object):
                             raise ValueError("source discovery deadline must be positive and finite")
                         discovered = await asyncio.wait_for(self.discover(source, bounded_request, started_at), timeout=timeout)
                         request_limit = self._request_candidate_limit(bounded_request)
+                        if discovered is not None and not isinstance(discovered, (list, tuple)):
+                            discovered = await _run_sync_storage(list, islice(discovered, min(remaining, request_limit)))
                         items.extend(islice(discovered if discovered is not None else (), min(remaining, request_limit)))
                         result.sources_succeeded += 1
                     except Exception as exc:
@@ -289,17 +291,27 @@ class FootballSyncService(object):
         self.sqlite_store.restore_retained_cleanup_items(
             FOOTBALL_NEWS_RETENTION_DAYS, started_at, self.structured_retention_days,
         )
-        expired_ids = self.sqlite_store.list_expired_chroma_ids(FOOTBALL_NEWS_RETENTION_DAYS, now=started_at, structured_days=self.structured_retention_days)
-        if expired_ids:
-            self.sqlite_store.mark_indexes_for_cleanup(expired_ids)
-        self._cleanup_expired_digests(started_at)
-        if expired_ids:
+        deleted = 0
+        digests_checked = False
+        while True:
+            expired_ids = self.sqlite_store.list_expired_chroma_ids(
+                FOOTBALL_NEWS_RETENTION_DAYS, now=started_at,
+                structured_days=self.structured_retention_days,
+                limit=DIGEST_CLEANUP_PAGE_SIZE,
+            )
+            if expired_ids:
+                self.sqlite_store.mark_indexes_for_cleanup(expired_ids)
+            if not digests_checked:
+                self._cleanup_expired_digests(started_at)
+                digests_checked = True
+            if not expired_ids:
+                return deleted
             self.chroma_store.delete_ids(expired_ids)
-        if not expired_ids:
-            return 0
-        return len(self.sqlite_store.delete_older_than(
-            FOOTBALL_NEWS_RETENTION_DAYS, now=started_at, chroma_ids=expired_ids, structured_days=self.structured_retention_days,
-        ))
+            deleted += len(self.sqlite_store.delete_older_than(
+                FOOTBALL_NEWS_RETENTION_DAYS, now=started_at,
+                chroma_ids=expired_ids,
+                structured_days=self.structured_retention_days,
+            ))
 
     def _cleanup_expired_digests(self, now):
         get_page = getattr(self.chroma_store, "get_digest_page", None)

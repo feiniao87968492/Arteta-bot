@@ -911,3 +911,19 @@ Verification for this follow-up: football selection **346 passed in 36.90s**; re
 Focused regressions cover symlink-lock contention, configured portal candidate limits, malformed digest metadata, and a multi-pass old-backlog/new-row fairness case. No separate lease or cursor store was introduced.
 
 Validation for this round: football-related selection **350 passed in 36.91s**; related tools, registry, help and freshness tests **225 passed in 4.53s**; 7 changed Python files passed Python 3.8 grammar parsing on host Python 3.10; `git diff --check` passed. Native Python 3.8 runtime and production backends were not exercised.
+# Current-head follow-up
+
+- Source adapters normally return materialized candidate lists. Compatibility
+  lazy iterators are consumed off the event loop with the remaining candidate
+  cap. Cancellation retains the lease until the worker completes; Python cannot
+  safely kill a blocked iterator thread.
+- Expired SQLite/vector cleanup is processed in bounded pages while preserving
+  cleanup-pending marking, vector deletion, and SQLite confirmation ordering.
+- Fresh query timestamps now describe only the returned fresh candidates;
+  stale-only fallback continues to report its newest stale observation.
+- If Chroma's count call is unavailable, search still attempts the bounded query
+  and returns the readable query result/error instead of a mojibake count status.
+- SQL scanner reports on schema status fragments and bounded `IN` placeholders
+  are fixed trusted SQL structure: status values come from the module constant,
+  and placeholder count comes from the number of IDs while values remain bound
+  parameters. No request/source text is interpolated into those statements.

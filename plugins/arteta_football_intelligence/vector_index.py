@@ -312,7 +312,7 @@ class FootballNewsChromaStore(object):
         cutoff = current - safe_days * 86400
         category_keys = set(category_search_keys(category)) if category else None
         try:
-            available_count = int(self.collection.count())
+            available_count = _search_candidate_count(self.collection)
         except Exception:
             return "瓒崇悆鏂伴椈妫€绱㈠け璐ャ€?"
         if available_count <= 0:
@@ -385,6 +385,13 @@ class FootballNewsChromaStore(object):
             if len(lines) >= n_results:
                 break
         return wrap_evidence("[足球情报状态：unverified；向量检索未经 SQLite 新鲜度/冲突核验，需要联网核实。]\n" + "\n".join(lines)) if lines else "没有找到符合时间范围的足球新闻。"
+
+
+def _search_candidate_count(collection) -> int:
+    try:
+        return max(1, int(collection.count()))
+    except Exception:
+        return 1
 
 
 def repair_pending_indexes(sqlite_store, chroma_store, limit: int = 100) -> dict:

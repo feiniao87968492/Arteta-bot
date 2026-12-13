@@ -68,6 +68,7 @@ def query_current_football_knowledge(
                         int(query.max_age_seconds or max_age_for_event_type(item.event_type))]
     if fresh_candidates:
         candidates = fresh_candidates
+        newest = int(candidates[0].last_verified_at or candidates[0].fetched_at or candidates[0].published_at or 0)
     if _has_conflict(candidates):
         return FootballKnowledgeResult(
             status="conflict",

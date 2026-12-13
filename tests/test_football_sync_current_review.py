@@ -578,6 +578,7 @@ def test_fresh_query_filters_stale_candidates_and_conflicts_but_stale_fallback_r
     result = query_current_football_knowledge(store, query, now=NOW)
     assert result.status == "fresh" and not result.requires_web_refresh
     assert [item.title for item in result.items] == ["Arsenal fresh"]
+    assert result.newest_item_at == NOW - 10
     stale = query_current_football_knowledge(store, query, now=NOW + 10000)
     assert stale.status in {"stale", "conflict"} and stale.requires_web_refresh
     assert {item.title for item in stale.items} == {"Arsenal fresh", "Arsenal old"}

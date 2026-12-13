@@ -481,24 +481,21 @@ class FootballNewsSQLiteStore(object):
                 (str(int(next_pair)), int(now)),
             )
 
-    def list_expired_chroma_ids(self, days: int, now: Optional[int] = None, structured_days=None) -> List[str]:
+    def list_expired_chroma_ids(
+        self, days: int, now: Optional[int] = None, structured_days=None, limit: int = 100,
+    ) -> List[str]:
         current = int(now or time.time())
         portal_cutoff = current - int(days) * 86400
         structured_cutoff = current - int(structured_days if structured_days is not None else days) * 86400
         conn = sqlite3.connect(self.db_path)
         try:
-            portal_rows = conn.execute(
-                "SELECT chroma_id, fetched_at FROM football_news_items "
-                "WHERE source_type = 'legacy_portal' AND fetched_at < ?",
-                (portal_cutoff,),
-            ).fetchall()
-            structured_rows = conn.execute(
-                "SELECT chroma_id, fetched_at FROM football_news_items "
-                "WHERE (source_type IS NULL OR source_type != 'legacy_portal') AND fetched_at < ?",
-                (structured_cutoff,),
-            ).fetchall()
-            ordered_rows = sorted(portal_rows + structured_rows, key=lambda row: (row[1], row[0] or ""))
-            return [row[0] for row in ordered_rows]
+            return [row[0] for row in conn.execute(
+                "SELECT chroma_id FROM football_news_items WHERE "
+                "(source_type = 'legacy_portal' AND fetched_at < ?) OR "
+                "((source_type IS NULL OR source_type != 'legacy_portal') AND fetched_at < ?) "
+                "ORDER BY fetched_at, id LIMIT ?",
+                (portal_cutoff, structured_cutoff, max(1, int(limit))),
+            ).fetchall()]
         finally:
             conn.close()
 
