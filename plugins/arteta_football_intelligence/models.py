@@ -105,6 +105,7 @@ class FootballKnowledgeQuery:
     min_source_level: str = ""
     max_results: int = 6
     category: str = ""
+    window_days: int = 0
 
 
 @dataclass

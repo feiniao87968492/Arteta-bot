@@ -73,11 +73,58 @@ class FootballNewsSQLiteStore(object):
     def insert_pending_item(self, item, chroma_id: str) -> bool:
         return self._insert_item_with_status(item, chroma_id, "pending")
 
-    def _insert_item_with_status(self, item, chroma_id: str, index_status: str) -> bool:
+    def replace_expired_pending_item(self, item, chroma_id: str, existing: Dict[str, object]) -> bool:
+        return self._insert_item_with_status(item, chroma_id, "pending", replacing=existing)
+
+    def _insert_item_with_status(self, item, chroma_id: str, index_status: str, replacing=None) -> bool:
         hashed = _with_hash(item)
         conn = sqlite3.connect(self.db_path)
         try:
             try:
+                if replacing is not None:
+                    conn.execute("BEGIN IMMEDIATE")
+                    updated = conn.execute(
+                        "UPDATE football_news_items SET chroma_id = ?, url = ?, title = ?, source = ?, category = ?, "
+                        "summary = ?, published_at = ?, fetched_at = ?, content_hash = ?, canonical_url = ?, "
+                        "source_domain = ?, source_type = ?, source_level = ?, event_type = ?, competition = ?, "
+                        "teams_json = ?, players_json = ?, coaches_json = ?, status = ?, confidence = ?, "
+                        "story_cluster_id = ?, last_verified_at = ?, expires_at = ?, evidence_urls_json = ?, "
+                        "index_status = 'pending', digest_status = 'pending', digest_attempted_at = 0, updated_at = ? "
+                        "WHERE id = ? AND chroma_id = ? AND fetched_at = ? AND index_status = 'cleanup_pending'",
+                        (
+                            chroma_id,
+                            str(getattr(hashed, "url", "") or getattr(hashed, "canonical_url", "") or ""),
+                            str(getattr(hashed, "title", "") or ""),
+                            str(getattr(hashed, "source", "") or getattr(hashed, "source_name", "") or ""),
+                            str(getattr(hashed, "category", "") or getattr(hashed, "competition", "") or ""),
+                            str(getattr(hashed, "summary", "") or ""),
+                            int(getattr(hashed, "published_at", 0) or 0),
+                            int(getattr(hashed, "fetched_at", 0) or 0),
+                            str(getattr(hashed, "content_hash", "") or ""),
+                            str(getattr(hashed, "canonical_url", "") or getattr(hashed, "url", "") or ""),
+                            str(getattr(hashed, "source_domain", "") or ""),
+                            str(getattr(hashed, "source_type", "") or "legacy_portal"),
+                            str(getattr(hashed, "source_level", "") or "unknown"),
+                            str(getattr(hashed, "event_type", "") or "other"),
+                            str(getattr(hashed, "competition", "") or ""),
+                            json.dumps(list(getattr(hashed, "teams", []) or []), ensure_ascii=False),
+                            json.dumps(list(getattr(hashed, "players", []) or []), ensure_ascii=False),
+                            json.dumps(list(getattr(hashed, "coaches", []) or []), ensure_ascii=False),
+                            str(getattr(hashed, "status", "") or "reported"),
+                            float(getattr(hashed, "confidence", 0.0) or 0.0),
+                            str(getattr(hashed, "story_cluster_id", "") or ""),
+                            int(getattr(hashed, "last_verified_at", 0) or 0),
+                            int(getattr(hashed, "expires_at", 0) or 0),
+                            json.dumps(list(getattr(hashed, "evidence_urls", []) or []), ensure_ascii=False),
+                            int(time.time()),
+                            replacing["id"], replacing["chroma_id"], replacing["fetched_at"],
+                        ),
+                    )
+                    if updated.rowcount != 1:
+                        conn.rollback()
+                        return False
+                    conn.commit()
+                    return True
                 conn.execute(
                     """
                     INSERT INTO football_news_items
@@ -119,6 +166,7 @@ class FootballNewsSQLiteStore(object):
                 conn.commit()
                 return True
             except sqlite3.IntegrityError:
+                conn.rollback()
                 return False
         finally:
             conn.close()
@@ -338,8 +386,8 @@ class FootballNewsSQLiteStore(object):
         """
         params = [cutoff]
         if category:
-            sql += " AND category = ?"
-            params.append(category)
+            sql += " AND (category = ? OR lower(replace(replace(trim(competition), ' ', '_'), '-', '_')) = ?)"
+            params.extend([category, re.sub(r"[\s-]+", "_", category.strip().casefold())])
         sql += " ORDER BY fetched_at DESC, id DESC"
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
@@ -361,8 +409,22 @@ class FootballNewsSQLiteStore(object):
 
     def discovery_request_offset(self, run_id: str, request_count: int) -> int:
         with closing(sqlite3.connect(self.db_path)) as conn:
+            cursor = conn.execute(
+                "SELECT continuation_token FROM football_sync_cursors WHERE source_key = 'canonical_sync_pairs'",
+            ).fetchone()
+            if cursor and request_count:
+                return int(cursor[0]) % request_count
             row = conn.execute("SELECT rowid FROM football_sync_runs WHERE run_id = ?", (run_id,)).fetchone()
         return (int(row[0]) - 1) % request_count if row and request_count else 0
+
+    def advance_discovery_cursor(self, next_pair: int, now: int) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO football_sync_cursors "
+                "(source_key, last_success_at, continuation_token, updated_at) "
+                "VALUES ('canonical_sync_pairs', 0, ?, ?)",
+                (str(int(next_pair)), int(now)),
+            )
 
     def list_expired_chroma_ids(self, days: int, now: Optional[int] = None, structured_days=None) -> List[str]:
         current = int(now or time.time())

@@ -247,10 +247,13 @@ def is_relevant_news_link(title: str, url: str, category: str, fetched_at: Optio
 
 def parse_source_html(html_text: str, base_url: str, source: str, category: str,
                       fetched_at: int, max_items: int) -> List[NewsItem]:
-    matches = re.findall(r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', html_text or "", re.I | re.S)
+    if max_items <= 0:
+        return []
+    matches = re.finditer(r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', html_text or "", re.I | re.S)
     items = []
     seen = set()
-    for href, raw_title in matches:
+    for match in matches:
+        href, raw_title = match.groups()
         title = extract_link_title(raw_title)
         if len(title) < 6:
             continue

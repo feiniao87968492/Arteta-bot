@@ -231,19 +231,19 @@ def _ingest_locked_items(sqlite_store, chroma_store, items, current, result):
             existing = None
         days = FOOTBALL_NEWS_RETENTION_DAYS if existing and existing.get("source_type") == "legacy_portal" else int(sqlite_store.structured_retention_days)
         cutoff = current - days * 86400
+        replacing = None
         if existing and int(existing["fetched_at"]) < cutoff:
             try:
                 old_id = str(existing["chroma_id"])
                 sqlite_store.mark_indexes_for_cleanup([old_id])
                 chroma_store.delete_ids([old_id])
-                if old_id not in sqlite_store.delete_older_than(days, now=current, chroma_ids=[old_id]):
-                    raise RuntimeError("expired duplicate cleanup was not confirmed")
+                replacing = existing
             except Exception:
                 result.rejected += 1
                 result.index_failed += 1
                 _add_reason(result, "cleanup_failed")
                 continue
-        ingest_result = ingestion.ingest_item(item)
+        ingest_result = ingestion.ingest_item(item, replacing=replacing)
         if ingest_result.index_status == "conflict":
             result.rejected += 1
             _add_reason(result, "identity_conflict")

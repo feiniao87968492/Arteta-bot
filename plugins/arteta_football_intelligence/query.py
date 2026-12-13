@@ -20,7 +20,6 @@ def query_current_football_knowledge(
     current = int(now or time.time())
     if query.max_age_seconds is not None and int(query.max_age_seconds) < 0:
         raise ValueError("max_age_seconds must be non-negative")
-    max_age = int(query.max_age_seconds or _default_query_max_age(query))
     retention_days = getattr(sqlite_store, "retention_days", None)
     if retention_days is None:
         retention_days = load_settings().retention_days
@@ -58,8 +57,11 @@ def query_current_football_knowledge(
         candidates = qualified
     candidates.sort(key=lambda item: int(item.last_verified_at or item.fetched_at or item.published_at or 0), reverse=True)
     newest = int(candidates[0].last_verified_at or candidates[0].fetched_at or candidates[0].published_at or 0)
-    fresh_candidates = [item for item in candidates if max_age <= 0 or
-                        int(item.last_verified_at or item.fetched_at or item.published_at or 0) >= current - max_age]
+    fresh_candidates = [item for item in candidates if
+                        (query.window_days <= 0 or
+                         int(item.last_verified_at or item.fetched_at or item.published_at or 0) >= current - int(query.window_days) * 86400)
+                        and int(item.last_verified_at or item.fetched_at or item.published_at or 0) >= current -
+                        int(query.max_age_seconds or max_age_for_event_type(item.event_type))]
     if fresh_candidates:
         candidates = fresh_candidates
     if _has_conflict(candidates):
@@ -72,7 +74,7 @@ def query_current_football_knowledge(
             requires_web_refresh=True,
             reason_codes=["conflict"],
         )
-    if max_age > 0 and newest < current - max_age:
+    if not fresh_candidates:
         return FootballKnowledgeResult(
             status="stale",
             last_synced_at=_latest_sync_time(sqlite_store),
@@ -102,12 +104,6 @@ def result_to_json(result: FootballKnowledgeResult) -> str:
         "conflicts": list(result.conflicts or []),
         "items": [_item_to_dict(item) for item in result.items[:10]],
     }, ensure_ascii=False)
-
-
-def _default_query_max_age(query: FootballKnowledgeQuery) -> int:
-    if query.event_types:
-        return max_age_for_event_type(query.event_types[0])
-    return max_age_for_event_type("other")
 
 
 def _latest_sync_time(sqlite_store) -> int:

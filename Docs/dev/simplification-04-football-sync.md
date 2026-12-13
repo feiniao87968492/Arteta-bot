@@ -1,5 +1,6 @@
 # 任务 04：统一足球情报同步与维护入口
 
+
 ## 44d3ca9 后续复审
 
 结构化旧请求先转换为已有 `FootballSourceRequest`，携带原 query/event/window 和明确的有界 max_candidates；随后规范服务再下传本轮剩余额度。来源在生成/请求候选前即可读取限额，不修改调用者原对象。转换没有增加另一套来源 API 或配置。
@@ -866,3 +867,14 @@ request 保留参数名；修正后 34 项通过、3 项 fallback fixture 失败
 编码无法授予或证明用户写入意图，本任务没有并发改写共享 executor/policy 的授权契约。
 这些线程保持未解决，需协调器分派共享权限修复并通过当前 head 实质评审后才可合并；
 本轮足球功能与静态检查通过不代表该权限缺陷已修复。
+
+### 当前 head 后续复审
+
+- 过期事实替换现改为一个 SQLite 事务：只有仍处于 `cleanup_pending` 且 ID/时间戳匹配的旧事实，才会被原位更新为新 `pending` 观察。事务提交前崩溃会回滚为旧恢复行；提交后崩溃或新向量写失败时，新事实可由普通 retry 修复。
+- 门户 HTML 链接解析使用惰性匹配并在达到有效候选上限后停止扫描。零上限不扫描内容。
+- 联赛过滤同时比较 portal 原分类和结构化 competition 归一值；event type 不被联赛键改写。
+- 用户查询的 `days` 搜索窗与事件类型 freshness 分离。仅在请求窗内且符合事件 freshness 的候选标 fresh；无此类候选时保留 SQLite 保留范围内的历史候选，但标 stale 并要求联网核实。
+- source/topic cursor 在每次 provider 调用完成或失败后推进，且按实际尝试数轮转；同步请求在 provider 尝试前中断不会跳过该 pair。
+- 旧 SQLite migration 测试通过兼容重建 schema 模拟移除列，不依赖 SQLite 3.35 的 `DROP COLUMN`。
+
+本轮最终足球回归与相关工具/help/registry 检查结果见交接 JSON；Python 3.8 grammar/annotation 检查 56 个文件通过（宿主 Python 3.10 静态检查，非原生 3.8）。过期替换使用子进程在事务中退出验证恢复性；无生产 SQLite/Chroma、QQ 或来源网络访问。共享 `safe_write` 授权缺陷仍由协调器处理，不能以本轮测试通过替代权限修复或 bot gate。

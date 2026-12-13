@@ -73,9 +73,10 @@ class FootballIngestionService(object):
         self.sqlite_store = sqlite_store
         self.chroma_store = chroma_store
 
-    def ingest_item(self, item: FootballNewsItem) -> IngestionResult:
+    def ingest_item(self, item: FootballNewsItem, replacing=None) -> IngestionResult:
         chroma_id = build_item_chroma_id(item)
-        inserted = self.sqlite_store.insert_pending_item(item, chroma_id)
+        inserted = (self.sqlite_store.replace_expired_pending_item(item, chroma_id, replacing)
+                    if replacing is not None else self.sqlite_store.insert_pending_item(item, chroma_id))
         if not inserted:
             try:
                 existing = self.sqlite_store.find_existing_item(item)

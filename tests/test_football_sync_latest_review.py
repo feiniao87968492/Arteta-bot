@@ -140,7 +140,7 @@ def test_small_global_budget_visits_every_source_topic_pair_across_restarts(tmp_
         assert result.run.status == "success"
         assert result.fetched_items == result.inserted_items == 1
         assert result.sources_attempted == 1
-    assert seen == [(source["id"], request.query) for source in sources for request in requests]
+    assert seen == [(source["id"], request.query) for request in requests for source in sources]
     assert service.sqlite_store.count_news_items() == 6
     assert all(request.max_candidates == 4 for request in requests)
 
@@ -227,9 +227,9 @@ def test_old_v2_schema_with_triggers_is_upgraded_before_current_queries(tmp_path
         if missing == "digest_attempted_at":
             conn.execute("DROP INDEX idx_football_news_digest_retry")
             conn.execute("DROP INDEX idx_football_news_digest_watermark")
-            conn.execute("ALTER TABLE football_news_items DROP COLUMN digest_attempted_at")
+            remove_fixture_column(conn, "football_news_items", "digest_attempted_at")
         elif missing == "lease_owner":
-            conn.execute("ALTER TABLE football_sync_runs DROP COLUMN lease_owner")
+            remove_fixture_column(conn, "football_sync_runs", "lease_owner")
         else:
             conn.execute("DROP INDEX idx_football_news_digest_retry")
         conn.execute("DROP TRIGGER football_news_index_status_insert")
@@ -249,6 +249,36 @@ def test_old_v2_schema_with_triggers_is_upgraded_before_current_queries(tmp_path
         assert not any("BEGIN IMMEDIATE" in statement.upper() for statement in statements)
     assert store.list_pending_digest_items()[0]["title"] == "retained-fact"
     assert store.has_unknown_running_sync_runs() is False
+
+
+def remove_fixture_column(conn, table, missing):
+    definitions = []
+    columns = []
+    for unused, name, column_type, not_null, default, primary in conn.execute("PRAGMA table_info(%s)" % table):
+        if name == missing:
+            continue
+        columns.append(name)
+        definition = name + " " + column_type
+        if primary:
+            definition += " PRIMARY KEY"
+        if not_null:
+            definition += " NOT NULL"
+        if default is not None:
+            definition += " DEFAULT " + default
+        definitions.append(definition)
+    if table == "football_news_items":
+        definitions.append("UNIQUE(url)")
+    objects = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE tbl_name = ? AND type IN ('index', 'trigger') AND sql IS NOT NULL",
+        (table,),
+    ).fetchall()
+    conn.execute("CREATE TABLE old_fixture (%s)" % ", ".join(definitions))
+    names = ", ".join(columns)
+    conn.execute("INSERT INTO old_fixture (%s) SELECT %s FROM %s" % (names, names, table))
+    conn.execute("DROP TABLE " + table)
+    conn.execute("ALTER TABLE old_fixture RENAME TO " + table)
+    for statement, in objects:
+        conn.execute(statement)
 
 
 @pytest.mark.parametrize("blank_id", ["", "   "])

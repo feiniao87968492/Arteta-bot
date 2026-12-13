@@ -166,52 +166,51 @@ class FootballSyncService(object):
                 source_requests = list(requests) if requests is not None else [None]
                 source_requests = [request for request in source_requests
                                    if self._request_candidate_limit(request) > 0]
-                if not source_requests or self.max_candidates == 0:
+                if not source_requests or not self.sources or self.max_candidates == 0:
                     run.status = "success"
                     return result
-                pair_count = len(source_requests) * max(1, len(self.sources))
+                pair_count = len(source_requests) * len(self.sources)
                 pair_offset = await _run_sync_storage(self.sqlite_store.discovery_request_offset, run.run_id, pair_count)
-                offset = pair_offset % len(source_requests)
-                source_offset = pair_offset // len(source_requests)
-                source_requests = source_requests[offset:] + source_requests[:offset]
-                sources = list(enumerate(self.sources, start=1))
-                sources = sources[source_offset:] + sources[:source_offset]
                 await _run_sync_storage(self._prepare_sync, result, started_at)
                 items = []
-                for request in source_requests:
-                    if len(items) >= self.max_candidates:
+                queried = set()
+                for step in range(len(source_requests) * len(self.sources)):
+                    remaining = self.max_candidates - len(items)
+                    if remaining <= 0:
                         break
-                    run.query_count += 1
-                    for source_ordinal, source in sources:
-                        remaining = self.max_candidates - len(items)
-                        if remaining <= 0:
-                            break
-                        result.sources_attempted += 1
-                        try:
-                            limit = min(self._request_candidate_limit(request), remaining)
-                            if request is not None and hasattr(request, "max_candidates"):
-                                bounded_request = copy.copy(request)
-                                bounded_request.max_candidates = limit
-                            else:
-                                bounded_request = FootballSourceRequest(
-                                    query=getattr(request, "query", ""),
-                                    event_types=list(getattr(request, "event_types", []) or []),
-                                    window_start=getattr(request, "window_start", 0),
-                                    window_end=getattr(request, "window_end", 0),
-                                    max_candidates=limit,
-                                )
-                            timeout = source.get("timeout_seconds", self.discovery_timeout_seconds) if isinstance(source, dict) else getattr(source, "timeout_seconds", self.discovery_timeout_seconds)
-                            timeout = float(timeout)
-                            if not math.isfinite(timeout) or timeout <= 0:
-                                raise ValueError("source discovery deadline must be positive and finite")
-                            discovered = await asyncio.wait_for(self.discover(source, bounded_request, started_at), timeout=timeout)
-                            request_limit = self._request_candidate_limit(bounded_request)
-                            items.extend(islice(discovered if discovered is not None else (), min(remaining, request_limit)))
-                            result.sources_succeeded += 1
-                        except Exception as exc:
-                            run.failed_source_count += 1
-                            source_id = _safe_source_identity(source, source_ordinal)
-                            self._record_error(run, "source[%s]" % source_id, type(exc).__name__)
+                    pair_index = (pair_offset + step) % pair_count
+                    request_index, source_index = divmod(pair_index, len(self.sources))
+                    source, request = self.sources[source_index], source_requests[request_index]
+                    if request_index not in queried:
+                        run.query_count += 1
+                        queried.add(request_index)
+                    result.sources_attempted += 1
+                    try:
+                        limit = min(self._request_candidate_limit(request), remaining)
+                        if request is not None and hasattr(request, "max_candidates"):
+                            bounded_request = copy.copy(request)
+                            bounded_request.max_candidates = limit
+                        else:
+                            bounded_request = FootballSourceRequest(
+                                query=getattr(request, "query", ""),
+                                event_types=list(getattr(request, "event_types", []) or []),
+                                window_start=getattr(request, "window_start", 0),
+                                window_end=getattr(request, "window_end", 0),
+                                max_candidates=limit,
+                            )
+                        timeout = source.get("timeout_seconds", self.discovery_timeout_seconds) if isinstance(source, dict) else getattr(source, "timeout_seconds", self.discovery_timeout_seconds)
+                        timeout = float(timeout)
+                        if not math.isfinite(timeout) or timeout <= 0:
+                            raise ValueError("source discovery deadline must be positive and finite")
+                        discovered = await asyncio.wait_for(self.discover(source, bounded_request, started_at), timeout=timeout)
+                        request_limit = self._request_candidate_limit(bounded_request)
+                        items.extend(islice(discovered if discovered is not None else (), min(remaining, request_limit)))
+                        result.sources_succeeded += 1
+                    except Exception as exc:
+                        run.failed_source_count += 1
+                        source_id = _safe_source_identity(source, source_index + 1)
+                        self._record_error(run, "source[%s]" % source_id, type(exc).__name__)
+                    await _run_sync_storage(self.sqlite_store.advance_discovery_cursor, (pair_index + 1) % pair_count, started_at)
                 run.fetched_count = len(items)
                 selected = await _run_sync_storage(self.select_items, items) if self.select_items else items
                 result.fetched_items = len(selected)

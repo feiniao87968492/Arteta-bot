@@ -474,8 +474,8 @@ def _search_football_news_sync(query: str, category=None, days: int = 14) -> str
             FootballKnowledgeQuery(
                 query=str(query or ""),
                 category=category_value or "",
-                max_age_seconds=max(1, safe_days) * 86400,
                 max_results=8,
+                window_days=max(1, safe_days),
             ),
         )
         if result.items:
