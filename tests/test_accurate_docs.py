@@ -17,11 +17,29 @@ USER_DOCS = ("README.md", "Docs/user/features.md", "Docs/user/commands.md")
 def registered_commands():
     commands = {}
     for path in (ROOT / "plugins").glob("*.py"):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "on_command":
-                name = ast.literal_eval(node.args[0])
-                aliases = next((ast.literal_eval(item.value) for item in node.keywords if item.arg == "aliases"), set())
-                commands[name] = set(aliases)
+        commands.update(commands_from_module_ast(ast.parse(path.read_text(encoding="utf-8"))))
+    return commands
+
+
+def commands_from_module_ast(tree):
+    commands = {}
+
+    def register(*args, **kwargs):
+        name = args[0]
+        commands[name] = set(kwargs.get("aliases", set()))
+        return object()
+
+    for statement in tree.body:
+        if not isinstance(statement, (ast.Assign, ast.AnnAssign, ast.Expr)):
+            continue
+        calls = [
+            node for node in ast.walk(statement)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "on_command"
+        ]
+        if not calls:
+            continue
+        namespace = {"on_command": register}
+        exec(compile(ast.Module(body=[statement], type_ignores=[]), "command-registration-test", "exec"), namespace)
     return commands
 
 
@@ -42,6 +60,15 @@ def test_documented_commands_and_aliases_match_registered_implementation():
     assert set(rows) == set(implemented) | {"图生图", "发誓 /CLEAR"}
     for name, aliases in implemented.items():
         assert set(re.findall(r"`([^`]+)`", rows[name][0])) == aliases, name
+
+
+def test_command_registration_inside_uninvoked_function_is_not_registered():
+    tree = ast.parse(
+        'def declare_later():\n'
+        '    on_command("hidden", aliases={"secret"})\n'
+        'visible = on_command("visible", aliases={"shown"})\n'
+    )
+    assert commands_from_module_ast(tree) == {"visible": {"shown"}}
 
 
 def test_image_edit_is_a_message_prefix_instead_of_a_slash_command():

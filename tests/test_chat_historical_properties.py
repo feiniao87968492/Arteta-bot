@@ -36,6 +36,7 @@ def wrapped_body(name, body, arguments=(), asynchronous=False):
 def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_level, favor, progress_enabled, body):
     events = []
     notices = []
+    applied_deltas = []
 
     class Reporter:
         def __init__(self, *args, **kwargs):
@@ -55,6 +56,7 @@ def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_
         return []
 
     async def apply_favor(*args, **kwargs):
+        applied_deltas.append(args[3])
         return new_level, favor
 
     async def send_answer(*args, **kwargs):
@@ -104,6 +106,8 @@ def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_
     ], arguments=("lvl", "fav"))
     exec(compile(ast.Module(body=[wrapper], type_ignores=[]), str(CHAT_PATH), "exec"), namespace)
     asyncio.run(namespace["make_reply"](old_level, favor)())
+    clean_body, _marker = strip_legacy_favor_markers(body)
+    assert applied_deltas == [evaluate_favorability("hello", clean_body).delta]
     assert notices == [(old_level, new_level, favor)]
     assert events == ["final"]
 
