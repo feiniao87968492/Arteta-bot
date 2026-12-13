@@ -1011,10 +1011,14 @@ python -m pytest tests/test_football_intelligence_storage.py tests/test_football
   both primary/compatibility Chroma queries and their collection-bounded
   limits, the portal-only 60-day result with a 30-day structured setting, the
   missing cleanup-table repair, and cursor progress after a lazy timeout.
+- All manual sync and maintenance handler annotations now accept the generic
+  OneBot `MessageEvent`, so the authorized global admin can use the same
+  canonical commands in private or group chats; user-ID authorization remains
+  enforced before sync or maintenance work.
 
-Validation: five focused regressions **5 passed**; complete football selection
-**363 passed in 39.69s**; related tools, registry, help and zero-cap tests
-**209 passed in 3.78s**; six changed Python files passed Python 3.8 AST grammar
+Validation: six focused regressions **6 passed**; complete football selection
+**364 passed in 37.57s**; related tools, registry, help and zero-cap tests
+**209 passed in 3.90s**; eight changed Python files passed Python 3.8 AST grammar
 parsing on host Python 3.10; `git diff --check` passed. Native Python 3.8 was not
 run. The shared executor's evidence-derived `safe_write` authorization finding
 is outside this sync-owned implementation boundary and remains unresolved for

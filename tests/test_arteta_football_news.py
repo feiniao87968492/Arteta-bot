@@ -47,6 +47,7 @@ def load_module():
     adapter = types.ModuleType("nonebot.adapters.onebot.v11")
     adapter.Bot = object
     adapter.GroupMessageEvent = object
+    adapter.MessageEvent = object
     adapter.Message = object
     remember("nonebot.adapters.onebot.v11", adapter)
 

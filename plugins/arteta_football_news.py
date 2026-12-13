@@ -11,7 +11,7 @@ from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
 from nonebot import get_driver, on_command
-from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, Message
+from nonebot.adapters.onebot.v11 import Bot, Message, MessageEvent
 from nonebot.params import CommandArg
 from nonebot_plugin_apscheduler import scheduler
 
@@ -515,7 +515,7 @@ rebuild_football_index_cmd = on_command("重建足球新闻索引", aliases={"/�
 
 
 @sync_football_intelligence_cmd.handle()
-async def handle_sync_football_intelligence(bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()):
+async def handle_sync_football_intelligence(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
     user_id = event.get_user_id()
     if str(user_id) != ADMIN_QQ:
         await sync_football_intelligence_cmd.finish("只有教练组可以同步足球情报。")
@@ -548,20 +548,20 @@ async def finish_maintenance_action(matcher, event, action):
 
 
 @football_maintenance_cmd.handle()
-async def handle_football_maintenance(bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()):
+async def handle_football_maintenance(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
     await finish_maintenance_action(football_maintenance_cmd, event, args.extract_plain_text())
 
 
 @football_intelligence_status_cmd.handle()
-async def handle_football_intelligence_status(bot: Bot, event: GroupMessageEvent):
+async def handle_football_intelligence_status(bot: Bot, event: MessageEvent):
     await finish_maintenance_action(football_intelligence_status_cmd, event, "status")
 
 
 @retry_football_index_cmd.handle()
-async def handle_retry_football_index(bot: Bot, event: GroupMessageEvent):
+async def handle_retry_football_index(bot: Bot, event: MessageEvent):
     await finish_maintenance_action(retry_football_index_cmd, event, "retry")
 
 
 @rebuild_football_index_cmd.handle()
-async def handle_rebuild_football_index(bot: Bot, event: GroupMessageEvent):
+async def handle_rebuild_football_index(bot: Bot, event: MessageEvent):
     await finish_maintenance_action(rebuild_football_index_cmd, event, "rebuild")

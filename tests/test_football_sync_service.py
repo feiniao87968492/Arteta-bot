@@ -102,6 +102,24 @@ def test_sync_denies_unauthorized_users_and_maintenance_arguments(monkeypatch, u
     assert expected in module.sync_football_intelligence_cmd.messages[0]
 
 
+def test_private_admin_event_can_invoke_canonical_sync_handler(monkeypatch):
+    module = load_module()
+    assert module.handle_sync_football_intelligence.__annotations__["event"] is module.MessageEvent
+    started = []
+
+    async def sync():
+        started.append(True)
+        raise RuntimeError("test failure after authorization")
+
+    monkeypatch.setattr(module, "run_default_sync", sync)
+    private_event = SimpleNamespace(get_user_id=lambda: module.ADMIN_QQ)
+
+    asyncio.run(module.handle_sync_football_intelligence(None, private_event, args()))
+
+    assert started == [True]
+    assert len(module.sync_football_intelligence_cmd.messages) == 2
+
+
 def test_manual_and_both_schedules_share_service_and_run_history(tmp_path):
     module = load_module()
     service = make_service(module, tmp_path)
