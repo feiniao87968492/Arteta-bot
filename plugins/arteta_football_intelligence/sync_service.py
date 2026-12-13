@@ -2,6 +2,7 @@ import asyncio
 import copy
 import logging
 import math
+import re
 import time
 import uuid
 from dataclasses import dataclass
@@ -12,7 +13,13 @@ from .ingestion import FootballIngestionService
 from .config import DEFAULT_DISCOVERY_TIMEOUT_SECONDS, FOOTBALL_NEWS_RETENTION_DAYS, load_settings
 from .models import FootballSyncRun
 from .run_lease import SyncRunLease
-from .vector_index import rebuild_index_from_sqlite, repair_pending_indexes, write_pending_digests
+from .vector_index import (
+    DIGEST_BATCH_SIZE,
+    DIGEST_CLEANUP_PAGE_SIZE,
+    rebuild_index_from_sqlite,
+    repair_pending_indexes,
+    write_pending_digests,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -181,7 +188,7 @@ class FootballSyncService(object):
                     try:
                         await _run_sync_storage(self._write_pending_digests, result, started_at)
                     except Exception as exc:
-                        result.digest_warning = "%s: %s" % (type(exc).__name__, exc)
+                        result.digest_warning = _safe_error_category(exc)
                         self._record_error(run, "digest", exc)
                 run.status = "success" if result.sources_succeeded else "failed"
                 if run.failed_source_count or result.failed_index_items or result.digest_warning or result.cleanup_warning:
@@ -203,8 +210,8 @@ class FootballSyncService(object):
                         result.run.duplicate_count = result.duplicate_items
                         try:
                             await _run_sync_storage(self.sqlite_store.finish_sync_run, result.run, now=now)
-                        except Exception:
-                            logger.exception("[FootballSync] could not persist final sync audit")
+                        except Exception as exc:
+                            logger.warning("[FootballSync] final audit failed cause=%s", type(exc).__name__)
                             result.run.status = "failed"
                             self._record_error(result.run, "audit", "final run status could not be persisted")
                 finally:
@@ -226,7 +233,7 @@ class FootballSyncService(object):
             try:
                 result.cleanup_deleted = self._cleanup_expired(started_at)
             except Exception as exc:
-                result.cleanup_warning = "%s: %s" % (type(exc).__name__, exc)
+                result.cleanup_warning = _safe_error_category(exc)
                 self._record_error(result.run, "cleanup", exc)
 
     def _ingest_sync_items(self, selected, result):
@@ -248,19 +255,51 @@ class FootballSyncService(object):
         expired_ids = self.sqlite_store.list_expired_chroma_ids(FOOTBALL_NEWS_RETENTION_DAYS, now=started_at, structured_days=self.structured_retention_days)
         if expired_ids:
             self.sqlite_store.mark_indexes_for_cleanup(expired_ids)
-        list_digests = getattr(self.chroma_store, "list_expired_digest_ids", None)
-        digest_ids = list_digests(*self._retention_cutoffs(started_at)) if callable(list_digests) else []
-        if digest_ids:
-            self.sqlite_store.mark_retained_digests_pending(
-                started_at, FOOTBALL_NEWS_RETENTION_DAYS, self.structured_retention_days,
-            )
-        if expired_ids or digest_ids:
-            self.chroma_store.delete_ids(expired_ids + digest_ids)
+        self._cleanup_expired_digests(started_at)
+        if expired_ids:
+            self.chroma_store.delete_ids(expired_ids)
         if not expired_ids:
             return 0
         return len(self.sqlite_store.delete_older_than(
             FOOTBALL_NEWS_RETENTION_DAYS, now=started_at, chroma_ids=expired_ids, structured_days=self.structured_retention_days,
         ))
+
+    def _cleanup_expired_digests(self, now):
+        get_page = getattr(self.chroma_store, "get_digest_page", None)
+        expired_check = getattr(self.chroma_store, "digest_is_expired", None)
+        if not callable(get_page) or not callable(expired_check):
+            return
+        cutoff, structured_cutoff = self._retention_cutoffs(now)
+        offset = 0
+        while True:
+            page = get_page(offset, DIGEST_CLEANUP_PAGE_SIZE)
+            if not page:
+                break
+            delete_ids = []
+            for record in page:
+                metadata = record.get("metadata") or {}
+                if not expired_check(metadata, cutoff, structured_cutoff):
+                    continue
+                digest_id = str(record.get("id") or "")
+                fetched_at = int(metadata.get("fetched_at") or 0)
+                bucket = metadata.get("digest_bucket")
+                if bucket is None or int(bucket) < 0:
+                    match = re.fullmatch(r"football_news_digest_\d+_bucket_(\d+)", digest_id)
+                    bucket = int(match.group(1)) if match else None
+                if bucket is None:
+                    if metadata.get("source_type") != "mixed" or fetched_at < min(cutoff, structured_cutoff):
+                        delete_ids.append(digest_id)
+                    continue
+                self.sqlite_store.mark_digest_bucket_pending(
+                    fetched_at, int(bucket), now, FOOTBALL_NEWS_RETENTION_DAYS,
+                    self.structured_retention_days, DIGEST_BATCH_SIZE,
+                )
+                delete_ids.append(digest_id)
+            if delete_ids:
+                self.chroma_store.delete_ids(delete_ids)
+            offset += len(page) - len(delete_ids)
+            if len(page) < DIGEST_CLEANUP_PAGE_SIZE:
+                break
 
     def _write_pending_digests(self, result, started_at):
         digests = self._pending_digests(started_at)
@@ -282,7 +321,7 @@ class FootballSyncService(object):
             initialize()
 
     def _record_error(self, run, stage, error):
-        message = "%s: %s" % (stage, error)
+        message = "%s: %s" % (stage, _safe_error_category(error))
         logger.warning("[FootballSync] %s", message)
         run.error_summary = "; ".join(filter(None, [run.error_summary, message]))[:300]
 
@@ -299,3 +338,12 @@ def _safe_source_identity(source, ordinal):
         if safe:
             return safe
     return "configured-%d" % max(1, int(ordinal))
+
+
+def _safe_error_category(error):
+    if isinstance(error, BaseException):
+        return type(error).__name__
+    value = str(error or "")
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", value):
+        return value
+    return "operation_failed"

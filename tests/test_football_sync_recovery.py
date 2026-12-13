@@ -232,7 +232,7 @@ def test_initial_chroma_failure_is_audited_for_manual_and_scheduled_paths_then_r
     ):
         asyncio.run(handler())
         latest = store.latest_sync_run()
-        assert latest["status"] == "failed" and "initial Chroma unavailable" in latest["error_summary"]
+        assert latest["status"] == "failed" and "RuntimeError" in latest["error_summary"]
         run_ids.append(latest["run_id"])
     assert len(set(run_ids)) == 3 and store.count_news_items() == 0
     assert "足球情报同步失败" in module.sync_football_intelligence_cmd.messages[-1]

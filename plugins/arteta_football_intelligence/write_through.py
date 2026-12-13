@@ -194,7 +194,7 @@ def _ingest_under_lease(sqlite_store, chroma_store, items, current):
     db_path = storage_paths()[0] if use_defaults else sqlite_store.db_path
     parent = os.path.dirname(os.path.abspath(db_path))
     if parent and not os.path.isdir(parent):
-        os.makedirs(parent)
+        os.makedirs(parent, exist_ok=True)
     lease = SyncRunLease(db_path)
     if not lease.acquire():
         return None

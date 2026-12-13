@@ -60,7 +60,7 @@ class FootballNewsSQLiteStore(object):
     def initialize(self) -> None:
         parent = os.path.dirname(self.db_path)
         if parent and not os.path.exists(parent):
-            os.makedirs(parent)
+            os.makedirs(parent, exist_ok=True)
         conn = sqlite3.connect(self.db_path)
         try:
             ensure_football_intelligence_schema(conn)
@@ -252,14 +252,23 @@ class FootballNewsSQLiteStore(object):
         finally:
             conn.close()
 
-    def mark_retained_digests_pending(self, now: int, portal_days: int, structured_days: int) -> int:
+    def mark_digest_bucket_pending(
+        self, fetched_at: int, bucket: int, now: int, portal_days: int,
+        structured_days: int, batch_size: int,
+    ) -> int:
+        first_id = int(bucket) * int(batch_size) + 1
         conn = sqlite3.connect(self.db_path)
         try:
             cursor = conn.execute(
                 "UPDATE football_news_items SET digest_status = 'pending' "
-                "WHERE index_status = 'ready' AND digest_status = 'written' AND fetched_at >= "
+                "WHERE fetched_at = ? AND id >= ? AND id < ? AND index_status = 'ready' "
+                "AND digest_status = 'written' AND fetched_at >= "
                 "CASE WHEN source_type = 'legacy_portal' THEN ? ELSE ? END",
-                (int(now) - int(portal_days) * 86400, int(now) - int(structured_days) * 86400),
+                (
+                    int(fetched_at), first_id, first_id + int(batch_size),
+                    int(now) - int(portal_days) * 86400,
+                    int(now) - int(structured_days) * 86400,
+                ),
             )
             conn.commit()
             return int(cursor.rowcount)

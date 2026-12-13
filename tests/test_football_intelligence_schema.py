@@ -1,4 +1,6 @@
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -39,6 +41,33 @@ def test_schema_initializes_empty_database_with_legacy_and_new_columns(tmp_path)
         assert (MIGRATION_VERSION,) in versions
     finally:
         conn.close()
+
+
+def test_concurrent_cold_migrations_recheck_columns_after_database_writer_lock(tmp_path):
+    db_path = str(tmp_path / "concurrent.db")
+    ready = threading.Barrier(4)
+
+    def initialize():
+        with sqlite3.connect(db_path) as conn:
+            ready.wait(timeout=5)
+            ensure_football_intelligence_schema(conn)
+            return _columns(conn, "football_news_items")
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        results = list(executor.map(lambda unused: initialize(), range(4)))
+    assert all({name for name, unused in FOOTBALL_NEWS_NEW_COLUMNS}.issubset(result) for result in results)
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM football_schema_migrations WHERE version = ?", (MIGRATION_VERSION,)).fetchone()[0] == 1
+
+
+def test_repeated_initialization_does_not_normalize_entire_fact_table(tmp_path):
+    with sqlite3.connect(str(tmp_path / "already-migrated.db")) as conn:
+        ensure_football_intelligence_schema(conn)
+        statements = []
+        conn.set_trace_callback(statements.append)
+        ensure_football_intelligence_schema(conn)
+        ensure_football_intelligence_schema(conn)
+        assert not any("UPDATE FOOTBALL_NEWS_ITEMS SET DIGEST_STATUS" in statement.upper() for statement in statements)
 
 
 def test_schema_migrates_legacy_table_idempotently(tmp_path):
@@ -139,6 +168,7 @@ def test_digest_status_migration_recovers_unknown_states_and_validates_future_wr
         ensure_football_intelligence_schema(conn)
         conn.execute("DROP TRIGGER football_news_digest_status_insert")
         conn.execute("DROP TRIGGER football_news_digest_status_update")
+        conn.execute("DELETE FROM football_schema_migrations WHERE version = ?", (MIGRATION_VERSION,))
         for suffix, status in (("invalid", invalid_status), ("done", "written"), ("todo", "pending")):
             conn.execute(
                 "INSERT INTO football_news_items "

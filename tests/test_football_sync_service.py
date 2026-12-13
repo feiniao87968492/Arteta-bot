@@ -523,7 +523,7 @@ def test_uninitialized_chroma_keeps_expired_sqlite_rows_for_cleanup_retry(tmp_pa
     monkeypatch.setattr(unavailable, "initialize", lambda: (_ for _ in ()).throw(RuntimeError("Chroma offline")))
     service.chroma_store = unavailable
     result = asyncio.run(service.run_sync(now=NOW))
-    assert result.run.status == "failed" and "Chroma offline" in result.run.error_summary
+    assert result.run.status == "failed" and "RuntimeError" in result.run.error_summary
     assert service.sqlite_store.latest_sync_run()["status"] == "failed"
     assert service.sqlite_store.count_news_items() == 1
     assert service.sqlite_store.list_recent_items(3650, now=NOW)[0]["chroma_id"] == "expired-id"
@@ -613,7 +613,7 @@ def test_incomplete_vector_deletion_keeps_recovery_rows(tmp_path):
     collection.delete = lambda ids: None
     result = asyncio.run(service.run_sync(now=NOW))
     assert result.cleanup_warning
-    assert "incomplete" in result.cleanup_warning
+    assert "RuntimeError" in result.cleanup_warning
     assert service.sqlite_store.count_news_items() == 2
     assert service.sqlite_store.count_items_by_index_status("cleanup_pending") == 1
 
@@ -654,7 +654,7 @@ def test_url_hash_identity_conflict_does_not_hide_either_row_index_failure(tmp_p
     assert ingested.duplicate and not ingested.inserted
     assert ingested.index_status == "conflict"
     assert ingested.chroma_id == ""
-    assert "first-id" in ingested.error_summary and "second-id" in ingested.error_summary
+    assert ingested.error_summary == "DuplicateIdentityConflict"
     assert service.sqlite_store.list_recent_items(90, now=NOW) == before
 
     async def conflicting_discover(*args):
@@ -664,7 +664,7 @@ def test_url_hash_identity_conflict_does_not_hide_either_row_index_failure(tmp_p
     result = asyncio.run(service.run_sync(now=NOW + 60))
     assert result.run.status == "partial"
     assert result.failed_index_items == 1 and result.duplicate_items == 1
-    assert "distinct stored rows" in result.run.error_summary
+    assert "DuplicateIdentityConflict" in result.run.error_summary
     after = service.sqlite_store.list_recent_items(90, now=NOW + 60)
     assert [{key: value for key, value in row.items() if key not in {"digest_status", "digest_attempted_at"}} for row in after] == [
         {key: value for key, value in row.items() if key not in {"digest_status", "digest_attempted_at"}} for row in before
@@ -678,7 +678,7 @@ def test_unexpected_ingestion_error_returns_audited_failed_run(tmp_path):
     service.sqlite_store.insert_pending_item = lambda *args: (_ for _ in ()).throw(RuntimeError("sqlite write failed"))
     result = asyncio.run(service.run_sync(now=NOW))
     assert result.run.status == "failed"
-    assert "sync: sqlite write failed" in result.run.error_summary
+    assert "sync: RuntimeError" in result.run.error_summary
     assert service.sqlite_store.latest_sync_run()["status"] == "failed"
     service.sqlite_store.insert_pending_item = original_insert
 

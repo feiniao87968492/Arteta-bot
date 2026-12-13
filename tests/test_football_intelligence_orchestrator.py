@@ -131,7 +131,7 @@ def test_orchestrator_returns_failed_run_on_processing_error(tmp_path, monkeypat
     monkeypatch.setattr(store, "insert_pending_item", fail_ingestion)
     result = asyncio.run(orchestrator.run_sync("manual", [FootballSourceRequest(query="Arsenal")], now=1780000000))
     assert result.status == "failed"
-    assert "SQLite unavailable" in result.error_summary
+    assert "sync: RuntimeError" in result.error_summary
     assert store.latest_sync_run()["status"] == "failed"
 
 

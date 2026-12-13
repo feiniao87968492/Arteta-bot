@@ -381,12 +381,14 @@ def get_default_stores() -> Tuple[FootballNewsSQLiteStore, FootballNewsChromaSto
 
 
 def get_default_sqlite_store() -> FootballNewsSQLiteStore:
-    sqlite_store = FootballNewsSQLiteStore(DB_PATH)
-    sqlite_store.initialize()
-    return sqlite_store
+    with _default_sqlite_store_lock:
+        sqlite_store = FootballNewsSQLiteStore(DB_PATH)
+        sqlite_store.initialize()
+        return sqlite_store
 
 
 _default_sync_service = None
+_default_sqlite_store_lock = threading.Lock()
 _default_sync_service_lock = threading.Lock()
 
 

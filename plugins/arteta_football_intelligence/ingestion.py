@@ -82,7 +82,7 @@ class FootballIngestionService(object):
             except DuplicateIdentityConflict as exc:
                 return IngestionResult(
                     inserted=False, duplicate=True, index_status="conflict",
-                    error_summary=str(exc),
+                    error_summary=type(exc).__name__,
                 )
             index_status = str(existing.get("index_status") or "pending") if existing else "failed"
             return IngestionResult(
@@ -99,7 +99,7 @@ class FootballIngestionService(object):
                 inserted=True,
                 index_status="failed",
                 chroma_id=chroma_id,
-                error_summary="%s: %s" % (type(exc).__name__, exc),
+                error_summary=type(exc).__name__,
             )
         self.sqlite_store.mark_index_status(chroma_id, "ready")
         return IngestionResult(inserted=True, index_status="ready", chroma_id=chroma_id)

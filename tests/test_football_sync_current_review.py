@@ -646,21 +646,37 @@ def test_expiring_mixed_digest_requeues_retained_members_for_rewrite(tmp_path):
     structured.source_type = "media"
     assert service.sqlite_store.insert_item(portal, "portal-digest-member")
     assert service.sqlite_store.insert_item(structured, "structured-digest-member")
-    members = [StoredFootballNewsItem(row) for row in service.sqlite_store.list_recent_items(3650, now=NOW)]
+    for index in range(DIGEST_BATCH_SIZE - 2):
+        filler = copy.copy(news_item(module, "retained filler %s" % index, fetched_at))
+        filler.source_type = "media"
+        assert service.sqlite_store.insert_item(filler, "retained-filler-%s" % index)
+    unrelated = copy.copy(news_item(module, "unrelated retained digest member", fetched_at))
+    unrelated.source_type = "media"
+    assert service.sqlite_store.insert_item(unrelated, "unrelated-digest-member")
+    rows = service.sqlite_store.list_recent_items(3650, now=NOW)
+    members = [StoredFootballNewsItem(row) for row in rows if row["id"] <= DIGEST_BATCH_SIZE]
+    unrelated_member = StoredFootballNewsItem(next(row for row in rows if row["id"] == DIGEST_BATCH_SIZE + 1))
     digest_id = service.chroma_store.add_digest(members, fetched_at)
+    unrelated_digest_id = service.chroma_store.add_digest([unrelated_member], fetched_at)
     service.sqlite_store.mark_digest_written([item.stored_chroma_id for item in members])
+    service.sqlite_store.mark_digest_written([unrelated_member.stored_chroma_id])
 
     assert service._cleanup_expired(NOW) == 1
     retained = service.sqlite_store.list_recent_items(3650, now=NOW)
-    assert len(retained) == 1 and retained[0]["chroma_id"] == "structured-digest-member"
-    assert retained[0]["digest_status"] == "pending"
+    structured_row = next(row for row in retained if row["chroma_id"] == "structured-digest-member")
+    unrelated_row = next(row for row in retained if row["chroma_id"] == "unrelated-digest-member")
+    assert len(retained) == DIGEST_BATCH_SIZE
+    assert structured_row["digest_status"] == "pending"
+    assert unrelated_row["digest_status"] == "written"
     assert not service.chroma_store.contains_item(digest_id)
+    assert service.chroma_store.contains_item(unrelated_digest_id)
     assert write_pending_digests(
         service.sqlite_store, service.chroma_store,
         retention_cutoffs=service._retention_cutoffs(NOW),
     )["written"] == 1
     assert service.chroma_store.contains_item(digest_id)
-    assert service.sqlite_store.list_recent_items(3650, now=NOW)[0]["digest_status"] == "written"
+    assert service.chroma_store.contains_item(unrelated_digest_id)
+    assert next(row for row in service.sqlite_store.list_recent_items(3650, now=NOW) if row["chroma_id"] == "unrelated-digest-member")["digest_status"] == "written"
 
 
 @pytest.mark.parametrize("action", ["status", "sync"])
@@ -745,3 +761,130 @@ def test_builtin_httpx_portal_fetch_cooperatively_cancels_without_network(monkey
 
     asyncio.run(invoke())
     assert cancelled == [True] and client.is_closed
+
+
+@pytest.mark.parametrize("stage", ["initialize", "cleanup", "ingest", "digest", "audit"])
+def test_sync_backend_error_details_never_enter_reply_audit_or_log(tmp_path, monkeypatch, caplog, stage):
+    module = load_module()
+    service = make_service(module, tmp_path)
+    target, name = {
+        "initialize": (service, "_initialize_index"),
+        "cleanup": (service, "_cleanup_expired"),
+        "ingest": (service.chroma_store, "add_item"),
+        "digest": (service.chroma_store, "add_digest"),
+        "audit": (service.sqlite_store, "finish_sync_run"),
+    }[stage]
+
+    def failed(*args, **kwargs):
+        raise RuntimeError("credential=private-backend-key https://internal.invalid/private")
+
+    monkeypatch.setattr(target, name, failed)
+    result = asyncio.run(service.run_sync(now=NOW))
+    text = " ".join([
+        module.format_sync_result(result), result.run.error_summary,
+        result.cleanup_warning, result.digest_warning, caplog.text,
+        json.dumps(service.sqlite_store.latest_sync_run()),
+    ])
+    assert "RuntimeError" in text
+    assert "private-backend-key" not in text and "internal.invalid" not in text
+    assert result.run.status in {"partial", "failed"}
+
+
+def test_actual_digest_cleanup_pages_and_deletes_without_skipping_shifted_records(tmp_path, monkeypatch):
+    from plugins.arteta_football_intelligence.vector_index import DIGEST_CLEANUP_PAGE_SIZE
+
+    module = load_module()
+    service = make_service(module, tmp_path)
+    collection = service.chroma_store.collection
+    expired_at = NOW - 130 * 86400
+    expired = []
+    for index in range(DIGEST_CLEANUP_PAGE_SIZE * 2 + 7):
+        identity = "football_news_digest_%s_bucket_%s" % (expired_at, index)
+        expired.append(identity)
+        collection.added.append({"id": identity, "document": "expired digest", "metadata": {
+            "kind": "daily_digest", "source_type": "media", "fetched_at": expired_at, "digest_bucket": index,
+        }})
+    collection.added.append({"id": "retained-summary", "document": "keep", "metadata": {
+        "kind": "daily_digest", "source_type": "media", "fetched_at": NOW,
+    }})
+    original = collection.get
+    calls = []
+
+    def paged(*args, **kwargs):
+        if kwargs.get("where") == {"kind": "daily_digest"}:
+            calls.append((kwargs.get("offset"), kwargs.get("limit")))
+            assert kwargs.get("limit") == DIGEST_CLEANUP_PAGE_SIZE
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(collection, "get", paged)
+    service._cleanup_expired(NOW)
+    assert set(expired).issubset(set(collection.deleted_ids))
+    assert [item["id"] for item in collection.added] == ["retained-summary"]
+    assert calls == [(0, DIGEST_CLEANUP_PAGE_SIZE)] * 3
+
+
+def test_default_status_and_service_share_initialization_lock(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    module = load_module()
+    module.DB_PATH = str(tmp_path / "shared-cold" / "news.db")
+    module._default_sync_service = None
+    entered, release, attempted = threading.Event(), threading.Event(), threading.Event()
+    original = module.FootballNewsSQLiteStore.initialize
+    calls = []
+
+    def paused(store):
+        calls.append(store.db_path)
+        if len(calls) == 1:
+            entered.set()
+            assert release.wait(5)
+        return original(store)
+
+    def status():
+        attempted.set()
+        return module.get_football_intelligence_status_text()
+
+    monkeypatch.setattr(module.FootballNewsSQLiteStore, "initialize", paused)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        constructing = executor.submit(module.get_default_sync_service)
+        try:
+            assert entered.wait(2)
+            reading = executor.submit(status)
+            assert attempted.wait(2)
+            assert len(calls) == 1
+        finally:
+            release.set()
+        service = constructing.result(timeout=5)
+        text = reading.result(timeout=5)
+    assert len(calls) == 2 and text
+    assert module.get_default_sync_service() is service
+
+
+def test_digest_requeue_failure_prevents_vector_deletion_and_can_retry(tmp_path, monkeypatch):
+    from plugins.arteta_football_intelligence.vector_index import StoredFootballNewsItem
+
+    module = load_module()
+    service = make_service(module, tmp_path)
+    timestamp = NOW - 100 * 86400
+    portal = news_item(module, "expiring member", timestamp)
+    structured = copy.copy(news_item(module, "retained member", timestamp))
+    structured.source_type = "media"
+    assert service.sqlite_store.insert_item(portal, "portal")
+    assert service.sqlite_store.insert_item(structured, "structured")
+    rows = service.sqlite_store.list_recent_items(3650, now=NOW)
+    digest = service.chroma_store.add_digest([StoredFootballNewsItem(row) for row in rows], timestamp)
+    service.sqlite_store.mark_digest_written(["portal", "structured"])
+    mark = service.sqlite_store.mark_digest_bucket_pending
+
+    def failed(*args):
+        raise sqlite3.OperationalError("blocked")
+
+    monkeypatch.setattr(service.sqlite_store, "mark_digest_bucket_pending", failed)
+    with pytest.raises(sqlite3.OperationalError):
+        service._cleanup_expired(NOW)
+    assert service.chroma_store.contains_item(digest)
+    assert next(row for row in service.sqlite_store.list_recent_items(3650, now=NOW) if row["chroma_id"] == "structured")["digest_status"] == "written"
+    monkeypatch.setattr(service.sqlite_store, "mark_digest_bucket_pending", mark)
+    assert service._cleanup_expired(NOW) == 1
+    assert not service.chroma_store.contains_item(digest)
+    assert next(row for row in service.sqlite_store.list_recent_items(3650, now=NOW) if row["chroma_id"] == "structured")["digest_status"] == "pending"

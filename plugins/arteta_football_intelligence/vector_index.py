@@ -14,6 +14,7 @@ SEARCH_MAX_DAYS = FOOTBALL_NEWS_RETENTION_DAYS
 DIGEST_BATCH_SIZE = 32
 DIGEST_MAX_PAGES = 8
 DIGEST_MAX_WORK_ROWS = DIGEST_BATCH_SIZE * DIGEST_MAX_PAGES
+DIGEST_CLEANUP_PAGE_SIZE = 100
 MAX_DIGEST_DOCUMENT_CHARS = 24000
 MAX_FAILURE_SUMMARIES = 5
 LOGGER = logging.getLogger(__name__)
@@ -187,11 +188,13 @@ class FootballNewsChromaStore(object):
             for item in items
         ]).encode("utf-8")).hexdigest()
         chroma_id = "football_news_digest_%s_%s" % (int(fetched_at), digest_hash[:12])
+        digest_bucket = None
         if items and all(getattr(item, "stored_row_id", 0) > 0 for item in items):
             buckets = {(item.stored_row_id - 1) // DIGEST_BATCH_SIZE for item in items}
             if len(buckets) != 1:
                 raise ValueError("digest must use one persisted row bucket")
-            chroma_id = "football_news_digest_%s_bucket_%s" % (int(fetched_at), next(iter(buckets)))
+            digest_bucket = next(iter(buckets))
+            chroma_id = "football_news_digest_%s_bucket_%s" % (int(fetched_at), digest_bucket)
         writer = self.collection.update if self.contains_item(chroma_id) else self.collection.add
         source_types = {getattr(item, "source_type", "legacy_portal") for item in items}
         writer(
@@ -204,6 +207,7 @@ class FootballNewsChromaStore(object):
                 "url": "",
                 "published_at": int(fetched_at),
                 "fetched_at": int(fetched_at),
+                "digest_bucket": digest_bucket if digest_bucket is not None else -1,
             }],
             ids=[chroma_id],
         )
@@ -218,19 +222,44 @@ class FootballNewsChromaStore(object):
         if self.collection.get(ids=chroma_ids, include=[]).get("ids"):
             raise RuntimeError("football_news vector deletion was incomplete")
 
-    def list_expired_digest_ids(self, cutoff: int, structured_cutoff=None) -> List[str]:
+    def get_digest_page(self, offset: int, limit: int = DIGEST_CLEANUP_PAGE_SIZE) -> List[dict]:
         if not self._ready or self.collection is None:
             raise RuntimeError("football_news collection is not ready")
-        result = self.collection.get(where={"kind": "daily_digest"}, include=["metadatas"])
-        structured_cutoff = cutoff if structured_cutoff is None else structured_cutoff
+        result = self.collection.get(
+            where={"kind": "daily_digest"}, include=["metadatas"],
+            limit=max(1, int(limit)), offset=max(0, int(offset)),
+        )
         return [
-            str(chroma_id)
+            {"id": str(chroma_id), "metadata": metadata or {}}
             for chroma_id, metadata in zip(result.get("ids", []), result.get("metadatas", []))
-            if int((metadata or {}).get("fetched_at", 0) or 0) < (
-                cutoff if (metadata or {}).get("source_type") == "legacy_portal" else
-                max(cutoff, structured_cutoff) if (metadata or {}).get("source_type") == "mixed" else
-                structured_cutoff if (metadata or {}).get("source_type") else min(cutoff, structured_cutoff))
         ]
+
+    @staticmethod
+    def digest_is_expired(metadata: dict, cutoff: int, structured_cutoff=None) -> bool:
+        structured_cutoff = cutoff if structured_cutoff is None else structured_cutoff
+        source_type = (metadata or {}).get("source_type")
+        expiry_cutoff = (
+            cutoff if source_type == "legacy_portal" else
+            max(cutoff, structured_cutoff) if source_type == "mixed" else
+            structured_cutoff if source_type else min(cutoff, structured_cutoff)
+        )
+        return int((metadata or {}).get("fetched_at", 0) or 0) < expiry_cutoff
+
+    def list_expired_digest_ids(self, cutoff: int, structured_cutoff=None) -> List[str]:
+        expired = []
+        offset = 0
+        while True:
+            page = self.get_digest_page(offset, DIGEST_CLEANUP_PAGE_SIZE)
+            if not page:
+                break
+            expired.extend(
+                item["id"] for item in page
+                if self.digest_is_expired(item["metadata"], cutoff, structured_cutoff)
+            )
+            offset += len(page)
+            if len(page) < DIGEST_CLEANUP_PAGE_SIZE:
+                break
+        return expired
 
     def search(
         self,

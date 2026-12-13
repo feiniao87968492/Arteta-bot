@@ -217,11 +217,14 @@ class FakeFootballNewsCollection(object):
         self.deleted_ids.extend(ids)
         self.added = [item for item in self.added if item["id"] not in ids]
 
-    def get(self, ids=None, include=None, where=None):
+    def get(self, ids=None, include=None, where=None, limit=None, offset=0):
         items = [
             item for item in self.added
             if (ids is None or item["id"] in ids) and self.matches(item["metadata"], where)
         ]
+        items = items[max(0, int(offset or 0)):]
+        if limit is not None:
+            items = items[:max(0, int(limit))]
         return {"ids": [item["id"] for item in items], "metadatas": [item["metadata"] for item in items]}
 
     @staticmethod
