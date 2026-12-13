@@ -81,11 +81,16 @@ class FootballSyncService(object):
         self.discovery_timeout_seconds = float(discovery_timeout_seconds)
         if not math.isfinite(self.discovery_timeout_seconds) or self.discovery_timeout_seconds <= 0:
             raise ValueError("source discovery deadline must be positive and finite")
-        self._lock = asyncio.Lock()
+        self._lock = None
+
+    def _initialize_async_lock(self):
+        if self._lock is None:
+            self._lock = asyncio.Lock()
 
     async def maintain_index(self, action):
         if action not in ("retry", "rebuild"):
             raise ValueError("unknown index maintenance action")
+        self._initialize_async_lock()
         if self._lock.locked():
             return None
         async with self._lock:
@@ -122,6 +127,7 @@ class FootballSyncService(object):
 
     async def run_sync(self, job_type="manual", requests=None, now=None) -> SyncResult:
         started_at = int(time.time() if now is None else now)
+        self._initialize_async_lock()
         if self._lock.locked():
             return SyncResult(run=FootballSyncRun(
                 run_id="", job_type=job_type, started_at=started_at,

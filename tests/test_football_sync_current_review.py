@@ -860,6 +860,34 @@ def test_default_status_and_service_share_initialization_lock(tmp_path, monkeypa
     assert module.get_default_sync_service() is service
 
 
+def test_service_created_in_storage_thread_initializes_async_lock_only_on_running_loop(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from plugins.arteta_football_intelligence import sync_service
+
+    original_lock = asyncio.Lock
+    owners = []
+
+    def loop_bound_lock():
+        owners.append((threading.get_ident(), asyncio.get_running_loop()))
+        return original_lock()
+
+    module = load_module()
+    monkeypatch.setattr(sync_service.asyncio, "Lock", loop_bound_lock)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        service = executor.submit(make_service, module, tmp_path).result(timeout=5)
+    assert owners == [] and service._lock is None
+
+    async def invoke():
+        loop = asyncio.get_running_loop()
+        result = await service.run_sync(now=NOW)
+        assert result.run.status == "success"
+        assert owners == [(threading.get_ident(), loop)]
+        assert await service.maintain_index("retry") is not None
+        assert len(owners) == 1
+
+    asyncio.run(invoke())
+
+
 def test_digest_requeue_failure_prevents_vector_deletion_and_can_retry(tmp_path, monkeypatch):
     from plugins.arteta_football_intelligence.vector_index import StoredFootballNewsItem
 
