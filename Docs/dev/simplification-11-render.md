@@ -823,3 +823,13 @@ verifier passed template, PIL tactical-adapter and quoted-image cases; the
 Playwright Chromium case was skipped because Chromium is unavailable. Python 3.8
 grammar parsing passed for all **15 changed Python files** using host Python3.10;
 native Python3.8 execution is not claimed.
+
+## Artifact privacy and summary identity
+
+Continuation, generated-image, and link-snapshot artifact directories are
+owner-only (`0700`) on POSIX, and files use exclusive no-follow creation with
+owner-only (`0600`) modes. On Windows, file modes are not an ACL boundary; the
+artifact parent must inherit a private account ACL. Releasing a registered
+continuation remains safe when it was not entered in the optional managed-file
+map. Daily summaries exclude assistant history by sender ID, not display name,
+so a human participant named `Arteta` remains eligible.

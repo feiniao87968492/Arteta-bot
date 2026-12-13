@@ -286,7 +286,7 @@ def test_manual_daily_summary_sends_one_result_without_redundant_text(group, bod
 
     with tempfile.TemporaryDirectory(prefix="arteta-summary-property-") as directory:
         db_path = str(Path(directory) / "daily.db")
-        namespace = selected_functions("plugins/arteta_daily.py", ["init_db", "handle_manual_summary"], {
+        namespace = selected_functions("plugins/arteta_daily.py", ["init_db", "_fetch_human_summary_messages", "handle_manual_summary"], {
             "sqlite3": sqlite3, "aiosqlite": aiosqlite, "DB_PATH": db_path,
             "date": date, "datetime": datetime, "ADMIN_QQ": "admin", "Bot": object,
             "GroupMessageEvent": object, "generate_summary": generate, "Message": str,

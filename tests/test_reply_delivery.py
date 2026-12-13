@@ -612,7 +612,7 @@ def test_daily_report_partial_send_never_replays_body(tmp_path, monkeypatch, man
     monkeypatch.setattr(arteta_render, "render_cream_reply", render)
     db_path = str(tmp_path / "daily.db")
     bot = SimpleNamespace(send_group_msg=send, call_api=call_api)
-    namespace = selected_functions("plugins/arteta_daily.py", ["init_db", "daily_summary_job", "handle_manual_summary"], {
+    namespace = selected_functions("plugins/arteta_daily.py", ["init_db", "_fetch_human_summary_messages", "daily_summary_job", "handle_manual_summary"], {
         "aiosqlite": aiosqlite, "sqlite3": sqlite3, "time": time, "date": date, "datetime": datetime,
         "DB_PATH": db_path, "ADMIN_QQ": "admin", "SUMMARY_ENABLED": True,
         "is_bot_enabled": lambda: True,

@@ -1,12 +1,14 @@
 import asyncio
 import json
+import os
 from pathlib import Path
+import stat
 from types import SimpleNamespace
 
 import pytest
 
 from plugins.arteta_agent.response import artifacts
-from plugins.arteta_agent.tools import link_analysis
+from plugins.arteta_agent.tools import image, link_analysis
 
 
 def test_same_millisecond_snapshots_use_unique_exclusive_files(tmp_path, monkeypatch):
@@ -26,13 +28,46 @@ def test_external_link_snapshot_mount_does_not_abort_continuation_quota_scan(tmp
     root.mkdir()
     mount = tmp_path / "mounted-snapshots"
     mount.mkdir()
-    (root / "link_snapshots").symlink_to(mount, target_is_directory=True)
+    try:
+        (root / "link_snapshots").symlink_to(mount, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip("symlink creation is unavailable: {0}".format(exc))
     (mount / ("render_continuation_" + "a" * 32 + ".txt")).write_text("existing", encoding="utf-8")
     context = SimpleNamespace(group_id="group", user_id="new-user", request_id="request", extra={})
 
     created = artifacts.write_render_text_artifact(context, "new continuation", str(root))
 
     assert Path(created).read_text(encoding="utf-8") == "new continuation"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits are not enforced on Windows")
+def test_render_and_generated_image_artifacts_use_private_modes(tmp_path, monkeypatch):
+    root = tmp_path / "agent_tools"
+    context = SimpleNamespace(group_id="group", user_id="private-user", request_id="request", extra={})
+    continuation = artifacts.write_render_text_artifact(context, "private continuation", str(root))
+    assert stat.S_IMODE(root.stat().st_mode) == 0o700
+    assert stat.S_IMODE(Path(continuation).stat().st_mode) == 0o600
+
+    monkeypatch.setattr(image, "ARTIFACT_DIR", str(root))
+    generated = image._write_image(b"private image")
+    assert stat.S_IMODE(Path(generated).stat().st_mode) == 0o600
+
+    snapshot_root = tmp_path / "link_snapshots"
+    monkeypatch.setattr(link_analysis, "SNAPSHOT_DIR", str(snapshot_root))
+    snapshot = link_analysis._write_snapshot({"text": "private page"}, "https://public.example")
+    assert stat.S_IMODE(snapshot_root.stat().st_mode) == 0o700
+    assert stat.S_IMODE(Path(snapshot).stat().st_mode) == 0o600
+
+
+def test_release_registered_unmanaged_continuation_is_safe(tmp_path):
+    root = tmp_path / "agent_tools"
+    context = SimpleNamespace(group_id="group", user_id="private-user", request_id="request", extra={})
+    continuation = artifacts.write_render_text_artifact(context, "private continuation", str(root))
+    context.extra.pop("managed_render_text_artifacts")
+
+    artifacts.release_render_text_artifact(context, continuation)
+
+    assert not Path(continuation).exists()
 
 
 def test_failed_snapshot_image_removes_its_json_snapshot(tmp_path, monkeypatch):

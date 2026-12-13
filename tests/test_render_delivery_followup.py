@@ -78,7 +78,7 @@ def test_scheduled_report_rechecks_permission_between_actual_image_and_chunks(mo
         assert name == "send_group_msg"
         return await send_group_msg(**arguments)
 
-    bot = SimpleNamespace(send_group_msg=send_group_msg, call_api=call_api)
+    bot = SimpleNamespace(self_id="bot-id", send_group_msg=send_group_msg, call_api=call_api)
     namespace = {
         "nonebot": SimpleNamespace(get_bots=lambda: {"bot": bot}), "date": date,
         "datetime": datetime, "logger": logging.getLogger("scheduled-guard"),
@@ -93,13 +93,13 @@ def test_scheduled_report_rechecks_permission_between_actual_image_and_chunks(mo
     else:
         path = tmp_path / "daily.db"
         with sqlite3.connect(path) as conn:
-            conn.execute("CREATE TABLE daily_messages (group_id TEXT, nickname TEXT, message TEXT, timestamp INTEGER)")
-            conn.execute("INSERT INTO daily_messages VALUES ('123','player','hello',?)", (int(time.time()),))
+            conn.execute("CREATE TABLE daily_messages (user_id TEXT, group_id TEXT, nickname TEXT, message TEXT, timestamp INTEGER)")
+            conn.execute("INSERT INTO daily_messages VALUES ('player-id','123','player','hello',?)", (int(time.time()),))
         async def summary(messages):
             return body
 
         namespace.update({"aiosqlite": aiosqlite, "DB_PATH": str(path), "SUMMARY_ENABLED": True, "generate_summary": summary})
-        selected_functions(str(root / "plugins/arteta_daily.py"), ["daily_summary_job"], namespace)
+        selected_functions(str(root / "plugins/arteta_daily.py"), ["_fetch_human_summary_messages", "daily_summary_job"], namespace)
         asyncio.run(namespace["daily_summary_job"]())
     assert len(sent) == 1
     assert attempted == sent and len(attempted) == 1
@@ -107,6 +107,28 @@ def test_scheduled_report_rechecks_permission_between_actual_image_and_chunks(mo
     assert sent[0][1].type == "image"
     if kind == "daily":
         diagnostic_renderer.assert_awaited_once()
+
+
+def test_daily_summary_selection_excludes_bot_by_sender_id_but_keeps_arteta_nickname(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    path = tmp_path / "summary.db"
+    now = int(time.time())
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE daily_messages (user_id TEXT, group_id TEXT, nickname TEXT, message TEXT, timestamp INTEGER)")
+        conn.executemany(
+            "INSERT INTO daily_messages VALUES (?, 'group', ?, ?, ?)",
+            [("human-id", "Arteta", "human message", now), ("bot-id", "Arteta", "assistant reply", now + 1)],
+        )
+
+    namespace = {"aiosqlite": aiosqlite}
+    selected_functions(str(root / "plugins/arteta_daily.py"), ["_fetch_human_summary_messages"], namespace)
+
+    async def read_summary_input():
+        async with aiosqlite.connect(str(path)) as db:
+            return await namespace["_fetch_human_summary_messages"](db, "group", now - 1, now + 2, ["bot-id"])
+
+    rows = asyncio.run(read_summary_input())
+    assert [tuple(row) for row in rows] == [("Arteta", "human message", now)]
 
 
 def test_snapshot_reuses_actual_safe_root_and_css_with_private_canonical_and_redirect_denied(monkeypatch, tmp_path):

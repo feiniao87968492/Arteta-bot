@@ -5949,6 +5949,7 @@ def test_web_source_level_requires_exact_or_subdomain_primary_match():
 def test_fetch_url_rechecks_final_redirect_url(monkeypatch):
     from plugins.arteta_agent.tools import web_access
 
+    requested_urls = []
     monkeypatch.setattr(socket, "getaddrinfo", lambda host, port, *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))])
 
     class FakeResponse(object):
@@ -5981,6 +5982,7 @@ def test_fetch_url_rechecks_final_redirect_url(monkeypatch):
             return None
 
         def stream(self, method, url, **kwargs):
+            requested_urls.append(url)
             return FakeStream()
 
     def fake_getaddrinfo(host, port, *args, **kwargs):
@@ -6002,6 +6004,7 @@ def test_fetch_url_rechecks_final_redirect_url(monkeypatch):
         assert "unsafe" in str(exc).lower()
     else:
         raise AssertionError("final redirect URL should be rejected")
+    assert requested_urls == ["https://93.184.216.34/redirect"]
 
 
 def test_fetch_url_stops_streaming_at_byte_limit(monkeypatch):
@@ -6064,6 +6067,7 @@ def test_fetch_url_stops_streaming_at_byte_limit(monkeypatch):
 def test_fetch_binary_rechecks_final_redirect_url(monkeypatch):
     from plugins.arteta_agent.tools import document
 
+    requested_urls = []
     monkeypatch.setattr(socket, "getaddrinfo", lambda host, port, *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))])
 
     class FakeResponse(object):
@@ -6095,6 +6099,7 @@ def test_fetch_binary_rechecks_final_redirect_url(monkeypatch):
             return None
 
         def stream(self, method, url, **kwargs):
+            requested_urls.append(url)
             return FakeStream()
 
     monkeypatch.setattr(document, "_http_client", lambda: FakeAsyncClient())
@@ -6105,6 +6110,7 @@ def test_fetch_binary_rechecks_final_redirect_url(monkeypatch):
         assert "unsafe" in str(exc).lower()
     else:
         raise AssertionError("final redirect URL should be rejected")
+    assert requested_urls == ["https://93.184.216.34/redirect.pdf"]
 
 
 def test_fetch_binary_stops_streaming_at_byte_limit(monkeypatch):

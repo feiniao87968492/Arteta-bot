@@ -13,7 +13,14 @@ from urllib.parse import urlparse
 from ..context import ToolContext
 from ..registry import ToolSpec, ensure_tool
 from ..result import ToolResult, TOOL_STATUS_OK, TOOL_STATUS_ERROR, TOOL_STATUS_TIMEOUT
-from ..response.artifacts import agent_artifact_root, continuation_owner_key, register_image_artifact, write_render_text_artifact
+from ..response.artifacts import (
+    agent_artifact_root,
+    continuation_owner_key,
+    create_private_artifact_file,
+    ensure_private_artifact_directory,
+    register_image_artifact,
+    write_render_text_artifact,
+)
 from . import web_access
 
 
@@ -57,7 +64,7 @@ def _context_urls(ctx: ToolContext) -> List[str]:
 
 
 def _write_snapshot(page: dict, source_url: str) -> str:
-    os.makedirs(SNAPSHOT_DIR, exist_ok=True)
+    folder = ensure_private_artifact_directory(SNAPSHOT_DIR)
     payload = {
         "url": page.get("url") or source_url,
         "source_url": source_url,
@@ -66,10 +73,10 @@ def _write_snapshot(page: dict, source_url: str) -> str:
         "text": str(page.get("text") or "")[:MAX_SNAPSHOT_TEXT_CHARS],
         "created_at": int(time.time()),
     }
-    path = os.path.join(SNAPSHOT_DIR, "link_snapshot_{0}_{1}.json".format(int(time.time() * 1000), uuid.uuid4().hex))
-    with open(path, "x", encoding="utf-8") as fh:
+    path = folder / "link_snapshot_{0}_{1}.json".format(int(time.time() * 1000), uuid.uuid4().hex)
+    with create_private_artifact_file(path, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, ensure_ascii=False, indent=2)
-    return path
+    return str(path)
 
 
 def _document_type(url: str, content_type: str = "") -> str:
@@ -141,7 +148,7 @@ async def _capture_page_screenshot(url: str, fetched=None) -> bytes:
 
 
 async def _write_text_snapshot_image(page: dict, source_url: str, ctx=None) -> str:
-    os.makedirs(SNAPSHOT_DIR, exist_ok=True)
+    folder = ensure_private_artifact_directory(SNAPSHOT_DIR)
     title = page.get("title") or "(无标题)"
     url = page.get("url") or source_url
     text = web_access._clean_text(page.get("text") or "")[:2200]
@@ -156,29 +163,29 @@ async def _write_text_snapshot_image(page: dict, source_url: str, ctx=None) -> s
     image_bytes, continuation = await asyncio.get_running_loop().run_in_executor(
         None, render_reply_bubble_fallback, body,
     )
-    path = os.path.join(SNAPSHOT_DIR, "link_snapshot_{0}_{1}.png".format(continuation_owner_key(ctx), uuid.uuid4().hex))
-    with open(path, "xb") as fh:
+    path = folder / "link_snapshot_{0}_{1}.png".format(continuation_owner_key(ctx), uuid.uuid4().hex)
+    with create_private_artifact_file(path) as fh:
         fh.write(image_bytes)
     if continuation is not None:
         try:
-            write_render_text_artifact(ctx, continuation, SNAPSHOT_DIR, name=Path(path).name + ".txt")
+            write_render_text_artifact(ctx, continuation, str(folder), name=Path(path).name + ".txt")
         except (OSError, ValueError):
-            os.remove(path)
+            os.remove(str(path))
             raise
-    return path
+    return str(path)
 
 
 async def _write_snapshot_image(page: dict, source_url: str, ctx=None, fetched=None) -> str:
-    os.makedirs(SNAPSHOT_DIR, exist_ok=True)
+    folder = ensure_private_artifact_directory(SNAPSHOT_DIR)
     screenshot_url = (fetched.get("final_url") or fetched.get("url") or source_url) if fetched else (page.get("url") or source_url)
     try:
         image_bytes = await _capture_page_screenshot(screenshot_url, fetched=fetched)
     except Exception:
         return await _write_text_snapshot_image(page, source_url, ctx=ctx)
-    path = os.path.join(SNAPSHOT_DIR, "link_snapshot_{0}.png".format(uuid.uuid4().hex))
-    with open(path, "xb") as fh:
+    path = folder / "link_snapshot_{0}.png".format(uuid.uuid4().hex)
+    with create_private_artifact_file(path) as fh:
         fh.write(image_bytes)
-    return path
+    return str(path)
 
 
 def _format_link_result(index: int, total: int, page: dict, source_url: str, snapshot_path: str, snapshot_image_path: str) -> str:

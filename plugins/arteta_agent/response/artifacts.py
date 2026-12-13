@@ -32,6 +32,24 @@ def agent_artifact_root():
     return Path(__file__).resolve().parents[3] / "artifacts" / "agent_tools"
 
 
+def ensure_private_artifact_directory(path):
+    directory = Path(path)
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name != "nt":
+        os.chmod(str(directory), 0o700)
+    return directory.resolve()
+
+
+def create_private_artifact_file(path, mode="wb", encoding=None):
+    if mode not in ("wb", "w"):
+        raise ValueError("unsupported private artifact file mode")
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(str(path), flags, 0o600)
+    if mode == "w":
+        return os.fdopen(descriptor, mode, encoding=encoding or "utf-8")
+    return os.fdopen(descriptor, mode)
+
+
 def validate_render_continuation(text):
     if len(text) > MAX_RENDER_CONTINUATION_BYTES:
         raise ValueError("render continuation exceeds 1 MiB; split the input and retry")
@@ -117,7 +135,7 @@ def write_render_text_artifact(ctx, text, root, name=None):
     if ctx is None:
         raise ValueError("render continuations require a request context")
     encoded = validate_render_continuation(text)
-    folder = Path(root).resolve()
+    folder = ensure_private_artifact_directory(Path(root).resolve())
     owner = continuation_owner_key(ctx)
     name = name or "render_continuation_{0}_{1}.txt".format(owner, uuid.uuid4().hex)
     if not _CONTINUATION_NAME.fullmatch(name):
@@ -167,11 +185,10 @@ def write_render_text_artifact(ctx, text, root, name=None):
             raise OSError("user render continuation capacity reached; consume or retry after expiry")
         if count >= MAX_RENDER_CONTINUATION_FILES or total + len(encoded) > MAX_RENDER_CONTINUATION_STORAGE_BYTES:
             raise OSError("render continuation capacity reached; retry after consumption or expiry")
-        folder.mkdir(parents=True, exist_ok=True)
         path = folder / name
         created = False
         try:
-            with path.open("xb") as target:
+            with create_private_artifact_file(path) as target:
                 created = True
                 target.write(encoded)
             register_render_text_artifact(ctx, path, folder)
@@ -229,8 +246,8 @@ def release_render_text_artifact(ctx, path):
             return
         resolved.relative_to(Path(folder).resolve())
         with _continuation_storage_lock(_continuation_storage_base(folder)):
-            ctx.extra["managed_render_text_artifacts"].pop(str(resolved), None)
-            ctx.extra["render_text_artifacts"].pop(str(resolved), None)
+            ctx.extra.get("managed_render_text_artifacts", {}).pop(str(resolved), None)
+            ctx.extra.get("render_text_artifacts", {}).pop(str(resolved), None)
             _active_continuations.discard(str(resolved))
             try:
                 resolved.unlink()

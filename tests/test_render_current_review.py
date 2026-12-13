@@ -540,7 +540,7 @@ def test_actual_manual_daily_notice_stays_before_concurrent_group_reply(tmp_path
         sent.append(kwargs["message"].data["text"])
 
     path = tmp_path / "daily.db"
-    namespace = selected_functions("plugins/arteta_daily.py", ["init_db", "handle_manual_summary"], {
+    namespace = selected_functions("plugins/arteta_daily.py", ["init_db", "_fetch_human_summary_messages", "handle_manual_summary"], {
         "aiosqlite": aiosqlite, "sqlite3": sqlite3, "DB_PATH": str(path), "date": date, "datetime": datetime,
         "ADMIN_QQ": "admin", "Bot": object, "GroupMessageEvent": object,
         "manual_cmd": SimpleNamespace(finish=AsyncMock()), "generate_summary": AsyncMock(return_value="full report body"),

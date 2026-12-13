@@ -160,7 +160,9 @@ def test_definitely_rejected_preview_recovers_original_text_without_replaying_im
         recorded.append(text)
 
     text = "complete original" * 500
-    result = asyncio.run(send_reply_parts(image, send, b"png", text, on_text_sent=record))
+    result = asyncio.run(send_reply_parts(
+        image, send, b"png", continuation=None, image_recovery_text=text, on_text_sent=record
+    ))
     assert not result.complete and result.text_chars == len(text) and result.images_sent == 0
     assert attempts.count("image") == 1
     assert "".join(recorded) == text
@@ -656,7 +658,7 @@ def test_manual_daily_partial_notice_rechecks_current_permission(tmp_path, revok
         return None
 
     path = tmp_path / "daily.db"
-    namespace = selected_functions("plugins/arteta_daily.py", ["init_db", "handle_manual_summary"], {
+    namespace = selected_functions("plugins/arteta_daily.py", ["init_db", "_fetch_human_summary_messages", "handle_manual_summary"], {
         "aiosqlite": aiosqlite, "sqlite3": sqlite3, "DB_PATH": str(path), "date": date, "datetime": datetime,
         "ADMIN_QQ": "admin", "Bot": object, "GroupMessageEvent": object,
         "manual_cmd": SimpleNamespace(finish=finish), "generate_summary": generate,

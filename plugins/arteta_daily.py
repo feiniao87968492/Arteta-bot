@@ -176,6 +176,17 @@ async def generate_summary(messages: list) -> str:
     return None
 
 
+async def _fetch_human_summary_messages(db, group_id, start, end, bot_ids):
+    assistant_ids = sorted({str(bot_id) for bot_id in bot_ids if bot_id} | {"arteta_bot"})
+    placeholders = ", ".join("?" for _ in assistant_ids)
+    query = """SELECT nickname, message, timestamp FROM daily_messages
+               WHERE group_id = ? AND timestamp >= ? AND timestamp < ?
+                 AND user_id NOT IN ({})
+               ORDER BY timestamp ASC""".format(placeholders)
+    async with db.execute(query, (str(group_id), start, end, *assistant_ids)) as cursor:
+        return await cursor.fetchall()
+
+
 # --- 5. 定时任务：22:30 发布总结 ---
 @scheduler.scheduled_job(
     "cron", hour=22, minute=30, id="daily_summary", misfire_grace_time=300
@@ -216,18 +227,15 @@ async def daily_summary_job():
     date_str = today.strftime("%Y年%m月%d日")
     day_names = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
     day_name = day_names[today.weekday()]
+    assistant_ids = [getattr(candidate, "self_id", "") for candidate in bots.values()]
 
     for bot in bots.values():
         for group_id in groups:
             try:
                 async with aiosqlite.connect(DB_PATH) as db:
-                    async with db.execute(
-                        """SELECT nickname, message, timestamp FROM daily_messages
-                           WHERE group_id = ? AND timestamp >= ? AND timestamp < ?
-                           ORDER BY timestamp ASC""",
-                        (group_id, today_start, today_end),
-                    ) as cursor:
-                        messages = await cursor.fetchall()
+                    messages = await _fetch_human_summary_messages(
+                        db, group_id, today_start, today_end, assistant_ids
+                    )
 
                 if not messages:
                     continue
@@ -284,13 +292,9 @@ async def handle_manual_summary(bot: Bot, event: GroupMessageEvent):
 
     try:
         async with aiosqlite.connect(DB_PATH) as db:
-            async with db.execute(
-                """SELECT nickname, message, timestamp FROM daily_messages
-                   WHERE group_id = ? AND timestamp >= ? AND timestamp < ?
-                   ORDER BY timestamp ASC""",
-                (group_id, today_start, today_end),
-            ) as cursor:
-                messages = await cursor.fetchall()
+                messages = await _fetch_human_summary_messages(
+                    db, group_id, today_start, today_end, [getattr(bot, "self_id", "")]
+                )
     except Exception as e:
         await manual_cmd.finish(f"查询消息失败：{e}")
         return
