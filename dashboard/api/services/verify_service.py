@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from glob import glob
@@ -21,6 +22,7 @@ MAX_ARTIFACT_ENTRIES = 10000
 FINISHED_RUNS_TO_KEEP = 20
 FINISHED_RETENTION_SECONDS = 7 * 86400
 RUN_OWNER = "arteta-verify-v1"
+RUN_ID_RE = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{32}")
 
 ALLOWED_SUITES = set([
     "core",
@@ -37,12 +39,67 @@ ALLOWED_SUITES = set([
 ])
 
 
+class VerificationCancelled(Exception):
+    pass
+
+
+class VerificationAccessDenied(Exception):
+    pass
+
+
+class VerificationLaunchGate:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cancelled = False
+        self.run_id = ""
+        self.phase = "preparing"
+
+    def check_cancelled(self):
+        with self.lock:
+            if self.cancelled and self.phase != "launching":
+                raise VerificationCancelled("Verification cancelled before launch")
+
+    def cancel(self):
+        with self.lock:
+            self.cancelled = True
+            if self.phase == "preparing":
+                self.phase = "cancelled"
+
+    def publish(self, run_id):
+        with self.lock:
+            self.run_id = str(run_id)
+
+    def claim(self, run_id, authorize=None):
+        with self.lock:
+            if self.cancelled:
+                self.phase = "cancelled"
+                raise VerificationCancelled("Verification cancelled before launch")
+            try:
+                if authorize is not None:
+                    authorize()
+            except PermissionError as error:
+                self.phase = "access_denied"
+                raise VerificationAccessDenied("Verification access revoked before launch") from error
+            self.run_id = str(run_id)
+            self.phase = "launching"
+
+    def started(self):
+        with self.lock:
+            if self.phase == "launching":
+                self.phase = "started"
+
+    def snapshot(self):
+        with self.lock:
+            return {"run_id": self.run_id, "phase": self.phase, "cancelled": self.cancelled}
+
+
 class VerifyService:
     def __init__(self, repo_root: str):
         self.repo_root = os.path.abspath(repo_root)
         self.script_path = os.path.join(self.repo_root, "tools", "verify_features.py")
         self.runs_root = os.path.join(self.repo_root, "artifacts", "verify")
         self.before_start = None
+        self.launch_gate = None
 
     def build_args(self, suites: List[str], cases: List[str], online: bool, allow_side_effects: bool) -> List[str]:
         if len(suites) > 20 or len(cases) > 100 or any(not isinstance(case, str) or len(case) > 256 for case in cases):
@@ -70,6 +127,8 @@ class VerifyService:
         metadata = json.dumps({"run_id": run_id, "owner": RUN_OWNER, "args": args, "created_at": time.time()})
         if len(metadata) > 65536:
             raise ValueError("verification metadata exceeds limits")
+        if self.launch_gate is not None:
+            self.launch_gate.check_cancelled()
         if self.before_start is not None:
             self.before_start()
         os.makedirs(run_dir)
@@ -83,32 +142,60 @@ class VerifyService:
             except (OSError, ValueError) as cleanup_error:
                 logging.getLogger(__name__).warning("%s", type(cleanup_error).__name__)
             raise
+        if self.launch_gate is not None:
+            self.launch_gate.publish(run_id)
         runner = os.path.join(os.path.dirname(__file__), "verify_runner.py")
         started = False
         try:
             with open(os.path.join(run_dir, "output.log"), "xb") as output:
-                if self.before_start is not None:
+                if self.launch_gate is not None:
+                    self.launch_gate.claim(run_id, self.before_start)
+                elif self.before_start is not None:
                     self.before_start()
-                subprocess.Popen(
-                    [sys.executable, runner, run_dir] + args,
-                    cwd=self.repo_root,
-                    stdin=subprocess.DEVNULL,
-                    stdout=output,
-                    stderr=subprocess.STDOUT,
-                    shell=False,
-                    env=dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1"),
-                )
-                started = True
+                try:
+                    subprocess.Popen(
+                        [sys.executable, runner, run_dir] + args,
+                        cwd=self.repo_root,
+                        stdin=subprocess.DEVNULL,
+                        stdout=output,
+                        stderr=subprocess.STDOUT,
+                        shell=False,
+                        env=dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1"),
+                    )
+                    started = True
+                except (OSError, ValueError) as exc:
+                    self._write_terminal_receipt(run_dir, run_id, {"status": "failed_to_start", "returncode": None, "error": type(exc).__name__})
+                    return run_id
+                except Exception as exc:
+                    self._write_terminal_receipt(run_dir, run_id, {"status": "unknown", "returncode": None, "error": type(exc).__name__})
+                    logging.getLogger(__name__).warning("Verification launch outcome unknown for %s (%s)", run_id, type(exc).__name__)
+                    return run_id
+                if self.launch_gate is not None:
+                    self.launch_gate.started()
+        except VerificationCancelled:
+            self._write_terminal_receipt(run_dir, run_id, {"status": "cancelled", "returncode": None})
+            return run_id
+        except VerificationAccessDenied:
+            self._write_terminal_receipt(run_dir, run_id, {"status": "access_denied", "returncode": None})
+            return run_id
         except (OSError, ValueError) as exc:
             if started:
                 logging.getLogger(__name__).warning("%s", type(exc).__name__)
                 return run_id
-            try:
-                write_result(run_dir, {"returncode": None, "error": type(exc).__name__})
-            except OSError as receipt_error:
-                logging.getLogger(__name__).warning("Verification terminal receipt unavailable (%s); inspect run %s; reconcile manually, do not replay", type(receipt_error).__name__, run_id)
+            self._write_terminal_receipt(run_dir, run_id, {"status": "failed_to_start", "returncode": None, "error": type(exc).__name__})
             return run_id
         return run_id
+
+    @staticmethod
+    def _write_terminal_receipt(run_dir, run_id, result):
+        try:
+            write_result(run_dir, result)
+        except OSError as receipt_error:
+            logging.getLogger(__name__).warning(
+                "Verification terminal receipt unavailable for %s (%s); reconcile manually, do not replay",
+                run_id,
+                type(receipt_error).__name__,
+            )
 
     def _remove_incomplete_run(self, run_dir, created) -> None:
         remove_artifact_tree(self.runs_root, run_dir, expected=created, metadata_only=True)
@@ -119,8 +206,27 @@ class VerifyService:
         result = read_metadata_at(path, descriptor, "result.json")
         if metadata.get("owner") != RUN_OWNER or metadata.get("run_id") != os.path.basename(path):
             raise ValueError("verification artifact owner changed")
-        if not isinstance(result.get("returncode"), int) and not (result.get("returncode") is None and isinstance(result.get("error"), str)):
+        if VerifyService._terminal_result_status(result) not in {"finished", "failed_to_start", "cancelled", "access_denied"}:
             raise ValueError("verification artifact not finished")
+
+    @staticmethod
+    def _terminal_result_status(result):
+        if "returncode" not in result:
+            return ""
+        if type(result.get("returncode")) is int:
+            return "finished"
+        status = result.get("status")
+        error = result.get("error")
+        valid_error = isinstance(error, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", error)
+        if result.get("returncode") is None and status == "failed_to_start" and valid_error:
+            return "failed_to_start"
+        if result.get("returncode") is None and status in {"cancelled", "access_denied"}:
+            return status
+        if result.get("returncode") is None and status in {None, "failed_to_start"} and valid_error:
+            return "failed_to_start"
+        if result.get("returncode") is None and status == "unknown" and valid_error:
+            return "unknown"
+        return ""
 
     def _prune_finished_runs(self) -> None:
         candidates = []
@@ -133,7 +239,7 @@ class VerifyService:
                 result = self._read_metadata(os.path.join(path, "result.json"))
                 if metadata.get("owner") != RUN_OWNER or metadata.get("run_id") != run_id:
                     continue
-                if not isinstance(result.get("returncode"), int) and not (result.get("returncode") is None and isinstance(result.get("error"), str)):
+                if self._terminal_result_status(result) not in {"finished", "failed_to_start", "cancelled", "access_denied"}:
                     continue
                 candidates.append((float(result["finished_at"]), path, os.lstat(path)))
             except (OSError, ValueError, KeyError, TypeError):
@@ -198,10 +304,44 @@ class VerifyService:
         except FileNotFoundError:
             result["status"] = "uncompleted"
             result["diagnosis"] = "No terminal receipt: job may be active or outcome unknown. Inspect output and reconcile manually; do not automatically replay."
+        except (OSError, ValueError):
+            result["status"] = "uncompleted"
+            result["diagnosis"] = "Terminal receipt is malformed or unreadable; outcome is unknown. Inspect output and reconcile manually; do not automatically replay."
         else:
             result.update(completed)
-            result["status"] = "finished" if isinstance(completed.get("returncode"), int) else "failed_to_start"
+            result["status"] = self._terminal_result_status(completed) or "uncompleted"
+            if result["status"] == "uncompleted":
+                result["diagnosis"] = "Terminal receipt does not prove completion, denial, cancellation, or spawn failure. Outcome is unknown; inspect and reconcile manually; do not automatically replay."
+            elif result["status"] == "unknown":
+                result["diagnosis"] = "Launch outcome is unknown. Inspect and reconcile manually; do not automatically replay."
         return result
+
+    def list_runs(self, limit: int = 20) -> List[Dict[str, object]]:
+        if type(limit) is not int or not 1 <= limit <= 50:
+            raise ValueError("run list limit must be between 1 and 50")
+        try:
+            with os.scandir(self.runs_root) as source:
+                entries = []
+                for entry in source:
+                    if len(entries) >= MAX_ARTIFACT_ENTRIES:
+                        raise ValueError("verification run discovery capacity reached; inspect artifacts")
+                    entries.append(entry)
+        except FileNotFoundError:
+            return []
+        summaries = []
+        for entry in entries:
+            if not RUN_ID_RE.fullmatch(entry.name) or entry.is_symlink():
+                continue
+            try:
+                state = self.get_run(entry.name)
+                if state.get("owner") != RUN_OWNER or state.get("run_id") != entry.name:
+                    continue
+                created_at = float(state.get("created_at") or 0)
+            except (KeyError, OSError, ValueError):
+                continue
+            summaries.append({"run_id": entry.name, "status": state.get("status", "uncompleted"), "created_at": created_at})
+        summaries.sort(key=lambda item: float(item.get("created_at") or 0), reverse=True)
+        return summaries[:limit]
 
     def stream_lines(self, run_id: str, max_seconds: float = 300.0) -> Generator[str, None, None]:
         run_dir = self._run_dir(run_id)
@@ -223,8 +363,14 @@ class VerifyService:
                 elif completed is not None:
                     if completed["status"] == "finished":
                         yield "[dashboard] verification exited with code {}".format(completed["returncode"])
-                    else:
+                    elif completed["status"] == "failed_to_start":
                         yield "[dashboard] verification failed to start ({})".format(completed.get("error", "unknown"))
+                    elif completed["status"] == "unknown":
+                        yield "[dashboard] verification launch outcome unknown; inspect this run, do not automatically replay"
+                    else:
+                        yield "[dashboard] verification {} before launch".format(completed["status"])
+                    if completed.get("output_unavailable"):
+                        yield "[dashboard] verification output unavailable; terminal exit code retained"
                     return
                 else:
                     status = self.get_run(run_id)

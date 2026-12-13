@@ -175,10 +175,51 @@ def test_unknown_spawn_outcome_never_claims_failure_or_replays(tmp_path, monkeyp
 
     monkeypatch.setattr(verify_service.subprocess, "Popen", interrupted)
     service = VerifyService(str(tmp_path))
-    with pytest.raises(RuntimeError):
-        service.start_run(["core"], [], False, False)
+    run_id = service.start_run(["core"], [], False, False)
     assert len(attempts) == 1
-    run_id = next(Path(service.runs_root).iterdir()).name
+    result = service.get_run(run_id)
+    assert result["status"] == "unknown"
+    assert "do not automatically replay" in result["diagnosis"]
+
+
+def test_launch_claim_and_cancellation_share_one_boundary(tmp_path, monkeypatch):
+    from dashboard.api.services.verify_service import VerificationLaunchGate
+
+    gate = VerificationLaunchGate()
+    service = VerifyService(str(tmp_path))
+    service.launch_gate = gate
+    started = []
+    checks = []
+
+    def cancel_before_claim():
+        checks.append(True)
+        if len(checks) == 1:
+            gate.cancel()
+
+    service.before_start = cancel_before_claim
+
+    def unexpected_spawn(*args, **kwargs):
+        started.append(args)
+
+    monkeypatch.setattr("dashboard.api.services.verify_service.subprocess.Popen", unexpected_spawn)
+    run_id = service.start_run(["core"], [], False, False)
+    assert started == []
+    assert service.get_run(run_id)["status"] == "cancelled"
+
+    gate = VerificationLaunchGate()
+    service = VerifyService(str(tmp_path))
+    service.launch_gate = gate
+
+    class StartedProcess:
+        pass
+
+    def claim_wins(*args, **kwargs):
+        gate.cancel()
+        return StartedProcess()
+
+    monkeypatch.setattr("dashboard.api.services.verify_service.subprocess.Popen", claim_wins)
+    run_id = service.start_run(["core"], [], False, False)
+    assert gate.snapshot()["phase"] == "started"
     assert service.get_run(run_id)["status"] == "uncompleted"
 
 
@@ -237,6 +278,41 @@ def test_runner_caps_output_but_drains_child_and_preserves_exit(tmp_path):
     assert result["output_truncated"] is True
     assert result["returncode"] == 9
     assert (Path(service.runs_root) / run_id / "output.log").stat().st_size < MAX_OUTPUT_BYTES + 100
+
+
+def test_runner_output_write_failure_still_drains_and_records_real_exit(tmp_path, monkeypatch):
+    import io
+    from types import SimpleNamespace
+    from dashboard.api.services import verify_runner
+
+    class BrokenBuffer:
+        def write(self, value):
+            raise OSError("private output failure")
+
+        def flush(self):
+            raise OSError("private output failure")
+
+    class BrokenStdout:
+        buffer = BrokenBuffer()
+
+    class TrackingOutput(io.BytesIO):
+        consumed = 0
+
+        def read1(self, limit):
+            chunk = self.read(limit)
+            self.consumed += len(chunk)
+            return chunk
+
+    child_output = TrackingOutput(b"a" * 200000)
+    process = SimpleNamespace(stdout=child_output, wait=lambda: 17)
+    monkeypatch.setattr(verify_runner.sys, "argv", ["runner", str(tmp_path), "injected"])
+    monkeypatch.setattr(verify_runner.sys, "stdout", BrokenStdout())
+    monkeypatch.setattr(verify_runner.subprocess, "Popen", lambda *args, **kwargs: process)
+    verify_runner.main()
+    result = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
+    assert result["returncode"] == 17
+    assert result["output_unavailable"] is True
+    assert child_output.consumed == 200000
 
 
 def test_latest_report_uses_creation_order_and_skips_incomplete_reports(tmp_path):

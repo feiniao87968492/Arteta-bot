@@ -5,10 +5,11 @@ const vm = require('node:vm');
 const test = require('node:test');
 const ts = require('typescript');
 
-function harness(streamFailure = false) {
+function harness(streamFailure = false, postFailure = false) {
   const slots = [];
   let index = 0;
   let starts = 0;
+  let listCalls = 0;
   const streams = [];
   const jsx = (type, props) => ({ type, props: props || {} });
   const exports = {};
@@ -26,8 +27,16 @@ function harness(streamFailure = false) {
     },
     'react/jsx-runtime': { jsx, jsxs: jsx },
     '../api/client': {
-      apiGet: async () => null,
-      apiPost: async () => { starts++; return { run_id: 'retained-run', audit_status: 'failed', warning: 'audit persistence failed' }; },
+      apiGet: async () => {
+        listCalls++;
+        if (postFailure && listCalls > 1) return [{ run_id: 'accepted-run', status: 'uncompleted' }];
+        return [];
+      },
+      apiPost: async () => {
+        starts++;
+        if (postFailure) throw new Error('response lost');
+        return { run_id: 'retained-run', audit_status: 'failed', warning: 'audit persistence failed' };
+      },
       getToken: () => 'fixture-token'
     }
   };
@@ -47,22 +56,32 @@ function harness(streamFailure = false) {
     return [node, ...children.flatMap(nodes)];
   }
   function button(label) { return nodes(render()).find(node => node.type === 'button' && node.props.children === label).props; }
+  function buttonAt(position) { return nodes(render()).filter(node => node.type === 'button')[position].props; }
   function output() { return nodes(render()).filter(node => node.type === 'pre').map(node => node.props.children).join('\n'); }
-  return { button, output, streams, starts: () => starts };
+  return { button, buttonAt, output, streams, starts: () => starts };
 }
 
 for (const failed of [false, true]) {
   test('retains run ID and reconnects without another POST after ' + (failed ? 'network failure' : 'stream limit'), async () => {
     const page = harness(failed);
-    if (failed) await assert.rejects(page.button('开始验证').onClick(), /lost connection/);
-    else await page.button('开始验证').onClick();
+    await page.buttonAt(0).onClick();
     assert.equal(page.starts(), 1);
-    assert.equal(page.button('重新连接输出').disabled, false);
+    assert.equal(page.buttonAt(1).disabled, false);
     if (!failed) assert.match(page.output(), /audit persistence failed/);
-    await page.button('重新连接输出').onClick();
+    else assert.match(page.output(), /任务 ID 已保留/);
+    await page.buttonAt(1).onClick();
     assert.equal(page.starts(), 1);
     assert.deepEqual(page.streams, ['/api/verify/runs/retained-run/events', '/api/verify/runs/retained-run/events']);
     assert.equal(page.output().split('accepted output').length - 1, 1);
     assert.match(page.output(), /verification exited with code 0/);
   });
 }
+
+test('discovers an accepted run after a lost POST response without replay', async () => {
+  const page = harness(false, true);
+  await page.buttonAt(0).onClick();
+  assert.equal(page.starts(), 1);
+  assert.equal(page.buttonAt(1).disabled, false);
+  assert.match(page.output(), /任务状态未知/);
+  assert.deepEqual(page.streams, []);
+});

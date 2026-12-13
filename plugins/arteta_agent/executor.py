@@ -203,6 +203,14 @@ async def _run_tool_handler(spec, args: dict, ctx: ToolContext, trace, name: str
         return _make_result(trace, name, spec.permission, args, TOOL_STATUS_OK, content, duration_ms=_elapsed_ms())
     except asyncio.TimeoutError:
         content = "[ToolTimeout] {0} execution timed out".format(name)
+        operation_state = (ctx.extra or {}).get("_developer_operation_state")
+        if name == "run_verify_suite" and operation_state is not None:
+            snapshot = operation_state.snapshot()
+            run_id = snapshot.get("run_id")
+            if run_id:
+                content = "[ToolTimeout] Verification launch status is {0}; run ID {1}. Inspect this run; do not replay automatically.".format(
+                    snapshot.get("phase", "unknown"), run_id
+                )
         return _make_result(
             trace,
             name,

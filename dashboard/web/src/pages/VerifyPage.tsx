@@ -14,6 +14,7 @@ const suiteLabels: Record<string, string> = {
 };
 
 type VerifyStart = { run_id: string; audit_status?: string; warning?: string };
+type VerifyRunSummary = { run_id: string; status: string; created_at?: number };
 type Report = Record<string, unknown> | null;
 
 export function VerifyPage() {
@@ -48,12 +49,34 @@ export function VerifyPage() {
       online,
       allow_side_effects: allowSideEffects
     };
+    let knownRuns: VerifyRunSummary[] = [];
+    let acceptedRunId = '';
     try {
+      knownRuns = (await apiGet<VerifyRunSummary[]>('/api/verify/runs')) || [];
       const data = await apiPost<VerifyStart>('/api/verify/runs', payload);
+      acceptedRunId = data.run_id;
       setRunId(data.run_id);
       if (data.warning) setLines([data.warning]);
       await streamRun(data.run_id);
       await loadReport();
+    } catch {
+      if (acceptedRunId) {
+        setLines(current => [...current, '输出连接中断；任务 ID 已保留，可重新连接。不要重放。']);
+        return;
+      }
+      try {
+        const knownIds = new Set(knownRuns.map(run => run.run_id));
+        const discovered = ((await apiGet<VerifyRunSummary[]>('/api/verify/runs')) || [])
+          .filter(run => !knownIds.has(run.run_id));
+        if (discovered.length === 1) {
+          setRunId(discovered[0].run_id);
+          setLines(['提交响应丢失；任务状态未知。已找到任务 ' + discovered[0].run_id + '，请检查状态并重新连接，不要重放。']);
+        } else {
+          setLines(['提交响应丢失；任务状态未知。请检查验证任务列表后再决定，不要自动重放。']);
+        }
+      } catch (_) {
+        setLines(['提交响应丢失；任务状态未知。请检查验证任务后再决定，不要自动重放。']);
+      }
     } finally {
       setRunning(false);
     }

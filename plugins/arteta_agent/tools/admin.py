@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from dashboard.api.config import ENV_WHITELIST, REPO_ROOT, get_settings
 from dashboard.api.services.env_service import EnvService
-from dashboard.api.services.verify_service import VerifyService
+from dashboard.api.services.verify_service import VerifyService, VerificationLaunchGate
 from dashboard.api.services.sqlite_service import SQLiteService
 
 from ..audit import record_tool_audit
@@ -25,15 +25,17 @@ async def _offload_operation(ctx, operation, *args):
     require_developer_tools(ctx)
     if not _OPERATION_SLOT.acquire(blocking=False):
         raise ValueError("Developer operation busy; inspect the existing operation before explicitly retrying")
-    cancelled = threading.Event()
+    launch_gate = VerificationLaunchGate()
+    ctx.extra = dict(ctx.extra or {})
+    ctx.extra["_developer_operation_state"] = launch_gate
 
     def invoke():
         try:
-            _OPERATION_STATE.cancelled = cancelled
+            _OPERATION_STATE.launch_gate = launch_gate
             require_developer_tools(ctx)
             return operation(ctx, *args)
         finally:
-            _OPERATION_STATE.cancelled = None
+            _OPERATION_STATE.launch_gate = None
             _OPERATION_SLOT.release()
 
     try:
@@ -46,7 +48,7 @@ async def _offload_operation(ctx, operation, *args):
     try:
         return await asyncio.shield(pending)
     except asyncio.CancelledError:
-        cancelled.set()
+        launch_gate.cancel()
         raise
 
 
@@ -101,20 +103,28 @@ def run_verify_suite(ctx: ToolContext, suite: str = "agent_registry", cases=None
     repo_root = str((ctx.extra or {}).get("repo_root") or REPO_ROOT)
     case_list = cases if isinstance(cases, list) else []
     service = _get_verify_service(repo_root)
-    cancelled = getattr(_OPERATION_STATE, "cancelled", None)
+    launch_gate = getattr(_OPERATION_STATE, "launch_gate", None) or VerificationLaunchGate()
+    ctx.extra = dict(ctx.extra or {})
+    ctx.extra["_developer_operation_state"] = launch_gate
 
     def before_start():
-        if cancelled is not None and cancelled.is_set():
-            raise PermissionError("Verification request cancelled before spawn; no automatic replay")
         require_developer_tools(ctx)
 
     service.before_start = before_start
+    service.launch_gate = launch_gate
     run_id = service.start_run([str(suite or "agent_registry")], case_list, bool(online), bool(allow_side_effects))
     try:
         status = service.get_run(run_id)["status"]
     except (AttributeError, KeyError, OSError, ValueError):
         status = "unknown"
-    message = "验证任务启动失败，保留检查 ID：{0}".format(run_id) if status == "failed_to_start" else "已提交验证任务：{0}".format(run_id)
+    if status == "failed_to_start":
+        message = "验证任务启动失败，保留检查 ID：{0}".format(run_id)
+    elif status in {"cancelled", "access_denied"}:
+        message = "验证任务未启动（{0}），保留检查 ID：{1}；确认未消耗不会自动恢复。".format(status, run_id)
+    elif status == "unknown":
+        message = "验证启动结果未知，保留检查 ID：{0}；请检查状态，不要重复启动。".format(run_id)
+    else:
+        message = "已提交验证任务：{0}。提交不代表任务已完成。".format(run_id)
     detail = "verify run {0} suite={1} status={2}".format(run_id, suite, status)
     try:
         record_tool_audit(ctx, "run_verify_suite", status, detail)

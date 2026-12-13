@@ -33,6 +33,10 @@ def verify_client(tmp_path, monkeypatch):
             calls.append(("report",))
             return {"fixture": True}
 
+        def list_runs(self, limit=20):
+            calls.append(("list", limit))
+            return [{"run_id": "retained-run", "status": "uncompleted"}]
+
     monkeypatch.setattr(verify_router, "service", InjectedService())
     monkeypatch.setattr(verify_router, "get_settings", lambda: replace(get_settings(), audit_log_path=str(tmp_path / "audit.log")))
     client = TestClient(create_app())
@@ -47,6 +51,7 @@ def verify_client(tmp_path, monkeypatch):
 @pytest.mark.parametrize("method,path", [
     ("POST", "/api/verify/runs"),
     ("GET", "/api/verify/runs/injected-run/events"),
+    ("GET", "/api/verify/runs"),
     ("GET", "/api/verify/latest-report"),
 ])
 def test_verify_routes_require_real_login_before_any_service_access(verify_client, authorization, method, path):
@@ -72,7 +77,10 @@ def test_readonly_blocks_start_but_authenticated_inspection_still_works(verify_c
     report = client.get("/api/verify/latest-report", headers=headers)
     assert report.status_code == 200
     assert report.json()["data"] == {"fixture": True}
-    assert calls == [("stream", "injected-run"), ("report",)]
+    runs = client.get("/api/verify/runs", headers=headers)
+    assert runs.status_code == 200
+    assert runs.json()["data"][0]["run_id"] == "retained-run"
+    assert calls == [("stream", "injected-run"), ("report",), ("list", 50)]
     monkeypatch.setenv("DASHBOARD_READONLY", "false")
     started = client.post("/api/verify/runs", headers=headers, json={"suites": ["core"], "cases": ["fixture"]})
     assert started.status_code == 200

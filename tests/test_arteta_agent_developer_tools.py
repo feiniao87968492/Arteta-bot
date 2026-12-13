@@ -2,6 +2,7 @@ import asyncio
 import inspect
 import json
 import os
+import re
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
@@ -670,7 +671,7 @@ def test_confirmed_agent_verify_run_is_readable_by_fresh_dashboard_service(ctx, 
     ctx.extra["confirmed_action_id"] = pending.pending_action_id
     result = asyncio.run(execute_tool_call_result(call("run_verify_suite"), ctx))
     assert result.status == "ok"
-    run_id = result.content.rsplit("：", 1)[1]
+    run_id = re.search(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{32}", result.content).group(0)
     dashboard = VerifyService(str(tmp_path))
     assert list(dashboard.stream_lines(run_id, max_seconds=10)) == ["injected verifier completed", "[dashboard] verification exited with code 0"]
     assert dashboard.get_run(run_id)["status"] == "finished"
@@ -827,10 +828,10 @@ def test_final_effect_callback_rechecks_after_output_open(ctx, tmp_path, monkeyp
     monkeypatch.setattr(builtins, "open", open_file)
     monkeypatch.setattr(verify_service.subprocess, "Popen", lambda *args, **kwargs: starts.append(args))
     content = admin.run_verify_suite(ctx)
-    run_id = content.rsplit("：", 1)[1]
-    assert "启动失败" in content
+    run_id = re.search(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{32}", content).group(0)
+    assert "access_denied" in content
     assert starts == []
-    assert verify_service.VerifyService(str(tmp_path)).get_run(run_id)["status"] == "failed_to_start"
+    assert verify_service.VerifyService(str(tmp_path)).get_run(run_id)["status"] == "access_denied"
 
 
 def test_known_failed_spawn_handler_preserves_id_without_claiming_started(ctx, tmp_path, monkeypatch):
@@ -894,6 +895,9 @@ def test_confirmed_timeout_after_spawn_preserves_run_and_never_replays(ctx, tmp_
             assert await asyncio.get_running_loop().run_in_executor(None, spawned.wait, 3)
             result = await task
             assert result.status == "timeout"
+            run_id = next(Path(verify_service.VerifyService(str(tmp_path)).runs_root).iterdir()).name
+            assert run_id in result.content
+            assert "do not replay automatically" in result.content
             with sqlite3.connect(ctx.extra["pending_action_db_path"]) as connection:
                 assert connection.execute("SELECT COUNT(*) FROM pending_agent_actions WHERE id = ?", (pending.pending_action_id,)).fetchone()[0] == 0
             replay = await execute_tool_call_result(call("run_verify_suite"), ctx)

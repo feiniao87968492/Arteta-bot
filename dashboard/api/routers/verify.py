@@ -42,6 +42,11 @@ def start_run(request: StartVerifyRequest):
     return ok({"run_id": run_id, "status": status, "audit_status": "recorded"})
 
 
+@router.get("/runs")
+def list_runs():
+    return ok(service.list_runs(limit=50))
+
+
 @router.get("/runs/{run_id}/events")
 def events(run_id: str):
     def event_stream():

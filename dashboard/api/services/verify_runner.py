@@ -45,19 +45,26 @@ def main():
     try:
         remaining = MAX_OUTPUT_BYTES
         omitted = False
+        output_unavailable = False
         with process.stdout as source:
             while True:
                 chunk = source.read1(65536)
                 if not chunk:
                     break
+                if output_unavailable:
+                    continue
                 kept = chunk[:remaining]
-                sys.stdout.buffer.write(kept)
-                sys.stdout.buffer.flush()
+                try:
+                    sys.stdout.buffer.write(kept)
+                    sys.stdout.buffer.flush()
+                except OSError:
+                    output_unavailable = True
+                    continue
                 remaining -= len(kept)
                 omitted = omitted or len(kept) != len(chunk)
-        if omitted:
+        if omitted and not output_unavailable:
             print("\n[dashboard] verification output truncated at byte limit", flush=True)
-        result = {"returncode": process.wait(), "output_truncated": omitted}
+        result = {"returncode": process.wait(), "output_truncated": omitted, "output_unavailable": output_unavailable}
     except Exception as exc:
         print(type(exc).__name__, file=sys.stderr)
         return
