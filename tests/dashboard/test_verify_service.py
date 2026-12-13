@@ -100,7 +100,7 @@ def test_stream_timeout_does_not_claim_completion_and_is_reconnectable(tmp_path)
     (run_dir / "output.log").write_text("accepted output\n", encoding="utf-8")
     assert service.get_run(run_id)["status"] == "uncompleted"
     assert list(service.stream_lines(run_id, max_seconds=0)) == ["[dashboard] stream time limit reached; reconnect for output and completion status"]
-    (run_dir / "result.json").write_text(json.dumps({"returncode": None, "error": "OSError"}), encoding="utf-8")
+    (run_dir / "result.json").write_text(json.dumps({"returncode": None, "error": "OSError", "finished_at": 1}), encoding="utf-8")
     assert service.get_run(run_id)["status"] == "failed_to_start"
     assert list(service.stream_lines(run_id)) == ["accepted output", "[dashboard] verification failed to start (OSError)"]
 
@@ -124,6 +124,36 @@ def test_run_directory_rejects_unowned_metadata_and_output(tmp_path):
 
     with pytest.raises(KeyError):
         list(service.stream_lines(run_id))
+
+
+def test_receipt_cannot_replace_authoritative_run_metadata(tmp_path):
+    service = VerifyService(str(tmp_path))
+    run_id = "20261213-000000-" + "c" * 32
+    run_dir = Path(service.runs_root) / run_id
+    run_dir.mkdir(parents=True)
+    (run_dir / "run.json").write_text(json.dumps({"owner": "arteta-verify-v1", "run_id": run_id, "created_at": 10, "args": ["trusted"]}), encoding="utf-8")
+    (run_dir / "result.json").write_text(json.dumps({"owner": "attacker", "run_id": "other", "created_at": 999, "args": ["untrusted"], "returncode": 0, "finished_at": 11}), encoding="utf-8")
+
+    result = service.get_run(run_id)
+    assert result["owner"] == "arteta-verify-v1"
+    assert result["run_id"] == run_id
+    assert result["created_at"] == 10
+    assert result["args"] == ["trusted"]
+    assert result["returncode"] == 0
+
+
+@pytest.mark.parametrize("receipt", [{"returncode": 0}, {"returncode": 0, "finished_at": "later"}])
+def test_incomplete_terminal_receipt_remains_uncompleted(tmp_path, receipt):
+    service = VerifyService(str(tmp_path))
+    run_id = "20261213-000000-" + "d" * 32
+    run_dir = Path(service.runs_root) / run_id
+    run_dir.mkdir(parents=True)
+    (run_dir / "run.json").write_text(json.dumps({"owner": "arteta-verify-v1", "run_id": run_id, "created_at": 10}), encoding="utf-8")
+    (run_dir / "result.json").write_text(json.dumps(receipt), encoding="utf-8")
+
+    result = service.get_run(run_id)
+    assert result["status"] == "uncompleted"
+    assert "unknown" in result["diagnosis"].lower()
 
 
 def test_metadata_and_arguments_are_bounded_and_legacy_report_remains_readable(tmp_path):
@@ -415,6 +445,66 @@ def test_latest_report_read_is_bounded_with_valid_legacy_fallback(tmp_path, monk
         report.write_text(content, encoding="utf-8")
     monkeypatch.setattr(verify_service, "MAX_REPORT_BYTES", 100)
     assert service.latest_report() == {"legacy": True}
+
+
+def test_latest_report_caps_candidate_discovery(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from dashboard.api.services import verify_service
+
+    service = VerifyService(str(tmp_path))
+    paths = []
+    for index in range(3):
+        run_id = "20261213-00000{}-{}".format(index, str(index) * 32)
+        run = Path(service.runs_root) / run_id
+        run.mkdir(parents=True)
+        (run / "run.json").write_text(json.dumps({"owner": "arteta-verify-v1", "run_id": run_id, "created_at": index + 1}), encoding="utf-8")
+        (run / "report.json").write_text("invalid" if index == 1 else json.dumps({"number": index}), encoding="utf-8")
+        paths.append(str(run / "report.json"))
+    monkeypatch.setattr(verify_service, "MAX_REPORT_CANDIDATES", 2)
+    monkeypatch.setattr(verify_service, "iglob", lambda pattern: iter(paths if pattern.endswith("report.json") and "reports" not in pattern else []))
+    opened = []
+    original_open = verify_service.open_artifact
+
+    @contextmanager
+    def tracked_open(root, path):
+        if str(path).endswith("report.json"):
+            opened.append(path)
+        with original_open(root, path) as source:
+            yield source
+
+    monkeypatch.setattr(verify_service, "open_artifact", tracked_open)
+    assert service.latest_report() == {"number": 0}
+    assert len(opened) == 2
+
+
+def test_latest_report_caps_total_bytes_read(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from dashboard.api.services import verify_service
+
+    service = VerifyService(str(tmp_path))
+    paths = []
+    for index, body in enumerate((b"invalid", b'{"ok":true}')):
+        run_id = "20261213-00000{}-{}".format(index, str(index) * 32)
+        run = Path(service.runs_root) / run_id
+        run.mkdir(parents=True)
+        (run / "run.json").write_text(json.dumps({"owner": "arteta-verify-v1", "run_id": run_id, "created_at": index + 1}), encoding="utf-8")
+        (run / "report.json").write_bytes(body)
+        paths.append(str(run / "report.json"))
+    monkeypatch.setattr(verify_service, "MAX_REPORT_SCAN_BYTES", 7)
+    monkeypatch.setattr(verify_service, "iglob", lambda pattern: iter(paths if pattern.endswith("report.json") and "reports" not in pattern else []))
+    opened = []
+    original_open = verify_service.open_artifact
+
+    @contextmanager
+    def tracked_open(root, path):
+        if str(path).endswith("report.json"):
+            opened.append(path)
+        with original_open(root, path) as source:
+            yield source
+
+    monkeypatch.setattr(verify_service, "open_artifact", tracked_open)
+    assert service.latest_report() is None
+    assert opened == [paths[1]]
 
 
 def test_retention_only_removes_verified_owned_finished_runs(tmp_path, monkeypatch):

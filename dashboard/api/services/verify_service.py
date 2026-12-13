@@ -1,6 +1,7 @@
 import io
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -8,7 +9,7 @@ import sys
 import threading
 import time
 import uuid
-from glob import glob
+from glob import glob, iglob
 from typing import Dict, Generator, List, Optional
 
 from .verify_runner import sync_directory, write_result
@@ -18,6 +19,8 @@ from .verify_artifacts import artifact_root, create_artifact_file, create_child_
 MAX_STORED_RUNS = 100
 MAX_STORED_BYTES = 256 * 1024 * 1024
 MAX_REPORT_BYTES = 16 * 1024 * 1024
+MAX_REPORT_CANDIDATES = 200
+MAX_REPORT_SCAN_BYTES = 32 * 1024 * 1024
 MAX_ARTIFACT_ENTRIES = 10000
 FINISHED_RUNS_TO_KEEP = 20
 FINISHED_RETENTION_SECONDS = 7 * 86400
@@ -262,6 +265,9 @@ class VerifyService:
     def _terminal_result_status(result):
         if "returncode" not in result:
             return ""
+        finished_at = result.get("finished_at")
+        if isinstance(finished_at, bool) or not isinstance(finished_at, (int, float)) or not math.isfinite(finished_at) or finished_at < 0:
+            return ""
         if type(result.get("returncode")) is int:
             return "finished"
         status = result.get("status")
@@ -383,7 +389,8 @@ class VerifyService:
             result["status"] = "uncompleted"
             result["diagnosis"] = "Terminal receipt is malformed or unreadable; outcome is unknown. Inspect output and reconcile manually; do not automatically replay."
         else:
-            result.update(completed)
+            protected = {"owner", "run_id", "created_at", "args"}
+            result.update({key: value for key, value in completed.items() if key not in protected})
             result["status"] = self._terminal_result_status(completed) or "uncompleted"
             if result["status"] == "uncompleted":
                 result["diagnosis"] = "Terminal receipt does not prove completion, denial, cancellation, or spawn failure. Outcome is unknown; inspect and reconcile manually; do not automatically replay."
@@ -461,8 +468,13 @@ class VerifyService:
         verify_root = self.runs_root
         if not os.path.isdir(verify_root):
             return None
-        reports = glob(os.path.join(verify_root, "*", "report.json"))
-        reports.extend(glob(os.path.join(verify_root, "*", "reports", "*", "report.json")))
+        reports = []
+        for pattern in (os.path.join(verify_root, "*", "report.json"), os.path.join(verify_root, "*", "reports", "*", "report.json")):
+            for path in iglob(pattern):
+                if len(reports) >= MAX_REPORT_CANDIDATES:
+                    logging.getLogger(__name__).warning("Verification report discovery reached its candidate limit")
+                    break
+                reports.append(path)
         candidates = []
         for path in reports:
             relative = os.path.relpath(path, verify_root).split(os.sep)
@@ -481,10 +493,19 @@ class VerifyService:
             except (OSError, ValueError, KeyError, TypeError):
                 continue
             candidates.append((created_at, path))
+        scanned_bytes = 0
         for _, path in sorted(candidates, reverse=True):
             try:
                 with open_artifact(self.runs_root, path) as source:
-                    data = source.read(MAX_REPORT_BYTES + 1)
+                    size = os.fstat(source.fileno()).st_size
+                    if size > MAX_REPORT_BYTES:
+                        continue
+                    if scanned_bytes + size > MAX_REPORT_SCAN_BYTES:
+                        logging.getLogger(__name__).warning("Verification report scan reached its byte limit")
+                        break
+                    read_limit = min(MAX_REPORT_BYTES + 1, MAX_REPORT_SCAN_BYTES - scanned_bytes)
+                    data = source.read(read_limit)
+                    scanned_bytes += len(data)
                 if len(data) > MAX_REPORT_BYTES:
                     continue
                 report = json.loads(data.decode("utf-8"))

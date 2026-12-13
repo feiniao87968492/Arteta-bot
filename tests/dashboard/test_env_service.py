@@ -1,4 +1,6 @@
 from dashboard.api.services.env_service import EnvService
+import os
+import pytest
 
 
 def test_mask_and_update_whitelisted_key(tmp_path):
@@ -72,3 +74,21 @@ def test_atomic_group_replace_preserves_comments_and_unrelated_values(tmp_path):
         "OTHER=value\n"
         "DEEPSEEK_API_KEY=sk-new\n"
     )
+
+
+def test_env_reader_rejects_oversized_files(tmp_path, monkeypatch):
+    from dashboard.api.services import env_service
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("KEY=value", encoding="utf-8")
+    monkeypatch.setattr(env_service, "MAX_ENV_FILE_BYTES", 4)
+    with pytest.raises(ValueError, match="size limit"):
+        EnvService(str(env_file), ["KEY"]).list_masked()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFO is unavailable")
+def test_env_reader_rejects_fifo_without_blocking(tmp_path):
+    env_file = tmp_path / ".env"
+    os.mkfifo(str(env_file))
+    with pytest.raises(ValueError, match="regular file"):
+        EnvService(str(env_file), ["KEY"]).list_masked()

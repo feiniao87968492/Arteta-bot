@@ -74,6 +74,22 @@ def test_default_and_invalid_modes_hide_and_deny(mode, ctx, monkeypatch):
     assert store_from_context(ctx).list_actions() == []
 
 
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFO is unavailable")
+def test_config_fifo_rejection_does_not_occupy_operational_worker(ctx, monkeypatch, tmp_path):
+    monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
+    env_file = tmp_path / "blocked.env"
+    os.mkfifo(str(env_file))
+    ctx.extra["env_file"] = str(env_file)
+
+    with pytest.raises(ValueError, match="regular file"):
+        asyncio.run(admin.check_config_async(ctx))
+
+    env_file.unlink()
+    env_file.write_text("DEEPSEEK_MODEL=test\n", encoding="utf-8")
+    result = asyncio.run(admin.check_config_async(ctx))
+    assert "DEEPSEEK_MODEL" in result
+
+
 @pytest.mark.parametrize("boundary", ["nonadmin", "no_bot", "no_event", "dashboard", "public", "actor", "group", "missing_actor", "missing_group", "wrong_kind"])
 def test_dev_mode_alone_never_grants_access(boundary, ctx, monkeypatch):
     monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
