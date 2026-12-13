@@ -64,8 +64,8 @@ def _write_snapshot(page: dict, source_url: str) -> str:
         "text": str(page.get("text") or "")[:MAX_SNAPSHOT_TEXT_CHARS],
         "created_at": int(time.time()),
     }
-    path = os.path.join(SNAPSHOT_DIR, "link_snapshot_{0}.json".format(int(time.time() * 1000)))
-    with open(path, "w", encoding="utf-8") as fh:
+    path = os.path.join(SNAPSHOT_DIR, "link_snapshot_{0}_{1}.json".format(int(time.time() * 1000), uuid.uuid4().hex))
+    with open(path, "x", encoding="utf-8") as fh:
         json.dump(payload, fh, ensure_ascii=False, indent=2)
     return path
 
@@ -211,7 +211,14 @@ async def _analyze_one(url: str, index: int, total: int, ctx=None):
         return TOOL_STATUS_OK, "链接 {0}/{1}\n链接：{2}\n这是 PDF/DOCX 文档链接（{3}），请调用 read_document 读取文档内容，不要按网页链接分析。".format(index, total, fetched.get("final_url") or url, doc_type), []
     page = web_access._parse_page(fetched.get("final_url") or url, fetched.get("text") or "")
     snapshot_path = _write_snapshot(page, url)
-    snapshot_image_path = await _write_snapshot_image(page, url, ctx=ctx, fetched=fetched)
+    try:
+        snapshot_image_path = await _write_snapshot_image(page, url, ctx=ctx, fetched=fetched)
+    except BaseException:
+        try:
+            os.remove(snapshot_path)
+        except OSError:
+            pass
+        raise
     result = _format_link_result(index, total, page, url, snapshot_path, snapshot_image_path)
     artifacts = ["[LinkSnapshotImage: {0}]".format(snapshot_image_path)]
     text_path = str(Path(snapshot_image_path + ".txt").resolve())

@@ -695,3 +695,20 @@ Python3.8 grammar/annotation/asyncio-API audit passes37 files on host Python3.10
 offline template/tactical-board verifier passes2 cases, report
 `artifacts/verify/20261213-235121/report.json`. No native Python3.8, live browser,
 network, provider, QQ, production-data or deployment execution is claimed.
+
+## Follow-up to 56abbcd snapshot/formula review
+
+Link-analysis JSON snapshots now use a UUID-bearing name and exclusive file
+creation, so same-millisecond requests cannot overwrite each other's snapshots.
+If image/continuation creation fails after the JSON snapshot was created, that
+owned JSON file is removed before the request failure propagates. Continuation
+quota accounting resolves each intended scan directory separately; an explicitly
+mounted `link_snapshots` directory is scanned relative to its resolved mount,
+without treating the mount point itself as an escaping candidate. Individual
+symlink files and non-owned names remain excluded from cleanup/accounting.
+
+The actual packaged-Markdown regression now asserts formula payload characters
+survive when the math input is present, in addition to HTML/style/code/table
+assertions. Focused tests force a same-clock collision window, an external mount,
+and a failure after JSON snapshot creation. These checks use temporary paths and
+do not make network or browser requests.

@@ -458,7 +458,8 @@ global.document = {getElementById: () => contentNode, images: [], fonts: {ready:
 const result = contentNode.innerHTML;
 if (/<(?:img|svg)\b/i.test(result) || /href="javascript:/i.test(result) || globalThis.pwned) throw Error(result);
 for (const expected of ['arsenal-red','style="color: green"','style="color: #abc"','style="font-size: 2em"','<table>','<code class="language-js">']) if (!result.includes(expected)) throw Error(result);
-"""
+if (WITH_MATH && !(result.includes('x') && result.includes('y'))) throw Error(result);
+""".replace("WITH_MATH", json.dumps(with_math))
     subprocess.run([node, "-e", harness + script + assertion], check=True, capture_output=True)
 
 

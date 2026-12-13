@@ -60,10 +60,13 @@ def write_render_text_artifact(ctx, text, root, name=None):
         count = total = 0
         owner_count = owner_total = 0
         for directory in (base, base / "link_snapshots"):
+            if not directory.is_dir():
+                continue
+            trusted_directory = directory.resolve()
             for candidate in directory.glob("*.txt"):
                 if not _CONTINUATION_NAME.fullmatch(candidate.name) or candidate.is_symlink() or not candidate.is_file():
                     continue
-                candidate.resolve().relative_to(base)
+                candidate.resolve().relative_to(trusted_directory)
                 stat = candidate.stat()
                 if time.time() - stat.st_mtime >= RENDER_CONTINUATION_RETENTION_SECONDS:
                     candidate.unlink()
