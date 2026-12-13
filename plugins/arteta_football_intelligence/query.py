@@ -30,6 +30,12 @@ def query_current_football_knowledge(
         FOOTBALL_NEWS_RETENTION_DAYS if row.get("source_type") == "legacy_portal" else int(structured_days)) * 86400]
     candidates = [_row_to_item(row) for row in rows if row.get("index_status") != "cleanup_pending"]
     candidates = [_item for _item in candidates if _matches_query(_item, query)]
+    if query.window_days > 0:
+        window_cutoff = current - int(query.window_days) * 86400
+        candidates = [
+            item for item in candidates
+            if int(item.last_verified_at or item.fetched_at or item.published_at or 0) >= window_cutoff
+        ]
     if not candidates:
         return FootballKnowledgeResult(
             status="miss",
@@ -58,9 +64,7 @@ def query_current_football_knowledge(
     candidates.sort(key=lambda item: int(item.last_verified_at or item.fetched_at or item.published_at or 0), reverse=True)
     newest = int(candidates[0].last_verified_at or candidates[0].fetched_at or candidates[0].published_at or 0)
     fresh_candidates = [item for item in candidates if
-                        (query.window_days <= 0 or
-                         int(item.last_verified_at or item.fetched_at or item.published_at or 0) >= current - int(query.window_days) * 86400)
-                        and int(item.last_verified_at or item.fetched_at or item.published_at or 0) >= current -
+                        int(item.last_verified_at or item.fetched_at or item.published_at or 0) >= current -
                         int(query.max_age_seconds or max_age_for_event_type(item.event_type))]
     if fresh_candidates:
         candidates = fresh_candidates

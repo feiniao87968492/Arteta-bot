@@ -152,7 +152,7 @@ def test_write_through_ingests_structured_football_web_source(tmp_path):
     assert chroma_store.items[0].title == "Arsenal confirm Saka injury update"
 
 
-@pytest.mark.parametrize("status", ["ready", "pending", "failed", "cleanup_pending"])
+@pytest.mark.parametrize("status", ["ready", "pending", "failed"])
 def test_write_through_duplicate_reports_unready_index_without_mutating_original_fact(tmp_path, status):
     from plugins.arteta_football_intelligence.write_through import ingest_tool_observation
 
@@ -174,6 +174,31 @@ def test_write_through_duplicate_reports_unready_index_without_mutating_original
     ])
     assert store.list_recent_items(90, now=1780000060) == before
     assert len(chroma.items) == 1
+
+
+def test_write_through_restores_retained_cleanup_pending_duplicate_and_reindexes(tmp_path):
+    from plugins.arteta_football_intelligence.write_through import ingest_tool_observation
+
+    store = FootballNewsSQLiteStore(str(tmp_path / "news.db"))
+    store.initialize()
+    chroma = RecordingChromaStore()
+    options = dict(sqlite_store=store, chroma_store=chroma, now=1780000000)
+    context = {"is_football": True, "query": "Saka injury", "is_group": True}
+    assert asyncio.run(ingest_tool_observation("web_search", source_result(), context, **options)).accepted == 1
+    row = store.list_recent_items(90, now=1780000000)[0]
+    store.mark_index_status(row["chroma_id"], "cleanup_pending")
+    before = store.list_recent_items(90, now=1780000000)[0]
+
+    options["now"] += 60
+    result = asyncio.run(ingest_tool_observation("web_search", source_result(), context, **options))
+
+    restored = store.list_recent_items(90, now=1780000060)[0]
+    assert result.duplicate == 1 and result.accepted == 0 and result.index_failed == 0
+    assert restored["id"] == before["id"] and restored["fetched_at"] == before["fetched_at"]
+    assert restored["title"] == before["title"] and restored["url"] == before["url"]
+    assert restored["index_status"] == "ready" and restored["digest_status"] == "pending"
+    assert len(chroma.items) == 2
+    assert chroma.items[-1].title == before["title"]
 
 
 def test_write_through_rejects_url_hash_conflict_with_explicit_reason_and_preserves_both_rows(tmp_path):

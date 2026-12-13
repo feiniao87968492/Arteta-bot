@@ -16,7 +16,9 @@ from plugins.arteta_football_intelligence.models import FootballKnowledgeQuery
 from plugins.arteta_football_intelligence.query import query_current_football_knowledge
 from plugins.arteta_football_intelligence.run_lease import SyncRunLease
 from plugins.arteta_football_intelligence.sources.base import FootballSourceRequest
-from plugins.arteta_football_intelligence.vector_index import DIGEST_BATCH_SIZE, DIGEST_MAX_WORK_ROWS, write_pending_digests
+from plugins.arteta_football_intelligence.vector_index import (
+    DIGEST_BATCH_SIZE, DIGEST_MAX_WORK_ROWS, StoredFootballNewsItem, write_pending_digests,
+)
 
 
 @pytest.mark.parametrize("action", ["retry", "rebuild"])
@@ -261,6 +263,41 @@ def test_mixed_source_cleanup_failure_preserves_structured_fact_and_portal_retry
     assert not service.chroma_store.contains_item(portal["chroma_id"])
     assert service.chroma_store.contains_item(structured["chroma_id"])
     assert next(row for row in service.sqlite_store.list_recent_items(3650, now=NOW + 1) if row["id"] == structured["id"]) == structured
+
+
+def test_cleanup_refresh_between_vector_and_sqlite_delete_keeps_fact_repairable(tmp_path, monkeypatch):
+    module = load_module()
+    service = make_service(module, tmp_path)
+    item = news_item(module, "refreshed during cleanup", NOW - 121 * 86400)
+    item.source_type = "media"
+    assert service.sqlite_store.insert_item(item, "raced-refresh")
+    row = service.sqlite_store.list_recent_items(3650, now=NOW)[0]
+    service.chroma_store.add_item(StoredFootballNewsItem(row))
+    delete_ids = service.chroma_store.delete_ids
+
+    def delete_then_external_refresh(identities):
+        delete_ids(identities)
+        with sqlite3.connect(service.sqlite_store.db_path) as conn:
+            conn.execute(
+                "UPDATE football_news_items SET fetched_at = ?, last_verified_at = ? WHERE chroma_id = ?",
+                (NOW, NOW, "raced-refresh"),
+            )
+
+    monkeypatch.setattr(service.chroma_store, "delete_ids", delete_then_external_refresh)
+
+    deleted = service._cleanup_expired(NOW)
+
+    assert deleted == 0
+    retained = service.sqlite_store.list_recent_items(14, now=NOW)
+    assert len(retained) == 1 and retained[0]["chroma_id"] == "raced-refresh"
+    assert retained[0]["index_status"] == "pending" and retained[0]["fetched_at"] == NOW
+    assert not service.chroma_store.contains_item("raced-refresh")
+
+    repair = asyncio.run(service.maintain_index("retry"))
+
+    assert repair["failed"] == 0 and repair["repaired"] == 1
+    assert service.chroma_store.contains_item("raced-refresh")
+    assert service.sqlite_store.list_items_by_index_status("pending") == []
 
 
 @pytest.mark.parametrize("structured_days, age", [(3, 4), (120, 100)])
@@ -546,7 +583,7 @@ def test_fresh_query_filters_stale_candidates_and_conflicts_but_stale_fallback_r
     assert {item.title for item in stale.items} == {"Arsenal fresh", "Arsenal old"}
 
 
-def test_actual_legacy_tool_labels_stale_sqlite_results(tmp_path, monkeypatch):
+def test_actual_legacy_tool_does_not_return_results_outside_requested_days(tmp_path, monkeypatch):
     from plugins import arteta_tools
 
     module = load_module()
@@ -555,8 +592,8 @@ def test_actual_legacy_tool_labels_stale_sqlite_results(tmp_path, monkeypatch):
     assert store.insert_item(item, "old")
     monkeypatch.setitem(sys.modules, "plugins.arteta_football_news", SimpleNamespace(DB_PATH=store.db_path, CHROMA_DB_DIR="unused"))
     text = asyncio.run(arteta_tools._search_football_news("Arsenal", days=1))
-    assert "stale" in text and "不能视为最新消息" in text
-    assert item.title in text and item.url in text
+    assert "没有找到符合时间范围" in text
+    assert item.title not in text and item.url not in text
 
 
 @pytest.mark.parametrize("cap", [0, -1])

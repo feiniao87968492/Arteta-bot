@@ -3,6 +3,7 @@
 import httpx
 import asyncio
 import json
+import logging
 import sqlite3
 import time
 from datetime import datetime
@@ -23,6 +24,7 @@ DEEPSEEK_MODEL = MODEL_GATEWAY.model
 DEEPSEEK_TEMPERATURE = 1.15
 ARSENAL_ID = 57
 HAS_WEB_SEARCH = False
+LOGGER = logging.getLogger(__name__)
 
 
 def _coerce_temperature(value, default=1.15):
@@ -493,8 +495,8 @@ def _search_football_news_sync(query: str, category=None, days: int = 14) -> str
         store = FootballNewsChromaStore(CHROMA_DB_DIR)
         store.initialize()
         return store.search(query=query, category=category_value, days=safe_days)
-    except Exception as e:
-        print(f"[Tool Error] _search_football_news: {e}")
+    except Exception as exc:
+        LOGGER.warning("football_news_search_failed error_code=%s", type(exc).__name__)
         return "足球新闻库暂时不可用。"
 
 

@@ -231,6 +231,28 @@ def _ingest_locked_items(sqlite_store, chroma_store, items, current, result):
             existing = None
         days = FOOTBALL_NEWS_RETENTION_DAYS if existing and existing.get("source_type") == "legacy_portal" else int(sqlite_store.structured_retention_days)
         cutoff = current - days * 86400
+        if existing and existing.get("index_status") == "cleanup_pending":
+            restored = sqlite_store.restore_cleanup_pending_item(
+                existing["chroma_id"], current, FOOTBALL_NEWS_RETENTION_DAYS,
+                int(sqlite_store.structured_retention_days),
+            )
+            if restored:
+                result.duplicate += 1
+                try:
+                    from .vector_index import StoredFootballNewsItem
+
+                    stored_item = StoredFootballNewsItem(existing)
+                    contains_item = getattr(chroma_store, "contains_item", None)
+                    if callable(contains_item) and contains_item(existing["chroma_id"]):
+                        chroma_store.update_item(stored_item)
+                    else:
+                        chroma_store.add_item(stored_item)
+                    sqlite_store.mark_index_status(existing["chroma_id"], "ready", retry_attempt=True)
+                except Exception as exc:
+                    sqlite_store.mark_index_status(existing["chroma_id"], "failed", retry_attempt=True)
+                    result.index_failed += 1
+                    _add_reason(result, "index_failed")
+                continue
         replacing = None
         if existing and int(existing["fetched_at"]) < cutoff:
             try:

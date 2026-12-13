@@ -7,6 +7,7 @@ from typing import List, Optional
 from .config import FOOTBALL_NEWS_RETENTION_DAYS, load_settings
 from .sqlite_compat import ensure_sqlite_compat
 from .evidence import wrap_evidence
+from .normalize import category_search_keys, normalize_category
 
 COLLECTION_NAME = "football_news"
 SEARCH_DEFAULT_DAYS = 14
@@ -66,7 +67,25 @@ def build_item_chroma_id(item) -> str:
 
 def _league_category(item):
     value = str(getattr(item, "competition", "") or getattr(item, "category", "") or "")
-    return re.sub(r"[\s-]+", "_", value.strip().casefold())
+    return normalize_category(value)
+
+
+def _matches_category(metadata, category_key):
+    if not category_key:
+        return True
+    metadata = metadata or {}
+    return any(
+        normalize_category(metadata.get(key)) in category_key
+        for key in ("category", "league_category")
+    )
+
+
+def _category_metadata_values(category):
+    values = {str(category or "").strip()}
+    for key in category_search_keys(category):
+        display = key.replace("_", " ")
+        values.update((key, display, display.title(), key.replace("_", "-")))
+    return sorted(value for value in values if value)
 
 
 def build_item_document(item) -> str:
@@ -287,24 +306,34 @@ class FootballNewsChromaStore(object):
         safe_days = max(1, min(int(days or SEARCH_DEFAULT_DAYS), max(self.retention_days, self.structured_retention_days)))
         current = int(now or time.time())
         cutoff = current - safe_days * 86400
+        category_keys = set(category_search_keys(category)) if category else None
         where = {"$and": [{"fetched_at": {"$gte": cutoff}}, {"$or": [
             {"$and": [{"source_type": "legacy_portal"}, {"fetched_at": {"$gte": current - FOOTBALL_NEWS_RETENTION_DAYS * 86400}}]},
             {"$and": [{"source_type": "mixed"}, {"fetched_at": {"$gte": current - min(FOOTBALL_NEWS_RETENTION_DAYS, self.structured_retention_days) * 86400}}]},
             {"$and": [{"source_type": {"$ne": "legacy_portal"}}, {"source_type": {"$ne": "mixed"}}, {"fetched_at": {"$gte": current - self.structured_retention_days * 86400}}]},
         ]}]}
-        if category:
-            where["$and"].append({"$or": [{"category": category}, {"league_category": category}]})
+        if category_keys:
+            categories = _category_metadata_values(category)
+            where["$and"].append({"$or":
+                [{"category": value} for value in categories]
+                + [{"league_category": value} for value in category_keys]
+            })
         legacy_where = {"fetched_at": {"$gte": max(cutoff, current - max(FOOTBALL_NEWS_RETENTION_DAYS, self.structured_retention_days) * 86400)}}
-        if category:
-            legacy_where = {"$and": [legacy_where, {"category": category}]}
+        if category_keys:
+            legacy_where = {"$and": [legacy_where, {"$or": [
+                {"category": value} for value in _category_metadata_values(category)
+            ]}]}
+        candidate_limit = n_results
         try:
             results = self.collection.query(
                 query_texts=[query],
-                n_results=n_results,
+                n_results=candidate_limit,
                 where=where,
             )
             legacy_results = self.collection.query(
-                query_texts=[query], n_results=max(n_results, SEARCH_COMPATIBILITY_CANDIDATES), where=legacy_where,
+                query_texts=[query],
+                n_results=max(candidate_limit, SEARCH_COMPATIBILITY_CANDIDATES),
+                where=legacy_where,
             )
         except Exception:
             return "足球新闻检索失败。"
@@ -315,6 +344,8 @@ class FootballNewsChromaStore(object):
                 query_results.get("documents", [[]])[0], query_results.get("metadatas", [[]])[0],
             )):
                 if legacy_only and meta.get("source_type"):
+                    continue
+                if not _matches_category(meta, category_keys):
                     continue
                 distance = distances[position] if position < len(distances) else None
                 candidates.append((doc, meta, float(distance) if distance is not None else float("inf")))

@@ -182,7 +182,8 @@ def test_default_freshness_uses_each_event_type_in_mixed_results(tmp_path):
         FootballKnowledgeQuery(query="Arsenal", window_days=1),
         now=NOW + 2 * 86400,
     )
-    assert short_window.status == "stale" and short_window.requires_web_refresh
+    assert short_window.status == "miss" and short_window.requires_web_refresh
+    assert short_window.items == []
 
 
 def test_pair_cursor_advances_by_actual_attempts_across_restarts(tmp_path):

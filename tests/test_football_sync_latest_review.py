@@ -96,6 +96,57 @@ def test_categorized_portal_sqlite_search_preserves_freshness_without_chroma(tmp
     assert all(not row["competition"] for row in rows)
 
 
+def test_chroma_category_search_matches_legacy_display_form(tmp_path):
+    module = load_module()
+    collection = FakeFootballNewsCollection()
+    store = module.FootballNewsChromaStore(collection=collection)
+    collection.add(
+        documents=["Title: display-form league item\nSummary: matching fact"],
+        metadatas=[{
+            "kind": "item", "source_type": "media", "category": "Premier League",
+            "source": "source", "url": "https://example.test/story", "fetched_at": NOW,
+        }],
+        ids=["legacy-display-category"],
+    )
+    collection.add(
+        documents=["Title: unrelated league item\nSummary: unrelated fact"],
+        metadatas=[{
+            "kind": "item", "source_type": "media", "category": "La Liga",
+            "source": "source", "url": "https://example.test/unrelated", "fetched_at": NOW,
+        }],
+        ids=["legacy-unrelated-category"],
+    )
+
+    result = store.search("football", category="premier_league", now=NOW)
+
+    assert "display-form league item" in result
+    assert "unrelated league item" not in result
+
+
+def test_football_search_logs_only_sanitized_exception_category(monkeypatch, caplog, tmp_path):
+    from plugins import arteta_tools
+    from plugins.arteta_football_intelligence import storage
+
+    module = load_module()
+    monkeypatch.setitem(sys.modules, "plugins.arteta_football_news", module)
+    monkeypatch.setattr(module, "DB_PATH", str(tmp_path / "football.db"))
+    monkeypatch.setattr(module, "CHROMA_DB_DIR", str(tmp_path / "vectors"))
+    secret_error = "password=private-review-secret at D:/private/db/path"
+
+    def fail_initialization(self):
+        raise RuntimeError(secret_error)
+
+    monkeypatch.setattr(storage.FootballNewsSQLiteStore, "initialize", fail_initialization)
+    caplog.set_level(logging.WARNING, logger=arteta_tools.LOGGER.name)
+
+    result = arteta_tools._search_football_news_sync("Arsenal", days=14)
+
+    assert result == "足球新闻库暂时不可用。"
+    assert "RuntimeError" in caplog.text
+    assert "private-review-secret" not in caplog.text
+    assert "D:/private/db/path" not in caplog.text
+
+
 def test_global_candidate_cap_rotates_topics_across_service_restarts(tmp_path):
     from plugins.arteta_football_intelligence.sources.base import FootballSourceRequest
 

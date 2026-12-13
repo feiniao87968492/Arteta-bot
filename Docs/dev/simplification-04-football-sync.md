@@ -886,3 +886,9 @@ request 保留参数名；修正后 34 项通过、3 项 fallback fixture 失败
 当前 Sourcery 的重复 safe_write 线程指向真实的共享 Agent executor 授权缺陷：单靠 evidence 标签、JSON 包装或提示语无法授权或隔离持久写入。该权限层由 task06 所有，本轮不并发重写其共享策略；这些线程继续保持未解决，直至协调后的 executor 边界修复在此 PR 集成并由当前 head 实质 review。三处 SQL 状态列表告警只涉及模块内固定 `INDEX_STATUSES` 常量生成的 SQL 字面量，不接受用户/数据库输入；不引入 SQLAlchemy，保留已有写入校验/触发器。
 
 本轮验证：football sync/storage/service/maintenance 选择 **286 passed in 28.26s**；Agent football search/freshness 选择 **30 passed in 0.77s**；变更 Python 文件 Python 3.8 grammar 检查 **2 files passed**；`git diff --check` 通过。验证使用临时 SQLite，不调用真实新闻源、Chroma、QQ 或运行时数据。共享 safe_write 线程仍是显式权限阻塞，不视为已解决或 bot 批准。
+
+### 当前 head 复审补充
+
+类别检索不再依赖 Chroma 对原始字符串的精确元数据过滤：在既有有界候选窗内，统一归一化 `category` 和 `league_category` 后过滤，兼容旧向量只保存 `Premier League` 显示形式的记录，同时排除无关联赛。SQLite 查询窗在陈旧 fallback 前先排除超出请求窗的事实；事件 freshness 与保留期仍独立。足球搜索失败日志只记录异常类型，不泄露后端异常正文、路径或凭据。清理事务仅回报实际 SQLite 删除的 ID；向量删除与 SQLite 删除之间观察到的新鲜 SQLite 行改为 `pending`，保持可见并能由普通 retry 修复。Write-through 遇到仍在保留期的 `cleanup_pending` 重复事实时恢复其索引/摘要义务，而不改写原事实身份或时间。
+
+最终足球回归 **341 passed in 41.61s**；tools/Agent registry/help/freshness 回归 **225 passed in 4.86s**；12 个变更 Python 文件通过宿主 Python 3.10 的 Python 3.8 grammar 检查，非原生 Python 3.8 执行；`git diff --check` 通过。新增测试覆盖旧 league 显示值、窗口内陈旧/窗外遗漏、异常正文脱敏，以及向量删除后并发 SQLite 刷新仍保留并经 retry 修复。共享 Agent `safe_write` 对未请求持久写入的授权缺陷仍由共享 policy/executor 边界修复，不在本 football 分支并行改写。

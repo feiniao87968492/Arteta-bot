@@ -119,6 +119,40 @@ def test_query_enforces_retention_even_for_ready_rows_and_wide_requested_window(
     assert before[0]["fetched_at"] == fetched_at
 
 
+def test_query_window_does_not_return_older_retained_facts_as_stale(tmp_path):
+    now = 1_800_000_000
+    store = _store_with_item(tmp_path, fetched_at=now - 20 * 86400)
+    result = query_current_football_knowledge(
+        store,
+        FootballKnowledgeQuery(
+            query="Saka injury", event_types=["injury"], window_days=14,
+            max_age_seconds=3600,
+        ),
+        now=now,
+    )
+
+    assert result.status == "miss"
+    assert result.items == []
+    assert result.requires_web_refresh
+
+
+def test_query_window_keeps_in_window_facts_available_as_stale(tmp_path):
+    now = 1_800_000_000
+    store = _store_with_item(tmp_path, fetched_at=now - 3 * 86400)
+    result = query_current_football_knowledge(
+        store,
+        FootballKnowledgeQuery(
+            query="Saka injury", event_types=["injury"], window_days=14,
+            max_age_seconds=3600,
+        ),
+        now=now,
+    )
+
+    assert result.status == "stale"
+    assert result.items[0].title == "Arsenal confirm Saka injury update"
+    assert result.requires_web_refresh
+
+
 def test_agent_tool_registers_current_football_knowledge_with_strict_schema():
     from plugins.arteta_agent.registry import clear_registry, get_tool
     from plugins.arteta_agent.tools.football_news import register_tools

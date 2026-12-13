@@ -4,6 +4,8 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import pytest
+
 from plugins.arteta_football_intelligence.storage import FootballNewsSQLiteStore, PENDING_DIGEST_SQL
 from plugins.arteta_football_intelligence.ingestion import FootballIngestionService
 from plugins.arteta_football_intelligence.vector_index import build_item_chroma_id, repair_pending_indexes
@@ -172,3 +174,19 @@ def test_retention_queries_use_fetched_at_range_index_for_each_source(tmp_path):
     with sqlite3.connect(store.db_path) as conn:
         remaining = {row[0] for row in conn.execute("SELECT chroma_id FROM football_news_items").fetchall()}
     assert remaining == {"portal-retained", "structured-retained"}
+
+
+@pytest.mark.parametrize(
+    "display_form,category_key",
+    [("Premier League", "premier_league"), ("La Liga", "laliga"), ("Ligue 1", "ligue1")],
+)
+def test_sqlite_category_filter_normalizes_display_form_and_key(tmp_path, display_form, category_key):
+    item = StorageItem()
+    item.category = display_form
+    store = FootballNewsSQLiteStore(str(tmp_path / "news.db"))
+    store.initialize()
+    assert store.insert_item(item, "premier-league-item")
+
+    rows = store.list_recent_items(90, now=item.fetched_at + 1, category=category_key)
+
+    assert [row["chroma_id"] for row in rows] == ["premier-league-item"]

@@ -12,6 +12,7 @@ from .models import FootballSyncRun
 from .schema import INDEX_STATUSES, ensure_football_intelligence_schema
 from .run_lease import SyncRunLease
 from .config import load_settings
+from .normalize import category_search_keys, normalize_category
 
 
 PENDING_DIGEST_SQL = (
@@ -386,8 +387,12 @@ class FootballNewsSQLiteStore(object):
         """
         params = [cutoff]
         if category:
-            sql += " AND (category = ? OR lower(replace(replace(trim(competition), ' ', '_'), '-', '_')) = ?)"
-            params.extend([category, re.sub(r"[\s-]+", "_", category.strip().casefold())])
+            category_keys = category_search_keys(category)
+            placeholders = ",".join("?" for unused in category_keys)
+            sql += " AND (category = ? OR lower(replace(replace(trim(category), ' ', '_'), '-', '_')) IN ("
+            sql += placeholders + ") OR lower(replace(replace(trim(competition), ' ', '_'), '-', '_')) IN ("
+            sql += placeholders + "))"
+            params.extend([str(category)] + list(category_keys) + list(category_keys))
         sql += " ORDER BY fetched_at DESC, id DESC"
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
@@ -406,6 +411,22 @@ class FootballNewsSQLiteStore(object):
                 (int(now), int(now) - int(days) * 86400, int(now) - int(structured_days) * 86400),
             )
             return int(cursor.rowcount)
+
+    def restore_cleanup_pending_item(
+        self, chroma_id: str, now: int, portal_days: int, structured_days: int,
+    ) -> bool:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            cursor = conn.execute(
+                "UPDATE football_news_items SET index_status = 'pending', digest_status = 'pending', updated_at = ? "
+                "WHERE chroma_id = ? AND index_status = 'cleanup_pending' AND fetched_at >= "
+                "CASE WHEN source_type = 'legacy_portal' THEN ? ELSE ? END",
+                (
+                    int(now), str(chroma_id),
+                    int(now) - int(portal_days) * 86400,
+                    int(now) - int(structured_days) * 86400,
+                ),
+            )
+            return cursor.rowcount == 1
 
     def discovery_request_offset(self, run_id: str, request_count: int) -> int:
         with closing(sqlite3.connect(self.db_path)) as conn:
@@ -453,59 +474,64 @@ class FootballNewsSQLiteStore(object):
         structured_cutoff = current - int(structured_days if structured_days is not None else days) * 86400
         conn = sqlite3.connect(self.db_path)
         try:
-            portal_rows = conn.execute(
-                "SELECT chroma_id, fetched_at FROM football_news_items "
-                "WHERE source_type = 'legacy_portal' AND fetched_at < ?",
-                (portal_cutoff,),
-            ).fetchall()
-            structured_rows = conn.execute(
-                "SELECT chroma_id, source_type, fetched_at FROM football_news_items "
-                "WHERE (source_type IS NULL OR source_type != 'legacy_portal') AND fetched_at < ?",
-                (structured_cutoff,),
-            ).fetchall()
-            expired_rows = [
-                (row[0], "legacy_portal", row[1], portal_cutoff) for row in portal_rows
-            ] + [
-                (row[0], row[1], row[2], structured_cutoff) for row in structured_rows
-            ]
-            expired_rows.sort(key=lambda row: (row[2] if row[2] is not None else 0, row[0] or ""))
-            if chroma_ids is not None:
-                allowed_ids = set(chroma_ids)
-                expired_rows = [row for row in expired_rows if row[0] in allowed_ids]
-            portal_rows_to_delete = [
-                (identity, cutoff)
-                for identity, source_type, fetched_at, cutoff in expired_rows
-                if source_type == "legacy_portal"
-            ]
-            structured_rows_to_delete = [
-                (identity, source_type, cutoff)
-                for identity, source_type, fetched_at, cutoff in expired_rows
-                if source_type != "legacy_portal"
-            ]
-            conn.executemany(
-                "DELETE FROM football_news_items "
-                "WHERE chroma_id = ? AND source_type = 'legacy_portal' AND fetched_at < ?",
-                portal_rows_to_delete,
-            )
-            conn.executemany(
-                "DELETE FROM football_news_items "
-                "WHERE chroma_id = ? AND source_type = ? AND fetched_at < ?",
-                [
-                    row for row in structured_rows_to_delete
-                    if row[1] is not None
-                ],
-            )
-            conn.executemany(
-                "DELETE FROM football_news_items "
-                "WHERE chroma_id = ? AND source_type IS NULL AND fetched_at < ?",
-                [
-                    (identity, cutoff)
-                    for identity, source_type, cutoff in structured_rows_to_delete
-                    if source_type is None
-                ],
-            )
+            conn.execute("BEGIN IMMEDIATE")
+            if chroma_ids is None:
+                portal_rows = conn.execute(
+                    "SELECT id, chroma_id, source_type, fetched_at FROM football_news_items "
+                    "WHERE source_type = 'legacy_portal' AND fetched_at < ?",
+                    (portal_cutoff,),
+                ).fetchall()
+                structured_rows = conn.execute(
+                    "SELECT id, chroma_id, source_type, fetched_at FROM football_news_items "
+                    "WHERE (source_type IS NULL OR source_type != 'legacy_portal') AND fetched_at < ?",
+                    (structured_cutoff,),
+                ).fetchall()
+                candidates = portal_rows + structured_rows
+            else:
+                candidates = []
+                identities = list(dict.fromkeys(str(value) for value in chroma_ids if value))
+                for offset in range(0, len(identities), 500):
+                    batch = identities[offset:offset + 500]
+                    placeholders = ",".join("?" for unused in batch)
+                    candidates.extend(conn.execute(
+                        "SELECT id, chroma_id, source_type, fetched_at FROM football_news_items "
+                        "WHERE chroma_id IN (" + placeholders + ")",
+                        batch,
+                    ).fetchall())
+            candidates.sort(key=lambda row: (row[3] or 0, row[0]))
+            deleted_ids = []
+            for row_id, chroma_id, source_type, fetched_at in candidates:
+                portal_owned = source_type == "legacy_portal"
+                cutoff = portal_cutoff if portal_owned else structured_cutoff
+                if int(fetched_at or 0) < cutoff:
+                    if portal_owned:
+                        cursor = conn.execute(
+                            "DELETE FROM football_news_items WHERE id = ? AND chroma_id = ? "
+                            "AND source_type = 'legacy_portal' AND fetched_at < ?",
+                            (row_id, chroma_id, cutoff),
+                        )
+                    elif source_type is None:
+                        cursor = conn.execute(
+                            "DELETE FROM football_news_items WHERE id = ? AND chroma_id = ? "
+                            "AND source_type IS NULL AND fetched_at < ?",
+                            (row_id, chroma_id, cutoff),
+                        )
+                    else:
+                        cursor = conn.execute(
+                            "DELETE FROM football_news_items WHERE id = ? AND chroma_id = ? "
+                            "AND source_type = ? AND fetched_at < ?",
+                            (row_id, chroma_id, source_type, cutoff),
+                        )
+                    if cursor.rowcount:
+                        deleted_ids.append(chroma_id)
+                else:
+                    conn.execute(
+                        "UPDATE football_news_items SET index_status = 'pending', digest_status = 'pending', "
+                        "updated_at = ? WHERE id = ? AND chroma_id = ?",
+                        (current, row_id, chroma_id),
+                    )
             conn.commit()
-            return [row[0] for row in expired_rows]
+            return deleted_ids
         finally:
             conn.close()
 
