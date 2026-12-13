@@ -176,6 +176,7 @@ def test_completed_sender_then_cancel_records_only_known_accepted_reply(image_se
 
     async def history(text, timestamp):
         saved.append(text)
+        return 1
 
     async def memory(text):
         memories.append(text)
@@ -668,6 +669,7 @@ def test_agent_render_image_rejection_recovers_source_once_without_duplicate_sid
 
     async def record_history(text, _timestamp):
         saved.append(text)
+        return 1
 
     result = asyncio.run(deliver_chat_reply(
         ctx, "render tool response", [image_path], [text_path] if text_path else [], send_main,

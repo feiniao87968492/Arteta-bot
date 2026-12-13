@@ -18,7 +18,7 @@ from plugins.arteta_agent.context import ToolContext
 from plugins.arteta_agent.response import artifacts
 from plugins.arteta_agent.tools import link_analysis, render
 from plugins.arteta_reply_delivery import (
-    ReplyRateLimited, send_cream_reply, send_render_text_artifacts, send_reply_parts,
+    ReplyDeliveryResult, ReplyRateLimited, send_cream_reply, send_render_text_artifacts, send_reply_parts,
 )
 from test_historical_properties import selected_functions
 
@@ -396,6 +396,7 @@ def test_chat_history_timestamp_is_captured_after_render_before_transport(monkey
 
     async def record_history(text, timestamp):
         timestamps.append((text, timestamp))
+        return 1
 
     async def record_memory(_text):
         return None
@@ -482,10 +483,11 @@ def test_reversed_generation_completion_keeps_actual_delivery_order_and_associat
 
     async def record_history(text, timestamp):
         with sqlite3.connect(path) as db:
-            db.execute(
+            cursor = db.execute(
                 "INSERT INTO daily_messages(user_id,group_id,nickname,message,timestamp) VALUES(?,?,?,?,?)",
                 ("bot", "g", "Arteta", text, timestamp),
             )
+            return cursor.lastrowid
 
     released = asyncio.Event()
 
@@ -553,6 +555,187 @@ def test_actual_main_partial_delivery_reports_once_without_replay_or_notice_in_m
     assert case["saved"] == [case["main_body"][:1600] + case["artifact_body"]]
     assert case["memories"] == [case["main_body"][:1600]]
     assert case["sent"][-2] == ("text", case["artifact_body"])
+
+
+def test_ambiguous_image_transport_does_not_replay_registered_full_text_sidecar(tmp_path):
+    from plugins.arteta_chat_delivery import deliver_chat_reply
+
+    ctx = ToolContext(None, None, "user", "group", request_id="ambiguous-image")
+    image_path = tmp_path / "preview.png"
+    image_path.write_bytes(b"png")
+    continuation = "long source text that may already have been delivered"
+    text_path = artifacts.write_render_text_artifact(ctx, continuation, tmp_path)
+    artifacts.register_image_artifact(
+        ctx, image_path, tmp_path, recovery_text=continuation, recovery_artifact=text_path,
+    )
+    attempted, text_payloads = [], []
+
+    async def send_main(_record_text, _delivery_started):
+        return SimpleNamespace(delivery=ReplyDeliveryResult())
+
+    async def send_image(_payload):
+        attempted.append("image")
+        raise OSError("acceptance unknown")
+
+    async def send_text(text):
+        text_payloads.append(text)
+
+    async def record_history(_text, _timestamp):
+        return 1
+
+    async def record_memory(_text):
+        return None
+
+    result = asyncio.run(deliver_chat_reply(
+        ctx, continuation, [str(image_path)], [text_path], send_main, send_image, send_text,
+        lambda path: artifacts.resolve_image_artifact(ctx, path), lambda: True,
+        record_history, record_memory,
+    ))
+
+    assert not result.complete
+    assert attempted == ["image"]
+    assert text_payloads
+    assert all(continuation not in text for text in text_payloads)
+    assert artifacts.resolve_render_text_artifact(ctx, text_path) is not None
+
+
+def test_algorithm_delivery_records_memory_only_after_history_receipt():
+    from plugins.arteta_chat_delivery import deliver_algorithm_reply
+
+    async def run(history_result):
+        ctx = ToolContext(None, None, "user", "group", request_id="algorithm-history")
+        sent, history, memories = [], [], []
+
+        async def send_image(_payload):
+            sent.append("image")
+
+        async def send_text(text):
+            sent.append(text)
+
+        async def write_history(text, timestamp):
+            history.append((text, timestamp))
+            return history_result
+
+        async def write_memory(text):
+            memories.append(text)
+
+        result = await deliver_algorithm_reply(
+            ctx, "answer", b"png", None, send_image, send_text, lambda: True,
+            write_memory, image_complete=True, record_history=write_history,
+        )
+        return result, sent, history, memories
+
+    no_receipt, sent, history, memories = asyncio.run(run(None))
+    assert sent == ["image"]
+    assert history and history[0][0] == "answer"
+    assert memories == []
+    assert no_receipt.recording_failures == 0
+
+    persisted, _, history, memories = asyncio.run(run(1))
+    assert history and memories == ["answer"]
+    assert persisted.recording_failures == 0
+
+
+def test_chat_receipt_preserves_separate_recovery_failure():
+    from plugins.arteta_chat_delivery import AcceptedReplyReceipt
+
+    ctx = ToolContext(None, None, "user", "group")
+    receipt = AcceptedReplyReceipt(ctx, "answer", AsyncMock())
+    original = ReplyRateLimited("image rejected")
+    recovery = OSError("text recovery failed")
+    receipt.include(ReplyDeliveryResult(error=original, recovery_error=recovery))
+
+    assert receipt.result.error is original
+    assert receipt.result.recovery_error is recovery
+
+
+def test_daily_summary_persists_observed_bot_ids_but_does_not_guess_legacy_by_name(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    path = tmp_path / "assistant-ids.db"
+    now = int(time.time())
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE daily_messages (user_id TEXT, group_id TEXT, nickname TEXT, message TEXT, timestamp INTEGER)")
+        conn.execute("CREATE TABLE daily_assistant_ids (user_id TEXT PRIMARY KEY)")
+        conn.executemany(
+            "INSERT INTO daily_messages VALUES (?, 'group', 'Arteta', ?, ?)",
+            [("observed-bot", "known assistant", now), ("unknown-old-id", "unclassified legacy", now + 1),
+             ("human-id", "human named Arteta", now + 2)],
+        )
+    namespace = {"aiosqlite": aiosqlite}
+    selected_functions(str(root / "plugins/arteta_daily.py"), ["_fetch_human_summary_messages"], namespace)
+
+    async def query_once(bot_ids):
+        async with aiosqlite.connect(str(path)) as db:
+            return await namespace["_fetch_human_summary_messages"](db, "group", now - 1, now + 3, bot_ids)
+
+    first = asyncio.run(query_once(["observed-bot"]))
+    second = asyncio.run(query_once([]))
+    assert [row[1] for row in first] == ["unclassified legacy", "human named Arteta"]
+    assert [row[1] for row in second] == ["unclassified legacy", "human named Arteta"]
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT user_id FROM daily_assistant_ids").fetchall() == [("observed-bot",)]
+
+
+def test_daily_summary_query_uses_single_atomic_assistant_filter_with_concurrent_reply(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    path = tmp_path / "summary-snapshot.db"
+    now = int(time.time())
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE daily_messages (user_id TEXT, group_id TEXT, nickname TEXT, message TEXT, timestamp INTEGER)")
+        conn.execute("CREATE TABLE daily_assistant_ids (user_id TEXT PRIMARY KEY)")
+        conn.execute("INSERT INTO daily_messages VALUES ('human','group','player','hello',?)", (now,))
+    namespace = {"aiosqlite": aiosqlite}
+    selected_functions(str(root / "plugins/arteta_daily.py"), ["_fetch_human_summary_messages"], namespace)
+
+    class InterleavingDb:
+        def __init__(self, db):
+            self.db = db
+            self.writer = None
+            self.writer_done = asyncio.Event()
+
+        async def execute(self, sql, params=()):
+            if sql.lstrip().startswith("SELECT") and self.writer is None:
+                async def insert_reply():
+                    async with aiosqlite.connect(str(path)) as writer:
+                        await writer.execute("INSERT INTO daily_assistant_ids VALUES ('late-bot')")
+                        await writer.execute(
+                            "INSERT INTO daily_messages VALUES ('late-bot','group','Arteta','late reply',?)", (now + 1,),
+                        )
+                        await writer.commit()
+                    self.writer_done.set()
+
+                self.writer = asyncio.create_task(insert_reply())
+                await asyncio.sleep(0)
+            return await self.db.execute(sql, params)
+
+        async def commit(self):
+            return await self.db.commit()
+
+        async def rollback(self):
+            return await self.db.rollback()
+
+    async def run_query():
+        async with aiosqlite.connect(str(path)) as db:
+            wrapped = InterleavingDb(db)
+            rows = await namespace["_fetch_human_summary_messages"](
+                wrapped, "group", now - 1, now + 2, ["current-bot"],
+            )
+            await asyncio.wait_for(wrapped.writer_done.wait(), timeout=2)
+            await wrapped.writer
+            return rows
+
+    rows = asyncio.run(run_query())
+    assert [tuple(row) for row in rows] == [("player", "hello", now)]
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT user_id FROM daily_assistant_ids ORDER BY user_id").fetchall() == [
+            ("current-bot",), ("late-bot",),
+        ]
+
+    async def read_after_writer_commit():
+        async with aiosqlite.connect(str(path)) as db:
+            return await namespace["_fetch_human_summary_messages"](db, "group", now - 1, now + 2, [])
+
+    assert asyncio.run(read_after_writer_commit()) == [("player", "hello", now)]
 
 
 def test_chat_receipt_helper_import_is_pure_in_fresh_process():

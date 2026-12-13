@@ -859,12 +859,24 @@ now remains set until that exact stop task ends. A cancellation-resistant stop
 therefore cannot overlap a new Chromium launch; failed late cleanup keeps the
 renderer unavailable rather than assuming cleanup succeeded.
 
-Assistant sender IDs are persisted in `daily_assistant_ids` when accepted bot
-replies are written to `daily_messages`. Scheduled and manual summaries combine
-that registry with currently connected bot IDs, so a previously observed bot
-still cannot be attributed as a human while offline, without excluding a human
-whose display nickname is `Arteta`. Existing unclassified history is not
-retroactively guessed from display names.
+Assistant sender IDs are persisted in `daily_assistant_ids` both when accepted
+bot replies are written and when a live bot participates in a summary query.
+Summary selection writes currently connected IDs and selects human rows with a
+single `NOT EXISTS` query in that same SQLite transaction. A later offline run
+therefore still excludes observed bot IDs, without excluding a human whose
+display nickname is `Arteta`. The legacy `daily_messages` schema stores no role
+or bot marker, so an old offline sender ID that was never observed by this
+registry cannot be safely backfilled from nickname alone; those ambiguous legacy
+rows remain unclassified instead of guessing.
+
+Algorithm replies now use the same accepted-history receipt as chat replies:
+memory is written only after the accepted answer has a non-empty history-write
+receipt. A missing/false receipt does not authorize memory persistence.
+Image-linked text sidecars are not replayed after any incomplete send outcome
+unless the shared sender confirms definite image rejection and completes its
+bounded text recovery. The original `recovery_error` is retained separately in
+the public delivery receipt. Screenshot fallback logs only the exception type,
+not the URL or provider error text.
 
 The concurrency witness releases the waiting first request from the second
 request's actual send while it owns the group delivery scope; it now verifies

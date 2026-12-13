@@ -2516,11 +2516,19 @@ async def handle_algo(bot: Bot, event: MessageEvent):
                     nickname=tool_context.nickname,
                 )
 
+            async def record_history(text, timestamp):
+                return await save_bot_reply_to_daily_messages(
+                    str(getattr(bot, "self_id", "arteta_bot")),
+                    str(getattr(event, "group_id", "")), "Arteta", text,
+                    row_id=0, timestamp=timestamp,
+                )
+
             await deliver_algorithm_reply(
                 tool_context, answer, img_bytes, continuation,
                 lambda image: bot.send(event, MessageSegment.image(image)),
                 lambda text: bot.send(event, MessageSegment.text(text)), can_send,
                 record_memory, render_error=render_error, image_complete=image_complete,
+                record_history=record_history,
             )
             await algo_cmd.finish()
         except FinishedException:

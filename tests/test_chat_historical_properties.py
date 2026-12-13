@@ -401,6 +401,9 @@ def test_algorithm_reply_preserves_quoted_context_and_long_term_memory(quoted, g
     async def send(event, message):
         return None
 
+    async def save_history(*args, **kwargs):
+        return 1
+
     namespace = selected_functions("plugins/arteta_chat.py", ["handle_algo"], {
         "asyncio": asyncio, "Bot": object, "MessageEvent": Event, "GroupMessageEvent": Event, "ToolContext": ToolContext,
         "is_bot_enabled": lambda: True, "is_muted": lambda group: False, "fetch_quoted_chain": quote_chain, "ADMIN_QQ": "admin",
@@ -408,6 +411,7 @@ def test_algorithm_reply_preserves_quoted_context_and_long_term_memory(quoted, g
         "algo_cmd": SimpleNamespace(finish=finish), "Message": str,
         "style_tags_to_html": lambda text: "cream:" + text, "html_to_image": render,
         "send_reply_parts": send_reply_parts,
+        "save_bot_reply_to_daily_messages": save_history,
         "text_to_reply_bubble": lambda text: b"cream-pil", "text_to_tactical_board": lambda text: b"legacy",
         "MessageSegment": SimpleNamespace(image=lambda data: ("image", data)),
         "FinishedException": Finished,

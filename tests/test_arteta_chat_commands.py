@@ -11,6 +11,10 @@ CHAT_MODULE_PATH = Path(__file__).resolve().parents[1] / "plugins" / "arteta_cha
 MEMORY_MODULE_PATH = Path(__file__).resolve().parents[1] / "plugins" / "arteta_memory.py"
 
 
+async def accepted_history_receipt(*args, **kwargs):
+    return 1
+
+
 def load_arteta_memory_module():
     chromadb_stub = types.ModuleType("chromadb")
     chromadb_stub.PersistentClient = object
@@ -813,7 +817,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
             arteta_chat.apply_favor_change = fake_apply_favor_change
             arteta_chat.should_update_profile = fake_should_update_profile
             arteta_chat.get_known_aliases = fake_rows
-            arteta_chat.save_bot_reply_to_daily_messages = no_op
+            arteta_chat.save_bot_reply_to_daily_messages = accepted_history_receipt
             arteta_chat.send_pending_mood_emojis = fake_count
 
             async def exercise():
@@ -940,7 +944,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
             arteta_chat.apply_favor_change = fake_apply_favor_change
             arteta_chat.should_update_profile = fake_should_update_profile
             arteta_chat.get_known_aliases = fake_rows
-            arteta_chat.save_bot_reply_to_daily_messages = no_op
+            arteta_chat.save_bot_reply_to_daily_messages = accepted_history_receipt
             arteta_chat.send_pending_mood_emojis = fake_count
 
             async def exercise():
@@ -1070,7 +1074,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
             arteta_chat.apply_favor_change = fake_apply_favor_change
             arteta_chat.should_update_profile = fake_should_update_profile
             arteta_chat.get_known_aliases = fake_rows
-            arteta_chat.save_bot_reply_to_daily_messages = no_op
+            arteta_chat.save_bot_reply_to_daily_messages = accepted_history_receipt
             arteta_chat.send_pending_mood_emojis = fake_count
             arteta_chat.send_agent_answer_message = fake_send_agent_answer_message
 
@@ -1194,7 +1198,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
             arteta_chat.apply_favor_change = fake_apply_favor_change
             arteta_chat.should_update_profile = fake_should_update_profile
             arteta_chat.get_known_aliases = fake_rows
-            arteta_chat.save_bot_reply_to_daily_messages = no_op
+            arteta_chat.save_bot_reply_to_daily_messages = accepted_history_receipt
             arteta_chat.send_pending_mood_emojis = fake_count
             arteta_chat.send_agent_answer_message = fake_send_agent_answer_message
 
@@ -1328,7 +1332,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
             arteta_chat.apply_favor_change = fake_apply_favor_change
             arteta_chat.should_update_profile = fake_should_update_profile
             arteta_chat.get_known_aliases = fake_rows
-            arteta_chat.save_bot_reply_to_daily_messages = no_op
+            arteta_chat.save_bot_reply_to_daily_messages = accepted_history_receipt
             arteta_chat.send_pending_mood_emojis = fake_count
 
             async def exercise():
@@ -1441,7 +1445,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
             arteta_chat.apply_favor_change = fake_apply_favor_change
             arteta_chat.should_update_profile = fake_should_update_profile
             arteta_chat.get_known_aliases = fake_rows
-            arteta_chat.save_bot_reply_to_daily_messages = no_op
+            arteta_chat.save_bot_reply_to_daily_messages = accepted_history_receipt
             arteta_chat.send_pending_mood_emojis = fake_count
 
             async def exercise():

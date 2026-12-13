@@ -180,16 +180,34 @@ async def generate_summary(messages: list) -> str:
 
 
 async def _fetch_human_summary_messages(db, group_id, start, end, bot_ids):
-    assistant_ids = {str(bot_id) for bot_id in bot_ids if bot_id} | {"arteta_bot"}
-    async with db.execute("SELECT user_id FROM daily_assistant_ids") as cursor:
-        assistant_ids.update(str(row[0]) for row in await cursor.fetchall())
-    query = """SELECT user_id, nickname, message, timestamp FROM daily_messages
-               WHERE group_id = ? AND timestamp >= ? AND timestamp < ?
-               ORDER BY timestamp ASC"""
-    async with db.execute(query, (str(group_id), start, end)) as cursor:
-        rows = await cursor.fetchall()
-    return [(nickname, message, timestamp) for user_id, nickname, message, timestamp in rows
-            if str(user_id) not in assistant_ids]
+    assistant_ids = {str(bot_id) for bot_id in bot_ids if bot_id}
+    await db.execute("BEGIN")
+    try:
+        for assistant_id in assistant_ids:
+            await db.execute(
+                "INSERT OR IGNORE INTO daily_assistant_ids (user_id) VALUES (?)",
+                (assistant_id,),
+            )
+        query = """SELECT messages.nickname, messages.message, messages.timestamp
+                   FROM daily_messages AS messages
+                   WHERE messages.group_id = ?
+                     AND messages.timestamp >= ? AND messages.timestamp < ?
+                     AND messages.user_id != 'arteta_bot'
+                     AND NOT EXISTS (
+                         SELECT 1 FROM daily_assistant_ids AS assistants
+                         WHERE assistants.user_id = messages.user_id
+                     )
+                   ORDER BY messages.timestamp ASC"""
+        cursor = await db.execute(query, (str(group_id), start, end))
+        try:
+            rows = await cursor.fetchall()
+        finally:
+            await cursor.close()
+        await db.commit()
+        return [tuple(row) for row in rows]
+    except BaseException:
+        await db.rollback()
+        raise
 
 
 # --- 5. 定时任务：22:30 发布总结 ---

@@ -48,6 +48,7 @@ class AcceptedReplyReceipt:
         self.result.recording_failures += delivery.recording_failures
         self.result.error = self.result.error or delivery.error
         self.result.render_error = self.result.render_error or delivery.render_error
+        self.result.recovery_error = self.result.recovery_error or delivery.recovery_error
 
     def record_text(self, text):
         if self.record_history is not None:
@@ -60,11 +61,11 @@ class AcceptedReplyReceipt:
             self.record_text(accepted)
 
     async def flush(self):
-        history_saved = self.record_history is None
+        history_saved = False
         if self.parts:
             try:
                 persisted = await self.record_history("".join(self.parts), self.timestamp)
-                history_saved = persisted is not False
+                history_saved = persisted is not None and persisted is not False
             except Exception as error:
                 self.result.recording_failures += 1
                 self.log("[RecentContext] accepted reply history write failed group={0}: {1}".format(self.group_id, type(error).__name__))
@@ -90,6 +91,7 @@ async def deliver_chat_reply(
             decision = await send_main(receipt.record_main, receipt.mark_delivery_started)
             receipt.include(decision.delivery)
             recovered_continuation_paths = set()
+            ambiguous_continuation_paths = set()
             for artifact in image_artifacts:
                 resolved = resolve_image(artifact)
                 if resolved is None:
@@ -113,6 +115,12 @@ async def deliver_chat_reply(
                         and recovery[1] is not None
                     ):
                         recovered_continuation_paths.add(recovery[1])
+                    elif (
+                        recovery is not None
+                        and recovery[1] is not None
+                        and not delivered
+                    ):
+                        ambiguous_continuation_paths.add(recovery[1])
                     if not delivered:
                         break
                 except Exception as error:
@@ -125,6 +133,8 @@ async def deliver_chat_reply(
                 for path in recovered_continuation_paths:
                     release_render_text_artifact(ctx, path)
                 text_artifacts = [path for path in text_artifacts if path not in recovered_continuation_paths]
+            if ambiguous_continuation_paths:
+                text_artifacts = [path for path in text_artifacts if path not in ambiguous_continuation_paths]
             if text_artifacts:
                 delivered = await send_render_text_artifacts(
                     send_text, text_artifacts, ctx, send_allowed=can_send,
@@ -143,10 +153,10 @@ async def deliver_chat_reply(
 
 async def deliver_algorithm_reply(
     ctx, answer, image_bytes, continuation, send_image, send_text, can_send,
-    record_memory, render_error=None, image_complete=False,
+    record_memory, render_error=None, image_complete=False, record_history=None,
 ):
     async with reply_delivery_scope(conversation_delivery_key(ctx)):
-        receipt = AcceptedReplyReceipt(ctx, answer, record_memory)
+        receipt = AcceptedReplyReceipt(ctx, answer, record_memory, record_history)
 
         def record_image():
             if continuation is None or image_complete:

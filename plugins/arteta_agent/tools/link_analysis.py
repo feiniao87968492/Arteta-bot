@@ -180,7 +180,8 @@ async def _write_snapshot_image(page: dict, source_url: str, ctx=None, fetched=N
     screenshot_url = (fetched.get("final_url") or fetched.get("url") or source_url) if fetched else (page.get("url") or source_url)
     try:
         image_bytes = await _capture_page_screenshot(screenshot_url, fetched=fetched)
-    except Exception:
+    except Exception as exc:
+        logger.warning("Link snapshot screenshot failed; using text snapshot fallback: %s", type(exc).__name__)
         return await _write_text_snapshot_image(page, source_url, ctx=ctx)
     path = folder / "link_snapshot_{0}.png".format(uuid.uuid4().hex)
     with create_private_artifact_file(path) as fh:

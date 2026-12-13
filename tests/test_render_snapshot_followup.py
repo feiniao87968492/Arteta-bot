@@ -86,3 +86,26 @@ def test_failed_snapshot_image_removes_its_json_snapshot(tmp_path, monkeypatch):
         asyncio.run(link_analysis._analyze_one("https://public.example", 1, 1))
 
     assert not snapshot.exists()
+
+
+def test_snapshot_screenshot_degradation_logs_exception_type_only(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(link_analysis, "SNAPSHOT_DIR", str(tmp_path / "snapshots"))
+
+    async def fail_screenshot(*args, **kwargs):
+        raise RuntimeError("https://private.example/credential?token=secret")
+
+    async def text_fallback(page, source_url, ctx=None):
+        return "fallback.png"
+
+    monkeypatch.setattr(link_analysis, "_capture_page_screenshot", fail_screenshot)
+    monkeypatch.setattr(link_analysis, "_write_text_snapshot_image", text_fallback)
+
+    with caplog.at_level("WARNING", logger=link_analysis.__name__):
+        result = asyncio.run(link_analysis._write_snapshot_image(
+            {"text": "page"}, "https://public.example/article",
+        ))
+
+    assert result == "fallback.png"
+    assert "RuntimeError" in caplog.text
+    assert "private.example" not in caplog.text
+    assert "secret" not in caplog.text
