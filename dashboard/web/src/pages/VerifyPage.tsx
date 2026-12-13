@@ -26,6 +26,7 @@ export function VerifyPage() {
   const [report, setReport] = useState<Report>(null);
   const [running, setRunning] = useState(false);
   const [runId, setRunId] = useState('');
+  const [runs, setRuns] = useState<VerifyRunSummary[]>([]);
 
   useEffect(() => { void loadReport(); }, []);
 
@@ -43,16 +44,16 @@ export function VerifyPage() {
   async function start() {
     setRunning(true);
     setLines([]);
+    setRunId('');
+    setRuns([]);
     const payload = {
       suites: Array.from(selectedSuites),
       cases: caseName.trim() ? [caseName.trim()] : [],
       online,
       allow_side_effects: allowSideEffects
     };
-    let knownRuns: VerifyRunSummary[] = [];
     let acceptedRunId = '';
     try {
-      knownRuns = (await apiGet<VerifyRunSummary[]>('/api/verify/runs')) || [];
       const data = await apiPost<VerifyStart>('/api/verify/runs', payload);
       acceptedRunId = data.run_id;
       setRunId(data.run_id);
@@ -64,21 +65,18 @@ export function VerifyPage() {
         setLines(current => [...current, '输出连接中断；任务 ID 已保留，可重新连接。不要重放。']);
         return;
       }
-      try {
-        const knownIds = new Set(knownRuns.map(run => run.run_id));
-        const discovered = ((await apiGet<VerifyRunSummary[]>('/api/verify/runs')) || [])
-          .filter(run => !knownIds.has(run.run_id));
-        if (discovered.length === 1) {
-          setRunId(discovered[0].run_id);
-          setLines(['提交响应丢失；任务状态未知。已找到任务 ' + discovered[0].run_id + '，请检查状态并重新连接，不要重放。']);
-        } else {
-          setLines(['提交响应丢失；任务状态未知。请检查验证任务列表后再决定，不要自动重放。']);
-        }
-      } catch (_) {
-        setLines(['提交响应丢失；任务状态未知。请检查验证任务后再决定，不要自动重放。']);
-      }
+      setLines(['提交响应丢失；任务状态未知。列表中的任务不一定属于本次请求，请人工核对后选择，不要自动重放。']);
+      await loadRuns();
     } finally {
       setRunning(false);
+    }
+  }
+
+  async function loadRuns() {
+    try {
+      setRuns((await apiGet<VerifyRunSummary[]>('/api/verify/runs')) || []);
+    } catch {
+      setLines(current => [...current, '任务列表暂时不可用，请稍后检查。']);
     }
   }
 
@@ -133,8 +131,12 @@ export function VerifyPage() {
           <label><input type="checkbox" checked={allowSideEffects} onChange={event => setAllowSideEffects(event.target.checked)} /> 允许副作用</label>
           <button disabled={running} onClick={start}>{running ? '运行中' : '开始验证'}</button>
           <button disabled={running || !runId} onClick={reconnect}>重新连接输出</button>
+          <button disabled={running} onClick={loadRuns}>查看已有任务</button>
         </div>
         {runId && <p>任务：{runId}。连接结束或中断后可重新连接；这不会启动新任务。</p>}
+        {runs.length > 0 && <ul>{runs.map(run => <li key={run.run_id}>
+          {run.run_id}：{run.status} <button disabled={running} onClick={() => setRunId(run.run_id)}>选择此任务</button>
+        </li>)}</ul>}
       </section>
       <section className="panel page-panel console"><pre>{lines.join('\n') || '暂无运行任务'}</pre></section>
       <section className="panel page-panel"><h2>最新报告</h2><pre>{report ? JSON.stringify(report, null, 2) : '未找到报告'}</pre></section>

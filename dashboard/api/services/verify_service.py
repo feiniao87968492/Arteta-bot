@@ -11,8 +11,8 @@ import uuid
 from glob import glob
 from typing import Dict, Generator, List, Optional
 
-from .verify_runner import write_result
-from .verify_artifacts import open_artifact, read_metadata_at, remove_artifact_tree
+from .verify_runner import sync_directory, write_result
+from .verify_artifacts import artifact_root, open_artifact, read_metadata_at, remove_artifact_tree
 
 
 MAX_STORED_RUNS = 100
@@ -119,8 +119,21 @@ class VerifyService:
 
     def start_run(self, suites: List[str], cases: List[str], online: bool, allow_side_effects: bool) -> str:
         options = self.build_args(suites, cases, online, allow_side_effects)
-        self._prune_finished_runs()
-        self._check_capacity()
+        self._check_start_allowed()
+        with artifact_root(self.runs_root):
+            self._prune_finished_runs()
+            self._check_capacity()
+            self._check_start_allowed()
+            with artifact_root(self.runs_root, create=True):
+                return self._start_in_root(options)
+
+    def _check_start_allowed(self):
+        if self.launch_gate is not None:
+            self.launch_gate.check_cancelled()
+        if self.before_start is not None:
+            self.before_start()
+
+    def _start_in_root(self, options):
         run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex
         run_dir = os.path.join(self.runs_root, run_id)
         args = [sys.executable, self.script_path] + options + ["--output-dir", os.path.join(run_dir, "reports")]
@@ -136,6 +149,10 @@ class VerifyService:
         try:
             with open(os.path.join(run_dir, "run.json"), "x", encoding="utf-8") as output:
                 output.write(metadata)
+                output.flush()
+                os.fsync(output.fileno())
+            sync_directory(run_dir)
+            sync_directory(self.runs_root)
         except Exception:
             try:
                 self._remove_incomplete_run(run_dir, created)
@@ -229,6 +246,7 @@ class VerifyService:
         return ""
 
     def _prune_finished_runs(self) -> None:
+        self._check_start_allowed()
         candidates = []
         for path in glob(os.path.join(self.runs_root, "*")):
             run_id = os.path.basename(path)
@@ -248,9 +266,13 @@ class VerifyService:
             if index < FINISHED_RUNS_TO_KEEP and finished_at >= time.time() - FINISHED_RETENTION_SECONDS:
                 continue
             try:
-                remove_artifact_tree(self.runs_root, path, expected=expected, validate=self._validate_finished)
+                remove_artifact_tree(self.runs_root, path, expected=expected, validate=self._validate_prune_allowed)
             except FileNotFoundError:
                 continue
+
+    def _validate_prune_allowed(self, path, descriptor):
+        self._validate_finished(path, descriptor)
+        self._check_start_allowed()
 
     def _check_capacity(self) -> None:
         if not os.path.isdir(self.runs_root):
@@ -258,7 +280,10 @@ class VerifyService:
         total = 0
         count = 0
         entries = 0
-        for root, directories, files in os.walk(self.runs_root, followlinks=False):
+        def traversal_failed(error):
+            raise error
+
+        for root, directories, files in os.walk(self.runs_root, followlinks=False, onerror=traversal_failed):
             if root == self.runs_root:
                 for directory in directories:
                     path = os.path.join(root, directory)
@@ -337,7 +362,7 @@ class VerifyService:
                 if state.get("owner") != RUN_OWNER or state.get("run_id") != entry.name:
                     continue
                 created_at = float(state.get("created_at") or 0)
-            except (KeyError, OSError, ValueError):
+            except (KeyError, OSError, ValueError, TypeError):
                 continue
             summaries.append({"run_id": entry.name, "status": state.get("status", "uncompleted"), "created_at": created_at})
         summaries.sort(key=lambda item: float(item.get("created_at") or 0), reverse=True)
@@ -395,7 +420,14 @@ class VerifyService:
                 if len(relative) > 2:
                     created_at = float(self._read_metadata(os.path.join(verify_root, relative[0], "run.json"))["created_at"])
                 else:
-                    created_at = time.mktime(time.strptime(relative[0], "%Y%m%d-%H%M%S"))
+                    try:
+                        created_at = float(self._read_metadata(os.path.join(verify_root, relative[0], "run.json"))["created_at"])
+                    except FileNotFoundError:
+                        name = relative[0]
+                        if re.fullmatch(r"[0-9]{13}", name):
+                            created_at = int(name) / 1000.0
+                        else:
+                            created_at = time.mktime(time.strptime(name, "%Y%m%d-%H%M%S"))
             except (OSError, ValueError, KeyError, TypeError):
                 continue
             candidates.append((created_at, path))

@@ -162,7 +162,9 @@ def test_default_key_forgery_fails_against_explicit_ops_secret(verify_client, me
     assert calls == []
 
 
-@pytest.mark.parametrize("secret", ["short-but-nondefault", "a" * 64, "changeme" * 4])
+@pytest.mark.parametrize("secret", ["short-but-nondefault", "a" * 64, "changeme" * 4,
+                                    "0123456789abcdef" * 2, "abcdefghijklmnopqrstuvwxyzABCDEF",
+                                    "A" * 32])
 @pytest.mark.parametrize("path", ["/api/verify/runs", "/api/verify/latest-report", "/api/verify/runs/injected/events"])
 def test_weak_explicit_secret_denies_sensitive_operations_after_actual_login(verify_client, monkeypatch, secret, path):
     client, _, calls = verify_client

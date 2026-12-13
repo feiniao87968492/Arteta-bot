@@ -1,3 +1,6 @@
+import base64
+import binascii
+import re
 from datetime import datetime, timedelta
 from typing import Dict
 
@@ -69,7 +72,16 @@ def require_verified_auth(authorization: str = Header("")) -> Dict[str, str]:
 def require_verified_ops_auth(subject: Dict[str, str] = Depends(require_verified_auth)) -> Dict[str, str]:
     settings = get_settings()
     secret = settings.secret_key or ""
-    if (len(secret.encode("utf-8")) < 32 or secret == DEV_SECRET_KEY
-            or len(set(secret)) < 8 or secret.lower() in {"change-me" * 4, "changeme" * 4}):
-        raise HTTPException(status_code=503, detail="Verification operations require an explicitly configured non-default DASHBOARD_SECRET_KEY of at least 32 bytes; generate a random secret")
+    valid = False
+    if secret != DEV_SECRET_KEY and re.fullmatch(r"[A-Za-z0-9_-]{43,128}", secret):
+        try:
+            decoded = base64.b64decode(secret + "=" * (-len(secret) % 4), altchars=b"-_", validate=True)
+            known_weak = {b"0123456789abcdef" * 2, bytes(range(32)), b"abcdefghijklmnopqrstuvwxyzABCDEF"}
+            valid = (len(decoded) >= 32 and len(set(decoded)) >= 8 and decoded not in known_weak
+                     and base64.urlsafe_b64encode(decoded).decode("ascii").rstrip("=") == secret
+                     and not any(word in secret.lower() for word in ("changeme", "change-me", "password")))
+        except (ValueError, binascii.Error):
+            pass
+    if not valid:
+        raise HTTPException(status_code=503, detail="Verification operations require a non-default DASHBOARD_SECRET_KEY generated with secrets.token_urlsafe(32) (at least 32 bytes); configure it in the API process environment")
     return subject

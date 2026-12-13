@@ -1,0 +1,194 @@
+import io
+import json
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from dashboard.api.services import verify_runner, verify_service
+from dashboard.api.services.verify_service import VerificationCancelled, VerificationLaunchGate, VerifyService
+from test_verify_artifacts import owned_run
+
+
+@pytest.mark.parametrize("component", ["root", "ancestor"])
+def test_start_rejects_linked_root_before_prune_or_spawn(tmp_path, monkeypatch, component):
+    service = VerifyService(str(tmp_path / "repo"))
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    linked = Path(service.runs_root) if component == "root" else Path(service.runs_root).parent
+    linked.parent.mkdir(parents=True)
+    try:
+        linked.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("host cannot create directory links")
+    monkeypatch.setattr(service, "_prune_finished_runs", lambda: pytest.fail("unsafe root reached pruning"))
+    monkeypatch.setattr(verify_service.subprocess, "Popen", lambda *args, **kwargs: pytest.fail("unsafe root reached spawn"))
+    with pytest.raises((ValueError, OSError)):
+        service.start_run(["core"], [], False, False)
+    assert list(outside.iterdir()) == []
+
+
+def test_unreadable_capacity_subtree_fails_closed_before_new_run(tmp_path, monkeypatch):
+    service = VerifyService(str(tmp_path))
+    nested = Path(service.runs_root) / "operator-data" / "blocked"
+    nested.mkdir(parents=True)
+    (nested / "original.bin").write_bytes(b"preserve")
+    original = os.scandir
+
+    def cannot_scan(path):
+        if os.path.abspath(path) == str(nested):
+            raise PermissionError("private-storage-path")
+        return original(path)
+
+    monkeypatch.setattr(verify_service.os, "scandir", cannot_scan)
+    monkeypatch.setattr(verify_service.subprocess, "Popen", lambda *args, **kwargs: pytest.fail("under-counted capacity admitted a child"))
+    with pytest.raises(PermissionError):
+        service.start_run(["core"], [], False, False)
+    assert list(Path(service.runs_root).iterdir()) == [nested.parent]
+    assert (nested / "original.bin").read_bytes() == b"preserve"
+
+
+@pytest.mark.parametrize("revocation", ["denied", "cancelled", "during_scan"])
+def test_revoked_request_keeps_expired_owned_evidence(tmp_path, monkeypatch, revocation):
+    service = VerifyService(str(tmp_path))
+    run = owned_run(service)
+    before = {path.name: path.read_bytes() for path in run.iterdir()}
+    allowed = [revocation != "denied"]
+
+    def authorize():
+        if not allowed[0]:
+            raise PermissionError("access revoked")
+
+    service.before_start = authorize
+    service.launch_gate = VerificationLaunchGate()
+    if revocation == "cancelled":
+        service.launch_gate.cancel()
+    if revocation == "during_scan":
+        original = service._read_metadata
+
+        def revoke(path):
+            value = original(path)
+            allowed[0] = False
+            return value
+
+        monkeypatch.setattr(service, "_read_metadata", revoke)
+    monkeypatch.setattr(verify_service.subprocess, "Popen", lambda *args, **kwargs: pytest.fail("revoked request spawned"))
+    with pytest.raises(VerificationCancelled if revocation == "cancelled" else PermissionError):
+        service.start_run(["core"], [], False, False)
+    assert {path.name: path.read_bytes() for path in run.iterdir()} == before
+    assert list(Path(service.runs_root).iterdir()) == [run]
+
+
+@pytest.mark.parametrize("failure", ["file", "directory"])
+def test_failed_metadata_durability_never_spawns(tmp_path, monkeypatch, failure):
+    service = VerifyService(str(tmp_path))
+
+    def unavailable(*args):
+        raise OSError("durability unavailable")
+
+    if failure == "file":
+        monkeypatch.setattr(verify_service.os, "fsync", unavailable)
+    else:
+        monkeypatch.setattr(verify_service, "sync_directory", unavailable)
+    monkeypatch.setattr(verify_service.subprocess, "Popen", lambda *args, **kwargs: pytest.fail("non-durable receipt spawned"))
+    with pytest.raises(OSError, match="durability"):
+        service.start_run(["core"], [], False, False)
+    assert not Path(service.runs_root).exists() or list(Path(service.runs_root).iterdir()) == []
+
+
+def test_receipt_file_and_directory_flushes_precede_popen(tmp_path, monkeypatch):
+    service = VerifyService(str(tmp_path))
+    observed = []
+    real_fsync = os.fsync
+
+    def synced(descriptor):
+        observed.append("file")
+        return real_fsync(descriptor)
+
+    def directory_synced(path):
+        observed.append(Path(path).name)
+
+    def spawned(*args, **kwargs):
+        run = next(Path(service.runs_root).iterdir())
+        assert json.loads((run / "run.json").read_text(encoding="utf-8"))["run_id"] == run.name
+        assert observed[-3:] == ["file", run.name, "verify"]
+        observed.append("spawn")
+        return object()
+
+    monkeypatch.setattr(verify_service.os, "fsync", synced)
+    monkeypatch.setattr(verify_service, "sync_directory", directory_synced)
+    monkeypatch.setattr(verify_service.subprocess, "Popen", spawned)
+    service.start_run(["core"], [], False, False)
+    assert observed[-1] == "spawn"
+
+
+def test_result_directory_sync_observes_replaced_flushed_receipt(tmp_path, monkeypatch):
+    synced = []
+
+    def sync(path):
+        assert json.loads((Path(path) / "result.json").read_text(encoding="utf-8"))["returncode"] == 7
+        assert not (Path(path) / "result.tmp").exists()
+        synced.append(path)
+
+    monkeypatch.setattr(verify_runner, "sync_directory", sync)
+    verify_runner.write_result(str(tmp_path), {"returncode": 7})
+    assert synced == [str(tmp_path)]
+
+
+def test_failed_truncation_marker_still_waits_for_true_child_and_records_exit(tmp_path, monkeypatch):
+    started, waited = [], []
+    real_popen = verify_runner.subprocess.Popen
+
+    def spawn(*args, **kwargs):
+        child = real_popen(*args, **kwargs)
+        started.append(child)
+
+        def wait():
+            code = child.wait(timeout=5)
+            waited.append(code)
+            return code
+
+        return SimpleNamespace(stdout=child.stdout, wait=wait)
+
+    class MarkerFailure:
+        buffer = io.BytesIO()
+
+        def write(self, value):
+            raise OSError("private-marker-failure")
+
+        def flush(self):
+            pass
+
+    monkeypatch.setattr(verify_runner.sys, "argv", ["runner", str(tmp_path), sys.executable, "-c", "import sys;sys.stdout.write('x'*100000);sys.exit(9)"])
+    monkeypatch.setattr(verify_runner.sys, "stdout", MarkerFailure())
+    monkeypatch.setattr(verify_runner, "MAX_OUTPUT_BYTES", 4)
+    monkeypatch.setattr(verify_runner.subprocess, "Popen", spawn)
+    verify_runner.main()
+    assert len(started) == 1 and waited == [9]
+    result = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
+    assert result["returncode"] == 9 and result["output_unavailable"] and result["output_truncated"]
+    assert "private-marker-failure" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("created_at", [[1], {"invalid": True}])
+def test_list_skips_malformed_creation_metadata_and_keeps_valid_runs(tmp_path, created_at):
+    service = VerifyService(str(tmp_path))
+    valid = owned_run(service)
+    bad = valid.with_name("20261213-000000-" + "b" * 32)
+    bad.mkdir()
+    (bad / "run.json").write_text(json.dumps({"run_id": bad.name, "owner": verify_service.RUN_OWNER, "created_at": created_at}), encoding="utf-8")
+    assert service.list_runs() == [{"run_id": valid.name, "status": "finished", "created_at": 1.0}]
+
+
+def test_millisecond_legacy_report_ranking_metadata_and_valid_older_fallback(tmp_path):
+    service = VerifyService(str(tmp_path))
+    root = Path(service.runs_root)
+    for name, value in (("1735689600000", '{"old":true}'), ("1735689600001", '{"new":true}'), ("1735689600002", "partial")):
+        run = root / name
+        run.mkdir(parents=True)
+        (run / "report.json").write_text(value, encoding="utf-8")
+    assert service.latest_report() == {"new": True}
+    (root / "1735689600000" / "run.json").write_text('{"created_at":2000000000}', encoding="utf-8")
+    assert service.latest_report() == {"old": True}

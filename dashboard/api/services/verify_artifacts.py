@@ -1,7 +1,37 @@
 import os
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 from plugins.arteta_agent.developer_logs import _directory_fd, _file_fd, _is_plain_file, _log_fd, _same_file, _windows_fd
+from .verify_runner import sync_directory
+
+
+@contextmanager
+def artifact_root(root, create=False):
+    path = os.path.abspath(root)
+    missing = []
+    while True:
+        try:
+            os.lstat(path)
+            break
+        except FileNotFoundError:
+            missing.append(os.path.basename(path))
+            path = os.path.dirname(path)
+    with ExitStack() as stack:
+        descriptor = stack.enter_context(_directory_fd(path))
+        if create:
+            for name in reversed(missing):
+                try:
+                    if os.name == "nt":
+                        os.mkdir(os.path.join(path, name))
+                    else:
+                        os.mkdir(name, dir_fd=descriptor)
+                except FileExistsError:
+                    pass
+                child = stack.enter_context(_child_directory(path, descriptor, name))
+                sync_directory(path)
+                path = os.path.join(path, name)
+                descriptor = child
+        yield descriptor
 
 
 @contextmanager

@@ -5,7 +5,7 @@ const vm = require('node:vm');
 const test = require('node:test');
 const ts = require('typescript');
 
-function harness(streamFailure = false, postFailure = false) {
+function harness(streamFailure = false, postFailure = false, listFailure = false) {
   const slots = [];
   let index = 0;
   let starts = 0;
@@ -29,12 +29,13 @@ function harness(streamFailure = false, postFailure = false) {
     '../api/client': {
       apiGet: async () => {
         listCalls++;
-        if (postFailure && listCalls > 1) return [{ run_id: 'accepted-run', status: 'uncompleted' }];
+        if (listFailure) throw new Error('list unavailable');
+        if (postFailure) return [{ run_id: 'unrelated-run', status: 'uncompleted' }];
         return [];
       },
       apiPost: async () => {
         starts++;
-        if (postFailure) throw new Error('response lost');
+        if (postFailure === true || (postFailure === 'second' && starts === 2)) throw new Error('response lost');
         return { run_id: 'retained-run', audit_status: 'failed', warning: 'audit persistence failed' };
       },
       getToken: () => 'fixture-token'
@@ -58,7 +59,7 @@ function harness(streamFailure = false, postFailure = false) {
   function button(label) { return nodes(render()).find(node => node.type === 'button' && node.props.children === label).props; }
   function buttonAt(position) { return nodes(render()).filter(node => node.type === 'button')[position].props; }
   function output() { return nodes(render()).filter(node => node.type === 'pre').map(node => node.props.children).join('\n'); }
-  return { button, buttonAt, output, streams, starts: () => starts };
+  return { button, buttonAt, output, streams, starts: () => starts, listCalls: () => listCalls };
 }
 
 for (const failed of [false, true]) {
@@ -77,11 +78,48 @@ for (const failed of [false, true]) {
   });
 }
 
-test('discovers an accepted run after a lost POST response without replay', async () => {
+test('lost POST response never adopts an unrelated concurrent run or replays', async () => {
   const page = harness(false, true);
   await page.buttonAt(0).onClick();
   assert.equal(page.starts(), 1);
-  assert.equal(page.buttonAt(1).disabled, false);
+  assert.equal(page.buttonAt(1).disabled, true);
   assert.match(page.output(), /任务状态未知/);
+  assert.equal(page.listCalls(), 1);
+  assert.deepEqual(page.streams, []);
+  await page.button('选择此任务').onClick();
+  assert.equal(page.buttonAt(1).disabled, false);
+  await page.buttonAt(1).onClick();
+  assert.deepEqual(page.streams, ['/api/verify/runs/unrelated-run/events']);
+  assert.equal(page.starts(), 1);
+});
+
+test('unavailable discovery never prevents POST and is a separate inspection failure', async () => {
+  const page = harness(false, false, true);
+  await page.buttonAt(0).onClick();
+  assert.equal(page.starts(), 1);
+  assert.deepEqual(page.streams, ['/api/verify/runs/retained-run/events']);
+  await page.buttonAt(2).onClick();
+  assert.match(page.output(), /任务列表暂时不可用/);
+  assert.equal(page.starts(), 1);
+});
+
+test('a new unknown submission clears the prior accepted ID before recovery', async () => {
+  const page = harness(false, 'second');
+  await page.buttonAt(0).onClick();
+  assert.equal(page.buttonAt(1).disabled, false);
+  await page.buttonAt(0).onClick();
+  assert.equal(page.starts(), 2);
+  assert.equal(page.buttonAt(1).disabled, true);
+  assert.match(page.output(), /任务状态未知/);
+  assert.deepEqual(page.streams, ['/api/verify/runs/retained-run/events']);
+});
+
+test('unknown POST and unavailable list keep no reconnect ID and no replay', async () => {
+  const page = harness(false, true, true);
+  await page.buttonAt(0).onClick();
+  assert.equal(page.starts(), 1);
+  assert.equal(page.buttonAt(1).disabled, true);
+  assert.match(page.output(), /任务状态未知/);
+  assert.match(page.output(), /任务列表暂时不可用/);
   assert.deepEqual(page.streams, []);
 });

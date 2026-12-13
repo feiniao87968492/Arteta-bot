@@ -8,6 +8,16 @@ import time
 MAX_OUTPUT_BYTES = 2 * 1024 * 1024
 
 
+def sync_directory(path):
+    if os.name == "nt":
+        return
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def write_result(run_dir, result):
     result["finished_at"] = time.time()
     temporary = os.path.join(run_dir, "result.tmp")
@@ -19,6 +29,7 @@ def write_result(run_dir, result):
             output.flush()
             os.fsync(output.fileno())
         os.replace(temporary, os.path.join(run_dir, "result.json"))
+        sync_directory(run_dir)
     except OSError:
         if created:
             try:
@@ -63,7 +74,10 @@ def main():
                 remaining -= len(kept)
                 omitted = omitted or len(kept) != len(chunk)
         if omitted and not output_unavailable:
-            print("\n[dashboard] verification output truncated at byte limit", flush=True)
+            try:
+                print("\n[dashboard] verification output truncated at byte limit", flush=True)
+            except OSError:
+                output_unavailable = True
         result = {"returncode": process.wait(), "output_truncated": omitted, "output_unavailable": output_unavailable}
     except Exception as exc:
         print(type(exc).__name__, file=sys.stderr)

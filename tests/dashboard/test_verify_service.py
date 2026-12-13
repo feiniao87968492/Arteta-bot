@@ -183,7 +183,7 @@ def test_unknown_spawn_outcome_never_claims_failure_or_replays(tmp_path, monkeyp
 
 
 def test_launch_claim_and_cancellation_share_one_boundary(tmp_path, monkeypatch):
-    from dashboard.api.services.verify_service import VerificationLaunchGate
+    from dashboard.api.services.verify_service import VerificationCancelled, VerificationLaunchGate
 
     gate = VerificationLaunchGate()
     service = VerifyService(str(tmp_path))
@@ -202,9 +202,10 @@ def test_launch_claim_and_cancellation_share_one_boundary(tmp_path, monkeypatch)
         started.append(args)
 
     monkeypatch.setattr("dashboard.api.services.verify_service.subprocess.Popen", unexpected_spawn)
-    run_id = service.start_run(["core"], [], False, False)
+    with pytest.raises(VerificationCancelled):
+        service.start_run(["core"], [], False, False)
     assert started == []
-    assert service.get_run(run_id)["status"] == "cancelled"
+    assert not Path(service.runs_root).exists()
 
     gate = VerificationLaunchGate()
     service = VerifyService(str(tmp_path))

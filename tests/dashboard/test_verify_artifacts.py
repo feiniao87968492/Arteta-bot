@@ -35,11 +35,17 @@ def test_run_readers_reject_planted_link_files(tmp_path, filename, kind):
             os.link(outside, target)
     except OSError:
         pytest.skip("host does not support this link fixture")
-    with pytest.raises((ValueError, OSError)):
-        if filename == "output.log":
-            list(service.stream_lines(run.name))
-        else:
-            service.get_run(run.name)
+    if filename == "result.json":
+        result = service.get_run(run.name)
+        assert result["status"] == "uncompleted"
+        assert "outside-private" not in json.dumps(result)
+        assert "secret" not in result
+    else:
+        with pytest.raises((ValueError, OSError)):
+            if filename == "output.log":
+                list(service.stream_lines(run.name))
+            else:
+                service.get_run(run.name)
     assert outside.read_text(encoding="utf-8") == '{"secret":"outside-private"}'
 
 
