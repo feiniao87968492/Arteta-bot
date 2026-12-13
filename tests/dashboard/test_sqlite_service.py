@@ -141,8 +141,12 @@ def test_history_profile_read_edit_clear_read_preserves_audit(tmp_path):
     submitted = dict(baseline, personality="热情")
     saved = service.update_user_profile("g1", "u1", submitted, base_profile=baseline)
     assert {key: value for key, value in saved["profile"].items() if not key.startswith("_profile_")} == submitted
-    assert saved["profile"]["_profile_manual_message_rowid"] == 1
-    assert isinstance(saved["profile"]["_profile_manual_edit_at"], int)
+    assert not any(key.startswith("_profile_") for key in saved["profile"])
+    assert "profile_json" not in saved["user"]
+    with sqlite3.connect(str(db_path)) as conn:
+        internal = json.loads(conn.execute("SELECT profile_json FROM players").fetchone()[0])
+    assert internal["_profile_manual_message_rowid"] == 1
+    assert isinstance(internal["_profile_manual_edit_at"], int)
     cleared = service.delete_user_profile("g1", "u1")
     assert cleared["profile"] == {}
     assert service.get_user_detail("g1", "u1")["profile"] == {}
@@ -150,10 +154,10 @@ def test_history_profile_read_edit_clear_read_preserves_audit(tmp_path):
         history = conn.execute("SELECT old_profile, new_profile FROM profile_updates ORDER BY rowid").fetchall()
     assert len(history) == 2
     assert json.loads(history[-1][0]) == original
-    assert json.loads(history[-1][1]) == saved["profile"]
+    assert json.loads(history[-1][1]) == internal
     restored = service.update_user_profile("g1", "u1", {"interests": "音乐"}, base_profile={})
     assert restored["profile"]["interests"] == "音乐"
-    assert set(restored["profile"]) == {"interests", "_profile_manual_edit_at", "_profile_manual_message_rowid"}
+    assert set(restored["profile"]) == {"interests"}
     emptied = service.update_user_profile("g1", "u1", {}, base_profile=restored["profile"])
     assert emptied["profile"] == {}
     assert service.get_user_detail("g1", "u1")["profile"] == {}
@@ -172,6 +176,44 @@ def test_clearing_history_only_user_does_not_resurrect_profile(tmp_path):
     assert service.get_user_detail("g1", "u1")["profile"] == {"personality": "legacy"}
     assert service.delete_user_profile("g1", "u1")["profile"] == {}
     assert service.get_user_detail("g1", "u1")["profile"] == {}
+
+
+def test_unchanged_empty_profile_save_is_noop_for_every_representation(tmp_path):
+    db_path = tmp_path / "profiles.db"
+    _make_db(str(db_path))
+    service = SQLiteService(str(db_path))
+    for raw in ("{}", None, "", '{"_profile_cleared":true,"_profile_revision":"first"}'):
+        with sqlite3.connect(str(db_path)) as connection:
+            connection.execute("UPDATE players SET profile_json=?", (raw,))
+        for _ in range(3):
+            assert service.update_user_profile("g1", "u1", {}, base_profile={})["profile"] == {}
+        with sqlite3.connect(str(db_path)) as connection:
+            assert connection.execute("SELECT profile_json FROM players").fetchone()[0] == raw
+            assert connection.execute("SELECT COUNT(*) FROM profile_updates").fetchone()[0] == 0
+
+
+def test_legacy_clear_migration_requires_audit_proof_and_preserves_history(tmp_path):
+    from tools.migrate_profile_clears import migrate_clears
+
+    db_path = tmp_path / "profiles.db"
+    _make_db(str(db_path))
+    audit = tmp_path / "audit.log"
+    with sqlite3.connect(str(db_path)) as connection:
+        connection.execute("UPDATE players SET profile_json='{}'")
+        connection.execute("INSERT INTO profile_updates VALUES('u1','g1','{}','{\"real_name\":\"张三\"}','legacy','2026-05-23T10:00:00')")
+    audit.write_text("2026-05-23T11:00:00 | actor=admin | action=profile.delete | target=g1/u1 | result=ok\n", encoding="utf-8")
+    assert SQLiteService(str(db_path)).get_user_detail("g1", "u1")["profile"] == {"real_name": "张三"}
+    assert migrate_clears(str(db_path), str(audit)) == [("g1", "u1")]
+    with sqlite3.connect(str(db_path)) as connection:
+        assert connection.execute("SELECT profile_json FROM players").fetchone()[0] == "{}"
+    assert migrate_clears(str(db_path), str(audit), apply=True) == [("g1", "u1")]
+    assert migrate_clears(str(db_path), str(audit), apply=True) == []
+    assert SQLiteService(str(db_path)).get_user_detail("g1", "u1")["profile"] == {}
+    with sqlite3.connect(str(db_path)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM profile_updates").fetchone()[0] == 1
+        connection.execute("UPDATE players SET profile_json='{}'")
+    audit.write_text(audit.read_text(encoding="utf-8") + "2026-05-23T12:00:00 | actor=admin | action=profile.update | target=g1/u1 | result=ok\n", encoding="utf-8")
+    assert migrate_clears(str(db_path), str(audit), apply=True) == []
 
 
 def test_group_password_is_hashed_and_verified(tmp_path):
@@ -232,12 +274,13 @@ def test_dashboard_profile_edit_merges_refresh_that_committed_after_form_load(tm
     assert {key: value for key, value in result["personality_profile"].items() if not key.startswith("_profile_")} == {
         "style": "refreshed", "interests": "摄影", "background": "manual detail",
     }
-    assert result["personality_profile"]["_profile_manual_message_rowid"] == 1
     conn = sqlite3.connect(str(db_path))
     history = conn.execute(
         "SELECT old_profile, new_profile, trigger_message FROM profile_updates ORDER BY rowid DESC LIMIT 1"
     ).fetchone()
     conn.close()
     assert json.loads(history[0]) == refreshed
-    assert json.loads(history[1]) == result["personality_profile"]
+    stored_history = json.loads(history[1])
+    assert stored_history["_profile_manual_message_rowid"] == 1
+    assert {key: value for key, value in stored_history.items() if not key.startswith("_profile_")} == result["personality_profile"]
     assert history[2] == "dashboard_edit"

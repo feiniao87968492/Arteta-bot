@@ -120,6 +120,11 @@ async function main() {
   global.fetch = async () => fetchResponse;
 
   const client = loadModule(compile('src/api/client.ts', 'ts'), {});
+  fetchResponse = { status: 409, ok: false, json: async () => ({ detail: '档案已被更新，请重新加载后保存。' }) };
+  let conflict = '';
+  await client.apiPost('/api/groups/g1/users/u1/profile', {}).catch(error => { conflict = error.message; });
+  check(conflict === '档案已被更新，请重新加载后保存。', 'profile conflict must surface FastAPI detail');
+  fetchResponse = { status: 200, ok: true, json: async () => ({ ok: true, data: { token: 'fresh-token' } }) };
   const loginHooks = createHooks();
   let successfulLogins = 0;
   const login = loadModule(compile('src/pages/LoginPage.tsx', 'tsx'), {

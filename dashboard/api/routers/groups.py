@@ -100,7 +100,7 @@ def list_users(group_id: str, x_group_password: str = Header("", alias="X-Group-
     return ok(_service().list_users(group_id))
 
 
-@router.get("/{group_id}/users/{user_id}")
+@router.get("/{group_id}/users/{user_id}", dependencies=[Depends(require_verified_auth)])
 def user_detail(group_id: str, user_id: str, x_group_password: str = Header("", alias="X-Group-Password")):
     _require_group_access(group_id, x_group_password)
     return ok(_service().get_user_detail(group_id, user_id))

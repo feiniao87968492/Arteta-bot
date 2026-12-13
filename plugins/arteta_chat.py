@@ -81,6 +81,7 @@ from plugins.arteta_agent.tools.qq_actions import send_pending_mood_emojis
 from plugins.arteta_agent.ui_preferences import apply_text_preferences
 from plugins.arteta_agent.behavior_policy import format_group_policies
 from plugins.arteta_agent.profile_refresh import (
+    load_effective_profile,
 bounded_display_profile,
     ProfileRefreshService,
     ProfileRefreshPolicy,
@@ -89,6 +90,7 @@ bounded_display_profile,
     parse_profile,
     resolve_profile_refresh_policy,
 )
+from plugins.arteta_agent.profile_provider import generate_profile
 try:
     from duckduckgo_search import DDGS
     HAS_WEB_SEARCH = True
@@ -1103,47 +1105,10 @@ async def update_user_profile(user_id: str, group_id: str, nickname: str, level:
     service = _get_profile_refresh_service(group_id)
 
     async def generate(snapshot):
-        rows = list(reversed(snapshot["rows"]))
-        recent_messages = "\n".join(
-            "[%s] %s" % (datetime.fromtimestamp(row[1]).strftime("%m-%d %H:%M"), row[0])
-            for row in rows
+        return await generate_profile(
+            snapshot, get_prompt, PROFILE_ANALYSIS_PROMPT, (nickname, level, favorability),
+            int(time.time()), httpx.AsyncClient, DEEPSEEK_API_URL, DEEPSEEK_API_KEY, DEEPSEEK_MODEL,
         )
-        prompt = get_prompt(
-            "profile.analysis",
-            PROFILE_ANALYSIS_PROMPT,
-            variables={
-                "current_profile": snapshot["prompt_profile"],
-                "count": len(rows),
-                "recent_messages": recent_messages,
-                "nickname": nickname,
-                "level": level,
-                "favorability": favorability,
-                "now": int(time.time()),
-                "total_count": snapshot["message_count"],
-            },
-        )
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            response = await client.post(
-                DEEPSEEK_API_URL,
-                headers={"Authorization": "Bearer %s" % DEEPSEEK_API_KEY},
-                json={
-                    "model": DEEPSEEK_MODEL,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0.3,
-                    "max_tokens": 600,
-                    "response_format": {"type": "json_object"},
-                },
-            )
-        if response.status_code != 200:
-            raise RuntimeError("profile provider returned HTTP %s" % response.status_code)
-        raw = response.json()["choices"][0]["message"]["content"].strip()
-        match = re.search(r"\{[\s\S]*\}", raw)
-        if not match:
-            raise ValueError("profile provider returned no JSON object")
-        value = json.loads(match.group(0))
-        if not isinstance(value, dict):
-            raise ValueError("profile provider returned invalid JSON object")
-        return value
 
     return await service.refresh(
         user_id, group_id, generate, explicit=explicit, nickname=nickname,
@@ -1162,10 +1127,9 @@ async def update_user_profile_safely(user_id: str, group_id: str, nickname: str,
 async def refresh_profile_if_eligible(user_id: str, group_id: str, nickname: str,
                                       level: str, favorability: int):
     try:
-        if await should_update_profile(user_id, group_id):
-            return await update_user_profile_safely(
-                user_id, group_id, nickname, level, favorability,
-            )
+        return await update_user_profile_safely(
+            user_id, group_id, nickname, level, favorability,
+        )
     except Exception as exc:
         logger.warning("[Profile] detached eligibility failed: %s", type(exc).__name__)
     return False
@@ -1178,11 +1142,7 @@ async def get_profile_section(user_id: str, group_id: str) -> str:
             (user_id, group_id)
         ) as cursor:
             row = await cursor.fetchone()
-
-    if not row or not row[0] or row[0] == '{}':
-        return ""
-
-    profile = bounded_display_profile(parse_profile(row[0]))
+        profile = bounded_display_profile(await load_effective_profile(db, user_id, group_id, row[0] if row else None))
 
     if not has_displayable_profile(profile):
         return ""
@@ -1429,8 +1389,9 @@ async def get_user_profile(user_id: str, group_id: str) -> dict:
                 profile["level"] = row[1]
                 profile["favorability"] = row[2]
                 profile["last_seen"] = row[3]
-                if row[4] and row[4] != '{}':
-                    profile["personality_profile"] = bounded_display_profile(parse_profile(row[4]))
+        profile["personality_profile"] = bounded_display_profile(
+            await load_effective_profile(db, user_id, group_id, row[4] if row else None)
+        )
 
         # 获取历史昵称（最近10个）
         async with db.execute(

@@ -102,6 +102,55 @@ def test_profile_write_accepts_actual_login_token(monkeypatch, tmp_path):
     assert client.delete("/api/groups/g1/users/u1/profile", headers=headers).status_code == 200
 
 
+def test_history_detail_requires_verified_token_and_respects_readonly_and_password(monkeypatch, tmp_path):
+    from dashboard.api.services.sqlite_service import SQLiteService
+
+    client, headers, db_path = _client(monkeypatch, tmp_path, readonly=True)
+    with sqlite3.connect(str(db_path)) as connection:
+        connection.execute("UPDATE players SET profile_json='{}'")
+        connection.execute("CREATE TABLE profile_updates(user_id TEXT,group_id TEXT,new_profile TEXT,timestamp INTEGER)")
+        connection.execute("INSERT INTO profile_updates VALUES('u1','g1','{\"real_name\":\"张三\"}',1)")
+    route = "/api/groups/g1/users/u1"
+    for invalid in ({}, {"Authorization": "Bearer invalid"}):
+        assert client.get(route, headers=invalid).status_code == 401
+    assert client.get(route, headers=headers).json()["data"]["profile"] == {"real_name": "张三"}
+    SQLiteService(str(db_path)).set_group_password("g1", "group-password")
+    assert client.get(route, headers=headers).status_code == 403
+    assert client.get(route, headers={**headers, "X-Group-Password": "group-password"}).status_code == 200
+    assert client.delete(route + "/profile", headers=headers).status_code == 403
+
+
+def test_nonlocal_unset_public_rejects_development_signed_profile_token(monkeypatch, tmp_path):
+    from jose import jwt
+    from dashboard.api.config import DEV_SECRET_KEY
+
+    client, _headers, db_path = _client(monkeypatch, tmp_path)
+    monkeypatch.setenv("DASHBOARD_HOST", "0.0.0.0")
+    monkeypatch.setenv("DASHBOARD_PUBLIC", "false")
+    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
+    forged = jwt.encode({"sub": "admin"}, DEV_SECRET_KEY, algorithm="HS256")
+    headers = {"Authorization": "Bearer " + forged}
+    route = "/api/groups/g1/users/u1"
+    assert client.get(route, headers=headers).status_code == 500
+    assert client.post(route + "/profile", headers=headers, json={"profile": {}, "base_profile": {}}).status_code == 500
+    assert client.delete(route + "/profile", headers=headers).status_code == 500
+    with sqlite3.connect(str(db_path)) as connection:
+        assert json.loads(connection.execute("SELECT profile_json FROM players").fetchone()[0]) == {"personality": "冷静"}
+
+
+def test_default_loopback_dev_login_remains_usable_for_verified_profiles(monkeypatch, tmp_path):
+    client, _headers, _db_path = _client(monkeypatch, tmp_path)
+    for key in ("DASHBOARD_HOST", "DASHBOARD_PUBLIC", "DASHBOARD_SECRET_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("DASHBOARD_ADMIN_PASSWORD", "local-password")
+    assert client.post("/api/auth/login", json={"password": "wrong"}).status_code == 401
+    login = client.post("/api/auth/login", json={"password": "local-password"})
+    headers = {"Authorization": "Bearer " + login.json()["data"]["token"]}
+    assert client.get("/api/groups/g1/users/u1", headers=headers).status_code == 200
+    assert client.post("/api/groups/g1/users/u1/profile", headers=headers, json={"profile": {"personality": "稳重"}, "base_profile": {"personality": "冷静"}}).status_code == 200
+    assert client.delete("/api/groups/g1/users/u1/profile", headers=headers).status_code == 200
+
+
 def test_delete_user_profile_endpoint_clears_profile_json(monkeypatch, tmp_path):
     client, headers, db_path = _client(monkeypatch, tmp_path)
 
@@ -115,7 +164,8 @@ def test_delete_user_profile_endpoint_clears_profile_json(monkeypatch, tmp_path)
     conn = sqlite3.connect(str(db_path))
     stored = conn.execute("SELECT profile_json FROM players WHERE group_id = ? AND user_id = ?", ("g1", "u1")).fetchone()[0]
     conn.close()
-    assert json.loads(stored) == {"_profile_cleared": True}
+    assert json.loads(stored)["_profile_cleared"] is True
+    assert len(json.loads(stored)["_profile_revision"]) == 32
 
 
 def test_profile_edit_rejects_missing_baseline_or_conflicting_refresh(monkeypatch, tmp_path):

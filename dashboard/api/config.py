@@ -74,7 +74,10 @@ def get_settings() -> DashboardSettings:
 
 
 def validate_public_settings(settings: DashboardSettings) -> None:
-    if settings.public and not settings.secret_key:
+    exposed = settings.public or settings.host not in ("127.0.0.1", "localhost", "::1")
+    if exposed and not settings.secret_key:
         raise RuntimeError("DASHBOARD_SECRET_KEY is required when DASHBOARD_PUBLIC=true")
-    if settings.public and settings.secret_key == DEV_SECRET_KEY:
+    if exposed and settings.secret_key == DEV_SECRET_KEY:
         raise RuntimeError("DASHBOARD_SECRET_KEY must not use the development fallback when DASHBOARD_PUBLIC=true")
+    if exposed and len(settings.secret_key) < 32:
+        raise RuntimeError("DASHBOARD_SECRET_KEY must contain at least 32 characters for externally reachable sensitive operations")

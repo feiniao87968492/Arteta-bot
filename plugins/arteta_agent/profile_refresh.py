@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import logging
@@ -32,6 +33,7 @@ CREATE TABLE IF NOT EXISTS profile_refresh_state (
     PRIMARY KEY (user_id, group_id)
 )
 """
+_PENDING_RECHECKS = {}
 
 
 @dataclass(frozen=True)
@@ -95,6 +97,31 @@ def profile_was_cleared(raw):
     return isinstance(value, dict) and value.get("_profile_cleared") is True
 
 
+def effective_profile(raw, historical=None):
+    if profile_was_cleared(raw):
+        return {}
+    return parse_profile(raw) or parse_profile(historical)
+
+
+def public_profile(profile):
+    return {key: value for key, value in profile.items() if not key.startswith("_profile_")}
+
+
+async def load_effective_profile(db, user_id, group_id, raw):
+    historical = None
+    if not parse_profile(raw) and not profile_was_cleared(raw):
+        async with db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='profile_updates'") as cursor:
+            exists = await cursor.fetchone()
+        if exists:
+            async with db.execute(
+                "SELECT new_profile FROM profile_updates WHERE user_id=? AND group_id=? "
+                "ORDER BY timestamp DESC, rowid DESC LIMIT 1", (user_id, group_id),
+            ) as cursor:
+                row = await cursor.fetchone()
+            historical = row[0] if row else None
+    return effective_profile(raw, historical)
+
+
 def bounded_display_profile(profile):
     if not isinstance(profile, dict) or profile.get("_profile_cleared") is True:
         return {}
@@ -135,6 +162,11 @@ def _profile_items(value):
     return set(_profile_values(value))
 
 
+def _positive_interest_values(value):
+    positive_prefix = re.split(r"不喜欢|不爱|讨厌|并非|不是|不再|曾经|以前", value, maxsplit=1)[0]
+    return _profile_values(positive_prefix)
+
+
 def normalize_profile_nicknames(value, limit=32):
     if not isinstance(value, list):
         return []
@@ -173,9 +205,9 @@ def _meaningful_fact_details(messages, profile, policy):
                 known_values = _confirmed_items(profile.get(field, ""), field)
                 if field in SINGLE_VALUE_PROFILE_FIELDS:
                     known_values = {_normalized(profile.get(field, ""))}
-                fact_values = _profile_values(match.group(1)) if field == "interests" else [_normalized(match.group(1))]
+                fact_values = _positive_interest_values(match.group(1)) if field == "interests" else [_normalized(match.group(1))]
                 for value in fact_values:
-                    if not value or value in known_values:
+                    if not value or value in known_values or re.search(r"不喜欢|不爱|讨厌|并非|不是|不再|曾经|以前", value):
                         continue
                     fingerprint = field + ":" + hashlib.sha256((field + ":" + value).encode("utf-8")).hexdigest()
                     if fingerprint not in [item[0] for item in details]:
@@ -227,10 +259,13 @@ def _reconcile_current_age(existing, incoming):
     def strip_age(item):
         if not isinstance(item, str):
             return item
-        return re.sub(
-            r"(?:我)?(?:今年)?\s*(?<!\d)(\d{1,3}岁)(?:了)?(?=$|[；;，,。\s])",
-            lambda match: match.group(0) if match.group(1) in incoming_ages else "", item,
-        ).strip(" ；;，,")
+        parts = re.split(r"([；;，,。])", item)
+        for index in range(0, len(parts), 2):
+            clause = parts[index]
+            if re.fullmatch(r"\s*(?:我)?(?:今年|现在|目前)?\s*\d{1,3}岁(?:了)?\s*", clause):
+                if not any(age in clause for age in incoming_ages):
+                    parts[index] = ""
+        return "".join(parts).strip(" ；;，,。")
 
     if isinstance(existing, list):
         return [item for item in (strip_age(item) for item in existing) if item != ""]
@@ -405,7 +440,7 @@ class ProfileRefreshService(object):
         self.policy = policy or ProfileRefreshPolicy()
         self.clock = clock or time.time
 
-    async def _snapshot(self, db, user_id, group_id, now, create_missing=False, nickname=""):
+    async def _snapshot(self, db, user_id, group_id, now, create_missing=False, nickname="", retained=None):
         async with db.execute(
             "SELECT message, timestamp, rowid FROM messages WHERE user_id = ? AND group_id = ? "
             "ORDER BY id DESC LIMIT ?", (user_id, group_id, self.policy.max_messages),
@@ -418,6 +453,7 @@ class ProfileRefreshService(object):
             "WHERE user_id = ? AND group_id = ?", (user_id, group_id),
         ) as cursor:
             player = await cursor.fetchone()
+        created_player = player is None
         if player is None:
             if not create_missing:
                 return None
@@ -437,20 +473,20 @@ class ProfileRefreshService(object):
             "FROM profile_refresh_state WHERE user_id = ? AND group_id = ?", (user_id, group_id),
         ) as cursor:
             state = await cursor.fetchone()
-        profile = parse_profile(player[0])
-        if not profile and not profile_was_cleared(player[0]):
-            async with db.execute(
-                "SELECT new_profile FROM profile_updates WHERE user_id = ? AND group_id = ? "
-                "ORDER BY timestamp DESC, rowid DESC LIMIT 1", (user_id, group_id),
-            ) as cursor:
-                historical = await cursor.fetchone()
-            if historical:
-                profile = parse_profile(historical[0])
+        profile = await load_effective_profile(db, user_id, group_id, player[0])
         manual_rowid = profile.get("_profile_manual_message_rowid", 0)
         if isinstance(manual_rowid, bool) or not isinstance(manual_rowid, int):
             manual_rowid = 0
         if not create_missing:
             rows = [row for row in rows if row[2] > manual_rowid]
+        if retained and retained[0] == profile.get("_profile_revision") and not profile_was_cleared(player[0]):
+            retained_rows = [row for row in retained[1] if row[2] > manual_rowid]
+            retained_ids = {row[2] for row in retained_rows}
+            rows = (retained_rows + [row for row in rows if row[2] not in retained_ids])[:self.policy.max_messages]
+        fact_rows = [
+            (str(row[0] or "")[:self.policy.max_message_chars], row[1], row[2]) for row in rows
+            if meaningful_fact_hashes([row[0]], profile, self.policy)
+        ][:self.policy.max_fact_hashes]
         bounded_rows = []
         budget = max(0, self.policy.max_context_chars - 2)
         for message, timestamp, message_rowid in rows:
@@ -471,6 +507,8 @@ class ProfileRefreshService(object):
         profile_budget = min(4000, max(2, self.policy.max_context_chars - message_chars))
         return {
             "raw_profile": player[0], "profile": profile, "rows": bounded_rows,
+            "created_player": created_player,
+            "retained": (profile.get("_profile_revision"), fact_rows),
             "cleared": profile_was_cleared(player[0]),
             "nickname": player[1], "level": player[2], "favorability": player[3],
             "prompt_profile": _bounded_profile_json(profile, profile_budget),
@@ -499,7 +537,34 @@ class ProfileRefreshService(object):
             )
             return False
 
-    async def refresh(self, user_id, group_id, generate, explicit=False, nickname=""):
+    def _schedule_recheck(self, user_id, group_id, generate, snapshot, now, lease_until):
+        key = (str(self.db_path), user_id, group_id)
+        if not snapshot["facts"]:
+            return
+        pending = _PENDING_RECHECKS.get(key)
+        if pending:
+            revision, rows = snapshot["retained"]
+            prior_revision, prior_rows = pending["retained"]
+            ids = {row[2] for row in rows}
+            if revision == prior_revision:
+                rows += [row for row in prior_rows if row[2] not in ids]
+            pending["retained"] = (revision, rows[:self.policy.max_messages])
+            return
+        if len(_PENDING_RECHECKS) >= 256:
+            return
+        delay = max(1, lease_until - now, self.policy.cooldown_seconds)
+        pending = {"retained": snapshot["retained"]}
+
+        async def recheck():
+            await asyncio.sleep(delay)
+            await self.refresh(user_id, group_id, generate, _allow_recheck=False, _retained=pending["retained"])
+
+        task = asyncio.create_task(recheck())
+        pending["task"] = task
+        _PENDING_RECHECKS[key] = pending
+        task.add_done_callback(lambda completed: _PENDING_RECHECKS.pop(key, None))
+
+    async def refresh(self, user_id, group_id, generate, explicit=False, nickname="", _allow_recheck=True, _retained=None):
         now = int(self.clock())
         token = uuid.uuid4().hex
         group_claim_key = "private:" + str(user_id) if group_id == "private" else group_id
@@ -510,10 +575,15 @@ class ProfileRefreshService(object):
                 await db.execute("CREATE INDEX IF NOT EXISTS idx_messages_user_group_id ON messages(user_id, group_id, id)")
                 await db.execute("BEGIN IMMEDIATE")
                 snapshot = await self._snapshot(
-                    db, user_id, group_id, now, create_missing=explicit, nickname=nickname,
+                    db, user_id, group_id, now, create_missing=explicit, nickname=nickname, retained=_retained,
                 )
                 if not snapshot or not refresh_reason(snapshot, self.policy, now, explicit):
-                    await db.commit()
+                    if snapshot and not explicit and _allow_recheck and snapshot["state"]["lease_until"] > now:
+                        self._schedule_recheck(user_id, group_id, generate, snapshot, now, snapshot["state"]["lease_until"])
+                    if snapshot and not snapshot["created_player"]:
+                        await db.commit()
+                    else:
+                        await db.rollback()
                     return False
                 await db.execute(
                     "INSERT OR IGNORE INTO profile_refresh_group_state (group_id) VALUES (?)", (group_claim_key,),
@@ -526,7 +596,12 @@ class ProfileRefreshService(object):
                 if group_state[1] > now or (
                     group_state[0] and now - group_state[0] < self.policy.group_cooldown_seconds
                 ):
-                    await db.commit()
+                    if not explicit and _allow_recheck and group_state[1] > now:
+                        self._schedule_recheck(user_id, group_id, generate, snapshot, now, group_state[1])
+                    if snapshot["created_player"]:
+                        await db.rollback()
+                    else:
+                        await db.commit()
                     return False
                 await db.execute(
                     "UPDATE profile_refresh_group_state SET last_attempt_at = ?, lease_until = ?, attempt_token = ? "

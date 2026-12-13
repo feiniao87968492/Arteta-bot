@@ -9,6 +9,8 @@ import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+from plugins.arteta_agent.profile_refresh import effective_profile, public_profile
+
 
 FAVOR_LEVEL_THRESHOLDS = [
     ("看台内鬼", -50),
@@ -191,30 +193,18 @@ class SQLiteService:
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def _latest_profile_update(self, conn, group_id: str, user_id: str) -> Dict[str, Any]:
+    def _latest_profile_update(self, conn, group_id: str, user_id: str) -> Optional[str]:
         if not self._table_exists(conn, "profile_updates"):
-            return {}
+            return None
         row = conn.execute(
             "SELECT new_profile FROM profile_updates WHERE group_id = ? AND user_id = ? ORDER BY timestamp DESC, rowid DESC LIMIT 1",
             (group_id, user_id),
         ).fetchone()
-        if not row or not row[0]:
-            return {}
-        try:
-            return json.loads(row[0])
-        except ValueError:
-            return {"raw": row[0]}
+        return row[0] if row else None
 
     def _effective_profile(self, conn, group_id, user_id, raw_profile):
-        try:
-            profile = json.loads(raw_profile or "{}")
-        except (TypeError, ValueError):
-            return {"raw": raw_profile} if raw_profile else {}
-        if not isinstance(profile, dict):
-            return {}
-        if profile.get("_profile_cleared") is True:
-            return {}
-        return profile or self._latest_profile_update(conn, group_id, user_id)
+        historical = self._latest_profile_update(conn, group_id, user_id)
+        return effective_profile(raw_profile, historical)
 
     def get_user_detail(self, group_id: str, user_id: str) -> Dict[str, Any]:
         with self._connect() as conn:
@@ -256,6 +246,9 @@ class SQLiteService:
             personality_profile = self._effective_profile(
                 conn, group_id, user_id, user_dict.get("profile_json") if user_dict else None,
             )
+            personality_profile = public_profile(personality_profile)
+            if user_dict:
+                user_dict.pop("profile_json", None)
         detail = {
             "user_id": user_id,
             "current_nickname": user_dict.get("nickname", "") if user_dict else "",
@@ -400,10 +393,11 @@ class SQLiteService:
             )
             if not any(not key.startswith("_profile_") for key in merged_profile):
                 merged_profile = {}
-            if merged_profile == current_profile and (merged_profile or raw_profile == '{"_profile_cleared": true}'):
+            if public_profile(merged_profile) == public_profile(current_profile):
                 conn.commit()
                 return self.get_user_detail(group_id, user_id)
             if merged_profile:
+                merged_profile["_profile_revision"] = secrets.token_hex(16)
                 merged_profile["_profile_manual_edit_at"] = int(time.time())
                 if self._table_exists(conn, "messages"):
                     message_row = conn.execute(
@@ -412,7 +406,7 @@ class SQLiteService:
                     ).fetchone()
                     merged_profile["_profile_manual_message_rowid"] = message_row[0]
             serialized = json.dumps(merged_profile, ensure_ascii=False)
-            stored_profile = serialized if merged_profile else '{"_profile_cleared": true}'
+            stored_profile = serialized if merged_profile else json.dumps({"_profile_cleared": True, "_profile_revision": secrets.token_hex(16)})
             if existing:
                 conn.execute(
                     "UPDATE players SET profile_json = ? WHERE group_id = ? AND user_id = ? AND profile_json IS ?",
@@ -491,7 +485,7 @@ class SQLiteService:
                 )
             conn.execute(
                 "UPDATE players SET profile_json = ? WHERE group_id = ? AND user_id = ?",
-                ('{"_profile_cleared": true}', group_id, user_id),
+                (json.dumps({"_profile_cleared": True, "_profile_revision": secrets.token_hex(16)}), group_id, user_id),
             )
             conn.commit()
         return self.get_user_detail(group_id, user_id)

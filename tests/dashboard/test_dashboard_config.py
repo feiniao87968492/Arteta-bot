@@ -70,6 +70,18 @@ def test_validate_public_settings_allows_local_dev_without_secret(monkeypatch):
     validate_public_settings(settings)
 
 
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.168.1.5"])
+@pytest.mark.parametrize("secret", ["", "short"])
+def test_nonloopback_bind_requires_strong_secret_even_without_public_flag(monkeypatch, host, secret):
+    monkeypatch.setenv("DASHBOARD_HOST", host)
+    monkeypatch.setenv("DASHBOARD_PUBLIC", "false")
+    monkeypatch.setenv("DASHBOARD_SECRET_KEY", secret)
+    with pytest.raises(RuntimeError, match="DASHBOARD_SECRET_KEY"):
+        validate_public_settings(get_settings())
+    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "randomly-configured-test-secret-32-characters")
+    validate_public_settings(get_settings())
+
+
 def test_dashboard_settings_include_prompts_file(monkeypatch, tmp_path):
     prompts_file = tmp_path / "prompts.json"
 

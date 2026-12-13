@@ -272,6 +272,26 @@ def test_display_profile_bounds_each_field_total_and_internal_metadata():
     assert len(profile["background"]) == 5000
 
 
+@pytest.mark.parametrize("historical", ['{"real_name":"张三"}', "not-json", "[]", "{}"])
+def test_sync_and_async_effective_profile_readers_use_same_validation(tmp_path, historical):
+    import aiosqlite
+    from dashboard.api.services.sqlite_service import SQLiteService
+    from plugins.arteta_agent.profile_refresh import load_effective_profile
+
+    db_path = tmp_path / "profiles.db"
+    make_db(db_path, messages=["普通闲聊"])
+    with sqlite3.connect(str(db_path)) as connection:
+        connection.execute("INSERT INTO profile_updates VALUES(1,'u1','g1','{}',?,'legacy',1)", (historical,))
+        synchronous = SQLiteService(str(db_path))._effective_profile(connection, "g1", "u1", "{}")
+
+    async def read():
+        async with aiosqlite.connect(str(db_path)) as connection:
+            return await load_effective_profile(connection, "u1", "g1", "{}")
+
+    assert asyncio.run(read()) == synchronous
+    assert synchronous == ({"real_name": "张三"} if historical.startswith('{"real_name"') else {})
+
+
 def test_agent_profile_formatter_hides_clear_markers_and_bounds_large_fields():
     from plugins.arteta_agent.tools.profile import _format_profile
 
@@ -715,7 +735,7 @@ def test_group_refresh_budget_serializes_independent_workers_and_isolates_groups
         first = workers.submit(lambda: asyncio.run(service(db_path).refresh("u1", "g1", blocking_generate)))
         try:
             assert started.wait(5)
-            assert not asyncio.run(service(db_path).refresh("u2", "g1", generate, explicit=True))
+            assert not asyncio.run(service(db_path, clock=lambda: NOW + 61).refresh("u2", "g1", generate, explicit=True))
             assert asyncio.run(service(db_path).refresh("u4", "g2", generate, explicit=True))
         finally:
             release.set()
@@ -1089,23 +1109,223 @@ def test_profile_tool_reports_readable_identity_failure(monkeypatch):
 def test_concurrent_profile_refresh_uses_lease_to_call_provider_once(tmp_path):
     db_path = tmp_path / "profiles.db"
     make_db(db_path, {"personality": "开朗", "last_profile_update": NOW - 90000}, ["普通闲聊"])
-    profile_service = service(db_path)
+    current = [NOW]
+    profile_service = service(db_path, clock=lambda: current[0], policy=ProfileRefreshPolicy(cooldown_seconds=60))
     provider_calls = []
 
-    async def generate(snapshot):
-        provider_calls.append(snapshot)
-        await asyncio.sleep(0.05)
-        return {"interests": "音乐"}
-
     async def run_both():
-        return await asyncio.gather(
-            profile_service.refresh("u1", "g1", generate),
-            profile_service.refresh("u1", "g1", generate),
-        )
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def generate(snapshot):
+            provider_calls.append(snapshot)
+            entered.set()
+            await release.wait()
+            return {"interests": "音乐"}
+
+        running = asyncio.create_task(profile_service.refresh("u1", "g1", generate))
+        await entered.wait()
+        current[0] += 61
+        try:
+            assert not await profile_service.refresh("u1", "g1", generate)
+            assert not await profile_service.eligible("u1", "g1")
+        finally:
+            release.set()
+        return [False, await running]
 
     results = asyncio.run(run_both())
     assert sorted(results) == [False, True]
     assert len(provider_calls) == 1
+
+
+@pytest.mark.parametrize("statement", ["我平时喜欢摄影和不喜欢徒步", "我平时喜欢摄影和讨厌跑步", "我喜欢摄影和不爱游泳", "我平时喜欢摄影和不喜欢徒步和跑步"])
+def test_negated_interest_items_do_not_trigger_refresh(statement):
+    assert meaningful_fact_hashes([statement], {"interests": "摄影"}, ProfileRefreshPolicy()) == []
+
+
+def test_historical_quick_deploy_fails_before_any_import_or_network():
+    import subprocess
+    import sys
+
+    result = subprocess.run(
+        [sys.executable, "-I", "deploy/deploy_quick.py"],
+        cwd=str(Path(__file__).resolve().parents[1]), capture_output=True, text=True,
+    )
+    assert result.returncode != 0
+    assert "image-only quick deploy is disabled" in result.stderr
+    assert "ModuleNotFoundError" not in result.stderr
+
+
+def test_profile_service_provider_and_dashboard_reader_import_without_nonebot():
+    import subprocess
+    import sys
+
+    result = subprocess.run(
+        [sys.executable, "-c", "import sys; import plugins.arteta_agent.profile_refresh; import plugins.arteta_agent.profile_provider; import dashboard.api.services.sqlite_service; assert 'nonebot' not in sys.modules; assert 'plugins.arteta_chat' not in sys.modules"],
+        cwd=str(Path(__file__).resolve().parents[1]), capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_profile_policy_contention_has_short_shared_busy_budget(tmp_path, monkeypatch):
+    import time
+    from plugins.arteta_agent import behavior_policy
+
+    path = tmp_path / "policy.db"
+    monkeypatch.setenv("ARTETA_AGENT_BEHAVIOR_POLICY_DB_PATH", str(path))
+    monkeypatch.setenv("ARTETA_AGENT_BEHAVIOR_POLICY_PATH", str(tmp_path / "absent.json"))
+    behavior_policy.set_group_policy("g1", "reply.profile_refresh.interval_seconds", 3600)
+    with sqlite3.connect(str(path)) as connection:
+        connection.execute("BEGIN EXCLUSIVE")
+        connection.execute("UPDATE behavior_policies SET value_json='3600'")
+        started = time.monotonic()
+        policy = resolve_profile_refresh_policy("g1")
+        assert time.monotonic() - started < 0.5
+        assert policy.interval_seconds in (3600, 86400)
+        connection.rollback()
+
+
+@pytest.mark.parametrize("old", ["曾经20岁，刚去伦敦；今年28岁", "回忆过去20岁；今年28岁", "20岁时，第一次去北京；今年28岁", "以前20岁。住在上海；今年28岁"])
+def test_historical_ages_followed_by_punctuation_are_preserved(old):
+    saved = merge_profile({"background": old}, {"background": "今年29岁"}, NOW, 1)["background"]
+    assert "20岁" in saved
+    assert "28岁" not in saved
+    assert "29岁" in saved
+
+
+def test_repeated_clear_invalidates_explicit_refresh_from_clear_marker(tmp_path, monkeypatch):
+    from dashboard.api.services.sqlite_service import SQLiteService
+
+    db_path = tmp_path / "profiles.db"
+    make_db(db_path, {"_profile_cleared": True}, ["我叫张三"])
+    dashboard = SQLiteService(str(db_path))
+    monkeypatch.setattr(dashboard, "get_user_detail", lambda *args: {})
+    dashboard.delete_user_profile("g1", "u1")
+    with sqlite3.connect(str(db_path)) as connection:
+        first_marker = connection.execute("SELECT profile_json FROM players").fetchone()[0]
+
+    async def generate(snapshot):
+        assert snapshot["raw_profile"] == first_marker
+        dashboard.delete_user_profile("g1", "u1")
+        return {"real_name": "张三"}
+
+    assert not asyncio.run(service(db_path).refresh("u1", "g1", generate, explicit=True))
+    with sqlite3.connect(str(db_path)) as connection:
+        second_marker = connection.execute("SELECT profile_json FROM players").fetchone()[0]
+        assert second_marker != first_marker
+        assert json.loads(second_marker)["_profile_cleared"] is True
+        assert connection.execute("SELECT COUNT(*) FROM profile_updates").fetchone()[0] == 0
+        assert connection.execute("SELECT last_success_at FROM profile_refresh_state").fetchone()[0] == 0
+
+
+def test_group_cooldown_rejection_does_not_create_missing_player(tmp_path):
+    db_path = tmp_path / "profiles.db"
+    make_db(db_path, messages=["我叫张三"])
+
+    async def generate(snapshot):
+        return {"real_name": "张三"}
+
+    assert asyncio.run(service(db_path).refresh("u1", "g1", generate, explicit=True))
+    with sqlite3.connect(str(db_path)) as connection:
+        connection.execute("INSERT INTO messages VALUES(2,'u2','g1','我叫李四',?)", (NOW,))
+    assert not asyncio.run(service(db_path).refresh("u2", "g1", generate, explicit=True))
+    with sqlite3.connect(str(db_path)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM players WHERE user_id='u2'").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM profile_refresh_state WHERE user_id='u2'").fetchone()[0] == 0
+
+
+def test_automatic_refresh_persists_initial_daily_baseline_without_precheck(tmp_path):
+    db_path = tmp_path / "profiles.db"
+    make_db(db_path, messages=["普通闲聊"])
+    current = [NOW]
+    calls = []
+
+    async def generate(snapshot):
+        calls.append(snapshot)
+        return {"personality": "稳重"}
+
+    profile_service = service(db_path, clock=lambda: current[0])
+    assert not asyncio.run(profile_service.refresh("u1", "g1", generate))
+    assert calls == []
+    with sqlite3.connect(str(db_path)) as connection:
+        assert connection.execute("SELECT observed_at FROM profile_refresh_state").fetchone()[0] == NOW
+    current[0] += 86400
+    assert asyncio.run(profile_service.refresh("u1", "g1", generate))
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("manual_change", ["", "edit", "clear"])
+def test_concurrent_new_fact_gets_one_bounded_recheck_after_cooldown(tmp_path, monkeypatch, manual_change):
+    from plugins.arteta_agent import profile_refresh
+
+    db_path = tmp_path / "profiles.db"
+    make_db(db_path, messages=["我叫张三"])
+    current = [NOW]
+    profile_service = service(db_path, clock=lambda: current[0])
+    calls = []
+
+    async def run():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        timer_entered = asyncio.Event()
+        timer_release = asyncio.Event()
+
+        async def bounded_sleep(delay):
+            assert delay == 600
+            timer_entered.set()
+            await timer_release.wait()
+
+        monkeypatch.setattr(profile_refresh.asyncio, "sleep", bounded_sleep)
+
+        async def generate(snapshot):
+            calls.append(snapshot)
+            if len(calls) == 1:
+                entered.set()
+                await release.wait()
+                return {"real_name": "张三"}
+            assert current[0] >= NOW + 600
+            assert any("摄影" in row[0] for row in snapshot["rows"])
+            return {"interests": "摄影"}
+
+        running = asyncio.create_task(profile_service.refresh("u1", "g1", generate))
+        await entered.wait()
+        with sqlite3.connect(str(db_path)) as connection:
+            connection.execute("INSERT INTO messages VALUES(2,'u1','g1','我平时喜欢摄影',?)", (NOW,))
+        for _ in range(4):
+            assert not await profile_service.refresh("u1", "g1", generate)
+        await timer_entered.wait()
+        assert len(profile_refresh._PENDING_RECHECKS) == 1
+        pending = next(iter(profile_refresh._PENDING_RECHECKS.values()))["task"]
+        with sqlite3.connect(str(db_path)) as connection:
+            for index in range(3, 35):
+                connection.execute("INSERT INTO messages VALUES(?,'u1','g1','普通闲聊',?)", (index, NOW))
+        release.set()
+        assert await running
+        assert len(calls) == 1
+        if manual_change:
+            from dashboard.api.services.sqlite_service import SQLiteService
+
+            dashboard = SQLiteService(str(db_path))
+            monkeypatch.setattr(dashboard, "get_user_detail", lambda *args: {})
+            if manual_change == "clear":
+                dashboard.delete_user_profile("g1", "u1")
+            else:
+                with sqlite3.connect(str(db_path)) as connection:
+                    baseline = json.loads(connection.execute("SELECT profile_json FROM players").fetchone()[0])
+                dashboard.update_user_profile("g1", "u1", {**baseline, "interests": "音乐"}, base_profile=baseline)
+        current[0] += 600
+        timer_release.set()
+        await pending
+        assert len(calls) == (1 if manual_change else 2)
+        assert not profile_refresh._PENDING_RECHECKS
+
+    asyncio.run(run())
+    with sqlite3.connect(str(db_path)) as connection:
+        saved = json.loads(connection.execute("SELECT profile_json FROM players").fetchone()[0])
+        if manual_change == "clear":
+            assert saved["_profile_cleared"] is True
+        else:
+            assert saved["interests"] == ("音乐" if manual_change else "摄影")
 
 
 def test_dashboard_edit_during_generation_rejects_stale_refresh_and_keeps_history(tmp_path, monkeypatch):

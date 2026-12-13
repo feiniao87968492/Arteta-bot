@@ -1,4 +1,8 @@
 """Quick deploy: base64 encode files, upload via SSH, restart via supervisor."""
+raise SystemExit(
+    "Historical image-only quick deploy is disabled: use the documented full runtime rollout "
+    "and drain old profile writers first (Docs/dev/simplification-08-profiles.md)."
+)
 import paramiko, os, time, base64
 
 HOST = os.environ.get("ARTETA_DEPLOY_HOST", "")

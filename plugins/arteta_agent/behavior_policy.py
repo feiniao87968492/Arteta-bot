@@ -103,9 +103,9 @@ def _use_sqlite_store() -> bool:
 def _connect_sqlite():
     path = _sqlite_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), timeout=30.0, isolation_level=None)
+    conn = sqlite3.connect(str(path), timeout=0.05, isolation_level=None)
     conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=30000")
+    conn.execute("PRAGMA busy_timeout=50")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS behavior_policies (

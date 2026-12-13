@@ -88,10 +88,10 @@ requests by the same person.
   user-requested regeneration may intentionally reconsider earlier messages.
   A real edit resets previous fact fingerprints, so a later restatement can be
   assessed against the corrected profile rather than a stale pre-edit hash.
-- Dashboard profile POST and DELETE now require `require_verified_auth` in
+- Dashboard profile GET detail, POST and DELETE require `require_verified_auth` in
   addition to the existing readonly and group-password checks. Clients must
-  log in and supply the returned bearer token. Other Dashboard routes are not
-  changed by this task. Unchanged saves do not append SQLite audit rows or move
+  log in and supply the returned bearer token. Unchanged saves, including an
+  empty `{}` profile or clear marker, do not append SQLite audit rows or move
   the manual-edit baseline; genuine changes retain the existing audit history.
 - Affirmative current-age replacements reconcile obsolete current-age text
   while retaining unrelated background and historical age-event details.
@@ -118,10 +118,81 @@ constraint, not a claim of cross-version locking. No deployment is performed
 by task 08.
 
 Shared integration: task 06 must retain the three admin-only policy keys and
-SQLite claim rows; task 07/auth integration must preserve verified-token profile
-write/delete dependencies; task 02 should retain the thin profile command
+SQLite claim rows and the 50ms shared SQLite busy budget; task 08 has a merge
+dependency on task 06's canonical store. The existing store's timeout is aligned
+with that budget here without a second policy service or worker pool.
+Task 07/auth integration must preserve verified-token profile
+read/write/delete dependencies; task 02 should retain the thin profile command
 adapter when consolidating management commands. Task 09 chat changes must
 preserve detached eligibility and the bounded profile projection.
+
+## Current review follow-up
+
+- `effective_profile` defines one pure current/history read contract, shared by
+  the async refresh/chat readers and Dashboard SQLite adapter. Clear markers
+  win over history. Public Dashboard profile dictionaries omit all `_profile_`
+  keys, and the raw `players.profile_json` is not duplicated in the public user
+  object. Raw JSON and revision remain private for CAS, scheduling and audit.
+- Every deliberate clear stores a fresh server-owned `_profile_revision`.
+  Clearing an already-cleared profile invalidates an in-flight explicit refresh
+  even in the same second. Manual edits also advance this revision; unchanged
+  saves are true no-ops. Rejected claims roll back missing-player initialization.
+- Interest detection rejects negated items before hashing. Current-age
+  reconciliation changes only standalone current-age clauses; historical event
+  ages followed by punctuation survive.
+- Automatic refresh goes directly through the service's atomic eligibility and
+  claim path. A lease collision with meaningful facts may retain one bounded
+  recheck per database/user/group in this process. Further collisions coalesce
+  at most 20 bounded fact rows into that task; at most 256 tasks may exist. The
+  recheck waits at least the automatic cooldown and observed lease, reloads the
+  database, enforces both claims/cooldowns again, and cannot enqueue a successor.
+  Retained rows survive ordinary chatter pushing them beyond the latest-message
+  window, but manual edits invalidate their revision/baseline and clears disable
+  them. This is a bounded best-effort timer, not a durable retry queue; process
+  restart or exceeding the cap leaves the normal daily/next-message path.
+- Provider prompt/HTTP/JSON orchestration lives in the pure injected
+  `profile_provider.py`; chat supplies configuration and identity through a
+  thin adapter. No provider call is made during local verification.
+- The existing frontend API parser surfaces FastAPI string `detail`, so a 409
+  preserves the reload guidance already rendered by the profile editor.
+
+### Legacy clear evidence and rollout files
+
+Old `{}` plus nonempty history is inherently ambiguous: it may be an intentional
+legacy clear or a history-only record. No automatic heuristic erases that history.
+Before cutover, operators with retained successful Dashboard audit evidence can
+run `python tools/migrate_profile_clears.py --db <database> --audit <audit-log>`
+for a dry run, then add `--apply` after inspection. Run with the original runtime
+timezone because old audit timestamps are local wall-clock values. The utility
+accepts only each target's latest successful profile action being a delete,
+rejects histories newer than or equal to the delete, adds a unique clear marker
+only to still-empty current rows, and never removes history. Missing/ambiguous
+evidence retains the supported history fallback; do not fabricate clear intent.
+This task only tests temporary databases and does not migrate user runtime data.
+
+`deploy/deploy_quick.py` is a historical three-file image hotfix script, not a
+complete runtime deployment. It now fails closed before importing SSH libraries
+or touching the network. Supported full rollout must include the changed chat,
+`plugins/arteta_profile.py`, `plugins/arteta_agent/profile_refresh.py`,
+`profile_provider.py`, `behavior_policy.py`, Agent profile/policy tools,
+Dashboard config/security/groups/SQLite modules, and rebuilt frontend assets.
+Use the normal complete source/release manifest; do not extend the old fixed
+three-file list as an implicit dependency resolver. Drain old writers as stated
+above. No deployment script is executed by this task.
+
+### Authentication configuration
+
+Default `DASHBOARD_HOST=127.0.0.1`, `DASHBOARD_PUBLIC=false` development keeps
+the existing verified login/token behavior without requiring a new secret.
+Configured nonloopback binding, or `DASHBOARD_PUBLIC=true`, reuses the existing
+settings validation and requires a configured non-development secret of at
+least 32 characters. Starting uvicorn with a separate `--host` argument does
+not rewrite Dashboard settings. A reverse proxy or externally bound server
+must set `DASHBOARD_PUBLIC=true` (or the matching nonloopback DASHBOARD_HOST)
+and a strong signing secret; leaving loopback settings while publishing through
+a proxy violates this configuration contract. Client forwarding headers do not
+grant trust or change this contract. Profile detail remains verified in readonly
+mode; readonly denies edits/deletes and group passwords remain additional gates.
 
 ## Verification
 
@@ -130,12 +201,12 @@ preservation, permission, cooldown, failure-retry, and concurrency behavior.
 
 Review-fix verification (2026-12-13):
 
-- Focused profile, chat-command, registry, behavior-policy, Dashboard SQLite and
-  group API suites: 361 passed in 18.56s in the latest follow-up.
+- Focused profile, chat-command, registry, behavior-policy-store and complete
+  Dashboard suites: 521 passed in 31.97s on the final review-fix implementation.
 - Changed Python files parse with Python 3.8 AST grammar; annotations are also
-  checked for unsupported builtin generic/union expressions.
-- Previous-head Dashboard `npm exec -- vite build`: passed; this follow-up
-  changes no frontend files.
+  checked for unsupported builtin generic/union expressions (21 Python files
+  across this PR, including the new provider and evidence migration utility).
+- Dashboard `npm exec -- vite build`: passed after the shared error-parser change.
 - Previous-head Dashboard `npx tsc --noEmit`: blocked by the unchanged
   `src/pages/DocsPage.tsx:56` (`string | Promise<string>` passed as `string`).
   No unrelated documentation-page change is included in this task.

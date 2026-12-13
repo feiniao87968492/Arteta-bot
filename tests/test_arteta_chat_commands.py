@@ -478,7 +478,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
                     connection.execute("CREATE TABLE players(user_id TEXT, group_id TEXT, profile_json TEXT)")
                     connection.execute("INSERT INTO players VALUES ('u1', 'g1', '{}')")
                 connection.close()
-                for malformed in (None, 123, "not-a-list", [None, {}, 7, "有效别名"]):
+                for malformed in (None, 123, "not-a-list", {"unexpected": True}, [None, {"unexpected": True}, 7, "有效别名"]):
                     legacy = {"real_name": "张三", "nicknames": malformed}
                     with sqlite3.connect(arteta_chat.DB_PATH) as connection:
                         connection.execute("UPDATE players SET profile_json=?", (json.dumps(legacy),))
@@ -487,6 +487,8 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
                     context = asyncio.run(arteta_chat.get_profile_section("u1", "g1"))
                     self.assertIn("张三", context)
                     self.assertNotIn("not-a-list", context)
+                    for invalid in ("123", "None", "{}", "7", "unexpected"):
+                        self.assertNotIn(invalid, context)
 
                     async def fake_profile(*args):
                         return {
@@ -499,6 +501,8 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
                     asyncio.run(arteta_chat.handle_profile(None, event))
                     self.assertIn("张三", captured[-1])
                     self.assertNotIn("not-a-list", captured[-1])
+                    for invalid in ("123", "None", "{}", "7", "unexpected"):
+                        self.assertNotIn(invalid, captured[-1])
         finally:
             restore_modules(previous)
 
@@ -513,6 +517,40 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
 
             self.assertEqual(86400, service.policy.interval_seconds)
             self.assertEqual(600, service.policy.cooldown_seconds)
+        finally:
+            restore_modules(previous)
+
+    def test_chat_context_and_agent_reader_share_history_profile_without_metadata(self):
+        import json
+        import sqlite3
+        import tempfile
+        import aiosqlite
+
+        real_aiosqlite = aiosqlite
+        arteta_chat, previous = load_arteta_chat_module()
+        try:
+            arteta_chat.aiosqlite = real_aiosqlite
+            with tempfile.TemporaryDirectory() as temp_dir:
+                arteta_chat.DB_PATH = str(Path(temp_dir) / "profiles.db")
+                with sqlite3.connect(arteta_chat.DB_PATH) as connection:
+                    connection.execute("CREATE TABLE players(user_id TEXT,group_id TEXT,nickname TEXT,level TEXT,favorability INTEGER,last_seen INTEGER,profile_json TEXT)")
+                    connection.execute("CREATE TABLE profile_updates(user_id TEXT,group_id TEXT,new_profile TEXT,timestamp INTEGER)")
+                    connection.execute("CREATE TABLE nicknames(user_id TEXT,group_id TEXT,nickname TEXT,first_seen INTEGER,last_seen INTEGER)")
+                    connection.execute("CREATE TABLE messages(user_id TEXT,group_id TEXT,message TEXT,timestamp INTEGER)")
+                    connection.execute("INSERT INTO players VALUES('u1','g1','球员','青训生',0,0,'{}')")
+                    connection.execute("INSERT INTO profile_updates VALUES('u1','g1',?,1)", (json.dumps({"real_name": "张三", "nicknames": [123, None, "有效别名"], "_profile_revision": "private"}),))
+                connection.close()
+                context = asyncio.run(arteta_chat.get_profile_section("u1", "g1"))
+                profile = asyncio.run(arteta_chat.get_user_profile("u1", "g1"))
+                self.assertIn("张三", context)
+                self.assertIn("有效别名", context)
+                self.assertNotIn("123", context)
+                self.assertEqual({"real_name": "张三", "nicknames": ["有效别名"]}, profile["personality_profile"])
+                with sqlite3.connect(arteta_chat.DB_PATH) as connection:
+                    connection.execute("UPDATE players SET profile_json='{\"_profile_cleared\":true}'")
+                connection.close()
+                self.assertEqual("", asyncio.run(arteta_chat.get_profile_section("u1", "g1")))
+                self.assertEqual({}, asyncio.run(arteta_chat.get_user_profile("u1", "g1"))["personality_profile"])
         finally:
             restore_modules(previous)
 
