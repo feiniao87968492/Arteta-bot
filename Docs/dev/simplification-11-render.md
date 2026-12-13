@@ -652,3 +652,46 @@ a nonexistent validation DTO name or snapshot paths outside their producer
 roots; corrected fixtures preserve the enforced boundary. No production guard
 was weakened. The actual trace caller fixture also now supplies new_trace when
 enabling that previously untested path. No live/browser/deployment operations.
+
+## Follow-up to 4b166d6 review
+
+Remote link snapshots reject routed `data:` requests and count every routed
+resource against the existing twenty-request limit. Fulfilled responses also
+carry a restrictive Content-Security-Policy: default deny, HTTP(S) images/fonts,
+HTTP(S) and inline styles, and no base URL override. This matters because a
+browser can decode inline data resources without issuing an interceptable
+network request. Data assets are unnecessary for this external-page snapshot
+adapter; ordinary Cream rendering retains its separate local-vendor/inline-asset
+contract. No public fetch, Host/TLS pinning, or redirect boundary changes.
+Offline route tests cover both small and large data resources, resource budget
+exhaustion, no uncontrolled browser continuation/fetch, and the actual fulfilled
+root response CSP. They do not claim a live Chromium memory stress test.
+
+The actual chat history writer now returns explicit `False` when it skips a
+private/missing group or style-only empty body, and still returns the committed
+row ID on success. AcceptedReplyReceipt honors that refusal and skips vector
+memory. Existing callbacks that return None retain their compatibility success
+semantics; the production writer no longer uses that ambiguous return for a
+skipped write. Temporary SQLite tests deliver an accepted image, then exercise
+the real writer with empty red/scale markup or visible text: empty bodies leave
+the prior user history intact and never call memory; visible bodies commit a
+row and record the accepted original source. Transport acceptance is unchanged.
+
+Executed JavaScript template tests discover optional Node with shutil.which and
+skip explicitly when unavailable. Where Node exists they still execute the real
+packaged marked/template code; a no-Node regression verifies both skip paths.
+Node is an optional test interpreter, not a new bot runtime dependency.
+
+The suggestion to store memory before rendering remains inapplicable. Current
+AGENTS.md/CLAUDE.md already describe accepted-only history followed by memory;
+the quoted base revision describes an obsolete flow. Moving the write earlier
+would store rejected/undelivered content and violate the established delivery
+contract. Existing zero-accepted and partial-prefix tests remain mandatory.
+
+Validation for this follow-up: focused rendering/history/link/context selection
+**181 passed in18.83s**; complete prior603 plus six new cases **609 passed
+in129.07s**, with only existing Pydantic/Pillow warnings. The complete-PR
+Python3.8 grammar/annotation/asyncio-API audit passes37 files on host Python3.10;
+offline template/tactical-board verifier passes2 cases, report
+`artifacts/verify/20261213-235121/report.json`. No native Python3.8, live browser,
+network, provider, QQ, production-data or deployment execution is claimed.

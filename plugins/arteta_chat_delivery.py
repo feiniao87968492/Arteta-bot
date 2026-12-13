@@ -63,8 +63,8 @@ class AcceptedReplyReceipt:
         history_saved = self.record_history is None
         if self.parts:
             try:
-                await self.record_history("".join(self.parts), self.timestamp)
-                history_saved = True
+                persisted = await self.record_history("".join(self.parts), self.timestamp)
+                history_saved = persisted is not False
             except Exception as error:
                 self.result.recording_failures += 1
                 self.log("[RecentContext] accepted reply history write failed group={0}: {1}".format(self.group_id, type(error).__name__))

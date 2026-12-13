@@ -21,6 +21,7 @@ MAX_LINKS = 3
 MAX_SNAPSHOT_TEXT_CHARS = 6000
 DOCUMENT_EXTENSIONS = (".pdf", ".docx")
 SNAPSHOT_VIEWPORT = {"width": 1365, "height": 900}
+SNAPSHOT_CSP = "default-src 'none'; img-src http: https:; style-src http: https: 'unsafe-inline'; font-src http: https:; base-uri 'none'"
 
 
 URL_RE = re.compile(r"https?://[^\s<>'\"\]\)）}]+", re.I)
@@ -109,11 +110,8 @@ async def _capture_page_screenshot(url: str, fetched=None) -> bytes:
     async def safe_request(route):
         nonlocal requests
         request_url = route.request.url
-        if request_url.startswith("data:"):
-            await route.continue_()
-            return
         requests += 1
-        if requests > 20 or route.request.method != "GET":
+        if requests > 20 or route.request.method != "GET" or request_url.lower().startswith("data:"):
             await route.abort()
             return
         try:
@@ -121,6 +119,7 @@ async def _capture_page_screenshot(url: str, fetched=None) -> bytes:
             content = fetched if is_root else await web_access._fetch_url(request_url)
             await route.fulfill(
                 body=content["text"], content_type=content.get("content_type") or "text/html",
+                headers={"Content-Security-Policy": SNAPSHOT_CSP},
             )
         except Exception:
             await route.abort()

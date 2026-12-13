@@ -1337,10 +1337,10 @@ def _strip_context_style_tags(message: str, trim=True) -> str:
 
 async def save_bot_reply_to_daily_messages(bot_id: str, group_id: str, nickname: str, message: str, row_id=None, timestamp=None):
     if not group_id or group_id == "private":
-        return
+        return False
     clean_message = _strip_context_style_tags(message, trim=row_id is None)
     if not clean_message:
-        return
+        return False
 
     now = int(time.time()) if timestamp is None else int(timestamp)
     async with aiosqlite.connect(DB_PATH) as db:

@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import threading
 from types import SimpleNamespace
@@ -19,6 +20,93 @@ from plugins.arteta_agent.tools import image, link_analysis, render, document
 from plugins.arteta_agent.tools.web import fetch
 from plugins.arteta_reply_delivery import ReplyDeliveryResult
 from test_historical_properties import selected_functions
+
+
+@pytest.mark.parametrize("payload_size", [1, 100000])
+def test_snapshot_blocks_data_decoding_and_counts_data_towards_resource_limit(monkeypatch, payload_size):
+    root = "https://public.example/page"
+    page, browser = AsyncMock(), AsyncMock()
+    browser.new_page.return_value = page
+    page.screenshot.return_value = b"png"
+    handlers, requests = [], []
+    fetched = {"url": root, "text": '<img src="data:image/png;base64,AAAA">', "content_type": "text/html"}
+
+    async def install(pattern, handler):
+        handlers.append(handler)
+
+    async def navigate(url, **kwargs):
+        targets = [root] + ["data:image/png;base64," + "A" * payload_size] * 19 + [root + "/extra.css"]
+        for target in targets:
+            request = AsyncMock()
+            request.request.url = target
+            request.request.method = "GET"
+            await handlers[0](request)
+            requests.append(request)
+
+    page.route.side_effect = install
+    page.goto.side_effect = navigate
+    monkeypatch.setattr(arteta_render, "_get_browser", AsyncMock(return_value=browser))
+    fetch_url = AsyncMock(side_effect=AssertionError("data or over-budget URL must not be fetched"))
+    monkeypatch.setattr(link_analysis.web_access, "_fetch_url", fetch_url)
+    assert asyncio.run(link_analysis._capture_page_screenshot(root, fetched=fetched)) == b"png"
+    requests[0].fulfill.assert_awaited_once()
+    policy = requests[0].fulfill.call_args.kwargs["headers"]["Content-Security-Policy"]
+    assert "default-src 'none'" in policy and "data:" not in policy
+    assert "img-src http: https:" in policy and "font-src http: https:" in policy
+    for request in requests[1:]:
+        request.abort.assert_awaited_once()
+        request.fulfill.assert_not_awaited()
+    for request in requests:
+        request.continue_.assert_not_awaited()
+    fetch_url.assert_not_awaited()
+    page.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("answer,persisted", [("[red][/red]", False), ("[scale=2][/scale]", False), ("[red]visible[/red]", True)])
+def test_actual_history_skip_prevents_vector_memory_without_persisted_row(tmp_path, answer, persisted):
+    import sqlite3
+    import time
+    import aiosqlite
+
+    path = tmp_path / "accepted-history.db"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE daily_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT, group_id TEXT, nickname TEXT, message TEXT, timestamp INTEGER)")
+        db.execute("INSERT INTO daily_messages VALUES (1,'user','group','User','question',1)")
+    functions = selected_functions("plugins/arteta_chat.py", ["_strip_context_style_tags", "save_bot_reply_to_daily_messages"], {
+        "aiosqlite": aiosqlite, "time": time, "re": re, "DB_PATH": str(path),
+    })
+    memory = AsyncMock()
+    ctx = ToolContext(None, None, "user", "group")
+
+    async def history(text, timestamp):
+        return await functions["save_bot_reply_to_daily_messages"]("bot", "group", "Arteta", text, row_id=0, timestamp=timestamp)
+
+    async def main(record):
+        record(answer)
+        return SimpleNamespace(delivery=ReplyDeliveryResult(images_sent=1))
+
+    result = asyncio.run(arteta_chat_delivery.deliver_chat_reply(
+        ctx, answer, [], [], main, AsyncMock(), AsyncMock(), lambda path: None,
+        lambda: True, history, memory,
+    ))
+    assert result.complete and result.images_sent == 1 and result.recording_failures == 0
+    with sqlite3.connect(path) as db:
+        rows = db.execute("SELECT user_id,message FROM daily_messages ORDER BY id").fetchall()
+    assert rows == ([("user", "question"), ("bot", "visible")] if persisted else [("user", "question")])
+    if persisted:
+        memory.assert_awaited_once_with(answer)
+    else:
+        memory.assert_not_awaited()
+
+
+def test_javascript_template_checks_skip_when_node_is_unavailable(monkeypatch):
+    from test_render_review_fixes import test_template_formula_payload_is_escaped_by_executed_javascript
+
+    monkeypatch.setattr(shutil, "which", lambda executable: None)
+    with pytest.raises(pytest.skip.Exception, match="Node is optional"):
+        test_actual_marked_template_escapes_raw_html_but_keeps_styles_code_table_formula(False, False)
+    with pytest.raises(pytest.skip.Exception, match="Node is optional"):
+        test_template_formula_payload_is_escaped_by_executed_javascript()
 
 
 @pytest.mark.parametrize("producer", ["render", "screenshot", "snapshot_fallback"])
@@ -350,6 +438,9 @@ def test_attacker_page_marker_cannot_register_foreign_image(tmp_path, monkeypatc
 @pytest.mark.parametrize("with_math", [False, True])
 @pytest.mark.parametrize("preprocessed", [False, True])
 def test_actual_marked_template_escapes_raw_html_but_keeps_styles_code_table_formula(with_math, preprocessed):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node is optional for executing the packaged JavaScript regression")
     body = '<img src=x onerror="globalThis.pwned=1"><svg onload="globalThis.pwned=1"></svg>\n\n[bad](javascript:alert(1))\n\n[red]safe[/red]\n\n<span class="arsenal-custom-color" style="color: green">green</span> <span class="arsenal-custom-color" style="color: #abc">hex</span> <span class="arsenal-scale" style="font-size: 2em">large</span>\n\n|a|b|\n|-|-|\n|1|2|\n\n```js\nconst value = 1;\n```'
     if with_math:
         body += '\n\n$x<y$'
@@ -368,7 +459,7 @@ const result = contentNode.innerHTML;
 if (/<(?:img|svg)\b/i.test(result) || /href="javascript:/i.test(result) || globalThis.pwned) throw Error(result);
 for (const expected of ['arsenal-red','style="color: green"','style="color: #abc"','style="font-size: 2em"','<table>','<code class="language-js">']) if (!result.includes(expected)) throw Error(result);
 """
-    subprocess.run(["node", "-e", harness + script + assertion], check=True, capture_output=True)
+    subprocess.run([node, "-e", harness + script + assertion], check=True, capture_output=True)
 
 
 @pytest.mark.parametrize("accepted", [0, 4, 100])
