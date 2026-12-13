@@ -8,6 +8,17 @@ from pathlib import Path
 
 
 LOCK_TIMEOUT_SECONDS = 0.05
+LEGACY_SOURCE_MAX_BYTES = 4 * 1024 * 1024
+
+
+def read_legacy_bytes(path):
+    with path.open("rb") as stream:
+        if os.fstat(stream.fileno()).st_size > LEGACY_SOURCE_MAX_BYTES:
+            raise OSError("legacy policy source exceeds byte limit")
+        content = stream.read(LEGACY_SOURCE_MAX_BYTES + 1)
+    if len(content) > LEGACY_SOURCE_MAX_BYTES:
+        raise OSError("legacy policy source exceeds byte limit")
+    return content
 
 
 def is_busy_error(error):
@@ -28,7 +39,7 @@ def sqlite_path() -> Path:
         if candidate == legacy:
             candidate = legacy.with_name(legacy.name + ".sqlite3")
     else:
-        candidate = Path.cwd() / "config" / "agent_behavior_policy.db"
+        candidate = Path(__file__).resolve().parents[3] / "config" / "agent_behavior_policy.db"
         for variable in ("ARTETA_AGENT_UI_PREFS_PATH", "ARTETA_AGENT_TOOL_POLICY_PATH"):
             if os.environ.get(variable):
                 candidate = Path(os.environ[variable]).with_name("agent_behavior_policy.db")
@@ -40,7 +51,7 @@ def sqlite_path() -> Path:
 
 
 def legacy_paths():
-    root = Path.cwd() / "config"
+    root = Path(__file__).resolve().parents[3] / "config"
     return [
         ("behavior", Path(os.environ.get("ARTETA_AGENT_BEHAVIOR_POLICY_PATH") or root / "agent_behavior_policy.json")),
         ("ui", Path(os.environ.get("ARTETA_AGENT_UI_PREFS_PATH") or root / "agent_ui_preferences.json")),
@@ -89,12 +100,12 @@ def sync_backup_directory(directory):
 def preserve_legacy_backup(path, content):
     backup = path.with_name(path.name + ".bak")
     if backup.exists():
-        if backup.read_bytes() == content:
+        if read_legacy_bytes(backup) == content:
             sync_backup_directory(path.parent)
             return backup
         backup = path.with_name(path.name + ".bak." + hashlib.sha256(content).hexdigest())
         if backup.exists():
-            if backup.read_bytes() != content:
+            if read_legacy_bytes(backup) != content:
                 raise OSError("legacy content-addressed backup does not match source")
             sync_backup_directory(path.parent)
             return backup
@@ -105,14 +116,14 @@ def preserve_legacy_backup(path, content):
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
-        if temporary.read_bytes() != content:
+        if read_legacy_bytes(temporary) != content:
             raise OSError("legacy backup verification failed")
         try:
             os.link(str(temporary), str(backup))
         except FileExistsError:
-            if backup.read_bytes() != content:
+            if read_legacy_bytes(backup) != content:
                 return preserve_legacy_backup(path, content)
-        if backup.read_bytes() != content:
+        if read_legacy_bytes(backup) != content:
             raise OSError("legacy backup verification failed")
         sync_backup_directory(path.parent)
         return backup

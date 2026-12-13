@@ -11,7 +11,13 @@ from ..permissions import policy_admin_allowed
 from ..registry import ToolSpec, ensure_tool
 
 
+def _require_policy_context(ctx):
+    if (ctx.extra or {}).get("public_information_only") or (ctx.extra or {}).get("dashboard_simulation"):
+        raise PermissionError("read-only public context cannot access scoped behavior policy tools")
+
+
 def show_behavior_policy(ctx: ToolContext) -> str:
+    _require_policy_context(ctx)
     return behavior_policy.format_group_policies(ctx.group_id, include_metadata=True)
 
 
@@ -25,6 +31,7 @@ def update_behavior_policy(
     mode=None,
     renew: bool = False,
 ) -> str:
+    _require_policy_context(ctx)
     is_policy_admin = policy_admin_allowed(ctx)
     key = behavior_policy.validate_policy_key(key)
     parsed_value = behavior_policy.parse_policy_value(value=value, value_json=value_json, key=key)

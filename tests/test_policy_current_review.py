@@ -1,9 +1,7 @@
 import asyncio
-import ast
 import json
 import sqlite3
 import time
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -223,29 +221,6 @@ def test_writer_contention_has_short_budget_and_keeps_wal_reads_available(action
     finally:
         writer.execute("ROLLBACK")
         writer.close()
-
-
-def test_actual_chat_style_forwarding_reaches_delivery_with_last_turn_snapshot():
-    policy.set_group_policy("one", "render.reply_body", {"bold": True}, ttl_turns=1)
-    policy.set_group_policy("one", "render.phrase_style", {"phrase": "focus", "color": "red"}, ttl_turns=1)
-    ctx = context()
-    prepared = service.prepare_agent_run([], ctx, None)
-    reply = service.finish_agent_run("focus", ctx, prepared)
-    source = Path("plugins/arteta_chat.py")
-    tree = ast.parse(source.read_text(encoding="utf-8"))
-    process = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "process_chat")
-    delayed = next(node for node in ast.walk(process) if isinstance(node, ast.AsyncFunctionDef) and node.name == "delayed_response")
-    calls = [node for node in ast.walk(delayed) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "apply_text_preferences"]
-    assert len(calls) == 1
-    snapshot = next(keyword for keyword in calls[0].keywords if keyword.arg == "snapshot")
-    assert isinstance(snapshot.value, ast.Call)
-    assert isinstance(snapshot.value.func, ast.Attribute)
-    assert snapshot.value.func.attr == "get"
-    assert isinstance(snapshot.value.args[0], ast.Constant)
-    assert snapshot.value.args[0].value == "render_policy_snapshot"
-    assert ui_preferences.apply_text_preferences(reply, "one", snapshot=ctx.extra["render_policy_snapshot"]) == "[bold][red]focus[/red][/bold]"
-    assert policy.get_group_policy("one", "render.reply_body") == {}
-    assert policy.get_phrase_styles("one") == []
 
 
 @pytest.mark.parametrize("admin", [False, True])

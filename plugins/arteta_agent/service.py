@@ -189,10 +189,16 @@ def prepare_agent_run(
     )
 
 
+def _policy_turn_is_simulation(ctx):
+    return bool((ctx.extra or {}).get("public_information_only") or (ctx.extra or {}).get("dashboard_simulation"))
+
+
 def finish_agent_run(value: str, ctx: ToolContext, prepared: PreparedAgentRun, consume=True) -> str:
     ctx.extra = dict(ctx.extra or {})
     ctx.extra["render_policy_snapshot"] = snapshot_text_preferences(ctx.group_id, prepared.policy_snapshot)
-    if consume:
+    if consume and _policy_turn_is_simulation(ctx):
+        ctx.extra["policy_turn_consumption"] = "not_consumed_simulation"
+    elif consume:
         try:
             consume_policy_turn_if_needed(ctx.group_id, prepared.consume_policy_turn, snapshot=prepared.expiring_policy_snapshot)
             ctx.extra["policy_turn_consumption"] = "consumed" if prepared.consume_policy_turn else "not_needed"
@@ -223,6 +229,11 @@ async def complete_policy_turn(ctx, snapshot, policy_turn=None):
             return
         policy_turn.attempted = True
     ctx.extra["policy_turn_consumption"] = "not_needed"
+    if _policy_turn_is_simulation(ctx):
+        ctx.extra["policy_turn_consumption"] = "not_consumed_simulation"
+        if policy_turn is not None:
+            policy_turn.status = ctx.extra["policy_turn_consumption"]
+        return
     expiring = snapshot["expiring"]
     if expiring["policies"] or expiring["phrases"]:
         guard = WriteGuard()

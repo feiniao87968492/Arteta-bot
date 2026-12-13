@@ -581,3 +581,46 @@ Final expanded prior702 plus new regression selection: **774 passed in 104.89s**
 After strengthening the permission-race witness with raw before/after evidence,
 that witness is rerun independently. Final commands, isolated verifier evidence,
 AST results and exact-head review state are recorded in PRIMARY result-06.json.
+
+The next review round closes the same boundaries at direct callers and SQLite
+mutation points. Deletion now needs explicit trusted hard override for active
+hard generic policies, the phrase collection, and linked highlight aliases;
+the checks and deletion share one transaction. Soft scoped deletion remains
+available. Every highlight patch, including color-only/scalar patches, checks
+the canonical target-names hard mode both at permission preflight and in the
+write transaction without rewriting that names row unnecessarily.
+
+Public-information and Dashboard simulation contexts cannot directly call the
+canonical policy show/update handlers or their UI compatibility adapter. Actual
+Dashboard chat still reads its selected group's policies/tool blocks, but its
+completion does not drain that live group's turn budgets. Both async logical
+completion and synchronous compatibility completion report
+`not_consumed_simulation`; regular QQ completion retains its existing rules.
+
+Legacy source and backup reads have a 4 MiB byte limit, checked before reading
+and after a bounded read to catch concurrent growth. Oversized initial sources
+remain unmarked and untouched for operator remediation. Oversized pending
+evidence or final source rechecks abort cutover; prior backup/pending evidence
+remains available and the import transaction rolls back. Mixed nested/direct
+UI or tool maps both migrate: canonical `policies` entries take precedence,
+then nested `targets`/`tools`, then distinct direct entries. Existing canonical
+SQLite rows retain precedence, migration remains once-only, and deleting an
+imported item does not resurrect it from JSON.
+
+An effective TTL shortening creates a new revision, including same-value
+generic policies and phrase rules. An older in-flight turn cannot consume that
+new budget. A same-value request that leaves effective TTL unchanged retains
+the original revision and never implicitly extends it. Existing tool-block
+weakening permission checks still apply.
+
+`tests/test_policy_nine_findings.py` covers these boundaries, actual Dashboard
+reply through registry/legacy loops, bounded migration failures and retained
+evidence. The production QQ delayed-response witness now executes both loop
+paths with one-turn and two-turn body styles plus a one-turn phrase style,
+asserting the exact text received by transport after completion. It replaces
+the earlier AST-only forwarding assertion and proves final-turn rendering
+uses the original snapshot even after its rows expire. Deployment already
+sets the identical explicit policy DB path for Bot and Dashboard Supervisor
+processes; an isolated two-process/different-cwd regression verifies shared
+on-disk visibility. This is source/configuration evidence, not a claim that
+production has been deployed or inspected.

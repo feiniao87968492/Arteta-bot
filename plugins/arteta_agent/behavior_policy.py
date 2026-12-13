@@ -101,7 +101,7 @@ def _weakens_tool_block(key, value, ttl, current_value, remaining):
 
 def policy_update_requires_admin(group_id, key, mode=None, ttl_turns=None, value=None):
     current = get_group_policy(group_id, key)
-    alias = _highlight_alias(key, value)
+    alias = "render.reply_body.target_names" if key == "render.reply_body.name_highlight" else _highlight_alias(key, value)
     if alias and get_group_policy(group_id, alias).get("mode", "soft") != "soft":
         return True
     if key == "render.phrase_style":
@@ -209,16 +209,22 @@ def _legacy_entries(kind, group):
         for key, item in policies.items():
             yield key, item
     if kind == "ui":
-        targets = group.get("targets", group)
-        if isinstance(targets, dict):
+        seen = set()
+        for targets in (group.get("targets", {}), group):
+            if not isinstance(targets, dict):
+                continue
             for target, value in targets.items():
-                if target in ALLOWED_TARGETS:
+                if target in ALLOWED_TARGETS and target not in seen:
+                    seen.add(target)
                     yield "render." + target, {"value": value, "source": "legacy_ui"}
     if kind == "tool":
-        blocks = group.get("tools", group)
-        if isinstance(blocks, dict):
+        seen = set()
+        for blocks in (group.get("tools", {}), group):
+            if not isinstance(blocks, dict):
+                continue
             for name, item in blocks.items():
-                if isinstance(item, dict) and "remaining_turns" in item:
+                if name not in seen and isinstance(item, dict) and "remaining_turns" in item:
+                    seen.add(name)
                     yield "tool." + name + ".disabled", {
                         "value": True, "ttl_turns": item["remaining_turns"],
                         "reason": item.get("reason", ""), "source": "legacy_tool",
@@ -248,19 +254,19 @@ def _migration_complete(conn, identity, path):
 
 def _migrate_source(conn, kind, path, identity):
     pending = conn.execute("SELECT backup_path, content_hash FROM behavior_policy_pending_sources WHERE source_path=?", (identity,)).fetchone()
-    if pending and hashlib.sha256(store.Path(pending[0]).read_bytes()).hexdigest() != pending[1]:
+    if pending and hashlib.sha256(store.read_legacy_bytes(store.Path(pending[0]))).hexdigest() != pending[1]:
         raise OSError("pending legacy backup verification failed")
-    if pending and path.exists() and hashlib.sha256(path.read_bytes()).hexdigest() != pending[1]:
+    if pending and path.exists() and hashlib.sha256(store.read_legacy_bytes(path)).hexdigest() != pending[1]:
         raise OSError("legacy source conflicts with pending backup; reconcile source before cutover")
     recovering = not path.exists() and pending is not None
     try:
         if recovering:
             backup = store.Path(pending[0])
-            content = backup.read_bytes()
+            content = store.read_legacy_bytes(backup)
             if hashlib.sha256(content).hexdigest() != pending[1]:
                 raise OSError("pending legacy backup verification failed")
         else:
-            content = path.read_bytes()
+            content = store.read_legacy_bytes(path)
         data = json.loads(content.decode("utf-8-sig"))
         if not isinstance(data, dict) or not isinstance(data.get("groups"), dict):
             raise ValueError("invalid legacy policy document")
@@ -296,7 +302,7 @@ def _migrate_source(conn, kind, path, identity):
         if recovering and path.exists():
             conn.execute("ROLLBACK")
             return False
-        if not recovering and path.read_bytes() != content:
+        if not recovering and store.read_legacy_bytes(path) != content:
             conn.execute("ROLLBACK")
             return False
         conn.execute("DELETE FROM behavior_policy_pending_sources WHERE source_path=?", (identity,))
@@ -436,8 +442,10 @@ def set_group_policy(group_id: str, key: str, value: Any, mode=None, ttl_turns=N
             item["ttl_turns"] = rule["ttl_turns"]
         return item
     with _transaction() as conn:
-        canonical_names = conn.execute("""SELECT value_json FROM behavior_policies WHERE group_id=? AND policy_key='render.reply_body.target_names'
+        canonical_names = conn.execute("""SELECT value_json, mode FROM behavior_policies WHERE group_id=? AND policy_key='render.reply_body.target_names'
             AND (remaining_turns IS NULL OR remaining_turns>0)""", (_group_id(group_id),)).fetchone() if key == "render.reply_body.name_highlight" else None
+        if canonical_names and canonical_names[1] != "soft" and not allow_hard_override:
+            raise PermissionError("hard highlight alias requires administrator permission")
         alias_row = conn.execute("""SELECT value_json, mode, reason, source, remaining_turns, revision
             FROM behavior_policies WHERE group_id=? AND policy_key=?
             AND (remaining_turns IS NULL OR remaining_turns>0)""", (_group_id(group_id), alias)).fetchone() if alias else None
@@ -473,7 +481,8 @@ def set_group_policy(group_id: str, key: str, value: Any, mode=None, ttl_turns=N
                 ttl = existing[2] or 0
             if not renew and ttl and existing[2] and existing[0] == mode and _stored_value_matches(existing[1], stored_value):
                 ttl = min(ttl, existing[2])
-                revision = existing[3]
+                if ttl == existing[2]:
+                    revision = existing[3]
         _insert_policy(conn, group_id, key, stored_value, mode, reason, source, ttl, revision=revision)
         if alias:
             if key == "render.reply_body.name_highlight":
@@ -556,10 +565,25 @@ def get_group_policy(group_id: str, key: str) -> Dict[str, Any]:
         conn.close()
 
 
-def delete_group_policy(group_id: str, key: str) -> bool:
+def delete_group_policy(group_id: str, key: str, allow_hard_override=False) -> bool:
     with _transaction() as conn:
         if key == "render.phrase_style":
+            if not allow_hard_override:
+                rows = conn.execute("""SELECT value_json, mode FROM behavior_phrase_styles WHERE group_id=?
+                    AND (remaining_turns IS NULL OR remaining_turns>0)""", (_group_id(group_id),)).fetchall()
+                if any(row[1] != "soft" or _repair_stored_style(row[0], allow_metadata=True).get("mode", "soft") != "soft" for row in rows):
+                    raise PermissionError("hard phrase style requires administrator permission")
             return bool(conn.execute("DELETE FROM behavior_phrase_styles WHERE group_id=?", (_group_id(group_id),)).rowcount)
+        protected = [key]
+        alias = "render.reply_body.target_names" if key == "render.reply_body.name_highlight" else _highlight_alias(key, None)
+        if alias:
+            protected.append(alias)
+        if not allow_hard_override:
+            for protected_key in protected:
+                row = conn.execute("""SELECT mode FROM behavior_policies WHERE group_id=? AND policy_key=?
+                    AND (remaining_turns IS NULL OR remaining_turns>0)""", (_group_id(group_id), protected_key)).fetchone()
+                if row and row[0] != "soft":
+                    raise PermissionError("hard policy requires administrator permission")
         cursor = conn.execute("DELETE FROM behavior_policies WHERE group_id=? AND policy_key=?", (_group_id(group_id), key))
         if key == "render.reply_body.target_names":
             row = conn.execute("""SELECT value_json, mode, reason, source, remaining_turns FROM behavior_policies
@@ -724,7 +748,8 @@ def set_phrase_style(group_id: str, phrase: str, value: Dict[str, Any], reason: 
             if not renew and current_mode == rule.get("mode", "soft") and _visible_phrase_style(current) == _visible_phrase_style(rule):
                 if ttl and row[2]:
                     ttl = min(ttl, row[2])
-                    revision = row[3]
+                    if ttl == row[2]:
+                        revision = row[3]
                 elif not ttl and row[2] is None:
                     revision = row[3]
         conn.execute("""INSERT OR REPLACE INTO behavior_phrase_styles (group_id, phrase, value_json, remaining_turns, mode, revision)

@@ -269,8 +269,10 @@ def test_context_free_public_current_info_uses_actual_runtime_and_no_group_stora
 
 @pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("case", ["retry", "renew", "outage", "silent"])
-def test_actual_qq_no_reply_outer_turn_consumes_once_after_final_answer(monkeypatch, legacy, case):
-    policy.set_group_policy("one", "render.reply_body", {"bold": True}, ttl_turns=2)
+@pytest.mark.parametrize("render_ttl", [1, 2])
+def test_actual_qq_no_reply_outer_turn_consumes_once_after_final_answer(monkeypatch, legacy, case, render_ttl):
+    policy.set_group_policy("one", "render.reply_body", {"bold": True}, ttl_turns=render_ttl)
+    policy.set_phrase_style("one", "generated", {"color": "red"}, ttl_turns=1)
     policy.set_group_policy("one", "emoji.enabled", False, ttl_turns=2)
     initial = policy.snapshot_policy_state("one")
     ctx = context()
@@ -337,11 +339,14 @@ def test_actual_qq_no_reply_outer_turn_consumes_once_after_final_answer(monkeypa
     asyncio.run(namespace["make_reply"]("level", 0)())
     assert errors == []
     assert len(calls) == (1 if case == "silent" else 2)
-    assert sent == ([] if case == "silent" else ["[bold]generated final answer[/bold]"])
+    assert sent == ([] if case == "silent" else ["[bold][red]generated[/red] final answer[/bold]"])
     assert ctx.extra["render_policy_snapshot"]["body"] == {"bold": True}
     assert policy.get_group_policy("one", "emoji.enabled")["ttl_turns"] == (2 if case == "outage" else 1)
     assert policy.get_group_policy("one", "trace.enabled")["ttl_turns"] == 4
-    assert policy.get_group_policy("one", "render.reply_body")["ttl_turns"] == (5 if case == "renew" else 2 if case == "outage" else 1)
+    body = policy.get_group_policy("one", "render.reply_body")
+    remaining = 5 if case == "renew" else render_ttl if case == "outage" else render_ttl - 1
+    assert body.get("ttl_turns", 0) == remaining
+    assert bool(policy.get_phrase_styles("one")) == (case == "outage")
     assert ctx.extra["policy_turn_consumption"] == ("not_consumed_unavailable" if case == "outage" else "consumed")
 
 
