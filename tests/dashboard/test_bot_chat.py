@@ -538,3 +538,42 @@ async def test_bot_chat_service_passes_deepseek_api_url_into_tool_config(monkeyp
     BotChatService()
 
     assert captured["deepseek_api_url"] == "http://127.0.0.1:3425/v1/chat/completions"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure", [PermissionError, FileNotFoundError])
+async def test_unreadable_environment_keeps_chat_and_vision_gateway_fallbacks(monkeypatch, failure):
+    from types import SimpleNamespace
+    from dashboard.api.services import bot_chat_service as chat
+
+    configured = {}
+    requests = []
+
+    def unavailable(*args):
+        raise failure("private-config-details")
+
+    class OfflineClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def post(self, url, **kwargs):
+            requests.append((url, kwargs))
+            return SimpleNamespace(status_code=200, json=lambda: {"choices": [{"message": {"content": "offline-answer"}}]})
+
+    monkeypatch.setattr(chat.EnvService, "_parse", unavailable)
+    monkeypatch.setattr(chat, "register_config", lambda **kwargs: configured.update(kwargs))
+    monkeypatch.setattr(chat.httpx, "AsyncClient", OfflineClient)
+    service = chat.BotChatService.__new__(chat.BotChatService)
+    service.settings = chat.get_settings()
+    service._configure_tools()
+    vision = chat._build_vision_config_from_env()
+    assert configured["model_gateway"].model == vision.vision_model
+    assert await chat.call_algo_llm("fixture", "problem") == "offline-answer"
+    assert len(requests) == 1
+    assert requests[0][0] == configured["model_gateway"].chat_url

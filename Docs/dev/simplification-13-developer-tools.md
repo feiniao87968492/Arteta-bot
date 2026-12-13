@@ -1,5 +1,17 @@
 # Task 13：开发运维 Agent 工具边界
 
+## 8b31421 后复审
+
+未配置 Dashboard 签名密钥的非公网开发进程使用进程内随机临时密钥，密码登录仍可用，公开的旧开发密钥不能伪造会话。显式设置旧开发密钥会被拒绝。重启或不同 worker 不共享临时会话；部署、多 worker 和 Verify 运维入口仍须设置独立生成的持久 `DASHBOARD_SECRET_KEY`。不新增可写策略授权。
+
+Verify 将过大整数时间戳作为无效数据处理：创建时间无效的任务不进入列表和最新报告候选；终态时间无效则保持 unknown/uncompleted，不能因此回收。配置读取消失/权限错误采用已有聊天与 Vision gateway fallback，Overview 继续返回其他摘要并给出脱敏配置不可用提示。POSIX 输出打开失败和最终撤权测试改在跨平台 `create_artifact_file` 边界注入，避免只 patch `builtins.open` 漏掉 dirfd 路径。
+
+小日志无需修改生产实现：`offset > 0 and os.read(...)` 的短路求值已保证零偏移时不消耗探测字节；新增空文件、单字节、短日志和恰好上限的实际读取断言。
+
+受支持 ECS 配置中 Bot 和 Dashboard 均以 `arteta` 账号运行（`deploy/deploy_ecs.sh` 的 BOT_USER 和两个 Supervisor user）。同 UID 多进程发现已有实际子进程测试；私有 `0700/0600` 是运维报告保密边界。本轮不增加不同 Unix 账号共享组/ACL 功能。运维日志和环境路径须由部署者置于本机受控文件系统；无法通过 Python 跨平台路径检查证明任意挂载永不阻塞，线程也不能安全终止内核阻塞调用。保留槽直到真正完成，远程挂载可用性限制仍需中央处置，不声称已消除。
+
+本轮完整 Agent/Verify 与相邻认证/配置选择：896 passed、5 skipped，35.38s；VerifyPage 实际异步组件 7 passed；隔离 `agent_registry`/`agent_permissions` verifier 14 passed；完整 PR 34 个 Python 文件通过 Python 3.8 grammar/annotation 静态检查。跳过项含本机不支持的 POSIX 行为，没有宣称原生 Python 3.8/Linux 验证。首轮 4 个测试失败已修正并包含于最终完整选择，旧结果不替代最终证据。没有运行实际线上运维任务或 QQ 动作。
+
 `read_logs`、`check_config`、`run_verify_suite` 保留注册信息和开发模式下的受控入口，默认不向模型提供 schema，直接执行也拒绝。日常运维使用经过认证的 Dashboard 日志、连通性检查和验证页面。
 
 ## 服务端配置

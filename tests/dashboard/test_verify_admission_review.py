@@ -188,7 +188,7 @@ def test_stream_in_separate_process_pins_finished_evidence(tmp_path):
     assert not run.exists()
 
 
-@pytest.mark.parametrize("created_at", [float("nan"), float("inf"), float("-inf"), "NaN", "Infinity"])
+@pytest.mark.parametrize("created_at", [float("nan"), float("inf"), float("-inf"), "NaN", "Infinity", 10 ** 400])
 def test_nonfinite_creation_dates_do_not_poison_task_listing(tmp_path, created_at):
     service = VerifyService(str(tmp_path))
     valid = owned_run(service)
@@ -198,6 +198,24 @@ def test_nonfinite_creation_dates_do_not_poison_task_listing(tmp_path, created_a
     result = service.list_runs()
     assert result == [{"run_id": valid.name, "status": "finished", "created_at": 1.0}]
     json.dumps(result, allow_nan=False)
+
+
+def test_overflowed_receipt_is_unknown_and_retained_while_valid_report_is_found(tmp_path):
+    service = VerifyService(str(tmp_path))
+    bad = owned_run(service)
+    receipt = {"returncode": 0, "finished_at": 10 ** 400}
+    (bad / "result.json").write_text(json.dumps(receipt), encoding="utf-8")
+    (bad / "run.json").write_text(json.dumps({"owner": verify_service.RUN_OWNER, "run_id": bad.name, "created_at": 10 ** 400}), encoding="utf-8")
+    (bad / "report.json").write_text('{"bad":true}', encoding="utf-8")
+    legacy = Path(service.runs_root) / "20260101-000000"
+    legacy.mkdir()
+    (legacy / "report.json").write_text('{"valid":true}', encoding="utf-8")
+
+    assert service.get_run(bad.name)["status"] == "uncompleted"
+    assert service.list_runs() == []
+    assert service.latest_report() == {"valid": True}
+    service._prune_finished_runs()
+    assert bad.exists()
 
 
 def test_new_nested_report_competes_with_more_than_two_hundred_flat_reports(tmp_path):

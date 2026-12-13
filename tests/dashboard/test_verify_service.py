@@ -175,23 +175,25 @@ def test_metadata_and_arguments_are_bounded_and_legacy_report_remains_readable(t
 
 @pytest.mark.parametrize("failure", ["output", "spawn"])
 def test_known_start_failure_is_terminal_and_sanitized(tmp_path, monkeypatch, failure):
-    import builtins
+    from contextlib import contextmanager
     from dashboard.api.services import verify_service
 
     service = VerifyService(str(tmp_path))
     starts = []
-    original_open = builtins.open
+    original_create = verify_service.create_artifact_file
 
-    def open_file(path, mode="r", *args, **kwargs):
-        if str(path).endswith("output.log") and mode == "xb" and failure == "output":
+    @contextmanager
+    def create_file(root, descriptor, name, **kwargs):
+        if name == "output.log" and failure == "output":
             raise PermissionError("secret-output-details")
-        return original_open(path, mode, *args, **kwargs)
+        with original_create(root, descriptor, name, **kwargs) as output:
+            yield output
 
     def cannot_spawn(*args, **kwargs):
         starts.append(args)
         raise OSError("secret-spawn-details")
 
-    monkeypatch.setattr(builtins, "open", open_file)
+    monkeypatch.setattr(verify_service, "create_artifact_file", create_file)
     monkeypatch.setattr(verify_service.subprocess, "Popen", cannot_spawn)
     returned_id = service.start_run(["core"], [], False, False)
     assert len(starts) == (1 if failure == "spawn" else 0)

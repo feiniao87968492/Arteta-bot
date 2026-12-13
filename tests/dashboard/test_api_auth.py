@@ -13,6 +13,23 @@ def test_health_returns_ok():
     assert body["data"]["status"] == "healthy"
 
 
+def test_unconfigured_key_cannot_authenticate_a_forged_development_token(monkeypatch):
+    from jose import jwt
+    from dashboard.api.config import DEV_SECRET_KEY
+    from dashboard.api.security import ALGORITHM
+
+    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
+    monkeypatch.setenv("DASHBOARD_PUBLIC", "false")
+    monkeypatch.setenv("DASHBOARD_ADMIN_PASSWORD", "fixture-password")
+    client = TestClient(create_app())
+    forged = jwt.encode({"sub": "admin"}, DEV_SECRET_KEY, algorithm=ALGORITHM)
+    assert client.get("/api/auth/me", headers={"Authorization": "Bearer " + forged}).status_code == 401
+    login = client.post("/api/auth/login", json={"password": "fixture-password"})
+    assert login.status_code == 200
+    token = login.json()["data"]["token"]
+    assert client.get("/api/auth/me", headers={"Authorization": "Bearer " + token}).status_code == 200
+
+
 def test_login_requires_the_configured_dashboard_password(monkeypatch):
     monkeypatch.setenv("DASHBOARD_ADMIN_PASSWORD", "secret")
     monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)

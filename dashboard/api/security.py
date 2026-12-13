@@ -1,6 +1,7 @@
 import base64
 import binascii
 import re
+import secrets
 from datetime import datetime, timedelta
 from typing import Dict
 
@@ -11,6 +12,7 @@ from dashboard.api.config import DEV_SECRET_KEY, get_settings, validate_public_s
 
 ALGORITHM = "HS256"
 TOKEN_TTL_MINUTES = 480
+_LOCAL_SECRET_KEY = secrets.token_urlsafe(32)
 
 
 def verify_admin_password(password: str) -> bool:
@@ -24,7 +26,9 @@ def _secret_key() -> str:
         validate_public_settings(settings)
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc))
-    return settings.secret_key or DEV_SECRET_KEY
+    if settings.secret_key == DEV_SECRET_KEY:
+        raise HTTPException(status_code=503, detail="Configure a non-default DASHBOARD_SECRET_KEY")
+    return settings.secret_key or _LOCAL_SECRET_KEY
 
 
 def create_access_token(payload: Dict[str, str]) -> str:

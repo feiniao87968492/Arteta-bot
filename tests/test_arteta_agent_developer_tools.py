@@ -615,6 +615,24 @@ def test_log_tail_retains_complete_first_line_at_cap_boundary(tmp_path, monkeypa
     assert developer_logs.read_log_tail(tmp_path, "arteta_bot.log", 10) == ["first", "last!"]
 
 
+@pytest.mark.parametrize("content", [b"", b"a", b"first\nlast\n", b"12345678901\n"])
+def test_small_log_tail_keeps_first_byte_without_boundary_probe(tmp_path, monkeypatch, content):
+    from plugins.arteta_agent import developer_logs
+
+    monkeypatch.setattr(developer_logs, "MAX_LOG_TAIL_BYTES", 12)
+    (tmp_path / "arteta_bot.log").write_bytes(content)
+    original_read = developer_logs.os.read
+    sizes = []
+
+    def tracked_read(descriptor, size):
+        sizes.append(size)
+        return original_read(descriptor, size)
+
+    monkeypatch.setattr(developer_logs.os, "read", tracked_read)
+    assert developer_logs.read_log_tail(tmp_path, "arteta_bot.log", 10) == content.decode().splitlines()
+    assert sizes == [len(content)]
+
+
 @pytest.mark.parametrize("initial", [b"", b"first\n", b"prefix\nfirst\nlast!\n"])
 def test_log_tail_stops_at_observed_end_under_append(tmp_path, monkeypatch, initial):
     from plugins.arteta_agent import developer_logs
@@ -827,21 +845,22 @@ def test_blocked_prune_then_cancel_or_revoke_cannot_spawn(ctx, tmp_path, monkeyp
 
 
 def test_final_effect_callback_rechecks_after_output_open(ctx, tmp_path, monkeypatch):
-    import builtins
+    from contextlib import contextmanager
     from dashboard.api.services import verify_service
 
     monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
     ctx.extra["repo_root"] = str(tmp_path)
-    original_open = builtins.open
+    original_create = verify_service.create_artifact_file
     starts = []
 
-    def open_file(path, mode="r", *args, **kwargs):
-        source = original_open(path, mode, *args, **kwargs)
-        if str(path).endswith("output.log") and mode == "xb":
-            monkeypatch.setenv(DEVELOPER_MODE_ENV, "false")
-        return source
+    @contextmanager
+    def create_file(root, descriptor, name, **kwargs):
+        with original_create(root, descriptor, name, **kwargs) as output:
+            if name == "output.log":
+                monkeypatch.setenv(DEVELOPER_MODE_ENV, "false")
+            yield output
 
-    monkeypatch.setattr(builtins, "open", open_file)
+    monkeypatch.setattr(verify_service, "create_artifact_file", create_file)
     monkeypatch.setattr(verify_service.subprocess, "Popen", lambda *args, **kwargs: starts.append(args))
     content = admin.run_verify_suite(ctx)
     run_id = re.search(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{32}", content).group(0)

@@ -119,8 +119,9 @@ def test_overview_returns_ecs_sync_status(monkeypatch, tmp_path):
     assert sync["bytes"] == 123
 
 
+@pytest.mark.parametrize("config_failure", [None, PermissionError, FileNotFoundError])
 @pytest.mark.parametrize("authorization", ["missing", "forged", "valid"])
-def test_overview_never_reads_or_exposes_verification_reports(monkeypatch, tmp_path, authorization):
+def test_overview_never_reads_or_exposes_verification_reports(monkeypatch, tmp_path, authorization, config_failure):
     from jose import jwt
     from dashboard.api.config import DEV_SECRET_KEY
     from dashboard.api.security import ALGORITHM
@@ -141,6 +142,13 @@ def test_overview_never_reads_or_exposes_verification_reports(monkeypatch, tmp_p
         pytest.fail("Overview must never load protected verifier reports")
 
     monkeypatch.setattr(VerifyService, "latest_report", no_report)
+    if config_failure:
+        from dashboard.api.services.env_service import EnvService
+
+        def unreadable(*args):
+            raise config_failure("private-config-details")
+
+        monkeypatch.setattr(EnvService, "list_masked", unreadable)
     client = TestClient(create_app())
     headers = {} if authorization == "missing" else (
         {"Authorization": "Bearer " + jwt.encode({"sub": "admin"}, DEV_SECRET_KEY, algorithm=ALGORITHM)}
@@ -149,3 +157,6 @@ def test_overview_never_reads_or_exposes_verification_reports(monkeypatch, tmp_p
     assert response.status_code == (200 if authorization == "valid" else 401)
     if authorization == "valid":
         assert response.json()["data"]["latest_report"] is None
+        if config_failure:
+            assert response.json()["data"]["config"]["error"]
+            assert "private-config-details" not in response.text

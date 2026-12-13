@@ -61,7 +61,7 @@ def overview():
     try:
         keys = EnvService(settings.env_file, ENV_WHITELIST).list_masked()
         config_error = None
-    except ValueError:
+    except (OSError, ValueError):
         keys = []
         config_error = "Configuration file is unavailable or exceeds the read limit"
 

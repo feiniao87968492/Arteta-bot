@@ -30,7 +30,7 @@ def _build_vision_config_from_env() -> VisionConfig:
     settings = get_settings()
     try:
         env_values = EnvService(settings.env_file, [])._parse()
-    except ValueError:
+    except (OSError, ValueError):
         env_values = {}
 
     def _val(name: str, default: str = "") -> str:
@@ -135,7 +135,7 @@ async def call_algo_llm(system_prompt: str, user_text: str) -> str:
     settings = get_settings()
     try:
         env_values = EnvService(settings.env_file, [])._parse()
-    except ValueError:
+    except (OSError, ValueError):
         env_values = {}
     gateway = get_model_gateway(env_values)
     try:
@@ -179,7 +179,7 @@ class BotChatService:
     def _configure_tools(self) -> None:
         try:
             env_values = EnvService(self.settings.env_file, [])._parse()
-        except ValueError:
+        except (OSError, ValueError):
             env_values = {}
         gateway = get_model_gateway(env_values)
         register_config(

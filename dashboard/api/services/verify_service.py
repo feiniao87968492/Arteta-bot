@@ -281,7 +281,13 @@ class VerifyService:
         if "returncode" not in result:
             return ""
         finished_at = result.get("finished_at")
-        if isinstance(finished_at, bool) or not isinstance(finished_at, (int, float)) or not math.isfinite(finished_at) or finished_at < 0:
+        if isinstance(finished_at, bool) or not isinstance(finished_at, (int, float)):
+            return ""
+        try:
+            valid_time = math.isfinite(finished_at) and finished_at >= 0
+        except OverflowError:
+            return ""
+        if not valid_time:
             return ""
         if type(result.get("returncode")) is int:
             return "finished"
@@ -314,7 +320,7 @@ class VerifyService:
                     receipt = self._validate_finished(path, descriptor)
                 result = receipt["result"]
                 candidates.append((float(result["finished_at"]), path, os.lstat(path)))
-            except (OSError, ValueError, KeyError, TypeError):
+            except (OSError, ValueError, KeyError, TypeError, OverflowError):
                 continue
         for index, (finished_at, path, expected) in enumerate(sorted(candidates, reverse=True)):
             if index < FINISHED_RUNS_TO_KEEP and finished_at >= time.time() - FINISHED_RETENTION_SECONDS:
@@ -440,7 +446,7 @@ class VerifyService:
                 created_at = float(state.get("created_at") or 0)
                 if not math.isfinite(created_at):
                     continue
-            except (KeyError, OSError, ValueError, TypeError):
+            except (KeyError, OSError, ValueError, TypeError, OverflowError):
                 continue
             summaries.append({"run_id": entry.name, "status": state.get("status", "uncompleted"), "created_at": created_at})
         summaries.sort(key=lambda item: float(item.get("created_at") or 0), reverse=True)
@@ -523,7 +529,7 @@ class VerifyService:
                             created_at = int(name) / 1000.0
                         else:
                             created_at = time.mktime(time.strptime(name, "%Y%m%d-%H%M%S"))
-            except (OSError, ValueError, KeyError, TypeError):
+            except (OSError, ValueError, KeyError, TypeError, OverflowError):
                 continue
             if not math.isfinite(created_at):
                 continue
