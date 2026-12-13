@@ -3714,7 +3714,8 @@ def test_analyze_links_extracts_context_url_and_writes_snapshot(tmp_path, monkey
     async def fake_fetch(url, timeout_seconds=10.0, max_bytes=500000):
         return {"url": url, "final_url": url, "content_type": "text/html", "text": html}
 
-    async def fake_write_snapshot_image(page, source_url, ctx=None):
+    async def fake_write_snapshot_image(page, source_url, ctx=None, fetched=None):
+        assert fetched["final_url"] == source_url and fetched["text"] == html
         return str(tmp_path / "snapshot.png")
 
     monkeypatch.setattr(link_analysis, "SNAPSHOT_DIR", str(tmp_path))
@@ -3747,7 +3748,8 @@ def test_analyze_links_accepts_explicit_url(monkeypatch, tmp_path):
             "text": "<html><head><title>Explicit</title></head><body>Explicit url body.</body></html>",
         }
 
-    async def fake_write_snapshot_image(page, source_url, ctx=None):
+    async def fake_write_snapshot_image(page, source_url, ctx=None, fetched=None):
+        assert fetched["final_url"] == source_url and "Explicit url body" in fetched["text"]
         return str(tmp_path / "snapshot.png")
 
     monkeypatch.setattr(link_analysis, "SNAPSHOT_DIR", str(tmp_path))
@@ -3774,7 +3776,8 @@ def test_analyze_links_writes_browser_screenshot_artifact(monkeypatch, tmp_path)
     screenshot_bytes = b"\x89PNG\r\n\x1a\nbrowser-screenshot"
     captured_urls = []
 
-    async def fake_capture(url):
+    async def fake_capture(url, fetched=None):
+        assert fetched["final_url"] == url and "Snapshot body" in fetched["text"]
         captured_urls.append(url)
         return screenshot_bytes
 

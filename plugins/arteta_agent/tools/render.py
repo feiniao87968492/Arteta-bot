@@ -3,7 +3,7 @@ import uuid
 
 from ..context import ToolContext
 from ..registry import ToolSpec, ensure_tool
-from ..response.artifacts import register_render_text_artifact
+from ..response.artifacts import validate_render_continuation, write_render_text_artifact
 
 
 ARTIFACT_DIR = os.path.join("artifacts", "agent_tools")
@@ -28,6 +28,10 @@ async def render_markdown_to_image(ctx: ToolContext, markdown: str) -> str:
     text = str(markdown or "").strip()
     if not text:
         return "请提供要渲染的 Markdown 文本。"
+    try:
+        validate_render_continuation(text)
+    except ValueError:
+        return "[RenderContinuationLimit] 文本超过 1 MiB，请拆分后重试；未创建图片或续篇。"
     renderer = _get_arteta_render()
     image_bytes, continuation = await renderer.render_cream_reply(text)
     path = _write_artifact("render_markdown", image_bytes)
@@ -37,8 +41,11 @@ async def render_markdown_to_image(ctx: ToolContext, markdown: str) -> str:
 def _artifact_result(ctx, image_path, continuation):
     result = "[RenderedImage: {0}]".format(image_path)
     if continuation is not None:
-        text_path = _write_artifact("render_continuation", continuation.encode("utf-8"), extension="txt")
-        register_render_text_artifact(ctx, text_path, ARTIFACT_DIR)
+        try:
+            text_path = write_render_text_artifact(ctx, continuation, ARTIFACT_DIR)
+        except (OSError, ValueError):
+            os.remove(image_path)
+            return "[RenderContinuationUnavailable] 完整续篇未保存，未返回预览；请拆分文本或稍后重试。"
         result += "\n完整文本续篇：[TextArtifact: {0}]".format(text_path)
     return result
 
@@ -47,6 +54,10 @@ def render_text_to_tactical_board(ctx: ToolContext, text: str) -> str:
     body = str(text or "").strip()
     if not body:
         return "请提供要渲染的文本。"
+    try:
+        validate_render_continuation(body)
+    except ValueError:
+        return "[RenderContinuationLimit] 文本超过 1 MiB，请拆分后重试；未创建图片或续篇。"
     image_bytes, continuation = _get_arteta_render().render_reply_bubble_fallback(body)
     path = _write_artifact("tactical_board", image_bytes)
     return _artifact_result(ctx, path, continuation)

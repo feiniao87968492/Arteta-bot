@@ -610,7 +610,7 @@ def test_render_module_import_is_lazy_for_matplotlib():
 
 
 def test_favorability_chart_is_valid_and_restores_latex_setting():
-    import matplotlib
+    matplotlib = pytest.importorskip("matplotlib")
 
     original = matplotlib.rcParams["text.usetex"]
     matplotlib.rcParams["text.usetex"] = True

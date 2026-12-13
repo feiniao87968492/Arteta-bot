@@ -132,7 +132,7 @@ async def send_reply_parts(
             rejected = False
             try:
                 accepted = await deliver(send_image, image_bytes)
-            except ReplyRejected:
+            except (ReplyRejected, ReplyRateLimited):
                 if continuation is None and image_recovery_text is None:
                     raise
                 if continuation is None:
@@ -202,8 +202,8 @@ async def finish_cream_reply(matcher, text, can_send=None, group_id=None):
     return result
 
 
-async def send_render_text_artifacts(send_text, paths, ctx, send_allowed=None, on_text_sent=None):
-    from plugins.arteta_agent.response.artifacts import resolve_render_text_artifact
+async def send_render_text_artifacts(send_text, paths, ctx, send_allowed=None, on_text_sent=None, notify_incomplete=True):
+    from plugins.arteta_agent.response.artifacts import resolve_render_text_artifact, release_render_text_artifact
 
     result = ReplyDeliveryResult()
     try:
@@ -227,10 +227,17 @@ async def send_render_text_artifacts(send_text, paths, ctx, send_allowed=None, o
                     if not delivered:
                         result.complete = False
                         result.error = delivered.error
-                        return result
+                        break
+            if not result.complete:
+                break
+            try:
+                release_render_text_artifact(ctx, path)
+            except (OSError, ValueError) as error:
+                result.recording_failures += 1
+                logger.warning("Render continuation cleanup failed: %s", type(error).__name__)
     except Exception as exc:
         result.complete = False
         result.error = exc
-    if not result.complete:
+    if not result.complete and notify_incomplete:
         await report_incomplete_delivery(send_text, result, send_allowed)
     return result

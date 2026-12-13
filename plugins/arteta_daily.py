@@ -243,6 +243,7 @@ async def daily_summary_job():
                     lambda message: bot.send_group_msg(group_id=int(group_id), message=message),
                     final_text,
                     group_id=group_id,
+                    can_send=lambda: is_bot_enabled() and not is_muted(str(group_id)),
                 )
                 if delivery:
                     logger.info(f"[DailySummary] ✅ 已发送群 {group_id} 的每日总结")

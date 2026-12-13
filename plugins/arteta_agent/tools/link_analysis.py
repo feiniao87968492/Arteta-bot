@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 
 from ..context import ToolContext
 from ..registry import ToolSpec, ensure_tool
-from ..response.artifacts import register_render_text_artifact
+from ..response.artifacts import write_render_text_artifact
 from . import web_access
 
 
@@ -77,10 +77,13 @@ def _document_type(url: str, content_type: str = "") -> str:
     return ""
 
 
-async def _capture_page_screenshot(url: str) -> bytes:
+async def _capture_page_screenshot(url: str, fetched=None) -> bytes:
     from plugins.arteta_render import _get_browser
 
-    fetched = await web_access._fetch_url(url)
+    if fetched is None:
+        fetched = await web_access._fetch_url(url)
+    elif url not in {fetched.get("url"), fetched.get("final_url")}:
+        raise ValueError("snapshot root must match validated fetched URL")
     browser = await _get_browser()
     page = await browser.new_page(
         java_script_enabled=False,
@@ -144,18 +147,19 @@ def _write_text_snapshot_image(page: dict, source_url: str, ctx=None) -> str:
     with open(path, "wb") as fh:
         fh.write(image_bytes)
     if continuation is not None:
-        text_path = path + ".txt"
-        with open(text_path, "w", encoding="utf-8", newline="") as fh:
-            fh.write(continuation)
-        register_render_text_artifact(ctx, text_path, SNAPSHOT_DIR)
+        try:
+            write_render_text_artifact(ctx, continuation, SNAPSHOT_DIR, name=Path(path).name + ".txt")
+        except (OSError, ValueError):
+            os.remove(path)
+            raise
     return path
 
 
-async def _write_snapshot_image(page: dict, source_url: str, ctx=None) -> str:
+async def _write_snapshot_image(page: dict, source_url: str, ctx=None, fetched=None) -> str:
     os.makedirs(SNAPSHOT_DIR, exist_ok=True)
-    screenshot_url = page.get("url") or source_url
+    screenshot_url = (fetched.get("final_url") or fetched.get("url") or source_url) if fetched else (page.get("url") or source_url)
     try:
-        image_bytes = await _capture_page_screenshot(screenshot_url)
+        image_bytes = await _capture_page_screenshot(screenshot_url, fetched=fetched)
     except Exception:
         return _write_text_snapshot_image(page, source_url, ctx=ctx)
     path = os.path.join(SNAPSHOT_DIR, "link_snapshot_{0}.png".format(uuid.uuid4().hex))
@@ -194,7 +198,7 @@ async def _analyze_one(url: str, index: int, total: int, ctx=None) -> str:
         return "链接 {0}/{1}\n链接：{2}\n这是 PDF/DOCX 文档链接（{3}），请调用 read_document 读取文档内容，不要按网页链接分析。".format(index, total, fetched.get("final_url") or url, doc_type)
     page = web_access._parse_page(fetched.get("final_url") or url, fetched.get("text") or "")
     snapshot_path = _write_snapshot(page, url)
-    snapshot_image_path = await _write_snapshot_image(page, url, ctx=ctx)
+    snapshot_image_path = await _write_snapshot_image(page, url, ctx=ctx, fetched=fetched)
     result = _format_link_result(index, total, page, url, snapshot_path, snapshot_image_path)
     text_path = str(Path(snapshot_image_path + ".txt").resolve())
     if ctx is not None and text_path in ctx.extra.get("render_text_artifacts", {}):

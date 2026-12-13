@@ -15,6 +15,7 @@ from dashboard.api.services.prompt_service import get_prompt
 from plugins.arteta_render import render_cream_reply
 from plugins.arteta_reply_delivery import send_reply_parts
 from plugins.arteta_power import is_bot_enabled
+from plugins.arteta_mute import is_muted
 from plugins.arteta_knowledge import clear_cache
 from plugins.arteta_model_gateway import get_model_gateway
 
@@ -384,6 +385,7 @@ async def publish_to_groups(report: str, group_ids: list = None):
                 lambda chunk: bot.call_api("send_group_msg", group_id=gid, message=MessageSegment.text(chunk)),
                 img_bytes, continuation,
                 group_id=gid, image_recovery_text=final_text,
+                can_send=lambda: is_bot_enabled() and not is_muted(str(gid)),
             )
             if delivery:
                 logger.info(f"[WeeklyNews] 已发送群 {gid}")

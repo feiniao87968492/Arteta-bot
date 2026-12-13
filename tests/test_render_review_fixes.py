@@ -466,6 +466,7 @@ def test_command_transport_and_recovery_failure_are_logged_without_content(monke
 
 
 def test_chart_preserves_initialized_host_backend_in_fresh_process():
+    pytest.importorskip("matplotlib")
     code = """
 import io
 import matplotlib

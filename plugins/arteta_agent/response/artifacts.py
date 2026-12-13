@@ -1,4 +1,7 @@
 import re
+import threading
+import time
+import uuid
 from pathlib import Path
 from typing import List
 
@@ -11,6 +14,74 @@ LEGACY_ARTIFACT_TOOL_NAMES = {
     "generate_image",
     "analyze_links",
 }
+MAX_RENDER_CONTINUATION_BYTES = 1024 * 1024
+MAX_RENDER_CONTINUATION_STORAGE_BYTES = 8 * MAX_RENDER_CONTINUATION_BYTES
+MAX_RENDER_CONTINUATION_FILES = 64
+RENDER_CONTINUATION_RETENTION_SECONDS = 86400
+_CONTINUATION_NAME = re.compile(r"(?:render_continuation_[0-9a-f]{32}\.txt|link_snapshot_[0-9a-f]{32}\.png\.txt)$")
+_continuation_lock = threading.Lock()
+
+
+def validate_render_continuation(text):
+    if len(text) > MAX_RENDER_CONTINUATION_BYTES:
+        raise ValueError("render continuation exceeds 1 MiB; split the input and retry")
+    encoded = text.encode("utf-8")
+    if len(encoded) > MAX_RENDER_CONTINUATION_BYTES:
+        raise ValueError("render continuation exceeds 1 MiB; split the input and retry")
+    return encoded
+
+
+def write_render_text_artifact(ctx, text, root, name=None):
+    if ctx is None:
+        raise ValueError("render continuations require a request context")
+    encoded = validate_render_continuation(text)
+    folder = Path(root).resolve()
+    name = name or "render_continuation_{0}.txt".format(uuid.uuid4().hex)
+    if not _CONTINUATION_NAME.fullmatch(name):
+        raise ValueError("unsupported producer continuation name")
+    base = folder.parent if folder.name == "link_snapshots" else folder
+    with _continuation_lock:
+        count = total = 0
+        for directory in (base, base / "link_snapshots"):
+            for candidate in directory.glob("*.txt"):
+                if not _CONTINUATION_NAME.fullmatch(candidate.name) or candidate.is_symlink() or not candidate.is_file():
+                    continue
+                candidate.resolve().relative_to(base)
+                stat = candidate.stat()
+                if time.time() - stat.st_mtime >= RENDER_CONTINUATION_RETENTION_SECONDS:
+                    candidate.unlink()
+                else:
+                    count += 1
+                    total += stat.st_size
+        if count >= MAX_RENDER_CONTINUATION_FILES or total + len(encoded) > MAX_RENDER_CONTINUATION_STORAGE_BYTES:
+            raise OSError("render continuation capacity reached; retry after consumption or expiry")
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / name
+        created = False
+        try:
+            with path.open("xb") as target:
+                created = True
+                target.write(encoded)
+            register_render_text_artifact(ctx, path, folder)
+        except BaseException:
+            if created:
+                path.unlink()
+            raise
+        ctx.extra.setdefault("managed_render_text_artifacts", {})[str(path)] = str(folder)
+        return str(path)
+
+
+def release_render_text_artifact(ctx, path):
+    resolved = resolve_render_text_artifact(ctx, path)
+    if resolved is None:
+        return
+    folder = ctx.extra.get("managed_render_text_artifacts", {}).get(str(resolved))
+    if folder is None or not _CONTINUATION_NAME.fullmatch(resolved.name) or resolved.is_symlink():
+        return
+    resolved.relative_to(Path(folder).resolve())
+    resolved.unlink()
+    ctx.extra["managed_render_text_artifacts"].pop(str(resolved), None)
+    ctx.extra["render_text_artifacts"].pop(str(resolved), None)
 
 
 def extract_artifact_markers(text: str) -> List[str]:

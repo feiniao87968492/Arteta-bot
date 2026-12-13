@@ -10,7 +10,7 @@ import pytest
 from hypothesis import given, strategies as st
 
 from plugins.arteta_agent.context import ToolContext
-from plugins.arteta_reply_delivery import send_reply_parts, iter_reply_text_chunks
+from plugins.arteta_reply_delivery import ReplyDeliveryResult, send_reply_parts, iter_reply_text_chunks
 from plugins.arteta_agent.response.artifacts import extract_render_text_artifacts, strip_render_text_artifacts
 from plugins.arteta_agent.response.favorability import evaluate_favorability, strip_legacy_favor_markers
 from test_historical_properties import selected_functions
@@ -62,7 +62,7 @@ def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_
     async def send_answer(*args, **kwargs):
         events.append("final")
         await kwargs["on_text_sent"](args[2])
-        return SimpleNamespace(mode="image", reason="default_ui_image", delivery=True)
+        return SimpleNamespace(mode="image", reason="default_ui_image", delivery=ReplyDeliveryResult(images_sent=1))
 
     async def unexpected_send(*args, **kwargs):
         events.append("error")
@@ -76,7 +76,10 @@ def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_
         "group_id": "group", "user_id": "user", "nickname": "player", "msg_count": 1,
         "prompt": "hello", "user_message": "hello", "messages": [],
         "event": None, "bot": SimpleNamespace(send=unexpected_send),
-        "tool_context": SimpleNamespace(extra={}), "ADMIN_QQ": "admin",
+        "tool_context": ToolContext(None, None, "user", "group"), "ADMIN_QQ": "admin",
+        "is_bot_enabled": lambda: True, "is_muted": lambda group: False,
+        "_resolve_agent_image_artifact": lambda path: None,
+        "MessageSegment": SimpleNamespace(image=lambda value: value, text=lambda value: value),
         "agent_visual_trace_enabled": lambda group: False,
         "agent_progress_enabled": lambda group: progress_enabled,
         "USE_AGENT_REGISTRY": True, "AGENT_PROGRESS_RECALL_ENABLED": True,
@@ -142,7 +145,8 @@ def test_actual_delayed_chat_persists_only_delivered_main_and_scoped_text(
 
 def run_delayed_chat_case(tmp_path, monkeypatch, stop_after=100, transport_failure=False,
                           image_failure=None, history_error=False, cancel_after=None,
-                          main_body=None, history_writer=None, artifact_body=None, history_reader=None):
+                          main_body=None, history_writer=None, artifact_body=None, history_reader=None,
+                          fail_once=False):
     from plugins import arteta_reply_delivery
     from plugins.arteta_agent.response.artifacts import register_render_text_artifact
     from plugins.arteta_agent.response.transport import ReplyTransportDecision, choose_reply_transport
@@ -163,6 +167,7 @@ def run_delayed_chat_case(tmp_path, monkeypatch, stop_after=100, transport_failu
     attempts = []
     logs = []
     observations = []
+    failures = []
 
     async def no_op(*args, **kwargs):
         return None
@@ -179,11 +184,11 @@ def run_delayed_chat_case(tmp_path, monkeypatch, stop_after=100, transport_failu
     async def aliases(*args, **kwargs):
         return []
 
-    async def save(bot_id, group, nickname, text, row_id=0):
+    async def save(bot_id, group, nickname, text, row_id=0, timestamp=None):
         if history_error:
             raise OSError("private database detail must not enter logs")
         if history_writer:
-            await history_writer(bot_id, group, nickname, text, row_id=row_id)
+            await history_writer(bot_id, group, nickname, text, row_id=row_id, timestamp=timestamp)
         if not row_id:
             saved.append(text)
         else:
@@ -204,7 +209,8 @@ def run_delayed_chat_case(tmp_path, monkeypatch, stop_after=100, transport_failu
             if image_failure == "rejected":
                 return False
             raise OSError("image acceptance unknown")
-        if transport_failure and len(sent) >= stop_after:
+        if transport_failure and len(sent) >= stop_after and (not fail_once or not failures):
+            failures.append(True)
             raise OSError("ambiguous failure")
         sent.append(message)
 

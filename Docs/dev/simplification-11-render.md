@@ -7,7 +7,7 @@
 - Format behavior: retain reply bubble transparency, Cream colors/stickers, Markdown text, formula/code/table text in fallback, supported red/blue/custom colors, bold, large and scaled spans. Complex TeX highlighting/Markdown tables are best effort in PIL, not a duplicate Markdown/browser engine.
 - Active neighboring capability: `favorability_bar_chart()` has live ranking call sites; preserve its appearance and lazy-load Matplotlib only on chart rendering.
 - Retired chain: `arteta_cmath.generate_math_board()` has no active consumer; keep a pure, lazy compatibility adapter while removing its NoneBot/driver and native-LaTeX side effects. `text_to_tactical_board()` remains an API adapter to the canonical Cream PIL renderer.
-- Scope exclusion: no new persisted preference/configuration, QQ permissions, Agent tool exposure, dashboard behavior, dependencies, ECS changes, or user-data migration. Agent safe-write policy and dashboard simulation capabilities remain unchanged.
+- Scope exclusion: no new persisted preference/configuration or QQ permission model, Agent tool exposure, dashboard behavior, dependencies, ECS changes, or user-data migration. Existing power/mute boundaries are rechecked at sending; Agent safe-write policy and dashboard simulation capabilities remain unchanged.
 
 ## Implementation
 
@@ -233,3 +233,84 @@ regressions: **406 passed in 109.06s**. The two offline render verifier cases pa
 pass for all **21 changed Python files**. `origin/main` was fetched and remains
 `db89601404f40913ddea1d81ce61cf3f4e285752`, already contained by this branch.
 No browser, QQ delivery, deployment or runtime-data mutation was performed.
+
+## Ten-finding follow-up on a927995
+
+Scheduled daily and weekly adapters now pass current power/mute predicates into
+the common sender. Every part and explicit rejection retry checks that predicate;
+revocation stops delivery without a QQ notice that could bypass it. Task10 owns
+subscriptions and bot/group selection and must retain these predicates. Exhausted
+typed `ReplyRateLimited` attempts are definite rejection and recover through the
+available original text after the existing two bounded waits. Generic exceptions
+and unknown acceptance still never trigger image or body replay.
+
+`plugins/arteta_chat_delivery.py` isolates receipt aggregation, accepted-only
+history/memory callbacks and normal/algorithm delivery orchestration. It is pure
+at import and accepts transport/recording callbacks instead of importing matcher
+modules. Normal chat delegates the main response, scoped artifacts and single
+incomplete-status decision; the algorithm adapter delegates accepted-prefix
+memory recording. Accepted parts flush once in `finally`, including supported
+cancellation cleanup. No database transaction spans sending. History-first
+recording, sanitized failures and task09's public `send_allowed`/effect boundaries
+remain intact. Partial text-artifact delivery now reaches the bounded notice path
+instead of returning early. Actual-chat tests retain exact accepted prefixes and
+show the notice is never included in answer memory or used to replay the body.
+
+The receipt captures the existing integer-second ordering timestamp after the
+group delivery lock is acquired and before the first send. The final history
+insert receives that timestamp through an optional compatibility parameter.
+Messages arriving in later seconds during continuation therefore follow the
+reply in recent context, without exposing an in-progress row. Same-second ties
+retain existing ID ordering; this is not a stronger sequencing guarantee or a new
+sequencing database. A real SQLite/actual delayed-chat regression inserts a user
+message between sends and verifies the final recent-context order and full text.
+
+New producer-owned continuation writes are limited to **1 MiB UTF-8 per file**,
+**8 MiB total** and **64 unexpired files**, with **24-hour retention**. Oversize
+render inputs fail explicitly before rendering or artifact creation and are never
+truncated while advertised as complete. Capacity failure returns an explicit
+continuation-unavailable result instead of returning an unrecoverable preview.
+The two known producer name patterns are the only cleanup candidates under the
+intended artifact root and its link-snapshot subdirectory; arbitrary text files,
+other runtime data and symlinks are not cleanup targets. The producer lock covers
+only local quota/write work. Expired owned files are reclaimed on the next write;
+current unexpired/in-flight/Dashboard collection files are retained, and capacity
+is rejected rather than evicting them. Fully consumed QQ continuations release
+their scoped managed file; denied/partial/ambiguous delivery retains it until
+expiry for explicit recovery. Cleanup failure counts as a recording failure and
+never turns accepted text into retryable rejection. This is a bounded transient
+text-artifact lifecycle, not general image/document storage cleanup or a job
+service. The quota lock is process-local: independent processes can admit their
+bounded files concurrently between scans, so the shared-directory byte/count
+targets are not an interprocess atomic reservation guarantee. Task07 must
+preserve current-scope Dashboard collection before release.
+
+Link analysis passes the actual fetched public final-URL response to screenshot
+capture. It no longer refetches the root or navigates a page-supplied canonical
+URL. CSS is allowed by the existing safe text-fetch MIME check, with unchanged
+public-address, port, redirect and size checks for every subrequest. Scripts and
+service workers remain disabled; binary assets remain unsupported. The one-line
+`tools/web/security.py` MIME extension is a minimal shared touch for task05 to
+retain on integration. A fake-browser/real-safe-fetch regression verifies one
+root request, fulfilled CSS, ignored private canonical and denied private redirect,
+without network or browser startup. This avoids the redundant request rather
+than promising arbitrary three-link workloads fit the existing tool timeout.
+
+The memory-write failure regression now asserts the failing writer was called.
+Optional-chart tests use `importorskip` if Matplotlib is absent; when installed,
+real PNG/body/rc/backend checks still execute. No eager import or dependency is
+reintroduced. New cases in `tests/test_render_delivery_followup.py` accompany the
+entire prior 406-case selection and safe-fetch security regressions. Exact final
+commands and observed counts are recorded in the primary `result-11.json` and PR.
+
+Final expanded selection: **432 passed in 95.67s**, retaining all prior 406 cases,
+adding 19 focused follow-up cases and 7 web-security cases. The first expanded
+run exposed four stale test-adapter assumptions; the next run had one remaining
+AST fixture dependency failure (431 passed, 1 failed). Supplying the actual
+receipt/context and injected predicate/resolver/segment dependencies repaired the
+fixtures; no production path was weakened. The final rerun passes in full.
+Offline template/tactical-board verifier: **2 passed, 0 failed, 0 skipped**, report
+`artifacts/verify/20261213-175202/report.json`. Python 3.8 AST/annotation validation
+passes for **24 complete-PR Python files** on Python 3.10 (not a Python 3.8 runtime
+test). Both whitespace checks pass. Fetched `origin/main` is still
+`db89601404f40913ddea1d81ce61cf3f4e285752`, already included by this branch.

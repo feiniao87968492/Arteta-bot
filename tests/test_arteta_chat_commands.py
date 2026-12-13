@@ -1042,7 +1042,8 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
 
             async def fake_send_agent_answer_message(*args, **kwargs):
                 events.append("final_send")
-                return arteta_chat.ReplyTransportDecision("image", "test")
+                from plugins.arteta_reply_delivery import ReplyDeliveryResult
+                return arteta_chat.ReplyTransportDecision("image", "test", ReplyDeliveryResult())
 
             original_create_task = arteta_chat.asyncio.create_task
 
@@ -1165,7 +1166,8 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
 
             async def fake_send_agent_answer_message(*args, **kwargs):
                 events.append("final_send")
-                return arteta_chat.ReplyTransportDecision("text", "test")
+                from plugins.arteta_reply_delivery import ReplyDeliveryResult
+                return arteta_chat.ReplyTransportDecision("text", "test", ReplyDeliveryResult())
 
             original_create_task = arteta_chat.asyncio.create_task
 
@@ -1293,7 +1295,10 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
             async def fake_should_update_profile(*args, **kwargs):
                 return False
 
+            memory_writes = []
+
             def raise_on_memory_write(*args, **kwargs):
+                memory_writes.append((args, kwargs))
                 raise RuntimeError("memory write failed")
 
             original_create_task = arteta_chat.asyncio.create_task
@@ -1335,6 +1340,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
             self.assertEqual([], reporters)
             self.assertEqual(1, len(sent))
             self.assertFalse(any("回复处理出错" in item for item in sent))
+            self.assertEqual(1, len(memory_writes))
         finally:
             try:
                 arteta_chat.asyncio.create_task = original_create_task

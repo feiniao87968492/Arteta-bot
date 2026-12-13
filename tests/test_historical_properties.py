@@ -190,6 +190,7 @@ def test_weekly_publish_targets_and_text_fallback(groups, manual, fallback, body
         "nonebot": SimpleNamespace(get_bots=lambda: {"bot": Bot()}),
         "date": date, "logger": logging.getLogger("weekly-property"),
         "render_cream_reply": render, "send_reply_parts": send_reply_parts,
+        "is_bot_enabled": lambda: True, "is_muted": lambda group: False,
         "MessageSegment": SimpleNamespace(image=lambda data: ("image", data), text=lambda text: ("text", text)),
     })
     targets = [groups[0]] if manual else None

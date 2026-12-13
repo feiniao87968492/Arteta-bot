@@ -1,0 +1,137 @@
+import asyncio
+import logging
+import time
+
+from .arteta_reply_delivery import (
+    ReplyDeliveryResult, reply_delivery_scope, report_incomplete_delivery,
+    send_render_text_artifacts, send_reply_parts,
+)
+
+
+logger = logging.getLogger(__name__)
+
+
+class AcceptedReplyReceipt:
+    def __init__(self, ctx, answer, record_memory, record_history=None, log=None):
+        self.group_id = ctx.group_id
+        self.answer = answer
+        self.record_memory = record_memory
+        self.record_history = record_history
+        self.log = log or logger.warning
+        self.main_chars = 0
+        self.parts = []
+        self.timestamp = int(time.time())
+        self.result = ReplyDeliveryResult()
+        if getattr(ctx, "extra", None) is None:
+            ctx.extra = {}
+        ctx.extra["reply_delivery_result"] = self.result
+
+    def include(self, delivery):
+        if delivery is None:
+            self.result.complete = False
+            self.result.error = RuntimeError("delivery receipt unavailable")
+            return
+        self.result.complete = self.result.complete and bool(delivery)
+        self.result.images_sent += delivery.images_sent
+        self.result.text_chars += delivery.text_chars
+        self.result.recording_failures += delivery.recording_failures
+        self.result.error = self.result.error or delivery.error
+        self.result.render_error = self.result.render_error or delivery.render_error
+
+    async def record_text(self, text):
+        if self.record_history is not None:
+            self.parts.append(text)
+
+    async def record_main(self, text):
+        accepted = text[:max(0, len(self.answer) - self.main_chars)]
+        self.main_chars += len(accepted)
+        if accepted:
+            await self.record_text(accepted)
+
+    async def flush(self):
+        history_saved = self.record_history is None
+        if self.parts:
+            try:
+                await self.record_history("".join(self.parts), self.timestamp)
+                history_saved = True
+            except Exception as error:
+                self.result.recording_failures += 1
+                self.log("[RecentContext] accepted reply history write failed group={0}: {1}".format(self.group_id, type(error).__name__))
+            finally:
+                self.parts.clear()
+        if history_saved and self.main_chars:
+            try:
+                await self.record_memory(self.answer[:self.main_chars])
+            except Exception as error:
+                self.result.recording_failures += 1
+                self.log("[Memory] delivered reply storage failed group={0}: {1}".format(self.group_id, type(error).__name__))
+
+
+async def deliver_chat_reply(
+    ctx, context_answer, image_artifacts, text_artifacts, send_main,
+    send_image, send_text, resolve_image, can_send, record_history, record_memory, log=None,
+):
+    async with reply_delivery_scope(ctx.group_id):
+        receipt = AcceptedReplyReceipt(ctx, context_answer, record_memory, record_history, log)
+        try:
+            decision = await send_main(receipt.record_main)
+            receipt.include(decision.delivery)
+            if not decision.delivery:
+                await report_incomplete_delivery(send_text, receipt.result, can_send)
+                return receipt.result
+            for artifact in image_artifacts:
+                resolved = resolve_image(artifact)
+                if resolved is None:
+                    receipt.result.complete = False
+                    receipt.result.error = FileNotFoundError("image artifact unavailable")
+                    break
+                try:
+                    delivered = await send_reply_parts(send_image, None, resolved.read_bytes(), can_send=can_send)
+                    receipt.include(delivered)
+                    if not delivered:
+                        break
+                except Exception as error:
+                    receipt.result.complete = False
+                    receipt.result.error = error
+                    break
+            if text_artifacts:
+                delivered = await send_render_text_artifacts(
+                    send_text, text_artifacts, ctx, send_allowed=can_send,
+                    on_text_sent=receipt.record_text, notify_incomplete=False,
+                )
+                receipt.include(delivered)
+            await report_incomplete_delivery(send_text, receipt.result, can_send)
+            return receipt.result
+        except asyncio.CancelledError:
+            receipt.result.complete = False
+            raise
+        finally:
+            await receipt.flush()
+
+
+async def deliver_algorithm_reply(
+    ctx, answer, image_bytes, continuation, send_image, send_text, can_send,
+    record_memory, render_error=None,
+):
+    async with reply_delivery_scope(ctx.group_id):
+        receipt = AcceptedReplyReceipt(ctx, answer, record_memory)
+
+        async def record_image():
+            if continuation is None:
+                await receipt.record_main(answer)
+
+        try:
+            delivery = await send_reply_parts(
+                send_image, send_text, image_bytes, continuation, can_send=can_send,
+                on_text_sent=receipt.record_main, on_image_sent=record_image,
+                image_recovery_text=answer,
+            )
+            delivery.render_error = render_error
+            receipt.include(delivery)
+            await report_incomplete_delivery(send_text, receipt.result, can_send)
+            return receipt.result
+        except asyncio.CancelledError:
+            receipt.result.complete = False
+            raise
+        finally:
+            await receipt.flush()

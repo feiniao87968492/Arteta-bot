@@ -14,6 +14,7 @@ MAX_FETCH_REDIRECTS = 5
 ALLOWED_TEXT_CONTENT_TYPES = (
     "text/html",
     "text/plain",
+    "text/css",
     "application/xhtml+xml",
     "application/json",
 )

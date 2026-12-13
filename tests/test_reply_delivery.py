@@ -153,6 +153,7 @@ def test_weekly_report_delivers_complete_long_continuation_in_separate_messages(
     namespace = selected_functions("plugins/arteta_weekly.py", ["publish_to_groups"], {
         "nonebot": SimpleNamespace(get_bots=lambda: {"bot": SimpleNamespace(call_api=call_api)}),
         "date": date, "logger": logging.getLogger("report-delivery"),
+        "is_bot_enabled": lambda: True, "is_muted": lambda group: False,
         "render_cream_reply": render, "send_reply_parts": send_reply_parts,
         "MessageSegment": SimpleNamespace(image=lambda payload: ("image", payload), text=lambda payload: ("text", payload)),
     })
@@ -239,6 +240,12 @@ def test_render_tool_result_artifacts_reach_user_as_scoped_bounded_continuation(
     assert asyncio.run(send_render_text_artifacts(send, paths, ctx, send_allowed=lambda: True))
     assert "".join(sent) == text
     assert sent[-1].endswith("RECOVERABLE_END")
+    assert not Path(paths[0]).exists()
+    result = asyncio.run(execute_tool_call_result({
+        "id": "render-again", "type": "function",
+        "function": {"name": tool, "arguments": json.dumps({argument_name: text})},
+    }, ctx))
+    paths = extract_render_text_artifacts(compose_final_response("已渲染", artifacts=result.artifacts))
     sent.clear()
     assert not asyncio.run(send_render_text_artifacts(send, paths, ctx, send_allowed=lambda: len(sent) < 2))
     assert len(sent) == 2
@@ -285,7 +292,7 @@ def test_link_snapshot_fallback_continuation_uses_same_scoped_delivery(monkeypat
     async def fetch(url):
         return {"text": "<html></html>", "final_url": url, "content_type": "text/html"}
 
-    async def screenshot(url):
+    async def screenshot(url, fetched=None):
         raise RuntimeError("browser unavailable")
 
     monkeypatch.setattr(link_analysis.web_access, "_fetch_url", fetch)
@@ -397,6 +404,7 @@ def test_report_delivery_failure_does_not_restart_report(monkeypatch, failed_par
     namespace = selected_functions("plugins/arteta_weekly.py", ["publish_to_groups"], {
         "nonebot": SimpleNamespace(get_bots=lambda: {"bot": SimpleNamespace(call_api=send)}),
         "date": date, "logger": logging.getLogger("partial-report"),
+        "is_bot_enabled": lambda: True, "is_muted": lambda group: False,
         "render_cream_reply": render, "send_reply_parts": send_reply_parts,
         "MessageSegment": SimpleNamespace(image=lambda payload: ("image", payload), text=lambda payload: ("text", payload)),
     })

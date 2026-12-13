@@ -1,0 +1,310 @@
+import asyncio
+import logging
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+from datetime import date, datetime
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import aiosqlite
+import pytest
+
+from plugins import arteta_chat_delivery, arteta_render
+from plugins.arteta_agent.context import ToolContext
+from plugins.arteta_agent.response import artifacts
+from plugins.arteta_agent.tools import link_analysis, render
+from plugins.arteta_reply_delivery import (
+    ReplyRateLimited, send_cream_reply, send_render_text_artifacts, send_reply_parts,
+)
+from test_historical_properties import selected_functions
+
+
+@pytest.mark.parametrize("continuation", [None, "original body" * 200])
+@pytest.mark.parametrize("revoked", [False, True])
+def test_exhausted_definite_image_rate_limits_recover_text_under_fresh_gate(continuation, revoked):
+    attempts, sent, sleeps = [], [], []
+    body = continuation or "original body" * 200
+
+    async def image(payload):
+        attempts.append(payload)
+        raise ReplyRateLimited("definitely not accepted")
+
+    async def send(text):
+        sent.append(text)
+
+    async def sleep(delay):
+        sleeps.append(delay)
+
+    result = asyncio.run(send_reply_parts(
+        image, send, b"png", continuation, image_recovery_text=body,
+        can_send=lambda: not (revoked and len(attempts) == 3), sleep=sleep,
+    ))
+    assert attempts == [b"png"] * 3 and sleeps == [0.1, 0.3]
+    assert result.images_sent == 0
+    assert result.complete is (not revoked)
+    assert "".join(sent) == ("" if revoked else body)
+
+
+@pytest.mark.parametrize("kind", ["daily", "weekly"])
+@pytest.mark.parametrize("guard", ["mute", "power"])
+def test_scheduled_report_rechecks_permission_between_actual_image_and_chunks(monkeypatch, tmp_path, kind, guard):
+    root = Path(__file__).resolve().parents[1]
+    enabled, muted, sent = [True], set(), []
+    body = "report body" * 500
+
+    async def render_reply(text):
+        return b"png", body
+
+    async def send_group_msg(group_id, message):
+        assert enabled[0] and str(group_id) not in muted
+        sent.append((group_id, message))
+        if guard == "power":
+            enabled[0] = False
+        else:
+            muted.add(str(group_id))
+
+    async def call_api(name, **arguments):
+        assert name == "send_group_msg"
+        return await send_group_msg(**arguments)
+
+    bot = SimpleNamespace(send_group_msg=send_group_msg, call_api=call_api)
+    namespace = {
+        "nonebot": SimpleNamespace(get_bots=lambda: {"bot": bot}), "date": date,
+        "datetime": datetime, "logger": logging.getLogger("scheduled-guard"),
+        "is_bot_enabled": lambda: enabled[0], "is_muted": lambda group: group in muted,
+        "render_cream_reply": render_reply, "send_reply_parts": send_reply_parts,
+        "send_cream_reply": send_cream_reply,
+        "MessageSegment": SimpleNamespace(image=lambda payload: ("image", payload), text=lambda payload: ("text", payload)),
+    }
+    if kind == "weekly":
+        selected_functions(str(root / "plugins/arteta_weekly.py"), ["publish_to_groups"], namespace)
+        asyncio.run(namespace["publish_to_groups"](body, group_ids=[123]))
+    else:
+        path = tmp_path / "daily.db"
+        with sqlite3.connect(path) as conn:
+            conn.execute("CREATE TABLE daily_messages (group_id TEXT, nickname TEXT, message TEXT, timestamp INTEGER)")
+            conn.execute("INSERT INTO daily_messages VALUES ('123','player','hello',?)", (int(time.time()),))
+        monkeypatch.setattr(arteta_render, "render_cream_reply", render_reply)
+
+        async def summary(messages):
+            return body
+
+        namespace.update({"aiosqlite": aiosqlite, "DB_PATH": str(path), "SUMMARY_ENABLED": True, "generate_summary": summary})
+        selected_functions(str(root / "plugins/arteta_daily.py"), ["daily_summary_job"], namespace)
+        asyncio.run(namespace["daily_summary_job"]())
+    assert len(sent) == 1
+    assert str(sent[0][0]) == "123"
+
+
+def test_snapshot_reuses_actual_safe_root_and_css_with_private_canonical_and_redirect_denied(monkeypatch, tmp_path):
+    from test_arteta_agent_web_security import _FakeStreamResponse, _public_dns
+    import socket
+
+    root = "https://public.example/article"
+    css = "https://public.example/style.css"
+    redirect = "https://public.example/private.css"
+    calls, routes = [], []
+    handlers = []
+
+    class Client:
+        def stream(self, method, url, **arguments):
+            calls.append(url)
+            if url == redirect:
+                return _FakeStreamResponse(url, 302, {"location": "http://127.0.0.1/private.css"})
+            content_type = "text/css; charset=utf-8" if url == css else "text/html"
+            body = b"body { color: green; }" if url == css else b'<html><link rel="canonical" href="http://127.0.0.1/secret"><link rel="stylesheet" href="style.css"><p>root evidence</p></html>'
+            return _FakeStreamResponse(url, headers={"content-type": content_type}, body=body)
+
+    page = AsyncMock()
+    page.screenshot.return_value = b"png"
+    browser = AsyncMock()
+    browser.new_page.return_value = page
+
+    async def route(pattern, handler):
+        handlers.append(handler)
+
+    async def navigate(url, **arguments):
+        assert url == root
+        for target in (root, css, redirect):
+            request = AsyncMock()
+            request.request.url = target
+            request.request.method = "GET"
+            await handlers[0](request)
+            routes.append(request)
+
+    page.route.side_effect = route
+    page.goto.side_effect = navigate
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(socket, "getaddrinfo", _public_dns)
+    monkeypatch.setattr(link_analysis.web_access, "_http_client", lambda: Client())
+    monkeypatch.setattr(arteta_render, "_get_browser", AsyncMock(return_value=browser))
+    result = asyncio.run(link_analysis.analyze_links(ToolContext(None, None, "user", "group"), url=root))
+    assert "root evidence" in result
+    assert calls == [root, css, redirect]
+    assert routes[0].fulfill.call_args.kwargs["body"].startswith("<html>")
+    assert routes[1].fulfill.call_args.kwargs["content_type"] == "text/css; charset=utf-8"
+    routes[2].abort.assert_awaited_once()
+    assert browser.new_page.call_args.kwargs["java_script_enabled"] is False
+    assert browser.new_page.call_args.kwargs["service_workers"] == "block"
+
+
+@pytest.mark.parametrize("tool", ["markdown", "tactical"])
+def test_oversize_continuation_is_rejected_before_render_or_artifact_write(monkeypatch, tmp_path, tool):
+    monkeypatch.chdir(tmp_path)
+    forbidden = AsyncMock(side_effect=AssertionError("must reject before rendering"))
+    monkeypatch.setattr(arteta_render, "render_cream_reply", forbidden)
+    monkeypatch.setattr(arteta_render, "render_reply_bubble_fallback", lambda text: pytest.fail("must reject before rendering"))
+    ctx = ToolContext(None, None, "user", "group")
+    body = "中" * (artifacts.MAX_RENDER_CONTINUATION_BYTES // 3 + 1)
+    result = asyncio.run(render.render_markdown_to_image(ctx, body)) if tool == "markdown" else render.render_text_to_tactical_board(ctx, body)
+    assert "[RenderContinuationLimit]" in result
+    assert "TextArtifact" not in result and "RenderedImage" not in result
+    assert not (tmp_path / "artifacts").exists()
+
+
+def test_owned_continuation_capacity_retains_current_collection_and_only_expires_owned_names(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "artifacts/agent_tools"
+    ctx = ToolContext(None, None, "user", "group", request_id="current")
+    path = Path(artifacts.write_render_text_artifact(ctx, "current dashboard continuation", root))
+    unrelated = root / "user_notes.txt"
+    unrelated.write_text("preserve", encoding="utf-8")
+    os.utime(unrelated, (0, 0))
+    monkeypatch.setattr(artifacts, "MAX_RENDER_CONTINUATION_FILES", 1)
+    with pytest.raises(OSError, match="capacity"):
+        artifacts.write_render_text_artifact(ToolContext(None, None, "other", "other"), "next", root)
+    assert artifacts.resolve_render_text_artifact(ctx, path).read_text() == "current dashboard continuation"
+    os.utime(path, (0, 0))
+    replacement = artifacts.write_render_text_artifact(ctx, "next", root)
+    assert not path.exists()
+    assert Path(replacement).read_text() == "next"
+    assert unrelated.read_text() == "preserve"
+
+
+def test_owned_continuation_storage_byte_cap_never_evicts_live_scope(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "artifacts/agent_tools"
+    ctx = ToolContext(None, None, "user", "group")
+    monkeypatch.setattr(artifacts, "MAX_RENDER_CONTINUATION_STORAGE_BYTES", 4)
+    path = artifacts.write_render_text_artifact(ctx, "four", root)
+    with pytest.raises(OSError, match="capacity"):
+        artifacts.write_render_text_artifact(ctx, "x", root)
+    assert Path(path).read_bytes() == b"four"
+    assert len(list(root.glob("*.txt"))) == 1
+
+
+def test_owned_continuation_is_released_only_after_full_consumption_with_scope(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    ctx = ToolContext(None, None, "user", "group", request_id="request")
+    path = Path(artifacts.write_render_text_artifact(ctx, "original" * 500, "artifacts/agent_tools"))
+    sent = []
+
+    async def send(text):
+        sent.append(text)
+
+    artifacts.release_render_text_artifact(ToolContext(None, None, "user", "other", request_id="request"), path)
+    assert path.exists()
+    partial = asyncio.run(send_render_text_artifacts(send, [str(path)], ctx, send_allowed=lambda: len(sent) < 1))
+    assert not partial.complete and path.exists()
+    sent.clear()
+    complete = asyncio.run(send_render_text_artifacts(send, [str(path)], ctx))
+    assert complete.complete and "".join(sent) == "original" * 500
+    assert not path.exists()
+
+
+def test_cleanup_failure_is_recording_failure_without_replaying_accepted_text(monkeypatch, tmp_path, caplog):
+    monkeypatch.chdir(tmp_path)
+    ctx = ToolContext(None, None, "user", "group")
+    path = artifacts.write_render_text_artifact(ctx, "private accepted body", "artifacts/agent_tools")
+    sent = []
+
+    async def send(text):
+        sent.append(text)
+
+    def unavailable(*args):
+        raise OSError("private file detail")
+
+    monkeypatch.setattr(artifacts, "release_render_text_artifact", unavailable)
+    result = asyncio.run(send_render_text_artifacts(send, [path], ctx))
+    assert result.complete and result.recording_failures == 1
+    assert sent == ["private accepted body"]
+    assert "OSError" in caplog.text and "private file detail" not in caplog.text
+
+
+def test_partial_text_artifact_attempts_one_bounded_notice_without_body_replay(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    ctx = ToolContext(None, None, "user", "group")
+    path = artifacts.write_render_text_artifact(ctx, "body" * 1000, "artifacts/agent_tools")
+    sent, attempts = [], []
+
+    async def send(text):
+        attempts.append(text)
+        if len(attempts) == 2:
+            raise OSError("ambiguous acceptance")
+        sent.append(text)
+
+    result = asyncio.run(send_render_text_artifacts(send, [path], ctx, send_allowed=lambda: True))
+    assert not result.complete
+    assert result.text_chars == len(sent[0]) and sent[0] == "body" * 400
+    assert len(attempts) == 3 and "未能送达" in sent[-1]
+    assert Path(path).exists()
+
+
+def test_actual_chat_flush_retains_delivery_start_timestamp_before_interleaved_user(monkeypatch, tmp_path):
+    from test_chat_historical_properties import run_delayed_chat_case
+
+    db_path = tmp_path / "history.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("CREATE TABLE daily_messages (id INTEGER PRIMARY KEY, user_id TEXT, group_id TEXT, nickname TEXT, message TEXT, timestamp INTEGER)")
+    clock = [100]
+    monkeypatch.setattr(arteta_chat_delivery, "time", SimpleNamespace(time=lambda: clock[0]))
+    namespace = selected_functions("plugins/arteta_chat.py", ["_strip_context_style_tags", "save_bot_reply_to_daily_messages", "get_recent_group_messages"], {
+        "aiosqlite": aiosqlite, "time": time, "re": __import__("re"), "DB_PATH": str(db_path), "RECENT_GROUP_CONTEXT_LIMIT": 15,
+    })
+
+    async def interleave():
+        if clock[0] == 100:
+            async with aiosqlite.connect(db_path) as conn:
+                await conn.execute("INSERT INTO daily_messages VALUES (1,'later-user','group','later','later user message',101)")
+                await conn.commit()
+            clock[0] = 200
+
+    case = run_delayed_chat_case(tmp_path, monkeypatch, main_body="accepted main" * 300, artifact_body="accepted artifact", history_writer=namespace["save_bot_reply_to_daily_messages"], history_reader=interleave)
+    rows = asyncio.run(namespace["get_recent_group_messages"]("group"))
+    assert [row["user_id"] for row in rows] == ["bot", "later-user"]
+    assert rows[0]["timestamp"] == 100 and rows[1]["timestamp"] == 101
+    assert rows[0]["message"] == case["main_body"] + case["artifact_body"]
+    assert len(case["saved"]) == 1 and case["ctx"].extra["reply_delivery_result"].complete
+
+
+def test_actual_main_partial_delivery_reports_once_without_replay_or_notice_in_memory(monkeypatch, tmp_path):
+    from test_chat_historical_properties import run_delayed_chat_case
+
+    case = run_delayed_chat_case(tmp_path, monkeypatch, transport_failure=True, stop_after=2,
+                                 fail_once=True, main_body="main" * 1000, artifact_body="never sent")
+    result = case["ctx"].extra["reply_delivery_result"]
+    assert not result.complete and result.text_chars == 1600
+    assert case["attempts"].count(("image", b"preview")) == 1
+    assert len(case["attempts"]) == 4
+    assert case["sent"][1] == ("text", case["main_body"][:1600])
+    assert "未能送达" in case["sent"][-1][1]
+    assert case["saved"] == case["memories"] == [case["main_body"][:1600]]
+    assert case["artifact_body"] not in case["actual_text"]
+
+
+def test_chat_receipt_helper_import_is_pure_in_fresh_process():
+    script = """
+import builtins
+original = builtins.__import__
+def guarded(name, *args, **kwargs):
+    if name.split('.')[0] in {'nonebot', 'playwright', 'matplotlib'}:
+        raise AssertionError(name)
+    return original(name, *args, **kwargs)
+builtins.__import__ = guarded
+import plugins.arteta_chat_delivery
+"""
+    subprocess.run([sys.executable, "-c", script], check=True, capture_output=True)

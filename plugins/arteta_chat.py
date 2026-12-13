@@ -1300,14 +1300,14 @@ def _strip_context_style_tags(message: str, trim=True) -> str:
     return clean.strip() if trim else clean
 
 
-async def save_bot_reply_to_daily_messages(bot_id: str, group_id: str, nickname: str, message: str, row_id=None):
+async def save_bot_reply_to_daily_messages(bot_id: str, group_id: str, nickname: str, message: str, row_id=None, timestamp=None):
     if not group_id or group_id == "private":
         return
     clean_message = _strip_context_style_tags(message, trim=row_id is None)
     if not clean_message:
         return
 
-    now = int(time.time())
+    now = int(time.time()) if timestamp is None else int(timestamp)
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("""CREATE TABLE IF NOT EXISTS daily_messages (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2192,105 +2192,34 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                     if trace_block:
                         answer = append_agent_visual_trace(answer, trace)
 
-                delivered_main_chars = 0
-                delivered_history_parts = []
+                from plugins.arteta_chat_delivery import deliver_chat_reply
 
-                async def record_sent_text(text):
-                    delivered_history_parts.append(text)
+                can_send = lambda: is_bot_enabled() and not is_muted(group_id)
 
-                async def record_main_text(text):
-                    nonlocal delivered_main_chars
-                    delivered = text[:max(0, len(context_answer) - delivered_main_chars)]
-                    delivered_main_chars += len(delivered)
-                    if delivered:
-                        await record_sent_text(delivered)
+                async def send_main(on_text_sent):
+                    return await send_agent_answer_message(
+                        bot, event, answer, agent_image_artifacts,
+                        send_allowed=can_send, on_text_sent=on_text_sent,
+                    )
 
-                from plugins.arteta_reply_delivery import reply_delivery_scope, ReplyDeliveryResult, report_incomplete_delivery
+                async def record_history(text, timestamp):
+                    return await save_bot_reply_to_daily_messages(
+                        str(getattr(bot, "self_id", "arteta_bot")), group_id, "Arteta",
+                        text, row_id=0, timestamp=timestamp,
+                    )
 
-                delivery_result = ReplyDeliveryResult()
-                tool_context.extra["reply_delivery_result"] = delivery_result
+                async def record_memory(text):
+                    known_aliases = await get_known_aliases(user_id, group_id, nickname)
+                    memory_store.add_memory(group_id, user_id, user_message, text, nickname=nickname, aliases=known_aliases)
 
-                def include_delivery(delivery):
-                    delivery_result.complete = delivery_result.complete and bool(delivery)
-                    delivery_result.images_sent += getattr(delivery, "images_sent", 0)
-                    delivery_result.text_chars += getattr(delivery, "text_chars", 0)
-                    delivery_result.recording_failures += getattr(delivery, "recording_failures", 0)
-                    delivery_result.error = delivery_result.error or getattr(delivery, "error", None)
-
-                async with reply_delivery_scope(group_id):
-                    try:
-                        transport_decision = await send_agent_answer_message(
-                            bot, event, answer, agent_image_artifacts,
-                            send_allowed=lambda: is_bot_enabled() and not is_muted(group_id),
-                            on_text_sent=record_main_text,
-                        )
-                        include_delivery(transport_decision.delivery)
-                        if not transport_decision.delivery:
-                            print(f"[ReplyDelivery] incomplete main reply group={group_id} user={user_id}")
-                            return
-                        image_artifact_failed = False
-                        for artifact_path in agent_image_artifacts:
-                            resolved_artifact = _resolve_agent_image_artifact(artifact_path)
-                            if not resolved_artifact:
-                                delivery_result.complete = False
-                                image_artifact_failed = True
-                                break
-                            try:
-                                artifact_image = await send_reply_parts(
-                                    lambda image: bot.send(event, MessageSegment.image(image)),
-                                    None, resolved_artifact.read_bytes(),
-                                    can_send=lambda: is_bot_enabled() and not is_muted(group_id),
-                                )
-                                include_delivery(artifact_image)
-                                if not artifact_image:
-                                    image_artifact_failed = True
-                                    break
-                            except Exception as artifact_exc:
-                                delivery_result.complete = False
-                                delivery_result.error = artifact_exc
-                                image_artifact_failed = True
-                                break
-                        if agent_text_artifacts:
-                            artifact_delivery = await send_render_text_artifacts(
-                                lambda chunk: bot.send(event, MessageSegment.text(chunk)),
-                                agent_text_artifacts, tool_context,
-                                send_allowed=lambda: is_bot_enabled() and not is_muted(group_id),
-                                on_text_sent=record_sent_text,
-                            )
-                            include_delivery(artifact_delivery)
-                        if image_artifact_failed:
-                            await report_incomplete_delivery(
-                                lambda text: bot.send(event, MessageSegment.text(text)), delivery_result,
-                                can_send=lambda: is_bot_enabled() and not is_muted(group_id),
-                            )
-                        if not delivery_result:
-                            print(f"[ReplyDelivery] incomplete artifact continuation group={group_id} user={user_id}")
-                            return
-                    except asyncio.CancelledError:
-                        delivery_result.complete = False
-                        raise
-                    finally:
-                        history_saved = False
-                        if delivered_history_parts:
-                            try:
-                                await save_bot_reply_to_daily_messages(
-                                    str(getattr(bot, "self_id", "arteta_bot")), group_id, "Arteta",
-                                    "".join(delivered_history_parts), row_id=0,
-                                )
-                                history_saved = True
-                            except Exception as save_exc:
-                                delivery_result.recording_failures += 1
-                                print(f"[RecentContext] accepted reply history write failed group={group_id}: {type(save_exc).__name__}")
-                        if history_saved and delivered_main_chars:
-                            try:
-                                known_aliases = await get_known_aliases(user_id, group_id, nickname)
-                                memory_store.add_memory(
-                                    group_id, user_id, user_message, context_answer[:delivered_main_chars],
-                                    nickname=nickname, aliases=known_aliases,
-                                )
-                            except Exception as memory_exc:
-                                delivery_result.recording_failures += 1
-                                print(f"[Memory] delivered reply storage failed group={group_id}: {type(memory_exc).__name__}")
+                delivered = await deliver_chat_reply(
+                    tool_context, context_answer, agent_image_artifacts, agent_text_artifacts,
+                    send_main, lambda image: bot.send(event, MessageSegment.image(image)),
+                    lambda text: bot.send(event, MessageSegment.text(text)),
+                    _resolve_agent_image_artifact, can_send, record_history, record_memory, log=print,
+                )
+                if not delivered:
+                    return
                 sent_emojis = await send_pending_mood_emojis(tool_context)
                 if sent_emojis:
                     print(f"[MoodEmoji] sent_after_main count={sent_emojis} group={group_id} user={user_id}")
@@ -2486,7 +2415,7 @@ async def handle_algo(bot: Bot, event: MessageEvent):
     if answer:
         try:
             from plugins.arteta_render import html_reply_continuation
-            from plugins.arteta_reply_delivery import reply_delivery_scope, report_incomplete_delivery
+            from plugins.arteta_chat_delivery import deliver_algorithm_reply
 
             html_answer = style_tags_to_html(answer)
             render_error = None
@@ -2501,37 +2430,20 @@ async def handle_algo(bot: Bot, event: MessageEvent):
                 except Exception as exc:
                     img_bytes, continuation, render_error = None, answer, exc
                     logger.warning("Cream renderers failed; delivering bounded algorithm text: %s", type(exc).__name__)
-            accepted_chars = 0
-
-            async def record_algo_text(text):
-                nonlocal accepted_chars
-                accepted_chars += len(text)
-
-            async def record_algo_image():
-                if continuation is None:
-                    await record_algo_text(answer)
-
             can_send = lambda: is_bot_enabled() and not is_muted(str(getattr(event, "group_id", "")))
-            async with reply_delivery_scope(tool_context.group_id):
-                delivery = await send_reply_parts(
-                    lambda image: bot.send(event, MessageSegment.image(image)),
-                    lambda chunk: bot.send(event, MessageSegment.text(chunk)),
-                    img_bytes, continuation, can_send=can_send,
-                    on_text_sent=record_algo_text, on_image_sent=record_algo_image,
-                    image_recovery_text=answer,
+
+            async def record_memory(text):
+                memory_store.add_memory(
+                    tool_context.group_id, tool_context.user_id, user_text, text,
+                    nickname=tool_context.nickname,
                 )
-                delivery.render_error = render_error
-                if accepted_chars:
-                    try:
-                        memory_store.add_memory(
-                            tool_context.group_id, tool_context.user_id, user_text,
-                            answer[:accepted_chars], nickname=tool_context.nickname,
-                        )
-                    except Exception as exc:
-                        logger.warning("Algorithm sent-memory recording failed: %s", type(exc).__name__)
-                await report_incomplete_delivery(
-                    lambda text: bot.send(event, MessageSegment.text(text)), delivery, can_send,
-                )
+
+            await deliver_algorithm_reply(
+                tool_context, answer, img_bytes, continuation,
+                lambda image: bot.send(event, MessageSegment.image(image)),
+                lambda text: bot.send(event, MessageSegment.text(text)), can_send,
+                record_memory, render_error=render_error,
+            )
             await algo_cmd.finish()
         except FinishedException:
             raise
