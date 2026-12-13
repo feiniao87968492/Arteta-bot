@@ -199,6 +199,8 @@ def test_weekly_publish_targets_and_text_fallback(groups, manual, fallback, body
     for message in sent:
         if fallback:
             assert message["message"][0] == "text"
+            assert body.strip() in message["message"][1]
+            assert "阿尔特塔的更衣室周报" in message["message"][1]
             assert "[red]" not in message["message"][1]
             assert "[blue]" not in message["message"][1]
         else:
@@ -276,7 +278,7 @@ def test_manual_daily_summary_sends_one_result_without_redundant_text(group, bod
     async def generate(messages):
         return body
 
-    async def render(sender, text):
+    async def render(sender, text, group_id=None):
         if fallback:
             return await send_reply_parts(None, lambda chunk: sender(("text", chunk)), continuation=text)
         return await send_reply_parts(lambda image: sender(("image", image)), None, b"image")
@@ -305,6 +307,8 @@ def test_manual_daily_summary_sends_one_result_without_redundant_text(group, bod
         assert len(sent) == 1
         assert sent[0]["group_id"] == group
         assert sent[0]["message"][0] == "text" if fallback else sent[0]["message"] == ("image", b"image")
+        if fallback:
+            assert body in sent[0]["message"][1]
 
 
 @given(token=st.text(alphabet="abcXYZ012", min_size=1, max_size=30))

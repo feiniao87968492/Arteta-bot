@@ -10,7 +10,7 @@ import pytest
 from hypothesis import given, strategies as st
 
 from plugins.arteta_agent.context import ToolContext
-from plugins.arteta_reply_delivery import send_reply_parts
+from plugins.arteta_reply_delivery import send_reply_parts, iter_reply_text_chunks
 from plugins.arteta_agent.response.artifacts import extract_render_text_artifacts, strip_render_text_artifacts
 from plugins.arteta_agent.response.favorability import evaluate_favorability, strip_legacy_favor_markers
 from test_historical_properties import selected_functions
@@ -151,8 +151,12 @@ def test_actual_delayed_chat_persists_only_delivered_main_and_scoped_text(
     async def aliases(*args, **kwargs):
         return []
 
-    async def save(bot_id, group, nickname, text):
-        saved.append(text)
+    async def save(bot_id, group, nickname, text, row_id=0):
+        if not row_id:
+            saved.append(text)
+        else:
+            saved[0] += text
+        return 1
 
     async def unavailable(*args, **kwargs):
         raise RuntimeError("force PIL")
@@ -202,7 +206,15 @@ def test_actual_delayed_chat_persists_only_delivered_main_and_scoped_text(
     actual_text = "".join(value for kind, value in sent if kind == "text")
     assert "".join(saved) == actual_text
     assert "TextArtifact:" not in "".join(saved)
-    assert all(len(text) <= 1600 for text in saved)
+    assert len(saved) <= 1
+    expected_parts = [("image", b"preview")]
+    expected_parts.extend(("text", chunk) for chunk in iter_reply_text_chunks(main_body))
+    for offset in range(0, len(artifact_body), 1600):
+        expected_parts.extend(("text", chunk) for chunk in iter_reply_text_chunks(artifact_body[offset:offset + 1600]))
+    expected_text = "".join(payload for kind, payload in expected_parts[:stop_after] if kind == "text")
+    assert actual_text == expected_text
+    if stop_after in (2, 4):
+        assert actual_text
     if stop_after == 0:
         assert saved == memories == sent == []
     if stop_after == 100:
@@ -263,6 +275,9 @@ def test_algorithm_finished_exception_is_never_replied_to_again(html, fallback, 
             text=lambda text: ("text", text),
         ),
         "FinishedException": Finished,
+        "tool_context": SimpleNamespace(group_id="group", user_id="user", nickname="player"),
+        "memory_store": SimpleNamespace(add_memory=lambda *args, **kwargs: None),
+        "user_text": "question",
     }
     exec(compile(ast.Module(body=[wrapper], type_ignores=[]), str(CHAT_PATH), "exec"), namespace)
     with pytest.raises(Finished) as raised:

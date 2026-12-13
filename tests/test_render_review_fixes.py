@@ -1,0 +1,341 @@
+import asyncio
+import ast
+import json
+import logging
+import shutil
+import sqlite3
+import subprocess
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import aiosqlite
+import pytest
+from PIL import ImageFont
+
+from plugins import arteta_render
+from plugins.arteta_agent.context import ToolContext
+from plugins.arteta_agent.response.artifacts import register_render_text_artifact
+from plugins.arteta_agent.tools import link_analysis
+from plugins.arteta_reply_delivery import (
+    finish_cream_reply, iter_reply_text_chunks, reply_delivery_scope,
+    send_render_text_artifacts, send_reply_parts,
+)
+from test_historical_properties import selected_functions
+
+
+def test_private_canonical_snapshot_is_rejected_before_browser_start(monkeypatch):
+    monkeypatch.setattr(arteta_render, "_get_browser", AsyncMock(side_effect=AssertionError("no browser")))
+    with pytest.raises(ValueError):
+        asyncio.run(link_analysis._capture_page_screenshot("http://127.0.0.1/private"))
+    arteta_render._get_browser.assert_not_awaited()
+
+
+def test_snapshot_routes_every_request_through_safe_fetch_and_blocks_private_redirect(monkeypatch):
+    seen = []
+    routes = []
+    handlers = []
+    page = AsyncMock()
+    browser = AsyncMock()
+    browser.new_page.return_value = page
+    page.screenshot.return_value = b"png"
+    root = "https://example.com/page"
+
+    async def fetch(url):
+        seen.append(url)
+        if url in ("http://127.0.0.1/secret", "https://example.com/private-redirect"):
+            raise ValueError("shared safe fetch rejected private destination")
+        return {"text": "safe content", "content_type": "text/html"}
+
+    async def route(pattern, handler):
+        handlers.append(handler)
+
+    async def navigate(url, **kwargs):
+        for target in (root, "https://example.com/style.css", "http://127.0.0.1/secret", "https://example.com/private-redirect"):
+            request = AsyncMock()
+            request.request.url = target
+            request.request.method = "GET"
+            await handlers[0](request)
+            routes.append(request)
+
+    page.route.side_effect = route
+    page.goto.side_effect = navigate
+    monkeypatch.setattr(link_analysis.web_access, "_fetch_url", fetch)
+    monkeypatch.setattr(arteta_render, "_get_browser", AsyncMock(return_value=browser))
+    assert asyncio.run(link_analysis._capture_page_screenshot(root)) == b"png"
+    assert seen == [root, "https://example.com/style.css", "http://127.0.0.1/secret", "https://example.com/private-redirect"]
+    for request in routes[:2]:
+        request.fulfill.assert_awaited_once()
+        request.continue_.assert_not_awaited()
+    for request in routes[2:]:
+        request.abort.assert_awaited_once()
+        request.continue_.assert_not_awaited()
+    assert browser.new_page.call_args.kwargs["java_script_enabled"] is False
+    assert browser.new_page.call_args.kwargs["service_workers"] == "block"
+    page.close.assert_awaited_once()
+
+
+def test_template_formula_payload_is_escaped_by_executed_javascript():
+    node = shutil.which("node")
+    assert node, "Node is needed to execute the template regression without Chromium"
+    html = arteta_render._get_template_env().get_template("arteta_render.html").render(
+        text='`$<img src=x onerror="globalThis.pwned=true">$`', sticker_image_data_uri="",
+    )
+    script = html.rsplit("<script>", 1)[1].split("</script>", 1)[0]
+    harness = """
+global.window = {marked: true};
+global.marked = {parse: text => text};
+global.contentNode = {};
+global.document = {getElementById: () => contentNode, images: [], fonts: {ready: Promise.resolve()}, body: {setAttribute: () => {}}};
+"""
+    assertion = """
+if (contentNode.innerHTML.includes('<img') || !contentNode.innerHTML.includes('&lt;img') || globalThis.pwned) process.exit(1);
+"""
+    subprocess.run([node, "-e", harness + script + assertion], check=True, capture_output=True)
+
+
+@pytest.mark.parametrize("width,height,byte_count", [(1281, 100, 3), (640, 4097, 3), (640, 100, 512001)])
+def test_html_image_limits_reject_before_delivery_and_close_page(monkeypatch, width, height, byte_count):
+    page = AsyncMock()
+    page.evaluate.side_effect = [width, None, height] if width > 640 else [width, height]
+    locator = SimpleNamespace(screenshot=AsyncMock(return_value=b"x" * byte_count))
+    page.locator = lambda selector: locator
+    browser = AsyncMock()
+    browser.new_page.return_value = page
+    monkeypatch.setattr(arteta_render, "_get_browser", AsyncMock(return_value=browser))
+    with pytest.raises(ValueError, match="bounded|budget"):
+        asyncio.run(arteta_render.html_to_image("long answer"))
+    page.close.assert_awaited_once()
+    if width > 1280 or height > 4096:
+        locator.screenshot.assert_not_awaited()
+
+
+def test_long_successful_html_image_retains_text_recovery(monkeypatch):
+    text = "long body " * 500
+    monkeypatch.setattr(arteta_render, "html_to_image", AsyncMock(return_value=b"safe png"))
+    image, continuation = asyncio.run(arteta_render.render_cream_reply(text))
+    assert (image, continuation) == (b"safe png", text)
+
+
+def test_definitely_rejected_preview_recovers_original_text_without_replaying_image():
+    attempts = []
+    recorded = []
+
+    async def image(payload):
+        attempts.append("image")
+        return False
+
+    async def send(text):
+        attempts.append(text)
+
+    async def record(text):
+        recorded.append(text)
+
+    text = "complete original" * 500
+    result = asyncio.run(send_reply_parts(image, send, b"png", text, on_text_sent=record))
+    assert result.complete and result.images_sent == 0
+    assert attempts.count("image") == 1
+    assert "".join(recorded) == text
+
+
+@pytest.mark.parametrize("gate", [False, True])
+def test_missing_registered_continuation_is_incomplete_with_guarded_recovery(monkeypatch, tmp_path, gate):
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "artifacts" / "agent_tools"
+    root.mkdir(parents=True)
+    path = root / "missing.txt"
+    ctx = ToolContext(None, None, "u", "g", request_id="r")
+    register_render_text_artifact(ctx, path, root)
+    sent = []
+
+    async def send(text):
+        sent.append(text)
+
+    result = asyncio.run(send_render_text_artifacts(send, [str(path)], ctx, send_allowed=lambda: gate))
+    assert not result.complete and isinstance(result.error, FileNotFoundError)
+    assert result.text_chars == 0
+    assert bool(sent) is gate
+    assert all(len(text.encode("utf-8")) <= 1600 for text in sent)
+
+
+def test_command_finish_exposes_incomplete_result_and_reports_before_finish(monkeypatch):
+    sent = []
+    monkeypatch.setattr(arteta_render, "render_cream_reply", AsyncMock(return_value=(b"png", None)))
+
+    async def send(segment):
+        sent.append(segment)
+        return False if segment.type == "image" or segment.data.get("text") == "body" else None
+
+    async def finish():
+        sent.append("finished")
+
+    result = asyncio.run(finish_cream_reply(SimpleNamespace(send=send, finish=finish), "body"))
+    assert not result.complete and not result.any_sent
+    assert sent[1].type == "text" and sent[1].data["text"] == "body"
+    assert sent[2].type == "text" and "未能送达" in sent[2].data["text"]
+    assert sent[-1] == "finished"
+
+
+def test_reply_scope_serializes_same_group_including_callbacks_without_blocking_others():
+    events = []
+
+    async def run():
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def first():
+            async with reply_delivery_scope("group1"):
+                async with reply_delivery_scope("group1"):
+                    events.append("first-image")
+                    started.set()
+                    await release.wait()
+                    events.extend(["first-text", "first-history"])
+
+        async def second():
+            async with reply_delivery_scope("group1"):
+                events.append("second")
+
+        task = asyncio.create_task(first())
+        await asyncio.wait_for(started.wait(), 2)
+        waiting = asyncio.create_task(second())
+        async with reply_delivery_scope("group2"):
+            events.append("other-group")
+        assert events == ["first-image", "other-group"]
+        release.set()
+        await asyncio.wait_for(asyncio.gather(task, waiting), 2)
+
+    asyncio.run(run())
+    assert events == ["first-image", "other-group", "first-text", "first-history", "second"]
+
+
+def test_group_keyed_sender_keeps_text_chunks_and_callbacks_together():
+    sent = []
+    recorded = []
+
+    async def send(text):
+        await asyncio.sleep(0)
+        sent.append(text)
+
+    async def record(text):
+        await asyncio.sleep(0)
+        recorded.append(text)
+
+    async def run():
+        return await asyncio.gather(
+            send_reply_parts(None, send, continuation="a" * 4000, on_text_sent=record, group_id="group"),
+            send_reply_parts(None, send, continuation="b" * 4000, on_text_sent=record, group_id="group"),
+        )
+
+    assert all(asyncio.run(run()))
+    assert "".join(sent) == "a" * 4000 + "b" * 4000
+    assert recorded == sent
+
+
+def test_accepted_chunks_append_one_history_row_with_exact_whitespace(tmp_path):
+    path = tmp_path / "history.db"
+    namespace = selected_functions("plugins/arteta_chat.py", ["_strip_context_style_tags", "save_bot_reply_to_daily_messages"], {
+        "aiosqlite": aiosqlite, "time": time, "re": __import__("re"), "DB_PATH": str(path),
+    })
+    text = " full original \r\n" * 500
+
+    async def run():
+        row_id = 0
+        for chunk in iter_reply_text_chunks(text):
+            row_id = await namespace["save_bot_reply_to_daily_messages"]("bot", "group", "Arteta", chunk, row_id=row_id)
+
+    asyncio.run(run())
+    with sqlite3.connect(str(path)) as db:
+        assert db.execute("SELECT message FROM daily_messages").fetchall() == [(text,)]
+
+
+def test_tofu_glyphs_return_original_even_when_font_bbox_succeeds(monkeypatch):
+    font = ImageFont.load_default()
+    text = "中文\uffff"
+    assert font.getbbox(text)
+    monkeypatch.setattr(arteta_render, "_load_reply_font", lambda size: font)
+    image, continuation = arteta_render.render_reply_bubble_fallback(text)
+    assert image and continuation == text
+
+
+def test_public_double_render_failure_delivers_original_bounded_text():
+    from plugins.arteta_agent.response.transport import ReplyTransportDecision, choose_reply_transport
+
+    async def unavailable(*args, **kwargs):
+        raise RuntimeError("HTML unavailable")
+
+    sent = []
+    recorded = []
+
+    async def send(event, segment):
+        sent.append(segment[1])
+
+    async def record(text):
+        recorded.append(text)
+
+    namespace = selected_functions("plugins/arteta_chat.py", ["send_agent_answer_message"], {
+        "asyncio": asyncio, "choose_reply_transport": choose_reply_transport,
+        "ReplyTransportDecision": ReplyTransportDecision, "style_tags_to_html": lambda text: text,
+        "html_to_image": unavailable, "logger": logging.getLogger("double-failure"),
+        "render_reply_bubble_fallback": lambda text: (_ for _ in ()).throw(OSError("PIL unavailable")),
+        "send_reply_parts": send_reply_parts,
+        "MessageSegment": SimpleNamespace(image=lambda data: ("image", data), text=lambda text: ("text", text)),
+    })
+    text = "原始答案🚀" * 1000
+    result = asyncio.run(namespace["send_agent_answer_message"](SimpleNamespace(send=send), None, text, [], on_text_sent=record))
+    assert result.delivery.complete and isinstance(result.delivery.render_error, OSError)
+    assert "".join(sent) == "".join(recorded) == text
+    assert all(len(chunk.encode("utf-8")) <= 1600 for chunk in sent)
+
+
+@pytest.mark.parametrize("stop_after", [0, 1, 2, 100])
+@pytest.mark.parametrize("double_failure", [False, True])
+def test_algorithm_stores_only_accepted_prefix_after_delivery(stop_after, double_failure):
+    from test_chat_historical_properties import wrapped_body
+
+    text = "algorithm original body " * 200
+    sent = []
+    memories = []
+    finishes = []
+
+    async def unavailable(*args, **kwargs):
+        raise OSError("HTML unavailable")
+
+    async def send(event, part):
+        sent.append(part)
+
+    async def finish(message=None):
+        finishes.append(message)
+
+    def fallback(body):
+        if double_failure:
+            raise OSError("PIL unavailable")
+        return b"preview", body
+
+    tree = ast.parse(Path("plugins/arteta_chat.py").read_text(encoding="utf-8"))
+    handler = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "handle_algo")
+    protected = next(node for node in ast.walk(handler) if isinstance(node, ast.Try) and any(
+        isinstance(case.type, ast.Name) and case.type.id == "FinishedException" for case in node.handlers
+    ))
+    namespace = {
+        "asyncio": asyncio, "answer": text, "user_text": "question", "event": None,
+        "tool_context": SimpleNamespace(group_id="group", user_id="user", nickname="player"),
+        "memory_store": SimpleNamespace(add_memory=lambda *args, **kwargs: memories.append(args[3])),
+        "bot": SimpleNamespace(send=send), "algo_cmd": SimpleNamespace(finish=finish),
+        "FinishedException": type("Finished", (Exception,), {}), "Message": str,
+        "MessageSegment": SimpleNamespace(image=lambda data: ("image", data), text=lambda text: ("text", text)),
+        "style_tags_to_html": lambda text: text, "html_to_image": unavailable,
+        "render_reply_bubble_fallback": fallback, "logger": logging.getLogger("algo-double"),
+        "is_bot_enabled": lambda: len(sent) < stop_after, "is_muted": lambda group: False,
+        "send_reply_parts": send_reply_parts,
+    }
+    wrapper = wrapped_body("run_handler", [protected], asynchronous=True)
+    exec(compile(ast.Module(body=[wrapper], type_ignores=[]), "plugins/arteta_chat.py", "exec"), namespace)
+    asyncio.run(namespace["run_handler"]())
+    expected_parts = ([] if double_failure else [("image", b"preview")]) + [
+        ("text", chunk) for chunk in iter_reply_text_chunks(text)
+    ]
+    assert sent == expected_parts[:stop_after]
+    accepted = "".join(payload for kind, payload in sent if kind == "text")
+    assert memories == ([accepted] if accepted else [])
+    assert finishes == [None]

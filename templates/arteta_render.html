@@ -125,7 +125,10 @@
                 .replace(/\$\$([\s\S]+?)\$\$/g, function(m) { blocks.push(m); return 'MATHBLOCK' + (blocks.length - 1) + 'END'; })
                 .replace(/\$([\s\S]+?)\$/g, function(m) { blocks.push(m); return 'MATHBLOCK' + (blocks.length - 1) + 'END'; });
             var html = marked.parse(processed);
-            blocks.forEach(function(block, index) { html = html.replace('MATHBLOCK' + index + 'END', function() { return block; }); });
+            blocks.forEach(function(block, index) {
+                var escaped = block.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+                html = html.replace('MATHBLOCK' + index + 'END', function() { return escaped; });
+            });
             content.innerHTML = html;
         } else {
             content.innerHTML = marked.parse(raw);

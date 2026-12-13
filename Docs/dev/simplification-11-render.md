@@ -120,3 +120,61 @@ entire `tests/test_arteta_chat_commands.py` suite reports **368 passed in 93.61s
 with Python 3.8 grammar and rejects incompatible annotations. The two offline
 render verifier cases pass. No actual Chromium, QQ sends, ECS deployment or
 runtime-data changes are part of this verification.
+
+## Follow-up review on 49bccec
+
+- Link screenshot navigation and every subrequest now reuse the existing
+  public-address/redirect-safe `_fetch_url` boundary. Playwright receives
+  fulfilled text responses rather than opening an independent network path;
+  private canonical targets and private redirect destinations are rejected.
+  Scripts and service workers are disabled for external snapshots. Unsupported
+  binary resources are blocked by the shared text-fetch policy, so snapshots
+  may omit external images; extracted evidence/text snapshots remain available.
+- Math placeholders are HTML-escaped before reinsertion into Markdown output.
+  A regression executes the actual template JavaScript using Node, including
+  a malicious formula inside a code span, without starting Chromium.
+- HTML rendering is bounded to 12,000 input characters, 1280 pixels in width,
+  4096 pixels in height and 512,000 image bytes. Exceeding a bound switches to
+  the bounded PIL preview and full original continuation. Successful HTML for
+  source longer than 2000 characters also retains the original continuation.
+  A definite image rejection can recover the original text; ambiguous network
+  failure never retries or switches to a body replay. Short accepted replies
+  remain one image.
+- If HTML and PIL both fail, normal chat and algorithm commands deliver the
+  original as bounded text and expose `delivery.render_error`, with a logged
+  render failure. A missing registered continuation makes delivery incomplete
+  and attempts one bounded recovery notice under the current send predicate.
+  `finish_cream_reply` checks the result, reports incomplete delivery before
+  finishing, and returns the result when the matcher adapter returns normally.
+- Algorithm memory is written after transport and contains only accepted
+  original text. A denied or preview-only partial delivery records no full
+  answer; successful original image delivery records the source text. Recording
+  failures never cause a resend.
+- Group delivery scopes serialize the main answer, scoped continuations and
+  accepted-history callbacks within one process, without blocking other groups.
+  Locks are reentrant for the owning task and weakly retained; no distributed
+  framework or persistent lock store is introduced. Task09 must preserve these
+  scopes and its existing per-send/per-effect gates on integration.
+- Accepted chunks append to one `daily_messages` assistant row rather than
+  consuming one row per transport chunk. SQLite performs the append; whole text
+  artifacts are not joined in Python memory. The stored row retains exact
+  accepted prefixes and whitespace, including accepted scoped text. Main vector
+  memory still receives only accepted original main-answer content.
+- Missing-glyph detection checks rendered masks as well as encoding errors,
+  so a successful font bounding box no longer hides replacement/tofu glyphs.
+  Glyph checks are bounded by the PIL input and do not retain font objects in
+  a global per-character cache. Omission always preserves original continuation.
+- Regressions assert report body content, exact nonempty partial-delivery
+  prefixes, real logical history rows, safe screenshot routing, HTML bounds,
+  double-render failure, command results and accepted-only algorithm memory.
+
+Task10 must retain partial-delivery results rather than restart reports. The
+snapshot URL boundary is a minimal shared touch with task05's web backend; no
+search routing, source backend or fetch policy is reimplemented here. No live
+browser, QQ operation or deployment is used for these regressions.
+
+Latest follow-up verification (same full selection plus
+`tests/test_render_review_fixes.py`): **392 passed in 104.06s**. All **21 changed
+Python files** passed Python 3.8 AST/annotation checks, and the two offline render
+verifier cases passed. Earlier intermediate fixture failures were corrected and
+the complete selection rerun; no focused failure is hidden by these results.

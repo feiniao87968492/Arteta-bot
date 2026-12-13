@@ -383,6 +383,7 @@ async def publish_to_groups(report: str, group_ids: list = None):
                 lambda image: bot.call_api("send_group_msg", group_id=gid, message=MessageSegment.image(image)),
                 lambda chunk: bot.call_api("send_group_msg", group_id=gid, message=MessageSegment.text(chunk)),
                 img_bytes, continuation,
+                group_id=gid, image_recovery_text=final_text,
             )
             if delivery:
                 logger.info(f"[WeeklyNews] 已发送群 {gid}")

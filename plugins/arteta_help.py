@@ -37,4 +37,4 @@ def build_help_text() -> str:
 async def handle_help(bot: Bot, event: MessageEvent):
     help_text = build_help_text()
 
-    await finish_cream_reply(help_cmd, help_text)
+    await finish_cream_reply(help_cmd, help_text, group_id=getattr(event, "group_id", "private"))

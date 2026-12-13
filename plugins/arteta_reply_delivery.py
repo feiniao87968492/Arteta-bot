@@ -1,10 +1,40 @@
 import asyncio
 import inspect
+import logging
+import weakref
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Optional
 
 
 MAX_REPLY_TEXT_BYTES = 1600
+logger = logging.getLogger(__name__)
+_reply_locks = weakref.WeakValueDictionary()
+
+
+class _ReplyLock:
+    def __init__(self):
+        self.lock = asyncio.Lock()
+        self.owner = None
+
+
+@asynccontextmanager
+async def reply_delivery_scope(group_id):
+    key = (asyncio.get_running_loop(), str(group_id))
+    entry = _reply_locks.get(key)
+    if entry is None:
+        entry = _ReplyLock()
+        _reply_locks[key] = entry
+    task = asyncio.current_task()
+    if entry.owner is task:
+        yield
+        return
+    async with entry.lock:
+        entry.owner = task
+        try:
+            yield
+        finally:
+            entry.owner = None
 
 
 class ReplyRateLimited(RuntimeError):
@@ -22,6 +52,7 @@ class ReplyDeliveryResult:
     text_chars: int = 0
     error: Optional[Exception] = None
     recording_failures: int = 0
+    render_error: Optional[Exception] = None
 
     def __bool__(self):
         return self.complete
@@ -51,8 +82,15 @@ def iter_reply_text_chunks(text, max_bytes=MAX_REPLY_TEXT_BYTES):
 
 async def send_reply_parts(
     send_image, send_text, image_bytes=None, continuation=None, can_send=None,
-    on_text_sent=None, on_image_sent=None, sleep=None,
+    on_text_sent=None, on_image_sent=None, sleep=None, image_recovery_text=None,
+    group_id=None,
 ):
+    if group_id is not None:
+        async with reply_delivery_scope(group_id):
+            return await send_reply_parts(
+                send_image, send_text, image_bytes, continuation, can_send,
+                on_text_sent, on_image_sent, sleep, image_recovery_text,
+            )
     result = ReplyDeliveryResult()
 
     async def allowed():
@@ -90,11 +128,22 @@ async def send_reply_parts(
 
     try:
         if image_bytes is not None:
-            if not await deliver(send_image, image_bytes):
+            rejected = False
+            try:
+                accepted = await deliver(send_image, image_bytes)
+            except ReplyRejected:
+                if continuation is None and image_recovery_text is None:
+                    raise
+                if continuation is None:
+                    continuation = image_recovery_text
+                accepted = False
+                rejected = True
+            if accepted:
+                result.images_sent += 1
+                await record(on_image_sent)
+            elif not rejected:
                 result.complete = False
                 return result
-            result.images_sent += 1
-            await record(on_image_sent)
         for chunk in iter_reply_text_chunks(continuation):
             if not await deliver(send_text, chunk):
                 result.complete = False
@@ -107,24 +156,43 @@ async def send_reply_parts(
     return result
 
 
-async def send_cream_reply(sender, text, can_send=None):
+async def send_cream_reply(sender, text, can_send=None, group_id=None):
     from nonebot.adapters.onebot.v11 import MessageSegment
     from plugins.arteta_render import render_cream_reply
 
+    render_error = None
     try:
         image_bytes, continuation = await render_cream_reply(text)
-    except Exception:
+    except Exception as exc:
         image_bytes, continuation = None, text
-    return await send_reply_parts(
+        render_error = exc
+        logger.warning("Cream rendering failed; delivering bounded original text: %s", type(exc).__name__)
+    result = await send_reply_parts(
         lambda image: sender(MessageSegment.image(image)),
         lambda chunk: sender(MessageSegment.text(chunk)),
         image_bytes, continuation, can_send=can_send,
+        image_recovery_text=text,
+        group_id=group_id,
     )
+    result.render_error = render_error
+    return result
 
 
-async def finish_cream_reply(matcher, text, can_send=None):
-    await send_cream_reply(matcher.send, text, can_send=can_send)
+async def report_incomplete_delivery(sender, result, can_send=None):
+    if not result.complete:
+        await send_reply_parts(
+            None, sender, continuation="部分内容未能送达，请稍后重试或重新请求完整内容。", can_send=can_send,
+        )
+
+
+async def finish_cream_reply(matcher, text, can_send=None, group_id=None):
+    from nonebot.adapters.onebot.v11 import MessageSegment
+
+    async with reply_delivery_scope(group_id if group_id is not None else id(matcher)):
+        result = await send_cream_reply(matcher.send, text, can_send=can_send)
+        await report_incomplete_delivery(lambda text: matcher.send(MessageSegment.text(text)), result, can_send)
     await matcher.finish()
+    return result
 
 
 async def send_render_text_artifacts(send_text, paths, ctx, send_allowed=None, on_text_sent=None):
@@ -135,7 +203,9 @@ async def send_render_text_artifacts(send_text, paths, ctx, send_allowed=None, o
         for path in paths:
             resolved = resolve_render_text_artifact(ctx, path)
             if resolved is None:
-                continue
+                result.complete = False
+                result.error = FileNotFoundError("expected scoped text continuation is unavailable")
+                break
             with resolved.open("r", encoding="utf-8", newline="") as source:
                 while True:
                     block = source.read(1600)
@@ -154,4 +224,6 @@ async def send_render_text_artifacts(send_text, paths, ctx, send_allowed=None, o
     except Exception as exc:
         result.complete = False
         result.error = exc
+    if not result.complete:
+        await report_incomplete_delivery(send_text, result, send_allowed)
     return result

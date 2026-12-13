@@ -80,8 +80,11 @@ def _document_type(url: str, content_type: str = "") -> str:
 async def _capture_page_screenshot(url: str) -> bytes:
     from plugins.arteta_render import _get_browser
 
+    fetched = await web_access._fetch_url(url)
     browser = await _get_browser()
     page = await browser.new_page(
+        java_script_enabled=False,
+        service_workers="block",
         viewport=SNAPSHOT_VIEWPORT,
         device_scale_factor=1,
         user_agent=(
@@ -90,7 +93,28 @@ async def _capture_page_screenshot(url: str) -> bytes:
             "Chrome/124.0.0.0 Safari/537.36"
         ),
     )
+    requests = 0
+
+    async def safe_request(route):
+        nonlocal requests
+        request_url = route.request.url
+        if request_url.startswith("data:"):
+            await route.continue_()
+            return
+        requests += 1
+        if requests > 20 or route.request.method != "GET":
+            await route.abort()
+            return
+        try:
+            content = fetched if request_url == url else await web_access._fetch_url(request_url)
+            await route.fulfill(
+                body=content["text"], content_type=content.get("content_type") or "text/html",
+            )
+        except Exception:
+            await route.abort()
+
     try:
+        await page.route("**/*", safe_request)
         await page.goto(url, wait_until="domcontentloaded", timeout=15000)
         try:
             await page.wait_for_load_state("networkidle", timeout=5000)

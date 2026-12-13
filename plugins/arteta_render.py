@@ -109,6 +109,9 @@ CODE_RE = re.compile(r'(```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`\n]*`)')
 DEFAULT_TEXT_COLOR = (30, 41, 59)
 MAX_FALLBACK_INPUT_CHARS = 12000
 MAX_FALLBACK_IMAGE_HEIGHT = 4096
+MAX_HTML_IMAGE_WIDTH = 1280
+MAX_REPLY_IMAGE_BYTES = 512000
+HTML_RECOVERY_INPUT_CHARS = 2000
 FALLBACK_OMISSION_NOTICE = "... [content omitted; ask for continuation]"
 STYLE_COLORS = {
     "blue": (2, 132, 199),
@@ -443,6 +446,19 @@ def _font_text(font, text):
         return text.encode("latin-1", errors="replace").decode("latin-1")
 
 
+def _missing_glyph(font, character):
+    if character.isspace() or ord(character) < 128:
+        return False
+    try:
+        mask = font.getmask(character)
+        signature = (mask.size, bytes(mask))
+        return any(signature == (missing.size, bytes(missing)) for missing in (
+            font.getmask("\uffff"), font.getmask("\ufffd"),
+        ))
+    except (AttributeError, UnicodeEncodeError):
+        return True
+
+
 def _layout_pil_reply(text, font, large_font, truncated=False):
     truncated = truncated or len(text) > MAX_FALLBACK_INPUT_CHARS
     chunks = _pil_style_chunks(text[:MAX_FALLBACK_INPUT_CHARS])
@@ -461,6 +477,7 @@ def _layout_pil_reply(text, font, large_font, truncated=False):
         segment = []
         drawable_text = _font_text(chunk_font, chunk["text"])
         truncated = truncated or drawable_text != chunk["text"]
+        truncated = truncated or any(_missing_glyph(chunk_font, character) for character in set(drawable_text))
         for char in drawable_text:
             width = _font_text_width(chunk_font, char) if char != "\n" else 0
             if char == "\n" or (line_width and line_width + width > 455):
@@ -562,13 +579,24 @@ def text_to_tactical_board(text: str) -> bytes:
 
 async def render_cream_reply(text: str, render_mode: str = "full"):
     try:
-        return await html_to_image(style_tags_to_html(text), render_mode=render_mode), None
+        if len(text) > MAX_FALLBACK_INPUT_CHARS:
+            raise ValueError("HTML input exceeds bounded preview")
+        image = await html_to_image(style_tags_to_html(text), render_mode=render_mode)
+        return image, html_reply_continuation(text, image)
     except Exception:
         return await asyncio.get_running_loop().run_in_executor(None, render_reply_bubble_fallback, text)
 
 
+def html_reply_continuation(text, image):
+    if len(image) > MAX_REPLY_IMAGE_BYTES:
+        raise ValueError("HTML image exceeds delivery byte budget")
+    return text if len(text) > HTML_RECOVERY_INPUT_CHARS else None
+
+
 async def html_to_image(markdown_text: str, render_mode: str = "full") -> bytes:
     """将 Markdown 文本渲染为图片（支持 KaTeX 公式 + 代码高亮）"""
+    if len(markdown_text) > MAX_FALLBACK_INPUT_CHARS:
+        raise ValueError("HTML input exceeds bounded preview")
     markdown_text = normalize_math_delimiters(markdown_text)
     env = _get_template_env()
     template = env.get_template(TEMPLATE_FILE)
@@ -588,9 +616,13 @@ async def html_to_image(markdown_text: str, render_mode: str = "full") -> bytes:
         await page.set_content(html_content, wait_until="networkidle", timeout=15000)
         await page.wait_for_function("window.__RENDERED__ === true", timeout=15000)
         content_width = await page.evaluate("Math.max(640, document.body.scrollWidth)")
+        if content_width > MAX_HTML_IMAGE_WIDTH:
+            raise ValueError("HTML dimensions exceed bounded preview")
         if content_width > REPLY_WIDTH:
             await page.evaluate("width => document.body.style.width = width + 'px'", content_width)
         content_height = await page.evaluate("Math.ceil(document.body.getBoundingClientRect().height)")
+        if content_width > MAX_HTML_IMAGE_WIDTH or content_height > MAX_FALLBACK_IMAGE_HEIGHT:
+            raise ValueError("HTML dimensions exceed bounded preview")
         await page.set_viewport_size({"width": content_width, "height": max(1, content_height)})
 
         screenshot = await page.locator("body").screenshot(
@@ -598,6 +630,8 @@ async def html_to_image(markdown_text: str, render_mode: str = "full") -> bytes:
             omit_background=True,
             animations="disabled",
         )
+        if len(screenshot) > MAX_REPLY_IMAGE_BYTES:
+            raise ValueError("HTML image exceeds delivery byte budget")
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, _compress_reply_png, screenshot)
     finally:
