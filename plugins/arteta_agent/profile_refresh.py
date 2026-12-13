@@ -86,8 +86,8 @@ FACT_PATTERNS = (
 )
 
 
-def meaningful_fact_hashes(messages, profile, policy):
-    hashes = []
+def _meaningful_fact_details(messages, profile, policy):
+    details = []
     for message in list(messages)[:policy.max_messages]:
         text = str(message or "")[:policy.max_detection_chars]
         if any(marker in text for marker in ("但他说", "但她说", "他说", "她说", "你说", "别人说")):
@@ -108,12 +108,16 @@ def meaningful_fact_hashes(messages, profile, policy):
                 if not value or value in _normalized(profile.get(field, "")):
                     continue
                 fingerprint = field + ":" + hashlib.sha256((field + ":" + value).encode("utf-8")).hexdigest()
-                if fingerprint not in hashes:
-                    hashes.append(fingerprint)
-                if len(hashes) >= policy.max_fact_hashes:
-                    return hashes
+                if fingerprint not in [item[0] for item in details]:
+                    details.append((fingerprint, field, value))
+                if len(details) >= policy.max_fact_hashes:
+                    return details
                 break
-    return hashes
+    return details
+
+
+def meaningful_fact_hashes(messages, profile, policy):
+    return [item[0] for item in _meaningful_fact_details(messages, profile, policy)]
 
 
 def _timestamp(value, now):
@@ -284,6 +288,9 @@ class ProfileRefreshService(object):
                 (state[0], state[1], state[2], hashes[-self.policy.max_fact_hashes:], state[4]),
             )),
             "facts": meaningful_fact_hashes([row[0] for row in bounded_rows], profile, self.policy),
+            "fact_details": _meaningful_fact_details(
+                [row[0] for row in bounded_rows], profile, self.policy,
+            ),
         }
 
     async def eligible(self, user_id, group_id, explicit=False):
@@ -331,10 +338,13 @@ class ProfileRefreshService(object):
                             generated_fields.add(key)
                     elif isinstance(value, str) and value.strip():
                         generated_fields.add(key)
-            accepted_facts = [
-                fact for fact in snapshot["facts"]
-                if fact.split(":", 1)[0] in generated_fields
-            ]
+            accepted_facts = []
+            for fingerprint, field, fact_value in snapshot["fact_details"]:
+                updated_value = updated.get(field, "")
+                if isinstance(updated_value, list):
+                    updated_value = " ".join(updated_value)
+                if field in generated_fields and fact_value in _normalized(updated_value):
+                    accepted_facts.append(fingerprint)
             hashes = list(dict.fromkeys(
                 snapshot["state"]["fact_hashes"] + accepted_facts
             ))[-self.policy.max_fact_hashes:]

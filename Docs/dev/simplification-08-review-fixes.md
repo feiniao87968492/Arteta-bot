@@ -10,7 +10,7 @@ database table inventory.
 | Ordinary members could lower the group-wide refresh interval | Both refresh policy keys now require an admin in the Behavior Policy tool handler; added member/admin tests. |
 | SQLite failures during refresh setup or cleanup could escape | Refresh setup and lease claiming now run inside the failure boundary; cleanup failures are logged and do not escape. |
 | Saved profile aliases could be replaced by incomplete output | Nickname lists merge uniquely with existing aliases and remain bounded. |
-| Detected facts could be marked handled when omitted by the provider | Only detected facts for fields actually returned as usable are persisted; a controllable-clock test checks retry after cooldown. |
+| Detected facts could be marked handled when omitted or contradicted by the provider | A fact hash is persisted only when the same normalized fact value appears in the merged field; controllable-clock tests check deduplication and retry after cooldown. |
 | Explicit refresh required an existing player row | Explicit refresh can create the legacy-compatible player row when message history exists. |
 | Empty message history could spend a provider request and fail on `rows[0]` | Snapshot collection rejects empty histories before provider invocation. |
 | Valid non-personality fields were hidden | Prompt and rendered profile visibility now accept any supported nonempty profile field. |

@@ -139,7 +139,7 @@ def test_unincorporated_fact_remains_eligible_after_cooldown(tmp_path):
     profile_service = service(db_path, clock=lambda: current[0])
 
     async def omit_fact(snapshot):
-        return {"real_name": "张三"}
+        return {"interests": "听音乐"}
 
     assert asyncio.run(profile_service.refresh("u1", "g1", omit_fact))
     current[0] += 601
