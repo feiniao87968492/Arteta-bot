@@ -420,7 +420,7 @@ class AgentRuntimeRunner:
         if not self._is_required_current_information_call(tool_call, config):
             return False
         function = (tool_call or {}).get("function") or {}
-        return str(function.get("name") or "") in {"web_search", "grok_search", "verify_recent_claim", "web_fetch", "fetch_x_post"}
+        return str(function.get("name") or "") in {"web_search", "verify_recent_claim", "web_fetch", "fetch_x_post"}
 
     def _current_information_result_satisfied(self, tool_result: ToolResult) -> bool:
         if tool_result.status != TOOL_STATUS_OK:
@@ -553,7 +553,7 @@ class AgentRuntimeRunner:
             return "math"
         if any(name == "analyze_image" for name in names):
             return "image"
-        if any(name in {"grok_search", "web_search", "web_fetch", "verify_recent_claim", "fetch_x_post", "search_news", "search_football_news"} for name in names):
+        if any(name in {"web_search", "web_fetch", "verify_recent_claim", "fetch_x_post", "query_current_football_knowledge"} for name in names):
             return "news"
         return ""
 

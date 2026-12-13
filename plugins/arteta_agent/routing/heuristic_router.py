@@ -199,7 +199,7 @@ def _append_freshness_required_tool(decision: RouteDecision) -> None:
     decision.constraints["current_information_required"] = True
     decision.constraints["freshness_reason_codes"] = list(freshness.reason_codes or [])
     preferred = list(freshness.preferred_web_tools or [])
-    tool_name = preferred[0] if preferred else "grok_search"
+    tool_name = preferred[0] if preferred else "web_search"
     if tool_name == "fetch_x_post":
         _append_tool_once(decision.required_tools, PlannedToolCall(
             name="fetch_x_post",
@@ -209,9 +209,12 @@ def _append_freshness_required_tool(decision: RouteDecision) -> None:
         ))
         return
     query = freshness.query_hint or _public_current_fact_query(_latest_user_content([{"role": "user", "content": freshness.query_hint}]))
+    search_args = {"query": query, "freshness": "recent", "max_results": 5}
+    if freshness.domain == "football":
+        search_args["source"] = "grok" if freshness.intent in {"transfer_status", "injury_status", "breaking_football_news"} else "football"
     _append_tool_once(decision.required_tools, PlannedToolCall(
         name=tool_name,
-        arguments={"query": query, "freshness": "recent", "max_results": 5},
+        arguments=search_args,
         reason="current football information required",
         forced=True,
     ))

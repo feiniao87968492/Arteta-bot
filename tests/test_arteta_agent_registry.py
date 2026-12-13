@@ -80,6 +80,8 @@ GROK_SEARCH_SCHEMA = object_schema({
     "query": {"type": "string"},
     "freshness": {"type": "string"},
     "max_results": {"type": "integer"},
+    "source": {"type": "string"},
+    "domain": {"type": "string"},
 }, required=["query"])
 MEMORY_PREFERENCE_SCHEMA = object_schema({"memory": {"type": "string"}}, required=["memory"])
 
@@ -695,7 +697,7 @@ def test_agent_loop_keeps_football_tools_for_football_intent(monkeypatch):
     clear_registry()
     executed = []
 
-    async def web_handler(ctx: ToolContext, query: str = "", freshness: str = "recent", max_results: int = 5):
+    async def web_handler(ctx: ToolContext, query: str = "", freshness: str = "recent", max_results: int = 5, source: str = "auto"):
         executed.append(("web_search", query, freshness, max_results))
         return "latest table source"
 
@@ -722,6 +724,7 @@ def test_agent_loop_keeps_football_tools_for_football_intent(monkeypatch):
                 "query": {"type": "string"},
                 "freshness": {"type": "string"},
                 "max_results": {"type": "integer"},
+                "source": {"type": "string"},
             },
         },
         web_handler,
@@ -3054,7 +3057,7 @@ def test_agent_loop_forces_web_search_for_public_current_transfer_questions(monk
     clear_registry()
     trace = new_trace("agent_registry")
 
-    async def web_search_handler(ctx: ToolContext, query: str, freshness: str = "recent", max_results: int = 5):
+    async def web_search_handler(ctx: ToolContext, query: str, freshness: str = "recent", max_results: int = 5, source: str = "auto"):
         return "Arsenal transfer leads from web search: {0}".format(query)
 
     async def search_news_handler(ctx: ToolContext, q: str):
@@ -3096,7 +3099,7 @@ def test_agent_loop_forces_web_search_for_public_current_transfer_questions(monk
 
     assert result == "Arsenal transfer status checked through web search."
     assert trace["tools"][0]["name"] == "web_search"
-    assert trace["tools"][0]["arg_keys"] == ["freshness", "max_results", "query"]
+    assert trace["tools"][0]["arg_keys"] == ["freshness", "max_results", "query", "source"]
     assert len(calls) == 1
 
 
@@ -3107,7 +3110,7 @@ def test_agent_loop_forces_web_search_for_recent_team_match_questions(monkeypatc
     clear_registry()
     trace = new_trace("agent_registry")
 
-    async def web_search_handler(ctx: ToolContext, query: str, freshness: str = "recent", max_results: int = 5):
+    async def web_search_handler(ctx: ToolContext, query: str, freshness: str = "recent", max_results: int = 5, source: str = "auto"):
         return "Recent Spain Belgium match research: {0}".format(query)
 
     register_tool(ToolSpec(
@@ -3138,7 +3141,7 @@ def test_agent_loop_forces_web_search_for_recent_team_match_questions(monkeypatc
 
     assert result == "Recent Spain Belgium match checked through web search."
     assert trace["tools"][0]["name"] == "web_search"
-    assert trace["tools"][0]["arg_keys"] == ["freshness", "max_results", "query"]
+    assert trace["tools"][0]["arg_keys"] == ["freshness", "max_results", "query", "source"]
     assert len(calls) == 1
 
 
@@ -3214,11 +3217,11 @@ def test_agent_loop_falls_back_to_grok_when_route_policy_tool_is_unavailable(tmp
     clear_registry()
     trace = new_trace("agent_registry")
 
-    async def grok_handler(ctx: ToolContext, query: str, freshness: str = "recent", max_results: int = 5):
+    async def grok_handler(ctx: ToolContext, query: str, freshness: str = "recent", max_results: int = 5, source: str = "auto"):
         return "[grok]\nFallback Grok route: {0}".format(query)
 
     register_tool(ToolSpec(
-        name="grok_search",
+        name="web_search",
         description="grok search",
         parameters=GROK_SEARCH_SCHEMA,
         handler=grok_handler,
@@ -3241,7 +3244,7 @@ def test_agent_loop_falls_back_to_grok_when_route_policy_tool_is_unavailable(tmp
     ))
 
     assert result.startswith("[grok]")
-    assert trace["tools"][0]["name"] == "grok_search"
+    assert trace["tools"][0]["name"] == "web_search"
 
 
 def test_agent_loop_does_not_force_web_for_group_local_recent_context(monkeypatch):
@@ -3538,14 +3541,13 @@ def test_phase2_read_only_tools_are_registered():
 
     tools = {tool.name: tool for tool in list_enabled_tools()}
     for expected in [
-        "search_football_news",
+        "query_current_football_knowledge",
         "get_user_profile",
         "get_current_user_profile",
         "query_group_memory",
         "get_recent_group_context",
         "find_recent_messages_by_alias",
         "search_daily_messages",
-        "grok_search",
         "web_search",
         "fetch_x_post",
         "web_fetch",
@@ -3556,7 +3558,7 @@ def test_phase2_read_only_tools_are_registered():
         assert expected in tools
         assert tools[expected].permission == "safe_read"
     names = [tool.name for tool in list_enabled_tools()]
-    assert names.index("grok_search") < names.index("web_search")
+    assert "grok_search" not in names
     assert names.index("fetch_x_post") < names.index("web_fetch")
 
 
@@ -3569,7 +3571,7 @@ def test_web_tools_registered_timeout_covers_groksearch_timeout(monkeypatch):
 
     tools = {tool.name: tool for tool in list_enabled_tools()}
 
-    assert tools["grok_search"].timeout_seconds >= 172.0
+    assert "grok_search" not in tools
     assert tools["web_search"].timeout_seconds >= 172.0
     assert tools["fetch_x_post"].timeout_seconds >= 172.0
     assert tools["web_fetch"].timeout_seconds >= 172.0
@@ -4431,7 +4433,7 @@ def test_web_search_reads_groksearch_content_links(monkeypatch):
     assert result.status == "ok"
     assert result.content.startswith("[grok]")
     assert calls == [("web_search", {
-        "query": "site:x.com Arsenal official news",
+        "query": "site:x.com Arsenal official news (site:x.com OR site:twitter.com)",
         "max_results": 2,
         "freshness": "recent",
     })]
@@ -4697,13 +4699,13 @@ def test_agent_prompt_requires_web_verification_for_recent_facts():
     from plugins.arteta_agent.prompts import AGENT_TOOL_PRINCIPLES
 
     assert "2024" in AGENT_TOOL_PRINCIPLES
-    assert "grok_search" in AGENT_TOOL_PRINCIPLES
+    assert "grok_search" not in AGENT_TOOL_PRINCIPLES
     assert "web_search" in AGENT_TOOL_PRINCIPLES
     assert "fetch_x_post" in AGENT_TOOL_PRINCIPLES
     assert "web_fetch" in AGENT_TOOL_PRINCIPLES
     assert "verify_recent_claim" in AGENT_TOOL_PRINCIPLES
     assert "X/Twitter" in AGENT_TOOL_PRINCIPLES
-    assert "优先调用 grok_search" in AGENT_TOOL_PRINCIPLES
+    assert 'web_search(source="x")' in AGENT_TOOL_PRINCIPLES
     assert "不能凭模型记忆" in AGENT_TOOL_PRINCIPLES
     assert "current_information_required" in AGENT_TOOL_PRINCIPLES
     assert "不得继续用参数化知识或旧知识兜底" in AGENT_TOOL_PRINCIPLES

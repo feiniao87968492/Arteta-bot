@@ -3,15 +3,16 @@ from .. import behavior_policy
 from plugins.arteta_football_intelligence.config import load_settings
 from ..routing.models import PlannedToolCall
 from ..routing.models import RouteDecision
+from ..tool_policy import expand_disabled_tools
 from .models import AgentPlan
 
 
 FOOTBALL_KNOWLEDGE_TOOL = "query_current_football_knowledge"
-PUBLIC_CURRENT_FACT_TOOLS = ("web_search", "verify_recent_claim", "grok_search")
+PUBLIC_CURRENT_FACT_TOOLS = ("web_search", "verify_recent_claim")
+LEGACY_SEARCH_TOOLS = {"grok_search", "search_news", "search_football_news"}
 CURRENT_INFORMATION_TOOLS = (
     "get_player_recent_match",
     FOOTBALL_KNOWLEDGE_TOOL,
-    "grok_search",
     "verify_recent_claim",
     "web_search",
     "fetch_x_post",
@@ -26,6 +27,8 @@ def _preferred_public_current_fact_tool(ctx: ToolContext = None) -> str:
     group_id = str(getattr(ctx, "group_id", "") or "") if ctx is not None else ""
     item = behavior_policy.get_group_policy(group_id, "route.public_current_fact.preferred_tool")
     tool_name = str(item.get("value") or "").strip()
+    if tool_name in LEGACY_SEARCH_TOOLS:
+        return "web_search"
     if tool_name in PUBLIC_CURRENT_FACT_TOOLS:
         return tool_name
     return "web_search"
@@ -41,11 +44,15 @@ def _public_current_fact_args(tool_name: str, planned: PlannedToolCall) -> dict:
             "preferred_sources": "",
             "max_results": max_results,
         }
-    return {
+    result = {
         "query": text,
         "freshness": str(args.get("freshness") or "recent"),
         "max_results": max_results,
     }
+    for key in ("source", "domain"):
+        if args.get(key):
+            result[key] = args[key]
+    return result
 
 
 def build_public_current_fact_planned_call(
@@ -54,7 +61,7 @@ def build_public_current_fact_planned_call(
     disabled_tools=None,
     is_tool_available=None,
 ):
-    disabled = set(disabled_tools or set())
+    disabled = expand_disabled_tools(disabled_tools)
     available = is_tool_available or (lambda _name: True)
     candidates = []
     preferred = _preferred_public_current_fact_tool(ctx)
@@ -65,11 +72,15 @@ def build_public_current_fact_planned_call(
             candidates.append(fallback)
 
     seed = PlannedToolCall(
-        name="grok_search",
+        name="web_search",
         arguments=dict(args or {}),
         reason="verify current public football fact",
         forced=True,
     )
+    group_id = str(getattr(ctx, "group_id", "") or "")
+    legacy_preference = behavior_policy.get_group_policy(group_id, "route.public_current_fact.preferred_tool")
+    if legacy_preference.get("value") == "grok_search" and seed.arguments.get("source") != "x":
+        seed.arguments["source"] = "grok"
     for tool_name in candidates:
         if tool_name in disabled or not available(tool_name):
             continue
@@ -157,16 +168,22 @@ def _rewrite_public_current_fact_tools(
                         reason="locate latest completed club or national match", forced=True,
                     ))
     for planned in decision.required_tools or []:
-        if planned.name in PUBLIC_CURRENT_FACT_TOOLS:
+        if planned.name in set(PUBLIC_CURRENT_FACT_TOOLS) | LEGACY_SEARCH_TOOLS:
+            planned_args = dict(planned.arguments)
+            if planned.name == "grok_search":
+                planned_args.setdefault("source", "grok")
+            if planned.name in {"search_news", "search_football_news"}:
+                planned_args["query"] = planned_args.pop("q", planned_args.get("query", ""))
+                planned_args.setdefault("source", "football")
             fallback = build_public_current_fact_planned_call(
                 ctx,
-                planned.arguments,
+                planned_args,
                 disabled_tools=disabled_tools,
                 is_tool_available=is_tool_available,
-            ) or planned
+            )
             if use_knowledge_first:
                 rewritten.append(_local_football_knowledge_call(decision, planned.arguments))
-            rewritten.append(fallback)
+            rewritten.append(fallback or PlannedToolCall("web_search", planned_args, planned.reason, planned.forced))
         else:
             rewritten.append(planned)
     return rewritten
@@ -178,6 +195,7 @@ def build_plan(
     disabled_tools=None,
     is_tool_available=None,
 ) -> AgentPlan:
+    disabled_tools = expand_disabled_tools(disabled_tools)
     constraints = dict(decision.constraints or {})
     if any(intent.name == "public_current_fact" for intent in decision.intents or []):
         constraints["execute_single_required_tool"] = True

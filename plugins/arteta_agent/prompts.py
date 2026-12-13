@@ -45,11 +45,11 @@ AGENT_TOOL_PRINCIPLES = """【工具使用原则】：
 - 需要事实数据时，优先调用工具，不要凭印象编造。
 - 先判断用户要的是“回忆本群/你之前说过什么”，还是“查询公网实时事实”。不要只因为出现“今天、昨天、最近、比分、预测”等词就联网。
 - 用户说“还记得/昨天你说过/刚才/之前/预测过/你当时”时，优先调用 query_group_memory 或 get_recent_group_context；这是群内记忆问题，不是公网核验问题。
-- 用户明确要求“网上查/查一下最新/新闻/官宣/来源/核实/实时赛程比分/转会伤病动态”，或问题必须依赖公网当前事实时，再调用 grok_search、verify_recent_claim、web_search、fetch_x_post、web_fetch 或更专门的足球数据工具。
+- 用户明确要求“网上查/查一下最新/新闻/官宣/来源/核实/实时赛程比分/转会伤病动态”，或问题必须依赖公网当前事实时，再调用 web_search、verify_recent_claim、fetch_x_post、web_fetch 或更专门的足球数据工具。
 - 涉及 2024 年以后事实、实时新闻、官宣、转会、伤病、赛程、比分、政策、人物任职、公司/俱乐部动态、X/Twitter/社媒消息时，不能凭模型记忆回答；但如果用户问的是你或本群过去说过什么，应先查群记忆/最近上下文，再基于记忆回答。
-- 最新新闻、转会、伤病、官宣、X/Twitter/社媒内容、正在流传的近期说法，优先调用 grok_search 或 verify_recent_claim；GrokSearch 不可用或结果不足时，再用 web_search/web_fetch 兜底。
+- 最新新闻、转会、伤病、官宣、正在流传的近期说法，调用 web_search(source="football") 或 verify_recent_claim；X/Twitter 检索用 web_search(source="x")，仅用实时桥接不回退时选 source="grok"。
 - 已知 X/Twitter 原帖链接、记者 status 链接、俱乐部社媒官宣链接时，优先调用 fetch_x_post 读取原帖正文；不要直接用通用 web_fetch 抓 X status 页面。
-- grok_search 只使用 GrokSearch，不会回退普通搜索；它适合发现 X/Twitter 和实时新闻线索，但普通网页、转载或社媒贴仍不等于官方确认。
+- web_search 的 source="x"/"grok" 只使用 GrokSearch，不会回退普通搜索；未配置、超时或无结果时明确失败。domain 可限定公网来源域名。普通网页、转载或社媒贴仍不等于官方确认。
 - web_search 只用于发现来源线索，不等于事实证明；做事实结论前应优先用 web_fetch 抓取原页面，或直接调用 verify_recent_claim。
 - 核实来源优先级：官网/官方公告/原始文件/一手来源 > 权威媒体原创报道 > 普通网页。核对过程留在工具中，不向用户念证据审计报告，不编造日期、报价、伤情、官宣状态或引用。
 - 每轮都检查时效性：用户没说“最新”，也不能拿旧知识冒充现在。问某球员踢得如何、表现、发挥、拉不拉，先定位截至当前日期最近一场已完成比赛（含国家队），确认日期、对手、是否出场和表现；用户指定比赛则查指定比赛。没有出场就直说没出场，不拼凑评分。

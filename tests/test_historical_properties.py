@@ -83,7 +83,7 @@ def test_bing_redirect_cannot_introduce_private_result(address):
 
 @given(
     question=st.sampled_from(["萨卡怎么没上", "阿森纳下一场踢谁", "阿森纳想买谁", "阿森纳最近一场比分"]),
-    available=st.sets(st.sampled_from(["web_search", "grok_search", "verify_recent_claim"]), min_size=1),
+    available=st.sets(st.sampled_from(["web_search", "verify_recent_claim"]), min_size=1),
 )
 def test_current_football_fact_always_has_available_verification(question, available):
     ctx = ToolContext(bot=None, event=None, user_id="u", group_id="g", raw_message=question)
@@ -522,48 +522,21 @@ def test_weekly_color_markers_are_balanced_on_each_line(parts):
 
 @given(text=st.text(), timeout=st.booleans(), enabled=st.booleans())
 def test_legacy_news_search_enforces_timeout_and_handles_unavailable_sources(text, timeout, enabled):
-    timeouts = []
+    from plugins.arteta_agent.result import ToolResult
 
-    class DDGS:
-        def __init__(self, **kwargs):
-            pass
+    calls = []
+    status = "timeout" if timeout else "ok"
+    content = "[搜索超时]" if timeout else "• title：body https://public.example/news"
 
-        def __enter__(self):
-            return self
+    async def canonical(ctx, query, source):
+        calls.append((query, source))
+        return ToolResult(name="web_search", permission="safe_read", status=status, content=content)
 
-        def __exit__(self, *args):
-            return False
-
-        def text(self, *args, **kwargs):
-            return [{"title": "title", "body": "body"}]
-
-    def execute(pool, function):
-        future = asyncio.get_running_loop().create_future()
-        future.set_result(function())
-        return future
-
-    async def wait_for(future, timeout):
-        timeouts.append(timeout)
-        if timeout_flag:
-            future.cancel()
-            raise asyncio.TimeoutError()
-        return await future
-
-    timeout_flag = timeout
-    namespace = selected_functions("plugins/arteta_tools.py", ["_search_news"], {
-        "HAS_WEB_SEARCH": enabled, "asyncio": SimpleNamespace(
-            wait_for=wait_for, TimeoutError=asyncio.TimeoutError,
-            get_event_loop=lambda: SimpleNamespace(run_in_executor=execute),
-        ),
-    })
-    with patch.dict(sys.modules, {"duckduckgo_search": SimpleNamespace(DDGS=DDGS)}):
+    namespace = selected_functions("plugins/arteta_tools.py", ["_search_news"], {"HAS_WEB_SEARCH": enabled})
+    with patch.dict(sys.modules, {"plugins.arteta_agent.tools.web.handlers": SimpleNamespace(web_search=canonical)}):
         result = asyncio.run(namespace["_search_news"](text))
-    if not enabled or not text:
-        assert timeouts == []
-        assert result == "搜索功能不可用或关键词为空。"
-    else:
-        assert timeouts == [5.0]
-        assert result == ("[搜索超时]" if timeout else "• title：body")
+    assert calls == [(text, "football")]
+    assert result == content
 
 
 @given(text=st.text(), value=st.booleans(), scale=st.floats(min_value=.1, max_value=10, allow_nan=False))

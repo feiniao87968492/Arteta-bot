@@ -48,11 +48,19 @@ def get_group_tool_blocks(group_id: str) -> Dict[str, dict]:
     return blocks
 
 
-def get_disabled_tools(group_id: str) -> Set[str]:
-    disabled = set(behavior_policy.get_disabled_tools(group_id))
+def expand_disabled_tools(tool_names) -> Set[str]:
+    disabled = set(tool_names or set())
     if disabled & RETIRED_SCIENCE_TOOLS:
         disabled.add("solve_science_question")
+    if disabled & {"grok_search", "search_news", "search_football_news"}:
+        disabled.add("web_search")
+    if "search_football_news" in disabled:
+        disabled.add("query_current_football_knowledge")
     return disabled
+
+
+def get_disabled_tools(group_id: str) -> Set[str]:
+    return expand_disabled_tools(behavior_policy.get_disabled_tools(group_id))
 
 
 def consume_group_policy_turn(group_id: str) -> None:

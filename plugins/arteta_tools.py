@@ -11,6 +11,7 @@ from typing import List
 from plugins.arteta_knowledge import query_knowledge
 from plugins.arteta_model_gateway import get_model_gateway
 from plugins.arteta_agent.response.contract import append_reply_contract, chat_temperature, effective_temperature
+from plugins.arteta_agent.tools.web.schema import SEARCH_PARAMETERS
 
 DB_PATH = __import__("os").environ.get("ARTETA_DB_PATH", "arsenal_data.db")
 
@@ -128,18 +129,9 @@ TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "search_news",
-            "description": "搜索足球/转会/阿森纳相关最新新闻。当用户问转会传闻、签约、官宣、联赛动态时调用。搜索词请用英文",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "q": {
-                        "type": "string",
-                        "description": "英文搜索关键词，如 'Arsenal transfer news', 'Premier League results'"
-                    }
-                },
-                "required": ["q"]
-            }
+            "name": "web_search",
+            "description": "统一搜索通用网页、足球与 X 来源，可指定 source/domain；结论须核实来源。",
+            "parameters": SEARCH_PARAMETERS
         }
     },
     {
@@ -250,6 +242,12 @@ async def execute_tool_call(tc: dict) -> str:
         return await _get_arsenal_injuries()
     elif name == "search_news":
         return await _search_news(args.get("q", ""))
+    elif name == "web_search":
+        from plugins.arteta_agent.tools.web.handlers import web_search
+        from plugins.arteta_agent.context import ToolContext
+
+        result = await web_search(ToolContext(bot=None, event=None, user_id="", group_id="", is_group=False), **args)
+        return result.content
     elif name == "get_football_knowledge":
         return query_knowledge(args.get("topic", ""), max_chars=3000)
     elif name == "get_group_members":
@@ -416,35 +414,11 @@ async def _get_arsenal_injuries() -> str:
 
 
 async def _search_news(q: str) -> str:
-    """搜索最新新闻（英文搜索词）"""
-    if not HAS_WEB_SEARCH or not q:
-        return "搜索功能不可用或关键词为空。"
+    """Unadvertised adapter for callers using the old football search name."""
+    from plugins.arteta_agent.tools.web.handlers import web_search
+    from plugins.arteta_agent.context import ToolContext
 
-    try:
-        from duckduckgo_search import DDGS
-
-        def _search():
-            with DDGS(headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"}) as ddgs:
-                return list(ddgs.text(q, max_results=5))
-
-        results = await asyncio.wait_for(
-            asyncio.get_event_loop().run_in_executor(None, _search),
-            timeout=5.0
-        )
-
-        snippets = []
-        for r in results:
-            t = r.get("title", "").strip()
-            b = r.get("body", "").strip()[:200]
-            if t or b:
-                snippets.append(f"• {t}：{b}" if t else f"• {b}")
-
-        return "\n".join(snippets) if snippets else "未找到相关信息。"
-    except asyncio.TimeoutError:
-        return "[搜索超时]"
-    except Exception as e:
-        print(f"[Tool Error] _search_news: {e}")
-        return "[搜索失败]"
+    return (await web_search(ToolContext(bot=None, event=None, user_id="", group_id="", is_group=False), query=q, source="football")).content
 
 
 async def _search_football_news(query: str, category=None, days: int = 14) -> str:

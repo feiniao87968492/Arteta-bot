@@ -575,11 +575,7 @@ def detect_football_freshness(
     )
     mode = "required" if score >= 6 and can_require_current_information else "optional" if score >= 3 else "none"
     confidence = min(0.99, max(0.0, float(score) / 10.0))
-    preferred = ["grok_search"]
-    if intent_name in {"current_fixture", "current_standings", "recent_match_result", "current_team_evaluation"}:
-        preferred = ["web_search"]
-    if intent_name in {"transfer_status", "injury_status", "breaking_football_news"}:
-        preferred = ["grok_search"]
+    preferred = ["web_search"]
 
     if mode == "none":
         return FreshnessDecision(

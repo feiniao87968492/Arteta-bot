@@ -1,9 +1,8 @@
 """
 Web 访问工具模块 —— ArtetaBot 的网络搜索、网页抓取与事实核实。
 
-提供五类对外工具（经由 ToolSpec 注册）：
-- web_search      — 通用网页搜索（优先 GrokSearch，回退 DuckDuckGo / Bing）
-- grok_search     — 独立的 GrokSearch 搜索（不回退，适合强实时内容）
+提供四类对外工具（经由 ToolSpec 注册）：
+- web_search      — 统一搜索，内部选择通用、足球、X 或严格 GrokSearch 来源
 - web_fetch       — 抓取指定 URL 并提取正文、标题、发布时间等
 - fetch_x_post    — 专门抓取 X/Twitter 原帖正文（多通道自动降级）
 - verify_recent_claim — 核实近期事实陈述，自动搜索并抓取最佳来源
@@ -18,10 +17,11 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 import warnings
 from typing import Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 from ...context import ToolContext
 from ...providers.http_client import get_shared_async_client
@@ -371,7 +371,7 @@ def _groksearch_timeout() -> float:
 def _web_search_grok_timeout() -> float:
     """
     Bounded GrokSearch first-hop timeout for generic web_search fallback.
-    Standalone grok_search keeps the full GrokSearch timeout.
+    Strict source="grok"/"x" keeps the full GrokSearch timeout.
     """
     value = (
         os.environ.get("ARTETA_WEB_SEARCH_GROK_TIMEOUT", "").strip()
@@ -806,7 +806,34 @@ def _search_backends_for_request(freshness: str = "recent", timelimit=None, grok
 # 对外工具函数（由 ToolSpec 注册，LLM 可调用）
 # ===================================================================
 
-async def web_search(ctx: ToolContext, query: str, freshness: str = "recent", max_results: int = 5) -> ToolResult:
+def _search_domain(domain: str) -> str:
+    value = str(domain or "").strip().lower().rstrip(".")
+    if not value:
+        return ""
+    value = value.encode("idna").decode("ascii")
+    if len(value) > 253 or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+", value):
+        raise ValueError("InvalidDomain")
+    if not _safe_url("https://" + value):
+        raise ValueError("UnsafeDomain")
+    return value
+
+
+def _search_source(query: str, source: str, domain: str, ctx: ToolContext) -> str:
+    selected = str(source or "auto").strip().lower()
+    if selected not in {"auto", "generic", "football", "x", "grok"}:
+        raise ValueError("InvalidSource")
+    if selected == "auto":
+        if any(_domain_matches(domain, host) for host in ("x.com", "twitter.com")) or re.search(r"(?:site:|https?://)(?:www\.)?(?:x|twitter)\.com\b|\btwitter\b|推特|推文|X上", query, re.I):
+            return "x"
+        from ...routing.freshness import detect_football_freshness
+
+        if detect_football_freshness(query, [], ctx).domain == "football":
+            return "football"
+        return "generic"
+    return selected
+
+
+async def web_search(ctx: ToolContext, query: str, freshness: str = "recent", max_results: int = 5, source: str = "auto", domain: str = "") -> ToolResult:
     """
     通用网页搜索工具。
 
@@ -817,83 +844,79 @@ async def web_search(ctx: ToolContext, query: str, freshness: str = "recent", ma
     if not text:
         return _web_tool_result("web_search", TOOL_STATUS_ERROR, "请提供要搜索的关键词。", "EmptyQuery")
 
+    try:
+        scoped_domain = _search_domain(domain)
+        selected = _search_source(text, source, scoped_domain, ctx)
+        if selected == "x" and scoped_domain and not any(_domain_matches(scoped_domain, host) for host in ("x.com", "twitter.com")):
+            raise ValueError("InvalidXDomain")
+    except (ValueError, UnicodeError) as exc:
+        return _web_tool_result("web_search", TOOL_STATUS_ERROR, "搜索来源或域名无效。", type(exc).__name__)
+
+    if scoped_domain:
+        text = "{0} site:{1}".format(text, scoped_domain)
+    elif selected == "x":
+        text += " (site:x.com OR site:twitter.com)"
+    strict_grok = selected in {"x", "grok"}
+    if strict_grok and not _groksearch_enabled():
+        return _web_tool_result("web_search", TOOL_STATUS_UNAVAILABLE, "GrokSearch 未配置，无法查询该实时来源。", "GrokSearchNotConfigured")
+
     limit = _safe_int(max_results, 5, 1, MAX_SEARCH_RESULTS)
     timelimit = FRESHNESS_TO_DDG.get(str(freshness or "recent").lower())
 
     try:
-        results = await _search_web(text, max_results=limit, freshness=str(freshness or "recent"), timelimit=timelimit)
+        if strict_grok:
+            results = await asyncio.wait_for(
+                _groksearch_search(text, max_results=limit, freshness=str(freshness or "recent")),
+                timeout=_groksearch_timeout() + 2.0,
+            )
+            results = [dict(item, _backend="grok") for item in results if isinstance(item, dict)]
+        else:
+            results = await _search_web(text, max_results=limit, freshness=str(freshness or "recent"), timelimit=timelimit)
     except asyncio.TimeoutError:
         return _web_tool_result("web_search", TOOL_STATUS_TIMEOUT, "[WebSearchTimeout] 搜索超时。", "TimeoutError")
     except Exception as exc:
         return _web_tool_result(
             "web_search",
             TOOL_STATUS_ERROR,
-            "[WebSearchError] 搜索失败：{0}: {1}".format(exc.__class__.__name__, exc),
+            "[WebSearchError] 搜索失败：{0}".format(exc.__class__.__name__),
             exc.__class__.__name__,
         )
 
-    visible_results = results[:limit]
+    visible_results = []
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        url = _safe_url(_search_result_url(item))
+        if not url:
+            continue
+        host = str(urlparse(url).hostname or "").lower().rstrip(".")
+        if scoped_domain and not _domain_matches(host, scoped_domain):
+            continue
+        if selected == "x" and not any(_domain_matches(host, host_domain) for host_domain in ("x.com", "twitter.com")):
+            continue
+        visible_results.append(item)
+    visible_results = visible_results[:limit]
     if not visible_results:
         return _web_tool_result("web_search", TOOL_STATUS_UNAVAILABLE, "这次搜索没有返回结果。", "NoResults")
     markers = ["[grok]"] if any(_is_grok_result(item) for item in visible_results) else []
+    metadata = _search_result_metadata(visible_results, "web_search")
+    metadata.update({"source": selected, "domain": scoped_domain})
     return _web_tool_result(
         "web_search",
         TOOL_STATUS_OK,
         _format_search_results(visible_results),
         markers=markers,
-        metadata=_search_result_metadata(visible_results, "web_search"),
+        metadata=metadata,
     )
 
 
 async def grok_search(ctx: ToolContext, query: str, freshness: str = "recent", max_results: int = 5) -> ToolResult:
-    """
-    GrokSearch 独立搜索工具。
-
-    优先用于最新新闻、X/Twitter/社媒内容、转会、伤病、官宣和需要强实时性
-    的事实查询。不会回退到普通网页搜索。结果仍需按来源强度谨慎判断。
-    """
-    text = _clean_text(query)
-    if not text:
-        return _web_tool_result("grok_search", TOOL_STATUS_ERROR, "请提供要用 GrokSearch 搜索的关键词。", "EmptyQuery")
-
-    if not _groksearch_enabled():
-        return _web_tool_result(
-            "grok_search",
-            TOOL_STATUS_UNAVAILABLE,
-            "GrokSearch 未配置：请设置 ARTETA_GROKSEARCH_API_URL 和 ARTETA_GROKSEARCH_API_KEY。",
-            "GrokSearchNotConfigured",
-        )
-
-    limit = _safe_int(max_results, 5, 1, MAX_SEARCH_RESULTS)
-    try:
-        results = await asyncio.wait_for(
-            _groksearch_search(text, max_results=limit, freshness=str(freshness or "recent")),
-            timeout=_groksearch_timeout() + 2.0,
-        )
-    except asyncio.TimeoutError:
-        return _web_tool_result("grok_search", TOOL_STATUS_TIMEOUT, "[GrokSearchTimeout] GrokSearch 搜索超时。", "TimeoutError")
-    except Exception as exc:
-        return _web_tool_result(
-            "grok_search",
-            TOOL_STATUS_ERROR,
-            "[GrokSearchError] GrokSearch 搜索失败：{0}: {1}".format(exc.__class__.__name__, exc),
-            exc.__class__.__name__,
-        )
-
-    for item in results:
-        if isinstance(item, dict):
-            item["_backend"] = "grok"
-
-    visible_results = results[:limit]
-    if not visible_results:
-        return _web_tool_result("grok_search", TOOL_STATUS_UNAVAILABLE, "这次搜索没有返回结果。", "NoResults")
-    return _web_tool_result(
-        "grok_search",
-        TOOL_STATUS_OK,
-        _format_search_results(visible_results),
-        markers=["[grok]"],
-        metadata=_search_result_metadata(visible_results, "grok_search"),
-    )
+    """Unregistered compatibility adapter for strict GrokSearch callers."""
+    result = await web_search(ctx, query=query, freshness=freshness, max_results=max_results, source="grok")
+    result.name = "grok_search"
+    if result.metadata:
+        result.metadata["tool"] = "grok_search"
+    return result
 
 
 async def fetch_x_post(ctx: ToolContext, url: str) -> ToolResult:
