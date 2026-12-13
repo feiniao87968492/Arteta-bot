@@ -15,12 +15,12 @@ def update_behavior_policy(
     value_json: str = "",
     ttl_turns=None,
     reason: str = "",
-    mode: str = "soft",
+    mode=None,
 ) -> str:
     is_policy_admin = policy_admin_allowed(ctx)
     key = behavior_policy.validate_policy_key(key)
     parsed_value = behavior_policy.parse_policy_value(value=value, value_json=value_json, key=key)
-    if behavior_policy.policy_requires_admin(key, mode=mode, ttl_turns=ttl_turns, value=parsed_value) and not is_policy_admin:
+    if behavior_policy.policy_update_requires_admin(ctx.group_id, key, mode=mode, ttl_turns=ttl_turns, value=parsed_value) and not is_policy_admin:
         raise PermissionError("operational, hard and permanent tool-disable policies require administrator permission")
     item = behavior_policy.set_group_policy(
         ctx.group_id,
@@ -86,7 +86,6 @@ def register_tools() -> None:
                     "type": "string",
                     "enum": ["soft", "hard"],
                     "description": "策略模式；普通行为偏好用 soft",
-                    "default": "soft",
                 },
             },
             "required": ["key"],

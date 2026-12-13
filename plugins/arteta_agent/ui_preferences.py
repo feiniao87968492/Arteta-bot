@@ -208,9 +208,19 @@ def _wrap_with_preference(text: str, pref: dict) -> str:
     return styled
 
 
-def apply_text_preferences(text: str, group_id: str) -> str:
+def snapshot_text_preferences(group_id: str) -> dict:
+    return {
+        "group_id": str(group_id),
+        "rules": get_phrase_preferences(group_id) + _name_highlight_rules(group_id),
+        "body": get_group_preference(group_id, "reply_body"),
+    }
+
+
+def apply_text_preferences(text: str, group_id: str, snapshot=None) -> str:
     result = str(text or "")
-    rules = get_phrase_preferences(group_id) + _name_highlight_rules(group_id)
+    if not isinstance(snapshot, dict) or snapshot.get("group_id") != str(group_id):
+        snapshot = snapshot_text_preferences(group_id)
+    rules = snapshot["rules"]
     rules = sorted(rules, key=lambda item: len(str(item.get("phrase") or "")), reverse=True)
     for rule in rules:
         phrase = str(rule.get("phrase") or "").strip()
@@ -220,7 +230,7 @@ def apply_text_preferences(text: str, group_id: str) -> str:
         result = result.replace(phrase, styled)
     # Apply group-level reply styling after phrase rules so explicit phrase
     # styles still stay inside the final whole-reply wrapper.
-    result = apply_group_style(result, group_id, "reply_body")
+    result = _wrap_with_preference(result, snapshot["body"])
     return result
 
 

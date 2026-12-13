@@ -41,11 +41,11 @@ def check_permission(spec: ToolSpec, ctx: ToolContext, args: dict) -> Tuple[bool
         return True, ""
     if spec.permission == "safe_write":
         if spec.name == "update_behavior_policy":
-            from .behavior_policy import parse_policy_value, policy_requires_admin
+            from .behavior_policy import parse_policy_value, policy_update_requires_admin
 
             try:
                 value = parse_policy_value(args.get("value", ""), args.get("value_json", ""), key=args.get("key", ""))
-                requires_admin = policy_requires_admin(args.get("key"), args.get("mode", "soft"), args.get("ttl_turns"), value=value)
+                requires_admin = policy_update_requires_admin(ctx.group_id, args.get("key"), args.get("mode"), args.get("ttl_turns"), value=value)
             except (ValueError, TypeError):
                 return False, "行为策略值或有效轮数无效。"
             if requires_admin and not policy_admin_allowed(ctx):

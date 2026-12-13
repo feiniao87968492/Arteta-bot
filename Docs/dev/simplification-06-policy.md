@@ -81,10 +81,23 @@ Partial style updates discard invalid stored style fields, preserve valid fields
 merge the validated patch, and validate the saved result. Malformed JSON can be
 repaired without losing independent hard-policy metadata.
 
-Finite TTLs expire atomically; permanent policies use SQL NULL. Runtime consumes
-temporary generic policies and phrase styles once at the existing completed
-request boundary. Group IDs remain part of every policy/phrase primary key and
-read/write query.
+Finite TTLs expire atomically; permanent policies use SQL NULL. Runtime snapshots
+the active temporary policy identities and revisions at request preparation and
+consumes only those same revisions at the completed-request boundary. Policies
+added/replaced while a request runs retain their full next-turn budget. Repeating
+the same active temporary value does not restart its countdown. Omitted TTL
+preserves an existing remaining TTL; explicit zero requests a permanent policy.
+Omitted mode preserves the existing mode; explicit soft/hard remains an authorized
+mode change when appropriate. Group IDs remain part of every policy/phrase
+primary key and read/write query.
+
+The response snapshots its body/phrase/name styles before TTL consumption and
+passes that group-bound snapshot to the chat rendering call. Last-turn styles
+therefore remain visible in the reply even after their stored TTL expires.
+Generic `get_group_policy(group, "render.phrase_style")` returns the group's
+phrase collection as its value; generic deletion of that key removes only the
+same group's phrase collection. Phrase-specific APIs remain available for
+individual style updates and reads.
 
 ## Validation and permissions
 
@@ -128,6 +141,10 @@ executor permission check and direct policy-tool handler. Ordinary users retain
 finite temporary disables (1–100 turns), and invalid boolean/negative/fractional
 TTLs are rejected. Trusted direct storage/legacy APIs may intentionally set a
 permanent block; those are internal APIs, not actor-authorizing Agent handlers.
+Removing or shortening any active tool block requires administrator authorization
+at executor/handler checks and again inside the storage transaction. An ordinary
+member cannot replace an administrator's permanent block with a short TTL or
+switch its disabled value to false.
 The show/update policy tools remain available to authorized administrators through
 service planning, model schemas and executor even if canonical or retired UI-tool
 blocks hide them from members. The exemption is limited to those two tools; other
@@ -188,20 +205,24 @@ are recorded in `result-06.json` after the final verification run.
 Final follow-up verification on 2026-12-13:
 
 ```text
-python -m pytest tests/test_policy_consolidation_review.py tests/test_policy_consolidation.py tests/test_arteta_agent_behavior_policy_store.py tests/test_arteta_agent_routing.py tests/test_arteta_agent_registry.py tests/test_arteta_agent_runtime.py tests/test_arteta_agent_science.py tests/test_arteta_agent_planning.py tests/test_arteta_agent_long_form_policy.py tests/test_arteta_agent_runtime_progress.py -q --tb=short
-505 passed in 17.35s (original 466-test selection plus 39 review regressions)
+python -m pytest tests/test_policy_ttl_review.py tests/test_policy_consolidation_review.py tests/test_policy_consolidation.py tests/test_arteta_agent_behavior_policy_store.py tests/test_arteta_agent_routing.py tests/test_arteta_agent_registry.py tests/test_arteta_agent_runtime.py tests/test_arteta_agent_science.py tests/test_arteta_agent_planning.py tests/test_arteta_agent_long_form_policy.py tests/test_arteta_agent_runtime_progress.py tests/test_chat_historical_properties.py -q --tb=short
+526 passed in 78.91s (original 466-test selection, 55 review regressions and 5 chat properties)
 
 python tools/verify_features.py --suite agent_registry --suite agent_permissions --suite agent_loop --case phase3_safe_write_tools --case forces_ui_preference_tool --case forces_reply_body_ui_preference_tool
-3 selected cases passed; artifacts/verify/20261213-144947/report.json
+3 selected cases passed; artifacts/verify/20261213-151347/report.json
 
 python artifacts/task06_check_py38.py
-Python 3.8 AST and annotation checks passed: 23 files
+Python 3.8 AST and annotation checks passed: 26 files
 ```
 
 The compatibility check targets Python 3.8 syntax/annotations under the installed
 Python 3.10 interpreter; it is not a Python 3.8 runtime execution. The first
 focused follow-up run exposed the compatibility render setter dropping hard mode
 during authorized repair; that was fixed before the final passing suite.
+The next current-head review prompted the TTL revision/snapshot and omitted
+mode/TTL fixes. Tests now cover both new and replaced policies during in-flight
+requests, repeated writes after elapsed turns, final-turn render snapshots,
+generic phrase read/delete scope and member attempts to weaken active blocks.
 
 ## Integration notes
 

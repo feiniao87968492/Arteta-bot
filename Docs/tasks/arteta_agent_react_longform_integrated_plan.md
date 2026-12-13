@@ -528,7 +528,7 @@ progress: Optional[ToolProgressSpec] = None
 | `generate_weekly_report` | 阿森纳周报生成 Agent 服务 | 根据文章资料生成结构化周报 | normal |
 | `show_behavior_policy` | 行为策略读取服务 | 读取当前群已生效的软行为设置 | slow_only |
 | `update_behavior_policy` | 行为策略更新服务 | 更新当前群的回复偏好 | slow_only |
-| `update_ui_preference` | UI 偏好更新服务 | 调整受控的字体、颜色或排版设置 | slow_only |
+| `update_behavior_policy` | 行为策略更新服务 | 调整受控的字体、颜色、排版和临时工具偏好；`update_ui_preference` 仅为未注册的兼容函数 | slow_only |
 | `show_agent_trace` | Agent Trace 服务 | 生成本次请求的脱敏调用记录 | slow_only |
 | `send_mood_emoji` | 表情发送服务 | 发送匹配情绪的白名单表情 | silent |
 

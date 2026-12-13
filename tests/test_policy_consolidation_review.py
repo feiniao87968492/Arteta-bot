@@ -36,7 +36,7 @@ def test_compatibility_style_setters_refuse_hard_overrides_by_default(phrase):
         assert updated["mode"] == "hard"
     else:
         assert policy.get_group_policy("one", key)["mode"] == "hard"
-    tools.update_behavior_policy(context(admin=True), key, value_json=json.dumps(dict(value, color="green")))
+    tools.update_behavior_policy(context(admin=True), key, value_json=json.dumps(dict(value, color="green")), mode="soft")
     result = policy.get_phrase_styles("one")[0] if phrase else policy.get_render_preference("one", "reply_body")
     assert result["color"] == "green"
 
@@ -49,7 +49,7 @@ def test_soft_style_patches_repair_invalid_fields_and_validate_saved_result(stor
         if phrase:
             conn.execute("INSERT INTO behavior_phrase_styles (group_id,phrase,value_json) VALUES (?,?,?)", ("one", "focus", stored))
         else:
-            conn.execute("INSERT INTO behavior_policies VALUES (?,?,?,'soft','','legacy',NULL)", ("one", "render.reply_body", stored))
+            conn.execute("INSERT INTO behavior_policies (group_id,policy_key,value_json,mode,reason,source,remaining_turns) VALUES (?,?,?,'soft','','legacy',NULL)", ("one", "render.reply_body", stored))
     if phrase:
         ui_preferences.set_phrase_preference("one", "focus", color="blue")
         result = policy.get_phrase_styles("one")[0]

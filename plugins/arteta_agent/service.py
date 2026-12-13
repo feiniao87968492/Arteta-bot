@@ -2,6 +2,8 @@ from dataclasses import dataclass, field
 from typing import List, Optional, Set
 
 from .context import ToolContext
+from .behavior_policy import snapshot_expiring_policies
+from .ui_preferences import snapshot_text_preferences
 from .permissions import policy_tool_recovery_allowed
 from .planning.execution import (
     initial_tool_calls_from_plan,
@@ -31,6 +33,7 @@ class PreparedAgentRun:
     disabled_tools: Set[str]
     consume_policy_turn: bool
     artifact_markers: List[str] = field(default_factory=list)
+    expiring_policy_snapshot: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -71,11 +74,13 @@ def prepare_agent_run(
         trace=trace,
         disabled_tools=disabled,
         consume_policy_turn=should_consume_policy_turn(ctx.group_id, disabled),
+        expiring_policy_snapshot=snapshot_expiring_policies(ctx.group_id),
     )
 
 
 def finish_agent_run(value: str, ctx: ToolContext, prepared: PreparedAgentRun) -> str:
-    consume_policy_turn_if_needed(ctx.group_id, prepared.consume_policy_turn)
+    ctx.extra["render_policy_snapshot"] = snapshot_text_preferences(ctx.group_id)
+    consume_policy_turn_if_needed(ctx.group_id, prepared.consume_policy_turn, snapshot=prepared.expiring_policy_snapshot)
     return compose_final_response(
         value,
         artifacts=prepared.artifact_markers,

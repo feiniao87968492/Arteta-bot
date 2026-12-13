@@ -1,6 +1,7 @@
 import json
 import logging
 import re
+import uuid
 from contextlib import contextmanager
 from typing import Any, Dict, Set
 
@@ -58,6 +59,19 @@ def policy_requires_admin(key: str, mode: str = "soft", ttl_turns=None, value=No
     )
 
 
+def _weakens_tool_block(key, value, ttl, current_value, remaining):
+    return key.startswith("tool.") and current_value is True and (
+        value is not True or (ttl > 0 and (remaining is None or ttl < remaining))
+    )
+
+
+def policy_update_requires_admin(group_id, key, mode=None, ttl_turns=None, value=None):
+    if policy_requires_admin(key, mode=mode, ttl_turns=ttl_turns, value=value):
+        return True
+    current = get_group_policy(group_id, key) if str(key or "").startswith("tool.") else {}
+    return bool(current and _weakens_tool_block(key, value, _normalize_ttl(ttl_turns), current.get("value"), current.get("ttl_turns")))
+
+
 def _normalize_mode(mode: str) -> str:
     value = str(mode or "soft").strip().lower()
     if value not in ("soft", "hard"):
@@ -107,15 +121,15 @@ def validate_policy_value(key: str, value):
     return _normalize_value(validate_policy_key(key), value)
 
 
-def _insert_policy(conn, group_id, key, value, mode, reason, source, ttl, replace=True):
+def _insert_policy(conn, group_id, key, value, mode, reason, source, ttl, replace=True, revision=None):
     statement = """INSERT OR REPLACE INTO behavior_policies
-        (group_id, policy_key, value_json, mode, reason, source, remaining_turns)
-        VALUES (?, ?, ?, ?, ?, ?, ?)""" if replace else """INSERT OR IGNORE INTO behavior_policies
-        (group_id, policy_key, value_json, mode, reason, source, remaining_turns)
-        VALUES (?, ?, ?, ?, ?, ?, ?)"""
+        (group_id, policy_key, value_json, mode, reason, source, remaining_turns, revision)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)""" if replace else """INSERT OR IGNORE INTO behavior_policies
+        (group_id, policy_key, value_json, mode, reason, source, remaining_turns, revision)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)"""
     conn.execute(statement, (
             _group_id(group_id), key, json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False),
-            mode, str(reason or ""), str(source or "agent"), ttl or None,
+            mode, str(reason or ""), str(source or "agent"), ttl or None, uuid.uuid4().hex if revision is None else revision,
         ))
 
 
@@ -289,7 +303,7 @@ def _policy_item_from_sqlite_row(row):
     return item
 
 
-def set_group_policy(group_id: str, key: str, value: Any, mode: str = "soft", ttl_turns=None,
+def set_group_policy(group_id: str, key: str, value: Any, mode=None, ttl_turns=None,
                      reason: str = "", source: str = "agent", merge=False, allow_hard_override=False) -> Dict[str, Any]:
     key = validate_policy_key(key)
     value = _normalize_value(key, value)
@@ -297,23 +311,40 @@ def set_group_policy(group_id: str, key: str, value: Any, mode: str = "soft", tt
     mode = _normalize_mode(mode)
     ttl = _normalize_ttl(ttl_turns)
     if key == "render.phrase_style":
-        rule = set_phrase_style(group_id, value["phrase"], dict(value, source=source, mode=mode), reason=reason,
+        phrase_patch = dict(value, source=source)
+        if not preserve_mode:
+            phrase_patch["mode"] = mode
+        rule = set_phrase_style(group_id, value["phrase"], phrase_patch, reason=reason,
                                ttl_turns=ttl_turns, allow_hard_override=allow_hard_override)
-        item = {"key": key, "value": rule, "mode": mode, "reason": reason, "source": source}
-        if ttl:
-            item["ttl_turns"] = ttl
+        item = {"key": key, "value": rule, "mode": rule.get("mode", "soft"), "reason": reason, "source": source}
+        if rule.get("ttl_turns"):
+            item["ttl_turns"] = rule["ttl_turns"]
         return item
     with _transaction() as conn:
-        existing = conn.execute("SELECT mode FROM behavior_policies WHERE group_id=? AND policy_key=? AND (remaining_turns IS NULL OR remaining_turns>0)", (_group_id(group_id), key)).fetchone()
+        existing = conn.execute("SELECT mode, value_json, remaining_turns, revision FROM behavior_policies WHERE group_id=? AND policy_key=? AND (remaining_turns IS NULL OR remaining_turns>0)", (_group_id(group_id), key)).fetchone()
         if existing and existing[0] != "soft" and not allow_hard_override:
             raise PermissionError("hard policy requires administrator permission")
+        if existing and not allow_hard_override:
+            try:
+                existing_value = json.loads(existing[1])
+            except (ValueError, TypeError):
+                existing_value = None
+            if _weakens_tool_block(key, value, ttl, existing_value, existing[2]):
+                raise PermissionError("weakening an active tool block requires administrator permission")
         if existing and preserve_mode:
             mode = _normalize_mode(existing[0])
         if merge:
             row = conn.execute("SELECT value_json FROM behavior_policies WHERE group_id=? AND policy_key=? AND (remaining_turns IS NULL OR remaining_turns>0)", (_group_id(group_id), key)).fetchone()
             current = _repair_stored_style(row[0]) if row else {}
             value = _normalize_value(key, merge_style(current, value))
-        _insert_policy(conn, group_id, key, value, mode, reason, source, ttl)
+        revision = None
+        if existing:
+            if ttl_turns is None:
+                ttl = existing[2] or 0
+            if ttl and existing[2] and existing[0] == mode and _stored_value_matches(existing[1], value):
+                ttl = min(ttl, existing[2])
+                revision = existing[3]
+        _insert_policy(conn, group_id, key, value, mode, reason, source, ttl, revision=revision)
     item = {"key": key, "value": value, "mode": mode, "reason": reason, "source": source}
     if ttl:
         item["ttl_turns"] = ttl
@@ -337,6 +368,9 @@ def list_group_policies(group_id: str) -> Dict[str, Dict[str, Any]]:
 
 
 def get_group_policy(group_id: str, key: str) -> Dict[str, Any]:
+    if key == "render.phrase_style":
+        rules = get_phrase_styles(group_id)
+        return {"key": key, "value": rules} if rules else {}
     conn = _with_sqlite()
     try:
         row = conn.execute("""SELECT policy_key, value_json, mode, reason, source, remaining_turns
@@ -349,12 +383,32 @@ def get_group_policy(group_id: str, key: str) -> Dict[str, Any]:
 
 def delete_group_policy(group_id: str, key: str) -> bool:
     with _transaction() as conn:
+        if key == "render.phrase_style":
+            return bool(conn.execute("DELETE FROM behavior_phrase_styles WHERE group_id=?", (_group_id(group_id),)).rowcount)
         cursor = conn.execute("DELETE FROM behavior_policies WHERE group_id=? AND policy_key=?", (_group_id(group_id), key))
         return bool(cursor.rowcount)
 
 
-def consume_group_policy_turn(group_id: str) -> None:
+def snapshot_expiring_policies(group_id: str):
+    conn = _with_sqlite()
+    try:
+        policies = conn.execute("SELECT policy_key, revision FROM behavior_policies WHERE group_id=? AND remaining_turns>0", (_group_id(group_id),)).fetchall()
+        phrases = conn.execute("SELECT phrase, revision FROM behavior_phrase_styles WHERE group_id=? AND remaining_turns>0", (_group_id(group_id),)).fetchall()
+        return {"policies": policies, "phrases": phrases}
+    finally:
+        conn.close()
+
+
+def consume_group_policy_turn(group_id: str, snapshot=None) -> None:
     with _transaction() as conn:
+        if snapshot is not None:
+            for key, revision in snapshot.get("policies", []):
+                conn.execute("DELETE FROM behavior_policies WHERE group_id=? AND policy_key=? AND revision=? AND remaining_turns=1", (_group_id(group_id), key, revision))
+                conn.execute("UPDATE behavior_policies SET remaining_turns=remaining_turns-1 WHERE group_id=? AND policy_key=? AND revision=? AND remaining_turns>1", (_group_id(group_id), key, revision))
+            for phrase, revision in snapshot.get("phrases", []):
+                conn.execute("DELETE FROM behavior_phrase_styles WHERE group_id=? AND phrase=? AND revision=? AND remaining_turns=1", (_group_id(group_id), phrase, revision))
+                conn.execute("UPDATE behavior_phrase_styles SET remaining_turns=remaining_turns-1 WHERE group_id=? AND phrase=? AND revision=? AND remaining_turns>1", (_group_id(group_id), phrase, revision))
+            return
         conn.execute("DELETE FROM behavior_policies WHERE group_id=? AND remaining_turns IS NOT NULL AND remaining_turns<=1", (_group_id(group_id),))
         conn.execute("UPDATE behavior_policies SET remaining_turns=remaining_turns-1 WHERE group_id=? AND remaining_turns>1", (_group_id(group_id),))
         conn.execute("DELETE FROM behavior_phrase_styles WHERE group_id=? AND remaining_turns IS NOT NULL AND remaining_turns<=1", (_group_id(group_id),))
@@ -396,6 +450,13 @@ def _repair_stored_style(value_json, allow_metadata=False):
     return normalize_style(result, allow_metadata=allow_metadata)
 
 
+def _stored_value_matches(value_json, value):
+    try:
+        return json.loads(value_json) == value
+    except (ValueError, TypeError):
+        return False
+
+
 def set_phrase_style(group_id: str, phrase: str, value: Dict[str, Any], reason: str = "", ttl_turns=None,
                      allow_hard_override=False) -> Dict[str, Any]:
     phrase = str(phrase or "").strip()
@@ -406,7 +467,7 @@ def set_phrase_style(group_id: str, phrase: str, value: Dict[str, Any], reason: 
         patch["mode"] = _normalize_mode(patch["mode"])
     ttl = _normalize_ttl(ttl_turns)
     with _transaction() as conn:
-        row = conn.execute("SELECT value_json, mode FROM behavior_phrase_styles WHERE group_id=? AND phrase=? AND (remaining_turns IS NULL OR remaining_turns>0)", (_group_id(group_id), phrase)).fetchone()
+        row = conn.execute("SELECT value_json, mode, remaining_turns, revision FROM behavior_phrase_styles WHERE group_id=? AND phrase=? AND (remaining_turns IS NULL OR remaining_turns>0)", (_group_id(group_id), phrase)).fetchone()
         current = _repair_stored_style(row[0], allow_metadata=True) if row else {}
         current_mode = row[1] if row else "soft"
         if (current_mode != "soft" or current.get("mode", "soft") != "soft") and not allow_hard_override:
@@ -420,9 +481,19 @@ def set_phrase_style(group_id: str, phrase: str, value: Dict[str, Any], reason: 
         rule = normalize_style(rule, allow_metadata=True)
         if "mode" in rule:
             rule["mode"] = _normalize_mode(rule["mode"])
-        conn.execute("""INSERT OR REPLACE INTO behavior_phrase_styles (group_id, phrase, value_json, remaining_turns, mode)
-            VALUES (?, ?, ?, ?, ?)""", (_group_id(group_id), phrase, json.dumps(rule, ensure_ascii=False, allow_nan=False), ttl or None, rule.get("mode", "soft")))
-        return dict(rule)
+        revision = uuid.uuid4().hex
+        if row:
+            if ttl_turns is None:
+                ttl = row[2] or 0
+            if ttl and row[2] and _stored_value_matches(row[0], rule):
+                ttl = min(ttl, row[2])
+                revision = row[3]
+        conn.execute("""INSERT OR REPLACE INTO behavior_phrase_styles (group_id, phrase, value_json, remaining_turns, mode, revision)
+            VALUES (?, ?, ?, ?, ?, ?)""", (_group_id(group_id), phrase, json.dumps(rule, ensure_ascii=False, allow_nan=False), ttl or None, rule.get("mode", "soft"), revision))
+        result = dict(rule)
+        if ttl:
+            result["ttl_turns"] = ttl
+        return result
 
 
 def get_phrase_styles(group_id: str):

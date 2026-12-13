@@ -53,7 +53,8 @@ def _schema_ready(conn):
     if not {"behavior_policies", "behavior_phrase_styles", "behavior_policy_migrations"} <= tables:
         return False
     columns = {row[1] for row in conn.execute("PRAGMA table_info(behavior_phrase_styles)")}
-    return {"remaining_turns", "mode"} <= columns
+    policy_columns = {row[1] for row in conn.execute("PRAGMA table_info(behavior_policies)")}
+    return {"remaining_turns", "mode", "revision"} <= columns and "revision" in policy_columns
 
 
 def preserve_legacy_backup(path, content):
@@ -113,7 +114,12 @@ def connect():
             remaining_turns INTEGER NULL, mode TEXT NOT NULL DEFAULT 'soft', PRIMARY KEY (group_id, phrase))""")
         conn.execute("""CREATE TABLE IF NOT EXISTS behavior_policy_migrations (
             source_path TEXT PRIMARY KEY, rejected_count INTEGER NOT NULL DEFAULT 0)""")
+        policy_columns = {row[1] for row in conn.execute("PRAGMA table_info(behavior_policies)")}
+        if "revision" not in policy_columns:
+            conn.execute("ALTER TABLE behavior_policies ADD COLUMN revision TEXT NOT NULL DEFAULT ''")
         columns = {row[1] for row in conn.execute("PRAGMA table_info(behavior_phrase_styles)")}
+        if "revision" not in columns:
+            conn.execute("ALTER TABLE behavior_phrase_styles ADD COLUMN revision TEXT NOT NULL DEFAULT ''")
         if "remaining_turns" not in columns:
             conn.execute("ALTER TABLE behavior_phrase_styles ADD COLUMN remaining_turns INTEGER NULL")
         if "mode" not in columns:

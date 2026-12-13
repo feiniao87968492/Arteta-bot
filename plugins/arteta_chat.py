@@ -2155,7 +2155,7 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                 if favor_notice:
                     answer += "\n\n" + favor_notice
 
-                answer = apply_text_preferences(answer, group_id)
+                answer = apply_text_preferences(answer, group_id, snapshot=tool_context.extra.get("render_policy_snapshot"))
                 agent_image_artifacts = extract_agent_image_artifacts(answer)
                 if agent_image_artifacts:
                     answer = strip_agent_image_artifact_markers(answer)
