@@ -368,3 +368,44 @@ delayed-chat witness. The offline render verifier passes **2/2**, and the
 Python-3.8 AST/annotation plus asyncio-API audit passes for **28 changed Python
 files** on the available Python 3.10 interpreter. No external network, Playwright
 browser, QQ send or production data was used.
+
+## Review repair on 818a6c8
+
+Snapshot production and image delivery share the repository-root artifact path.
+Text continuations retain their trusted producer root in request-local
+registration along with group/user/request scope, so changing the process
+working directory cannot reject a registered snapshot continuation. Existing
+current-working-directory image paths remain accepted for legacy producers;
+they do not grant text artifact registration or override request scoping.
+
+A definitely rejected image makes delivery incomplete even when its bounded
+original-text recovery succeeds. Accepted text counts and history still reflect
+exactly what was accepted, and callers can issue their existing guarded notice.
+Cancellation captured during an asynchronous accepted-recording callback now
+propagates after bounded callback cleanup, including when the callback times out;
+subsequent chunks are not sent. The production synchronous receipt callbacks
+remain immediate and cancellation-safe.
+
+The daily recorder and chat message log use the original OneBot event timestamp,
+matching the accepted reply's request timestamp. With the existing
+`(timestamp,id)` ordering, a prompt recorded across a wall-clock second boundary
+still sorts before its reply. Events without a usable timestamp keep the local
+clock fallback. This preserves the current request-timestamp contract without
+adding a queue, schema or database transaction across delivery.
+
+Link text-snapshot Pillow layout and PNG encoding run through the existing
+asyncio executor boundary when browser capture fails. No new renderer or worker
+framework is introduced. Accepted-only memory remains intentional: zero accepted
+main content creates no vector reply, and a failed history flush does not claim
+successful conversational persistence. The factual flow in AGENTS.md and
+CLAUDE.md now reflects this delivery-before-memory ordering; workflow and safety
+instructions are preserved. No external bot-owned knowledge entry is edited.
+
+Final verification for this repair: the complete previous 444-case selection,
+four added regressions and the daily recorder property passed **449 tests in
+124.55s**. The direct delivery/follow-up subset passed **115 tests in 8.45s**;
+its earlier run exposed two stale completion assertions and two isolated fixture
+dependencies, all corrected before the full passing run. Both offline render
+verifier cases passed; 28 complete-PR Python files passed the Python 3.8 grammar,
+annotation and asyncio-API audit on Python 3.10. No live QQ, external requests,
+Playwright browser or production operation was used.

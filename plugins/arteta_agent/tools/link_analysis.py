@@ -10,11 +10,11 @@ from urllib.parse import urlparse
 
 from ..context import ToolContext
 from ..registry import ToolSpec, ensure_tool
-from ..response.artifacts import write_render_text_artifact
+from ..response.artifacts import agent_artifact_root, write_render_text_artifact
 from . import web_access
 
 
-SNAPSHOT_DIR = str(Path(__file__).resolve().parents[3] / "artifacts" / "agent_tools" / "link_snapshots")
+SNAPSHOT_DIR = str(agent_artifact_root() / "link_snapshots")
 MAX_LINKS = 3
 MAX_SNAPSHOT_TEXT_CHARS = 6000
 DOCUMENT_EXTENSIONS = (".pdf", ".docx")
@@ -129,7 +129,7 @@ async def _capture_page_screenshot(url: str, fetched=None) -> bytes:
         await page.close()
 
 
-def _write_text_snapshot_image(page: dict, source_url: str, ctx=None) -> str:
+async def _write_text_snapshot_image(page: dict, source_url: str, ctx=None) -> str:
     os.makedirs(SNAPSHOT_DIR, exist_ok=True)
     title = page.get("title") or "(无标题)"
     url = page.get("url") or source_url
@@ -142,7 +142,9 @@ def _write_text_snapshot_image(page: dict, source_url: str, ctx=None) -> str:
     ])
     from plugins.arteta_render import render_reply_bubble_fallback
 
-    image_bytes, continuation = render_reply_bubble_fallback(body)
+    image_bytes, continuation = await asyncio.get_running_loop().run_in_executor(
+        None, render_reply_bubble_fallback, body,
+    )
     path = os.path.join(SNAPSHOT_DIR, "link_snapshot_{0}.png".format(uuid.uuid4().hex))
     with open(path, "wb") as fh:
         fh.write(image_bytes)
@@ -161,7 +163,7 @@ async def _write_snapshot_image(page: dict, source_url: str, ctx=None, fetched=N
     try:
         image_bytes = await _capture_page_screenshot(screenshot_url, fetched=fetched)
     except Exception:
-        return _write_text_snapshot_image(page, source_url, ctx=ctx)
+        return await _write_text_snapshot_image(page, source_url, ctx=ctx)
     path = os.path.join(SNAPSHOT_DIR, "link_snapshot_{0}.png".format(uuid.uuid4().hex))
     with open(path, "wb") as fh:
         fh.write(image_bytes)

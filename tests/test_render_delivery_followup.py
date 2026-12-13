@@ -45,7 +45,8 @@ def test_exhausted_definite_image_rate_limits_recover_text_under_fresh_gate(cont
     ))
     assert attempts == [b"png"] * 3 and sleeps == [0.1, 0.3]
     assert result.images_sent == 0
-    assert result.complete is (not revoked)
+    assert not result.complete
+    assert result.text_chars == (0 if revoked else len(body))
     assert "".join(sent) == ("" if revoked else body)
 
 
@@ -286,6 +287,60 @@ def test_actual_chat_flush_retains_delivery_start_timestamp_before_interleaved_u
     assert rows[0]["timestamp"] == 100 and rows[1]["timestamp"] == 101
     assert rows[0]["message"] == case["main_body"] + case["artifact_body"]
     assert len(case["saved"]) == 1 and case["ctx"].extra["reply_delivery_result"].complete
+
+
+def test_link_artifacts_resolve_from_stable_root_when_cwd_differs(monkeypatch, tmp_path):
+    from typing import Optional
+
+    chat = selected_functions("plugins/arteta_chat.py", ["_is_relative_to", "_resolve_agent_image_artifact"], {
+        "Path": Path, "Optional": Optional, "agent_artifact_root": lambda: root,
+    })
+
+    root = tmp_path / "project" / "artifacts" / "agent_tools"
+    link_root = root / "link_snapshots"
+    other_cwd = tmp_path / "worker"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+    monkeypatch.setattr(artifacts, "agent_artifact_root", lambda: root)
+    monkeypatch.setattr(link_analysis, "SNAPSHOT_DIR", str(link_root))
+    ctx = ToolContext(None, None, "user", "group", request_id="request")
+    image_path = link_root / "link_snapshot_0123456789abcdef0123456789abcdef.png"
+    image_path.parent.mkdir(parents=True)
+    image_path.write_bytes(b"png")
+    text_path = artifacts.write_render_text_artifact(ctx, "continuation", link_root,
+                                                      name=image_path.name + ".txt")
+
+    assert chat["_resolve_agent_image_artifact"](str(image_path)) == image_path.resolve()
+    assert artifacts.resolve_render_text_artifact(ctx, text_path) == Path(text_path).resolve()
+
+
+def test_daily_user_and_bot_rows_share_the_original_event_timestamp(tmp_path):
+    from test_historical_properties import selected_functions
+
+    path = tmp_path / "same-event.db"
+    chat = selected_functions("plugins/arteta_chat.py", ["_strip_context_style_tags", "save_bot_reply_to_daily_messages"], {
+        "aiosqlite": aiosqlite, "time": time, "re": __import__("re"), "DB_PATH": str(path),
+    })
+    daily = selected_functions("plugins/arteta_daily.py", ["record_message"], {
+        "aiosqlite": aiosqlite, "time": time, "DB_PATH": str(path), "logger": logging.getLogger("test-daily"),
+        "Bot": object, "GroupMessageEvent": object,
+    })
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE daily_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT, group_id TEXT, nickname TEXT, message TEXT, timestamp INTEGER)")
+    event = SimpleNamespace(
+        time=100, group_id=123, get_user_id=lambda: "user",
+        get_message=lambda: SimpleNamespace(extract_plain_text=lambda: "prompt"),
+        sender=SimpleNamespace(card="player", nickname="player"),
+    )
+
+    async def store_both():
+        await daily["record_message"](None, event)
+        await chat["save_bot_reply_to_daily_messages"]("bot", "123", "Arteta", "answer", timestamp=100)
+
+    asyncio.run(store_both())
+    with sqlite3.connect(path) as db:
+        rows = db.execute("SELECT user_id,message,timestamp FROM daily_messages ORDER BY timestamp,id").fetchall()
+    assert rows == [("user", "prompt", 100), ("bot", "answer", 100)]
 
 
 def test_reversed_generation_completion_keeps_history_in_request_arrival_order(tmp_path):

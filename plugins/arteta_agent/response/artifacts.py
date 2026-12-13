@@ -21,6 +21,10 @@ _CONTINUATION_NAME = re.compile(r"(?:render_continuation_[0-9a-f]{32}\.txt|link_
 _continuation_lock = threading.Lock()
 
 
+def agent_artifact_root():
+    return Path(__file__).resolve().parents[3] / "artifacts" / "agent_tools"
+
+
 def validate_render_continuation(text):
     if len(text) > MAX_RENDER_CONTINUATION_BYTES:
         raise ValueError("render continuation exceeds 1 MiB; split the input and retry")
@@ -106,7 +110,7 @@ def register_render_text_artifact(ctx, path, root):
     resolved = Path(path).resolve()
     resolved.relative_to(Path(root).resolve())
     ctx.extra.setdefault("render_text_artifacts", {})[str(resolved)] = (
-        str(ctx.group_id), str(ctx.user_id), str(ctx.request_id),
+        str(ctx.group_id), str(ctx.user_id), str(ctx.request_id), str(Path(root).resolve()),
     )
 
 
@@ -115,10 +119,11 @@ def resolve_render_text_artifact(ctx, path):
         return None
     try:
         candidate = Path(path).resolve()
-        candidate.relative_to((Path.cwd() / "artifacts" / "agent_tools").resolve())
         scope = (str(ctx.group_id), str(ctx.user_id), str(ctx.request_id))
-        if ctx.extra.get("render_text_artifacts", {}).get(str(candidate)) != scope:
+        registration = ctx.extra.get("render_text_artifacts", {}).get(str(candidate))
+        if not isinstance(registration, (tuple, list)) or tuple(registration[:3]) != scope or len(registration) < 4:
             return None
+        candidate.relative_to(Path(registration[3]).resolve())
         if candidate.suffix != ".txt" or not candidate.is_file():
             return None
         return candidate

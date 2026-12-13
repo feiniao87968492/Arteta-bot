@@ -76,6 +76,26 @@ def test_snapshot_routes_every_request_through_safe_fetch_and_blocks_private_red
     page.close.assert_awaited_once()
 
 
+def test_link_text_snapshot_runs_pil_fallback_off_event_loop(monkeypatch, tmp_path):
+    import threading
+
+    caller = threading.get_ident()
+    render_threads = []
+    monkeypatch.setattr(link_analysis, "SNAPSHOT_DIR", str(tmp_path / "snapshots"))
+
+    def render(body):
+        render_threads.append(threading.get_ident())
+        return b"png", None
+
+    monkeypatch.setattr(arteta_render, "render_reply_bubble_fallback", render)
+    path = asyncio.run(link_analysis._write_text_snapshot_image(
+        {"title": "title", "url": "https://example.com", "text": "content"},
+        "https://example.com",
+    ))
+    assert render_threads and render_threads[0] != caller
+    assert Path(path).read_bytes() == b"png"
+
+
 def test_template_formula_payload_is_escaped_by_executed_javascript():
     node = shutil.which("node")
     assert node, "Node is needed to execute the template regression without Chromium"
@@ -134,9 +154,38 @@ def test_definitely_rejected_preview_recovers_original_text_without_replaying_im
 
     text = "complete original" * 500
     result = asyncio.run(send_reply_parts(image, send, b"png", text, on_text_sent=record))
-    assert result.complete and result.images_sent == 0
+    assert not result.complete and result.text_chars == len(text) and result.images_sent == 0
     assert attempts.count("image") == 1
     assert "".join(recorded) == text
+
+
+def test_cancellation_during_slow_acceptance_callback_stops_later_chunks(monkeypatch):
+    monkeypatch.setattr("plugins.arteta_reply_delivery.RECORD_TIMEOUT_SECONDS", 0.02)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    sent = []
+
+    async def sender(chunk):
+        sent.append(chunk)
+
+    async def slow_record(chunk):
+        started.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            await release.wait()
+
+    async def run():
+        task = asyncio.create_task(send_reply_parts(None, sender, continuation="x" * 2000, on_text_sent=slow_record))
+        await started.wait()
+        task.cancel()
+        await asyncio.sleep(0.03)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    assert len(sent) == 1
 
 
 @pytest.mark.parametrize("gate", [False, True])

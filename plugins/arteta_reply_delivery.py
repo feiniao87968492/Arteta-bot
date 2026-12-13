@@ -161,27 +161,29 @@ async def send_reply_parts(
 
     async def record(callback, *args):
         if callback is not None:
+            cancelled = None
             try:
                 value = callback(*args)
                 if inspect.isawaitable(value):
                     task = asyncio.ensure_future(value)
-                    cancelled = None
                     deadline = asyncio.get_running_loop().time() + RECORD_TIMEOUT_SECONDS
                     while not task.done():
                         try:
                             done, _ = await asyncio.wait({task}, timeout=max(0, deadline - asyncio.get_running_loop().time()))
-                            if not done:
-                                task.cancel()
-                                task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
-                                raise TimeoutError("accepted callback deadline exceeded")
                         except asyncio.CancelledError as error:
                             cancelled = error
+                            continue
+                        if not done:
+                            task.cancel()
+                            task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+                            raise TimeoutError("accepted callback deadline exceeded")
                     task.result()
-                    if cancelled is not None:
-                        raise cancelled
             except Exception as exc:
                 result.recording_failures += 1
                 logger.warning("Reply recording failed after acceptance: %s", type(exc).__name__)
+            finally:
+                if cancelled is not None:
+                    raise cancelled
 
     try:
         if image_bytes is not None:
@@ -198,7 +200,9 @@ async def send_reply_parts(
             if accepted:
                 result.images_sent += 1
                 await record(on_image_sent)
-            elif not rejected:
+            elif rejected:
+                result.complete = False
+            else:
                 result.complete = False
                 return result
         for chunk in iter_reply_text_chunks(continuation):

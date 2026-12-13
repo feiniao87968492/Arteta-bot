@@ -73,7 +73,10 @@ async def record_message(bot: Bot, event: GroupMessageEvent):
     user_id = event.get_user_id()
     group_id = str(event.group_id)
     nickname = event.sender.card or event.sender.nickname or ""
-    now = int(time.time())
+    try:
+        now = int(getattr(event, "time", None) or time.time())
+    except (TypeError, ValueError):
+        now = int(time.time())
 
     try:
         async with aiosqlite.connect(DB_PATH) as db:

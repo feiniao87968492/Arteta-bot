@@ -25,7 +25,7 @@ from dashboard.api.services.prompt_service import get_prompt
 from plugins.arteta_mute import is_muted
 from plugins.arteta_power import is_bot_enabled
 from plugins.arteta_reply_delivery import send_reply_parts, finish_cream_reply, send_render_text_artifacts
-from plugins.arteta_agent.response.artifacts import extract_render_text_artifacts, strip_render_text_artifacts
+from plugins.arteta_agent.response.artifacts import agent_artifact_root, extract_render_text_artifacts, strip_render_text_artifacts
 from plugins.arteta_render import (
     render_reply_bubble_fallback,
     html_to_image,
@@ -415,13 +415,25 @@ def _resolve_agent_image_artifact(path: str) -> Optional[Path]:
         candidate = Path.cwd() / candidate
     try:
         resolved = candidate.resolve()
-        allowed_root = (Path.cwd() / "artifacts" / "agent_tools").resolve()
-        resolved.relative_to(allowed_root)
+        allowed_roots = {
+            agent_artifact_root().resolve(),
+            (Path.cwd() / "artifacts" / "agent_tools").resolve(),
+        }
+        if not any(_is_relative_to(resolved, root) for root in allowed_roots):
+            return None
     except Exception:
         return None
     if not resolved.is_file() or resolved.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
         return None
     return resolved
+
+
+def _is_relative_to(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
 
 
 def _segment_mentions_bot(segment, bot_id: str) -> bool:
@@ -1291,9 +1303,9 @@ async def update_nickname_history(user_id: str, group_id: str, nickname: str):
                 )
         await db.commit()
 
-async def save_message(user_id: str, group_id: str, message: str):
+async def save_message(user_id: str, group_id: str, message: str, timestamp=None):
     """保存发言记录"""
-    now = int(time.time())
+    now = int(time.time()) if timestamp is None else int(timestamp)
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
             "INSERT INTO messages (user_id, group_id, message, timestamp) VALUES (?, ?, ?, ?)",
@@ -1869,7 +1881,7 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
     if not custom_prompt:
         raw_message = event.get_message().extract_plain_text().strip()
         if raw_message:
-            await save_message(user_id, group_id, raw_message)
+            await save_message(user_id, group_id, raw_message, timestamp=request_timestamp)
 
     prompt = custom_prompt if custom_prompt else event.get_message().extract_plain_text().strip()
     if not custom_prompt:
