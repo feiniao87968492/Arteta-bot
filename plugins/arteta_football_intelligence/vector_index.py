@@ -285,21 +285,33 @@ class FootballNewsChromaStore(object):
         ]}]}
         if category:
             where["$and"].append({"category": category})
+        legacy_where = {"fetched_at": {"$gte": max(cutoff, current - max(FOOTBALL_NEWS_RETENTION_DAYS, self.structured_retention_days) * 86400)}}
+        if category:
+            legacy_where = {"$and": [legacy_where, {"category": category}]}
         try:
             results = self.collection.query(
                 query_texts=[query],
                 n_results=n_results,
                 where=where,
             )
+            legacy_results = self.collection.query(
+                query_texts=[query], n_results=n_results, where=legacy_where,
+            )
         except Exception:
             return "足球新闻检索失败。"
-        documents = results.get("documents", [[]])[0]
-        metadatas = results.get("metadatas", [[]])[0]
+        candidates = list(zip(results.get("documents", [[]])[0], results.get("metadatas", [[]])[0]))
+        candidates.extend((doc, meta) for doc, meta in zip(
+            legacy_results.get("documents", [[]])[0], legacy_results.get("metadatas", [[]])[0],
+        ) if not meta.get("source_type"))
         lines = []
-        for doc, meta in zip(documents, metadatas):
+        seen = set()
+        for doc, meta in candidates:
             fetched_at = int(meta.get("fetched_at", 0) or 0)
-            if fetched_at < cutoff:
+            identity = (doc, str(meta.get("url") or ""), fetched_at)
+            if fetched_at < cutoff or self.digest_is_expired(meta, current - FOOTBALL_NEWS_RETENTION_DAYS * 86400,
+                                                           current - self.structured_retention_days * 86400) or identity in seen:
                 continue
+            seen.add(identity)
             date_text = datetime.fromtimestamp(fetched_at).strftime("%Y-%m-%d") if fetched_at else "未知日期"
             source = meta.get("source", "未知来源")
             url = meta.get("url", "")
@@ -313,6 +325,8 @@ class FootballNewsChromaStore(object):
             if url and kind == "item":
                 line += "｜%s" % url
             lines.append(line)
+            if len(lines) >= n_results:
+                break
         return wrap_evidence("[足球情报状态：unverified；向量检索未经 SQLite 新鲜度/冲突核验，需要联网核实。]\n" + "\n".join(lines)) if lines else "没有找到符合时间范围的足球新闻。"
 
 

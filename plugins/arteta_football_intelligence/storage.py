@@ -217,6 +217,13 @@ class FootballNewsSQLiteStore(object):
                 "WHERE trim(chroma_id) = '' OR id != (SELECT MIN(id) FROM football_news_items WHERE chroma_id = item.chroma_id) ORDER BY id"
             ).fetchall()
             for row_id, old_id, url, content_hash, fetched_at in rows:
+                if str(old_id or "").strip():
+                    conn.execute(
+                        "UPDATE football_news_items SET digest_status = 'pending', "
+                        "index_status = CASE WHEN index_status = 'cleanup_pending' THEN index_status ELSE 'pending' END "
+                        "WHERE id = (SELECT MIN(id) FROM football_news_items WHERE chroma_id = ?)",
+                        (old_id,),
+                    )
                 identity = hashlib.sha1(("%s|%s|%s|%s" % (row_id, url, content_hash, fetched_at)).encode("utf-8")).hexdigest()[:16]
                 base = "football_news_repair_%s_%s" % (row_id, identity)
                 candidate = base

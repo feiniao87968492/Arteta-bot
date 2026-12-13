@@ -645,3 +645,44 @@ initialize 只读检查并返回，不进入 BEGIN IMMEDIATE 或 DDL。真正未
 测试持有另一个连接的未提交写事务，暂停真实工具初始化并验证 heartbeat/线程，
 释放暂停后仍在 writer 未释放时成功读取，确认已迁移读不会争取写 reservation。
 这是 Task04 查询接口的最小共享修改；Task05/07 合并该工具时应保留 offloop 边界。
+
+### 4aabaec 复审修复
+
+schema 标记升级为 `football_intelligence_v3`：仅有 v2 标记及四个触发器的旧库不再
+走当前 schema 的只读快速返回，而是经原有串行迁移补齐 `digest_attempted_at`、
+`lease_owner` 和索引。已有事实内容、ID、时间和索引状态保持不变；完整 v3 库仍可
+在其他连接持有 writer reservation 时只读初始化。旧 v2 fixture 分别缺少两个列
+或 retry 索引，并检查升级后的实际查询和重复初始化不取得写 reservation。
+
+修复 Chroma ID 碰撞时，不仅重新分配后续行，也在同一事务把保留原 ID 的最早行
+标为 pending（`cleanup_pending` 仍保留）。原向量可能属于任意一条碰撞记录，
+retry 因此必须重写双方，而不能信任最早行的 ready 状态。测试预先让共享 ID 的
+向量包含后续行正文，验证 retry 后两个独立向量的正文/URL 与 SQLite 各自一致，
+事实时间和内容均保留，第二次 retry 不再写入。
+
+历史向量缺少 `source_type` 时，部分 Chroma 后端不会让 `$ne` 匹配缺失字段。
+fallback 保留原来按来源/时间预过滤的查询，另做一次同样受结果数、时间和分类约束
+但不要求该字段的兼容查询；仅补充确实缺少来源字段的候选，去重后总输出不超过
+调用方结果上限。不会扫描全 collection 或无限翻页，也不承诺穷举所有历史向量。
+最终再次按来源保留期检查，两种查询都不能恢复明确过期的 portal/mixed 向量。
+返回仍明确为未经 SQLite freshness/conflict 核验的 `unverified` 外部证据。
+测试使用缺失字段严格不匹配的 fake backend，覆盖分类、时间、链接和不修改原数据。
+
+维护 worker 的完成回调会记录一次固定 action 与净化/限长的异常类型，不输出异常
+正文、URL 或凭据。即使请求方已取消/超时，后台最终失败仍可诊断；共享租约仍由
+实际 worker 在 finally 释放。真实阻塞线程测试验证取消后竞争租约失败、线程释放
+后只记录安全类别并可重新取锁，没有线程强杀或提前解锁。
+
+本轮来源分类意见不采用“media/未知一律 portal”的建议：结构化 `candidate_to_item`
+实际也写入 `media`，旧数据无法仅凭相同字段恢复来源。已知 portal 的独立 90 天
+边界保持不变；未确认来源继续采用配置的较长保留期，freshness 独立判断为 stale。
+已有真实结构化 100 天保留测试及新 media/unknown 查询与向量测试覆盖这一契约，
+到 120 天之后不可读取，但读检查不删除原始数据。后续 Task05/07 合并应保留这些
+证据/新鲜度/保留期边界，不根据领域或标题猜测并缩短旧数据寿命。
+
+本轮最终验证：完整原 259 项加新增 15 项为 `274 passed in 29.09s`；相关
+tools/help/registry 为 `209 passed in 4.44s`；新用例、schema 和维护取消聚焦
+选择为 `28 passed in 1.14s`；54 个 Python 文件通过 Python 3.8 grammar/annotation
+静态检查。所有本轮测试首跑通过。使用临时 SQLite、fake Chroma 和本机线程，
+不包含真实来源请求、QQ 发送、生产数据、ECS、真实 Python 3.8 或真实 Chroma
+运行验证。当前 head 的实质 bot review 与中央批准仍是独立门禁。

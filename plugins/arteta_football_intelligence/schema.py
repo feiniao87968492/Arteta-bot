@@ -3,7 +3,7 @@ import time
 from typing import Iterable, Set, Tuple
 
 
-MIGRATION_VERSION = "football_intelligence_v2"
+MIGRATION_VERSION = "football_intelligence_v3"
 
 FOOTBALL_NEWS_NEW_COLUMNS = [
     ("canonical_url", "TEXT DEFAULT ''"),

@@ -95,7 +95,14 @@ class FootballSyncService(object):
             return None
         async with self._lock:
             worker = asyncio.get_running_loop().run_in_executor(None, self._maintain_index, action)
-            worker.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+            def report_completion(done):
+                if not done.cancelled():
+                    error = done.exception()
+                    if error is not None:
+                        cause = re.sub(r"[^A-Za-z0-9_]", "", type(error).__name__)[:64]
+                        logger.warning("[FootballSync] maintenance failed action=%s cause=%s", action, cause)
+
+            worker.add_done_callback(report_completion)
             return await asyncio.shield(worker)
 
     def _maintain_index(self, action):
