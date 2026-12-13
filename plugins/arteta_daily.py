@@ -177,14 +177,14 @@ async def generate_summary(messages: list) -> str:
 
 
 async def _fetch_human_summary_messages(db, group_id, start, end, bot_ids):
-    assistant_ids = sorted({str(bot_id) for bot_id in bot_ids if bot_id} | {"arteta_bot"})
-    placeholders = ", ".join("?" for _ in assistant_ids)
-    query = """SELECT nickname, message, timestamp FROM daily_messages
+    assistant_ids = {str(bot_id) for bot_id in bot_ids if bot_id} | {"arteta_bot"}
+    query = """SELECT user_id, nickname, message, timestamp FROM daily_messages
                WHERE group_id = ? AND timestamp >= ? AND timestamp < ?
-                 AND user_id NOT IN ({})
-               ORDER BY timestamp ASC""".format(placeholders)
-    async with db.execute(query, (str(group_id), start, end, *assistant_ids)) as cursor:
-        return await cursor.fetchall()
+               ORDER BY timestamp ASC"""
+    async with db.execute(query, (str(group_id), start, end)) as cursor:
+        rows = await cursor.fetchall()
+    return [(nickname, message, timestamp) for user_id, nickname, message, timestamp in rows
+            if str(user_id) not in assistant_ids]
 
 
 # --- 5. 定时任务：22:30 发布总结 ---
