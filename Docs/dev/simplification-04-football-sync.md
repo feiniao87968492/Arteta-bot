@@ -829,3 +829,40 @@ write-through 的实际 executor future 现在经 shield 等待，并注册完�
 不是原生 Python 3.8 执行。测试均首跑通过，使用临时 SQLite/fake Chroma/本机
 线程，无实际来源网络、QQ、生产数据或部署。Task05/07 合并须保留 v5 状态迁移、
 cleanup_pending 语义及 worker 自持租约；当前 head 实质 bot review 仍需独立通过。
+
+### 当前复审：来源限额与联赛 fallback
+
+直接调用 `FootballSyncService.run_sync` 时，无请求、缺少 `max_candidates` 的旧请求
+均转换为已有的 `FootballSourceRequest`，保留 query、event_types 和时间窗口，再设置
+本来源可用的剩余全局额度。有显式限额的请求仍复制后收窄，不修改调用方对象。
+门户适配器把额度继续传给 HTML 解析器；结构化 orchestrator 与 service 使用 `islice`
+逐项消费，额度用完后不继续展开来源返回的惰性集合。来源自身仍须遵守请求限额；
+service 无法撤销一个忽略限额的外部 provider 在返回之前已经完成的分配。
+
+向量新增独立 `league_category` 元数据：优先使用结构化 competition，其次使用门户
+category，将联赛名称大小写、空格和连字符归一为分类键，例如 `Premier League` 对应
+`premier_league`。原 category/event_type 内容及 SQLite 事实不因此改写。联赛检索在
+排名前允许匹配原 category 或 league_category；旧门户及缺少 source_type 的档案查询
+维持原筛选与保留期，新 fallback 仍明确标注 unverified，不冒充已核验的新消息。
+
+新增和更新向量均写入联赛字段；已有向量可通过原 retry/rebuild 维护入口从 SQLite
+competition/category 修复，不删除历史事实或无关向量。回归经实际 Agent 搜索入口验证
+add、update、retry、异步 rebuild 后能找到指定联赛的结构化事实、保留来源链接，并
+排除另一联赛；读取不修改向量。修复前后的事件类型、原时间和 Chroma ID 均保留。
+
+三条 schema SQL 告警的实际输入仍只有模块内固定 `INDEX_STATUSES` 元组生成的字面量，
+没有用户、来源内容或数据库字段进入 SQL 拼接。现有状态迁移及 insert/update 拒绝
+测试继续通过；本轮依据调用链说明其不适用，不引入 ORM 或改写 schema。
+
+最终验证：完整足球选择 **319 passed in 28.35s**（此前 310 加 9 个新用例）；相关
+tools/help/registry/零限额选择 **209 passed in 4.04s**；55 个文件通过 Python 3.8
+grammar/annotation 静态检查，未运行原生 Python 3.8。首次新增测试误用了 pytest 的
+request 保留参数名；修正后 34 项通过、3 项 fallback fixture 失败，原因是 mock 了门户
+子类而实际工具调用基类。修正基类隔离后聚焦 37 项通过，再增加真实 rebuild 用例并
+完整通过 319 项。全部事实与向量验证使用临时 SQLite/fake Chroma，无真实来源或 QQ。
+
+三个已有同因共享 safe_write 授权线程仍为有效阻塞：本轮离线实际 executor witness
+仍得到 `status=ok`、`fake_memory_writes=1`、`user_requested_write=false`。来源标签和
+编码无法授予或证明用户写入意图，本任务没有并发改写共享 executor/policy 的授权契约。
+这些线程保持未解决，需协调器分派共享权限修复并通过当前 head 实质评审后才可合并；
+本轮足球功能与静态检查通过不代表该权限缺陷已修复。

@@ -359,7 +359,7 @@ def build_sync_service(sources, sqlite_store, chroma_store, fetcher=fetch_source
             source=str(source["source"]),
             category=str(source["category"]),
             fetched_at=fetched_at,
-            max_items=int(source.get("max_items", 10)),
+            max_items=min(int(source.get("max_items", 10)), request.max_candidates),
         )
         if not items:
             raise RuntimeError("portal returned no parseable football news")

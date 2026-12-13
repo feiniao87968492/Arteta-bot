@@ -7,12 +7,14 @@ import time
 import uuid
 from dataclasses import dataclass
 from functools import partial
+from itertools import islice
 from typing import Optional
 
 from .ingestion import FootballIngestionService
 from .config import DEFAULT_DISCOVERY_TIMEOUT_SECONDS, FOOTBALL_NEWS_RETENTION_DAYS, load_settings
 from .models import FootballSyncRun
 from .run_lease import SyncRunLease
+from .sources.base import FootballSourceRequest
 from .vector_index import (
     DIGEST_BATCH_SIZE,
     DIGEST_CLEANUP_PAGE_SIZE,
@@ -186,11 +188,17 @@ class FootballSyncService(object):
                             break
                         result.sources_attempted += 1
                         try:
-                            bounded_request = request
+                            limit = min(self._request_candidate_limit(request), remaining)
                             if request is not None and hasattr(request, "max_candidates"):
                                 bounded_request = copy.copy(request)
-                                bounded_request.max_candidates = min(
-                                    self._request_candidate_limit(request), remaining,
+                                bounded_request.max_candidates = limit
+                            else:
+                                bounded_request = FootballSourceRequest(
+                                    query=getattr(request, "query", ""),
+                                    event_types=list(getattr(request, "event_types", []) or []),
+                                    window_start=getattr(request, "window_start", 0),
+                                    window_end=getattr(request, "window_end", 0),
+                                    max_candidates=limit,
                                 )
                             timeout = source.get("timeout_seconds", self.discovery_timeout_seconds) if isinstance(source, dict) else getattr(source, "timeout_seconds", self.discovery_timeout_seconds)
                             timeout = float(timeout)
@@ -198,7 +206,7 @@ class FootballSyncService(object):
                                 raise ValueError("source discovery deadline must be positive and finite")
                             discovered = await asyncio.wait_for(self.discover(source, bounded_request, started_at), timeout=timeout)
                             request_limit = self._request_candidate_limit(bounded_request)
-                            items.extend(list(discovered or [])[:min(remaining, request_limit)])
+                            items.extend(islice(discovered if discovered is not None else (), min(remaining, request_limit)))
                             result.sources_succeeded += 1
                         except Exception as exc:
                             run.failed_source_count += 1

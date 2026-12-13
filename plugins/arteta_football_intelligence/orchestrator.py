@@ -1,4 +1,5 @@
 from typing import List, Optional
+from itertools import islice
 
 from .config import load_settings
 from .ingestion import candidate_to_item
@@ -45,7 +46,7 @@ class FootballSyncOrchestrator(object):
         candidates = await source.discover(bounded_request)
         return [
             candidate_to_item(candidate, self.source_config, self.entity_catalog, fetched_at)
-            for candidate in candidates[:bounded_request.max_candidates]
+            for candidate in islice(candidates if candidates is not None else (), bounded_request.max_candidates)
         ]
 
     async def run_sync(

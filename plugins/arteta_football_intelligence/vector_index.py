@@ -42,6 +42,7 @@ class StoredFootballNewsItem(object):
         self.url = str(row.get("url") or "")
         self.source = str(row.get("source") or "")
         self.category = str(row.get("category") or "")
+        self.competition = str(row.get("competition") or "")
         self.summary = str(row.get("summary") or "")
         self.published_at = int(row.get("published_at") or 0)
         self.fetched_at = int(row.get("fetched_at") or 0)
@@ -61,6 +62,11 @@ def build_item_chroma_id(item) -> str:
     content_hash = str(getattr(hashed, "content_hash", "") or "")
     fetched_at = int(getattr(hashed, "fetched_at", 0) or 0)
     return "football_news_item_%s_%s" % (fetched_at, content_hash[:12])
+
+
+def _league_category(item):
+    value = str(getattr(item, "competition", "") or getattr(item, "category", "") or "")
+    return re.sub(r"[\s-]+", "_", value.strip().casefold())
 
 
 def build_item_document(item) -> str:
@@ -146,6 +152,7 @@ class FootballNewsChromaStore(object):
                 "kind": "item",
                 "source_type": getattr(hashed, "source_type", "legacy_portal"),
                 "category": getattr(hashed, "category", "") or getattr(hashed, "event_type", ""),
+                "league_category": _league_category(hashed),
                 "source": getattr(hashed, "source", "") or getattr(hashed, "source_name", ""),
                 "url": getattr(hashed, "url", "") or getattr(hashed, "canonical_url", ""),
                 "published_at": int(getattr(hashed, "published_at", 0) or 0),
@@ -173,6 +180,7 @@ class FootballNewsChromaStore(object):
                 "kind": "item",
                 "source_type": getattr(hashed, "source_type", "legacy_portal"),
                 "category": getattr(hashed, "category", "") or getattr(hashed, "event_type", ""),
+                "league_category": _league_category(hashed),
                 "source": getattr(hashed, "source", "") or getattr(hashed, "source_name", ""),
                 "url": getattr(hashed, "url", "") or getattr(hashed, "canonical_url", ""),
                 "published_at": int(getattr(hashed, "published_at", 0) or 0),
@@ -285,7 +293,7 @@ class FootballNewsChromaStore(object):
             {"$and": [{"source_type": {"$ne": "legacy_portal"}}, {"source_type": {"$ne": "mixed"}}, {"fetched_at": {"$gte": current - self.structured_retention_days * 86400}}]},
         ]}]}
         if category:
-            where["$and"].append({"category": category})
+            where["$and"].append({"$or": [{"category": category}, {"league_category": category}]})
         legacy_where = {"fetched_at": {"$gte": max(cutoff, current - max(FOOTBALL_NEWS_RETENTION_DAYS, self.structured_retention_days) * 86400)}}
         if category:
             legacy_where = {"$and": [legacy_where, {"category": category}]}
