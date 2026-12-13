@@ -428,8 +428,10 @@ def write_pending_digests(sqlite_store, chroma_store, min_fetched_at=None, reten
         remaining -= len(rows)
         if not rows:
             break
+        attempt_recorded = False
         try:
             sqlite_store.mark_digest_attempted([int(row["id"]) for row in rows])
+            attempt_recorded = True
             retained = [row for row in rows if _retained(row, retention_cutoffs)]
             if not retained:
                 continue
@@ -440,5 +442,7 @@ def write_pending_digests(sqlite_store, chroma_store, min_fetched_at=None, reten
             failed += 1
             if len(errors) < MAX_FAILURE_SUMMARIES:
                 errors.append(_failure_summary("digest", representative, exc))
+            if not attempt_recorded:
+                break
     _report_failures(errors, failed)
     return {"written": written, "failed": failed, "errors": errors}

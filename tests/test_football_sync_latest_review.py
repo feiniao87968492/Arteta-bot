@@ -16,7 +16,7 @@ from test_football_sync_recovery import news_item
 from test_football_sync_service import NOW, make_service
 
 
-@pytest.mark.parametrize("backend", ["sqlite", "chroma"])
+@pytest.mark.parametrize("backend", ["sqlite", "chroma", "chroma_search"])
 def test_actual_legacy_agent_search_keeps_heartbeat_during_storage_read(tmp_path, monkeypatch, backend):
     from plugins.arteta_agent.tools.football_news import search_football_news
     from plugins.arteta_agent.context import ToolContext
@@ -43,7 +43,16 @@ def test_actual_legacy_agent_search_keeps_heartbeat_during_storage_read(tmp_path
         if backend == "sqlite":
             return original(store)
 
-    monkeypatch.setattr(target, "initialize", paused)
+    if backend == "chroma_search":
+        monkeypatch.setattr(target, "initialize", lambda store: None)
+
+        def paused_search(*args, **kwargs):
+            paused(args[0])
+            return "fallback read"
+
+        monkeypatch.setattr(target, "search", paused_search)
+    else:
+        monkeypatch.setattr(target, "initialize", paused)
 
     async def invoke():
         task = asyncio.create_task(search_football_news(ToolContext(None, None, "user", "group"), query="Arsenal"))
@@ -63,7 +72,7 @@ def test_actual_legacy_agent_search_keeps_heartbeat_during_storage_read(tmp_path
         return await asyncio.wait_for(task, 2)
 
     result = asyncio.run(invoke())
-    assert result and (backend != "chroma" or result == "fallback read")
+    assert result and (backend == "sqlite" or result == "fallback read")
 
 
 def test_categorized_portal_sqlite_search_preserves_freshness_without_chroma(tmp_path, monkeypatch):
@@ -109,6 +118,58 @@ def test_global_candidate_cap_rotates_topics_across_service_restarts(tmp_path):
     rows = service.sqlite_store.list_recent_items(90, now=NOW + 3)
     assert {row["title"] for row in rows} == {"topic-%s-0" % index for index in range(3)}
     assert all(request.max_candidates == 4 for request in requests)
+
+
+def test_small_global_budget_visits_every_source_topic_pair_across_restarts(tmp_path):
+    from plugins.arteta_football_intelligence.sources.base import FootballSourceRequest
+
+    module = load_module()
+    service = make_service(module, tmp_path)
+    sources = [{"id": "source-%s" % index} for index in range(3)]
+    requests = [FootballSourceRequest(query="topic-%s" % index, max_candidates=4) for index in range(2)]
+    seen = []
+
+    async def discover(source, request, now):
+        seen.append((source["id"], request.query))
+        assert request.max_candidates == 1
+        return [news_item(module, source["id"] + request.query, now)]
+
+    for index in range(6):
+        service = type(service)(service.sqlite_store, service.chroma_store, sources, discover, max_candidates=1)
+        result = asyncio.run(service.run_sync(requests=requests, now=NOW + index))
+        assert result.run.status == "success"
+        assert result.fetched_items == result.inserted_items == 1
+        assert result.sources_attempted == 1
+    assert seen == [(source["id"], request.query) for source in sources for request in requests]
+    assert service.sqlite_store.count_news_items() == 6
+    assert all(request.max_candidates == 4 for request in requests)
+
+
+def test_digest_attempt_write_failure_stops_pass_and_later_retry_writes_digest(tmp_path, monkeypatch):
+    from plugins.arteta_football_intelligence.vector_index import write_pending_digests
+
+    module = load_module()
+    service = make_service(module, tmp_path)
+    assert service.sqlite_store.insert_item(news_item(module, "pending digest", NOW), "pending-digest")
+    service.sqlite_store.mark_index_status("pending-digest", "ready")
+    original = service.sqlite_store.mark_digest_attempted
+    attempts = []
+
+    def locked(identities):
+        attempts.append(identities)
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(service.sqlite_store, "mark_digest_attempted", locked)
+    result = write_pending_digests(service.sqlite_store, service.chroma_store)
+    assert len(attempts) == 1
+    assert result["failed"] == 1 and result["written"] == 0
+    row = service.sqlite_store.list_recent_items(14, now=NOW)[0]
+    assert row["digest_status"] == "pending" and row["digest_attempted_at"] == 0
+    monkeypatch.setattr(service.sqlite_store, "mark_digest_attempted", original)
+    retried = write_pending_digests(service.sqlite_store, service.chroma_store)
+    assert retried["failed"] == 0 and retried["written"] == 1
+    assert service.sqlite_store.list_recent_items(14, now=NOW)[0]["digest_status"] == "written"
+    assert any(item["metadata"].get("kind") == "daily_digest" for item in service.chroma_store.collection.added)
 
 
 @pytest.mark.parametrize("action", ["retry", "rebuild"])

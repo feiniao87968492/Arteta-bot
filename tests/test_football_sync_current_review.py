@@ -891,6 +891,19 @@ def test_default_status_and_service_share_initialization_lock(tmp_path, monkeypa
     module._default_sync_service = None
     entered, release, attempted = threading.Event(), threading.Event(), threading.Event()
     original = module.FootballNewsSQLiteStore.initialize
+    initialization_lock = threading.Lock()
+
+    class ObservedLock:
+        def __enter__(self):
+            if not initialization_lock.acquire(blocking=False):
+                attempted.set()
+                initialization_lock.acquire()
+            return self
+
+        def __exit__(self, *args):
+            initialization_lock.release()
+
+    monkeypatch.setattr(module, "_default_sqlite_store_lock", ObservedLock())
     calls = []
 
     def paused(store):
@@ -901,7 +914,6 @@ def test_default_status_and_service_share_initialization_lock(tmp_path, monkeypa
         return original(store)
 
     def status():
-        attempted.set()
         return module.get_football_intelligence_status_text()
 
     monkeypatch.setattr(module.FootballNewsSQLiteStore, "initialize", paused)

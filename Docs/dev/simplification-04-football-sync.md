@@ -1,5 +1,19 @@
 # 任务 04：统一足球情报同步与维护入口
 
+## 44d3ca9 后续复审
+
+结构化旧请求先转换为已有 `FootballSourceRequest`，携带原 query/event/window 和明确的有界 max_candidates；随后规范服务再下传本轮剩余额度。来源在生成/请求候选前即可读取限额，不修改调用者原对象。转换没有增加另一套来源 API 或配置。
+
+既有 SQLite audit rowid 同时轮换 topic 与 source：按请求数先轮换 topic，再轮换来源起点。服务重启后仍推进；预算为 1 时，三来源×两主题的六轮会分别持久化六个不同事实，每轮只抓取/写入一个，保留既有全局限额。
+
+digest attempt 写入若失败，本轮立即停止 digest pass，保留 pending 和原 watermark；后续显式维护/同步仍可重试。向量写入失败但 attempt 已持久化时仍按原有公平重试处理。回归注入真实 `sqlite3.OperationalError`，断言单次尝试与下一轮真实 digest 写入，而非仅检查计数。
+
+初始化锁测试在实际竞争同一把锁失败后发出信号，避免仅证明 status 线程已被调度；旧 Agent Chroma heartbeat 增加阻塞 `search` 路径，证明查询本身也在事件循环外执行。
+
+三个 SQL 扫描告警中的拼接值仅来自模块内固定 `INDEX_STATUSES` 元组，没有来源文本/用户参数；保留 SQLite 触发器和已有非法状态拒绝测试，不为扫描器增加 ORM 或关闭扫描。检索证据引发的未授权 safe_write 属于同一个已确认共享 executor/policy 缺口：生产者 JSON/标签不能赋予写权限。本轮仍不并发改写 task06 负责的权限边界，相关三个线程保持未解决，中央须分配修复并实际复审后才可合并。
+
+本轮定向选择 49 passed；最终完整足球选择 310 passed in 27.89s，相关 tools/help/registry/零限额选择 209 passed in 4.39s；54 个文件通过 Python 3.8 grammar/annotation 静态检查。首次完整选择为 309 passed/1 failed，暴露来源轮换后匿名审计序号变化；改为使用原配置序号后完整重跑通过，没有放宽断言。再次执行隔离 safe_write witness 仍产生一次未请求的 fake-memory 写入，确认该共享授权阻塞尚未修复。无真实来源/QQ/生产数据访问，无原生 Python3.8/真实 Chroma 验证。
+
 ## 7ebd958 后续复审
 
 结构化 `FootballSyncOrchestrator` 在该 head 已同时传入配置的 `retention_days` 和

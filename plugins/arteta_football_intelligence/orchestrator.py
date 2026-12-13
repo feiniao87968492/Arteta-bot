@@ -30,13 +30,22 @@ class FootballSyncOrchestrator(object):
             structured_retention_days=self.settings.retention_days,
         )
 
-    async def _discover_items(self, source, request, fetched_at):
-        candidates = await source.discover(request)
+    def _source_request(self, request):
         requested_limit = getattr(request, "max_candidates", None)
-        limit = max(0, int(self.service.max_candidates if requested_limit is None else requested_limit))
+        return FootballSourceRequest(
+            query=getattr(request, "query", ""),
+            event_types=list(getattr(request, "event_types", []) or []),
+            window_start=getattr(request, "window_start", 0),
+            window_end=getattr(request, "window_end", 0),
+            max_candidates=max(0, min(self.service.max_candidates, int(self.service.max_candidates if requested_limit is None else requested_limit))),
+        )
+
+    async def _discover_items(self, source, request, fetched_at):
+        bounded_request = self._source_request(request)
+        candidates = await source.discover(bounded_request)
         return [
             candidate_to_item(candidate, self.source_config, self.entity_catalog, fetched_at)
-            for candidate in candidates[:limit]
+            for candidate in candidates[:bounded_request.max_candidates]
         ]
 
     async def run_sync(
@@ -54,5 +63,5 @@ class FootballSyncOrchestrator(object):
                 for pack in self.source_config.topic_packs
                 for query in pack.queries
             ]
-        result = await self.service.run_sync(job_type, requests=requests, now=now)
+        result = await self.service.run_sync(job_type, requests=[self._source_request(request) for request in requests], now=now)
         return result.run

@@ -92,7 +92,7 @@ def test_legacy_request_without_candidate_limit_keeps_candidates_with_service_ca
     assert store.count_news_items() == 2 and len(source.requests) == 1
     submitted = source.requests[0]
     assert submitted.query == request.query and submitted.event_types == request.event_types
-    assert getattr(submitted, "max_candidates", 2) == 2
+    assert submitted.max_candidates == 2
     assert vars(request) == dict(query="Arsenal", event_types=[], **limit_fields)
 
 
@@ -103,6 +103,28 @@ def test_direct_structured_discovery_with_null_limit_uses_service_cap(tmp_path):
     request = SimpleNamespace(query="Arsenal", event_types=[], max_candidates=None)
     items = asyncio.run(orchestrator._discover_items(source, request, 1780000000))
     assert len(items) == 2 and request.max_candidates is None
+
+
+@pytest.mark.parametrize("limit_fields", [{}, {"max_candidates": None}])
+def test_legacy_source_receives_remaining_cap_before_materializing_candidates(tmp_path, limit_fields):
+    generated = []
+
+    class BoundedSource(StaticSource):
+        async def discover(self, request):
+            self.requests.append(request)
+            candidates = [_candidate("Arsenal " + self.key + str(index), "https://example.test/" + self.key + str(index)) for index in range(min(2, request.max_candidates))]
+            generated.append(len(candidates))
+            return candidates
+
+    sources = [BoundedSource("first"), BoundedSource("second")]
+    orchestrator, store = _orchestrator(tmp_path, sources)
+    orchestrator.service.max_candidates = 3
+    request = SimpleNamespace(query="Arsenal", event_types=[], **limit_fields)
+    result = asyncio.run(orchestrator.run_sync("manual", [request], now=1780000000))
+    assert generated == [2, 1]
+    assert result.status == "success" and result.inserted_count == 3
+    assert store.count_news_items() == 3
+    assert vars(request) == dict(query="Arsenal", event_types=[], **limit_fields)
 
 
 def test_orchestrator_rejects_concurrent_sync_run(tmp_path):

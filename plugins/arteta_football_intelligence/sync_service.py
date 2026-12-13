@@ -167,15 +167,20 @@ class FootballSyncService(object):
                 if not source_requests or self.max_candidates == 0:
                     run.status = "success"
                     return result
-                offset = await _run_sync_storage(self.sqlite_store.discovery_request_offset, run.run_id, len(source_requests))
+                pair_count = len(source_requests) * max(1, len(self.sources))
+                pair_offset = await _run_sync_storage(self.sqlite_store.discovery_request_offset, run.run_id, pair_count)
+                offset = pair_offset % len(source_requests)
+                source_offset = pair_offset // len(source_requests)
                 source_requests = source_requests[offset:] + source_requests[:offset]
+                sources = list(enumerate(self.sources, start=1))
+                sources = sources[source_offset:] + sources[:source_offset]
                 await _run_sync_storage(self._prepare_sync, result, started_at)
                 items = []
                 for request in source_requests:
                     if len(items) >= self.max_candidates:
                         break
                     run.query_count += 1
-                    for source in self.sources:
+                    for source_ordinal, source in sources:
                         remaining = self.max_candidates - len(items)
                         if remaining <= 0:
                             break
@@ -197,7 +202,7 @@ class FootballSyncService(object):
                             result.sources_succeeded += 1
                         except Exception as exc:
                             run.failed_source_count += 1
-                            source_id = _safe_source_identity(source, result.sources_attempted)
+                            source_id = _safe_source_identity(source, source_ordinal)
                             self._record_error(run, "source[%s]" % source_id, type(exc).__name__)
                 run.fetched_count = len(items)
                 selected = await _run_sync_storage(self.select_items, items) if self.select_items else items
