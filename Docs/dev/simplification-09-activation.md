@@ -7,6 +7,9 @@ persisted behavior policy `reply.autonomous_activation.enabled`; the policy is
 strictly boolean and stored in the existing central behavior-policy store.
 Only the bot administrator or that group's administrator/owner can change this
 permission-bearing policy. Policy read errors fail closed.
+Reader exceptions emit only the exception class, without exception messages or
+credentials. Ordinary noncandidate chatter never reads the policy store; the
+activation gate runs necessary synchronous store reads in an executor.
 
 Commands, bot mentions/naming, pending-action confirmations, and explicit image
 questions remain direct request paths and do not require autonomous opt-in.
@@ -18,17 +21,53 @@ The bot power switch and group mute are checked before trigger detection and
 again at chat processing and deferred response boundaries. This suppresses
 activation calls, initial processing, explicit no-reply retries, error
 fallbacks, and response side effects when the entry is no longer allowed.
+Autonomous provenance follows the request through `allow_no_reply`, so opt-out
+during the activation judge, model processing, or rendering suppresses the
+pending autonomous reply. Explicit requests keep their no-reply retry behavior.
+
+The answer helper accepts an async `send_allowed` predicate and evaluates it
+after primary rendering or the Cream fallback, immediately before the QQ send.
+The same predicate guards each artifact and queued emoji. Transport/policy
+helpers stay independent of NoneBot authorization; the chat caller supplies the
+current event gate. Favorability and background profile transactions also check
+the predicate before commit and roll back if blocked during database awaits.
+Memory writes and profile scheduling recheck after their preceding awaits.
+
+`塔闭嘴` and `塔说话` require the configured bot superuser, the existing bot
+administrator, or an admin/owner from the current group. Event user identity
+must match the sender before mutation. They retain their names and in-memory
+state; authorized unmute remains available with global power off. `/算法` and
+all its aliases check mute/power before vision, solving, and final sends.
 
 ## Scope and risks
 
 The opt-in is a persisted group preference, separate from global power and the
 existing in-memory mute mechanism. Existing data are untouched. Muting remains
-process-local as before. A mute/power change cannot cancel an LLM call already
-in progress, but its result is discarded before response processing or send.
+process-local as before. A mute/power change cannot cancel a model call or QQ
+request already in flight. Each later side effect is checked afresh; state
+already committed while allowed is not retroactively undone. Incoming-message
+logging remains intact.
+
+Task06 owns the authoritative SQLite migration and JSON concurrency finding
+`PRRT_kwDOSXiLvM7DaHA2`. This branch deliberately adds no second policy store or
+lock database. That review thread stays open until the consolidation lands and
+its concurrent-write tests pass. Task08's keyed `parse_policy_value` integration
+must be preserved on rebase, along with strict boolean/admin checks here.
+Task11's bounded omitted-content fallback can reuse the send predicate after it
+has built the complete image/text message. Profile transaction callbacks also
+touch shared chat helpers; preserve these when integrating the profile work.
 
 ## Verification
 
 Focused tests cover default-off behavior, group isolation, invalid values,
 admin/member authorization, and activation suppression when the entry gate is
-closed. Python 3.8 syntax compatibility is checked with `ast.parse` using the
-3.8 feature version.
+closed. Executable deferred tests inject changes during the initial model,
+explicit retry, primary/fallback render, aliases, favorability, profile work,
+artifact delivery and emoji delivery. Temporary SQLite transaction tests verify
+blocked favor/profile writes roll back; no live QQ or model calls are made.
+Python 3.8 syntax compatibility is checked with `ast.parse` using the 3.8 feature
+version. The focused command is:
+
+```text
+python -m pytest tests/test_arteta_activation_boundaries.py tests/test_arteta_chat_vision.py tests/test_arteta_chat_commands.py tests/test_arteta_agent_behavior_policy_store.py -q
+```

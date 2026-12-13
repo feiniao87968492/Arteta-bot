@@ -151,7 +151,7 @@ def _resize_image_to_one_third(image_bytes: bytes) -> bytes:
         return output.getvalue()
 
 
-async def send_pending_mood_emojis(ctx: ToolContext) -> int:
+async def send_pending_mood_emojis(ctx: ToolContext, send_allowed=None) -> int:
     pending = list((ctx.extra or {}).get("pending_mood_emojis") or [])
     if not pending or ctx.bot is None:
         return 0
@@ -159,10 +159,14 @@ async def send_pending_mood_emojis(ctx: ToolContext) -> int:
     sent = 0
     remaining = []
     for item in pending:
+        if send_allowed is not None and not await send_allowed():
+            break
         try:
             path = Path(item["path"])
             image_bytes = _resize_image_to_one_third(path.read_bytes())
             image_message = _build_image_segment(image_bytes)
+            if send_allowed is not None and not await send_allowed():
+                break
             if ctx.event is not None and hasattr(ctx.bot, "send"):
                 await ctx.bot.send(ctx.event, image_message)
             else:

@@ -17,6 +17,7 @@ def _load_chat_trigger_helpers():
     from plugins.arteta_agent.activation import is_activation_candidate
 
     namespace = {
+        "asyncio": asyncio,
         "USE_AGENT_REGISTRY": True,
         "AGENT_ACTIVATION_TIMEOUT": 4.0,
         "DEEPSEEK_MODEL": "model",

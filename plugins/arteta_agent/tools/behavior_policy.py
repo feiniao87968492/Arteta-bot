@@ -14,7 +14,10 @@ def _is_group_admin(ctx: ToolContext) -> bool:
     sender = getattr(ctx.event, "sender", None)
     sender_id = str(getattr(sender, "user_id", ""))
     role = str(getattr(sender, "role", "")).lower()
-    return sender_id == str(ctx.user_id) and role in ("admin", "owner")
+    event_group = str(getattr(ctx.event, "group_id", ""))
+    event_user = str(getattr(ctx.event, "user_id", ""))
+    return (event_group == str(ctx.group_id) and event_user == str(ctx.user_id)
+            and sender_id == event_user and role in ("admin", "owner"))
 
 
 def show_behavior_policy(ctx: ToolContext) -> str:

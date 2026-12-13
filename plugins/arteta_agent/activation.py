@@ -1,5 +1,6 @@
 import json
 import re
+import logging
 from dataclasses import dataclass
 from typing import Awaitable, Callable, List, Optional
 
@@ -20,7 +21,8 @@ def is_autonomous_activation_enabled(group_id: str, reader=None) -> bool:
         reader = get_group_policy
     try:
         item = reader(str(group_id or ""), AUTONOMOUS_ACTIVATION_POLICY_KEY)
-    except Exception:
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Autonomous activation policy read failed: %s", type(exc).__name__)
         return False
     return isinstance(item, dict) and item.get("value") is True
 

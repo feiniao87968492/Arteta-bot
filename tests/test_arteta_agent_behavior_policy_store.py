@@ -124,7 +124,7 @@ def test_autonomous_activation_policy_tool_requires_group_admin(tmp_path, monkey
     def context(role):
         return ToolContext(
             bot=None,
-            event=SimpleNamespace(sender=SimpleNamespace(user_id="u1", role=role)),
+            event=SimpleNamespace(group_id="g1", user_id="u1", sender=SimpleNamespace(user_id="u1", role=role)),
             user_id="u1",
             group_id="g1",
             is_group=True,
@@ -138,6 +138,29 @@ def test_autonomous_activation_policy_tool_requires_group_admin(tmp_path, monkey
     allowed = update_behavior_policy(context("admin"), "reply.autonomous_activation.enabled", "true")
     assert behavior_policy.get_group_policy("g1", "reply.autonomous_activation.enabled")["value"] is True
     assert allowed
+
+    forged = context("owner")
+    forged.event.group_id = "other-group"
+    assert "仅限" in update_behavior_policy(forged, "reply.autonomous_activation.enabled", "false")
+    assert behavior_policy.get_group_policy("g1", "reply.autonomous_activation.enabled")["value"] is True
+
+
+def test_autonomous_activation_default_reader_fails_closed_and_logs_type(tmp_path, monkeypatch, caplog):
+    from plugins.arteta_agent import behavior_policy
+    from plugins.arteta_agent.activation import is_autonomous_activation_enabled
+
+    monkeypatch.delenv("ARTETA_AGENT_BEHAVIOR_POLICY_DB_PATH", raising=False)
+    monkeypatch.setenv("ARTETA_AGENT_BEHAVIOR_POLICY_PATH", str(tmp_path / "missing.json"))
+    assert is_autonomous_activation_enabled("g1") is False
+
+    def broken(*args):
+        raise OSError("secret credential must not enter logs")
+
+    monkeypatch.setattr(behavior_policy, "get_group_policy", broken)
+    assert is_autonomous_activation_enabled("g1") is False
+    assert "OSError" in caplog.text
+    assert "secret credential" not in caplog.text
+
 
 def test_behavior_policy_sqlite_does_not_remigrate_when_db_has_data(tmp_path, monkeypatch):
     from plugins.arteta_agent import behavior_policy
