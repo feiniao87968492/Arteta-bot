@@ -208,7 +208,7 @@ def install_chat_import_stubs(memory_module, config_values=None):
     remember("plugins.arteta_agent.tools.qq_actions", qq_actions_mod)
 
     ui_preferences_mod = types.ModuleType("plugins.arteta_agent.ui_preferences")
-    ui_preferences_mod.apply_text_preferences = lambda text, group_id: text
+    ui_preferences_mod.apply_text_preferences = lambda text, group_id, snapshot=None: text
     remember("plugins.arteta_agent.ui_preferences", ui_preferences_mod)
 
     behavior_policy_mod = types.ModuleType("plugins.arteta_agent.behavior_policy")

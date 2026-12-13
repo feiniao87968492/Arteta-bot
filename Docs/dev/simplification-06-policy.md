@@ -216,14 +216,14 @@ are recorded in `result-06.json` after the final verification run.
 Final follow-up verification on 2026-12-13:
 
 ```text
-python -m pytest tests/test_policy_ttl_review.py tests/test_policy_consolidation_review.py tests/test_policy_consolidation.py tests/test_arteta_agent_behavior_policy_store.py tests/test_arteta_agent_routing.py tests/test_arteta_agent_registry.py tests/test_arteta_agent_runtime.py tests/test_arteta_agent_science.py tests/test_arteta_agent_planning.py tests/test_arteta_agent_long_form_policy.py tests/test_arteta_agent_runtime_progress.py tests/test_chat_historical_properties.py -q --tb=short
-548 passed in the final focused selection (original 466-test selection plus current-head regressions and chat properties)
+python -m pytest tests/test_policy_current_review.py tests/test_policy_ttl_review.py tests/test_policy_consolidation_review.py tests/test_policy_consolidation.py tests/test_arteta_agent_behavior_policy_store.py tests/test_arteta_agent_routing.py tests/test_arteta_agent_registry.py tests/test_arteta_agent_runtime.py tests/test_arteta_agent_science.py tests/test_arteta_agent_planning.py tests/test_arteta_agent_long_form_policy.py tests/test_arteta_agent_runtime_progress.py tests/test_chat_historical_properties.py tests/test_arteta_chat_commands.py -q --tb=short
+601 passed in 86.77s (previous 548-test selection plus new regressions and full chat-command suite)
 
 python tools/verify_features.py --suite agent_registry --suite agent_permissions --suite agent_loop --case phase3_safe_write_tools --case forces_ui_preference_tool --case forces_reply_body_ui_preference_tool
-3 selected cases passed; artifacts/verify/20261213-151347/report.json
+3 selected cases passed; artifacts/verify/20261213-164351/report.json
 
 python artifacts/task06_check_py38.py
-Python 3.8 AST and annotation checks passed: 26 files
+Python 3.8 AST and annotation checks passed: 28 files
 ```
 
 The compatibility check targets Python 3.8 syntax/annotations under the installed
@@ -236,6 +236,57 @@ requests, repeated writes after elapsed turns, final-turn render snapshots,
 generic phrase read/delete scope and member attempts to weaken active blocks.
 
 ## Integration notes
+
+### Eight-finding follow-up after 7b74e32
+
+Event-backed administrator authority now checks a supplied sender user ID before
+honoring the constructed admin flag or superuser fallback. Event actor, sender
+and group must agree with the context; mismatches cannot recover disabled policy
+tools. Explicit server-created no-event contexts retain the documented contract.
+Tool policy names must be lowercase identifiers. Case variants fail validation
+before a write rather than claiming to disable a differently spelled tool.
+Lowercase retired aliases still migrate and disable their canonical adapters;
+pure migration does not import the registry or initialize providers/matchers.
+
+An omitted TTL uses an active tool block's remaining TTL for authorization.
+Members can repeat a finite block without resupplying or resetting its budget;
+removal, shortening, conversion to permanent, permanent-block updates and hard
+overrides retain their administrator checks. Explicit renewal is unchanged.
+
+Actual async request completion and registered canonical policy writes perform
+up to three SQLite attempts in an executor thread, with async delays of 20 and
+40 ms and the existing 50 ms SQLite lock budget. They do not sleep or wait for
+writer locks on the event loop. Exhausted tool writes report a sanitized error
+and do not claim persistence. Exhausted completion retries retain the generated
+reply and request-start render snapshot, record `policy_turn_consumption` as
+`not_consumed_busy` in context metadata, and log a concise warning. No delayed
+write is queued: the rolled-back turn remains in SQLite and the next request
+starts from that unchanged budget. This can extend a temporary policy under
+contention; it does not promise an exactly consumed turn after a failed write.
+The synchronous compatibility completion helper also retains its answer after
+a busy error; synchronous storage APIs remain bounded and may report contention.
+
+Backup publication and reuse fsync the parent directory on Unix before pending
+source evidence or a migration marker can commit. Directory-flush failures abort
+the migration and leave the source/verified backup available for retry. Windows
+retains file fsync plus verified atomic hard-link publication because its Python
+directory descriptors do not support the Unix flush operation. Windows recovery
+covers process interruption; power-loss durability of the directory entry is
+filesystem-dependent and is not guaranteed by this implementation.
+
+Phrase-style routing accepts bare explicit requests and polite request suffixes,
+while nickname changes and descriptive/why questions remain outside it. Styling
+is parsed only after the target phrase; hexadecimal colors require an explicit
+color/value introducer, and numeric percentage/scale tokens cannot become colors.
+The complete chat-command suite uses a snapshot-aware render stub. Follow-up
+verification runs the original focused selection plus all chat-command cases;
+the ignored control handoff records the final observed counts and commands.
+
+GitHub review integrity was checked using actual `userContentEdits`: all 82
+history entries for the 41 bot comments with appended Addressed text were edited
+by `sourcery-ai`, with no truncated history. No bot-owned comment was restored,
+deleted or rewritten. Worker responses use independently authored thread replies;
+thread resolution is separate and does not constitute current-head approval.
 
 Tasks 08/09/10 share `behavior_policy.py` and the policy tool. Merge resolution
 must retain their scheduling/activation/report consumers and this central

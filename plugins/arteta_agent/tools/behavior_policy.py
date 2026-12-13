@@ -1,4 +1,9 @@
+import asyncio
+import sqlite3
+from functools import partial
+
 from .. import behavior_policy
+from ..policy import store
 from ..context import ToolContext
 from ..permissions import policy_admin_allowed
 from ..registry import ToolSpec, ensure_tool
@@ -42,6 +47,19 @@ def update_behavior_policy(
         behavior_policy.format_policy_value(item.get("value")),
         ttl,
     )
+
+
+async def update_behavior_policy_with_retry(ctx: ToolContext, **arguments) -> str:
+    for attempt in range(3):
+        try:
+            return await asyncio.get_running_loop().run_in_executor(
+                None, partial(update_behavior_policy, ctx, **arguments))
+        except sqlite3.OperationalError as error:
+            if not store.is_busy_error(error):
+                raise
+            if attempt == 2:
+                raise RuntimeError("behavior policy store busy; retry later") from None
+            await asyncio.sleep(0.02 * (attempt + 1))
 
 
 def register_tools() -> None:
@@ -98,7 +116,7 @@ def register_tools() -> None:
             },
             "required": ["key"],
         },
-        handler=update_behavior_policy,
+        handler=update_behavior_policy_with_retry,
         permission="safe_write",
         category="behavior_policy",
         timeout_seconds=5.0,

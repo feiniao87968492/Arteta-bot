@@ -22,6 +22,10 @@ def policy_admin_allowed(ctx: ToolContext) -> bool:
         return False
     if not ctx.is_group and (event_group or str(ctx.group_id or "") not in {"", "private"}):
         return False
+    sender = getattr(event, "sender", None)
+    sender_id = getattr(sender, "user_id", None)
+    if sender_id is not None and str(sender_id) != str(ctx.user_id):
+        return False
     if ctx.is_admin:
         return True
     try:
@@ -31,7 +35,6 @@ def policy_admin_allowed(ctx: ToolContext) -> bool:
             return True
     except (ImportError, AttributeError, ValueError):
         pass
-    sender = getattr(event, "sender", None)
     return bool(ctx.is_group and str(getattr(sender, "user_id", "")) == str(ctx.user_id)
                 and str(getattr(sender, "role", "")).lower() in ("admin", "owner"))
 

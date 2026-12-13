@@ -1,4 +1,8 @@
+import asyncio
+import logging
+import sqlite3
 from dataclasses import dataclass, field
+from functools import partial
 from typing import List, Optional, Set
 
 from .context import ToolContext
@@ -13,6 +17,7 @@ from .planning.execution import (
 from .planning.plan_builder import build_plan
 from .policy.service import consume_policy_turn_if_needed, should_consume_policy_turn
 from .policy.service import mood_emoji_enabled
+from .policy import store
 from .registry import get_tool, list_enabled_tools
 from .response.composer import compose_final_response, compose_trace_response
 from .response.contract import append_reply_contract, effective_temperature
@@ -24,6 +29,9 @@ from .runtime.service import run_loop_from_state, run_runtime_loop_from_state
 from .routing.contextual_tools import detect_contextual_tool_exclusions
 from .routing.heuristic_router import route_message
 from .tool_policy import get_disabled_tools
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -85,15 +93,44 @@ def prepare_agent_run(
     )
 
 
-def finish_agent_run(value: str, ctx: ToolContext, prepared: PreparedAgentRun) -> str:
+def finish_agent_run(value: str, ctx: ToolContext, prepared: PreparedAgentRun, consume=True) -> str:
     ctx.extra = dict(ctx.extra or {})
     ctx.extra["render_policy_snapshot"] = snapshot_text_preferences(ctx.group_id, prepared.policy_snapshot)
-    consume_policy_turn_if_needed(ctx.group_id, prepared.consume_policy_turn, snapshot=prepared.expiring_policy_snapshot)
+    if consume:
+        try:
+            consume_policy_turn_if_needed(ctx.group_id, prepared.consume_policy_turn, snapshot=prepared.expiring_policy_snapshot)
+            ctx.extra["policy_turn_consumption"] = "consumed" if prepared.consume_policy_turn else "not_needed"
+        except sqlite3.OperationalError as error:
+            if not store.is_busy_error(error):
+                raise
+            ctx.extra["policy_turn_consumption"] = "not_consumed_busy"
+            logger.warning("Policy turn not consumed: store busy; generated reply retained")
     return compose_final_response(
         value,
         artifacts=prepared.artifact_markers,
         trace=prepared.trace,
     )
+
+
+async def complete_agent_run(value: str, ctx: ToolContext, prepared: PreparedAgentRun) -> str:
+    ctx.extra = dict(ctx.extra or {})
+    ctx.extra["policy_turn_consumption"] = "not_needed"
+    if prepared.consume_policy_turn:
+        consume = partial(consume_policy_turn_if_needed, ctx.group_id, True, snapshot=prepared.expiring_policy_snapshot)
+        for attempt in range(3):
+            try:
+                await asyncio.get_running_loop().run_in_executor(None, consume)
+                ctx.extra["policy_turn_consumption"] = "consumed"
+                break
+            except sqlite3.OperationalError as error:
+                if not store.is_busy_error(error):
+                    raise
+                if attempt == 2:
+                    ctx.extra["policy_turn_consumption"] = "not_consumed_busy"
+                    logger.warning("Policy turn not consumed after bounded retries: store busy; generated reply retained")
+                else:
+                    await asyncio.sleep(0.02 * (attempt + 1))
+    return finish_agent_run(value, ctx, prepared, consume=False)
 
 
 def required_current_information_call_ids(plan, planned_calls) -> List[str]:
@@ -182,10 +219,10 @@ async def run_agent_request(request: AgentRequest) -> str:
             progress_observer=request.progress_observer,
         )
         if initial_plan.constraints.get("direct_trace_response"):
-            return finish_agent_run(compose_trace_response(trace), ctx, prepared)
-        return finish_agent_run(initial_result, ctx, prepared)
+            return await complete_agent_run(compose_trace_response(trace), ctx, prepared)
+        return await complete_agent_run(initial_result, ctx, prepared)
 
-    return finish_agent_run(await run_loop_from_state(
+    return await complete_agent_run(await run_loop_from_state(
         state,
         ctx,
         request.model,

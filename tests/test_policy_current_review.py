@@ -246,3 +246,246 @@ def test_actual_chat_style_forwarding_reaches_delivery_with_last_turn_snapshot()
     assert ui_preferences.apply_text_preferences(reply, "one", snapshot=ctx.extra["render_policy_snapshot"]) == "[bold][red]focus[/red][/bold]"
     assert policy.get_group_policy("one", "render.reply_body") == {}
     assert policy.get_phrase_styles("one") == []
+
+
+@pytest.mark.parametrize("admin", [False, True])
+def test_sender_identity_mismatch_denies_policy_authority_and_recovery(admin):
+    from plugins.arteta_agent.permissions import policy_tool_recovery_allowed
+
+    clear_registry()
+    tools.register_tools()
+    ctx = event_context("owner")
+    ctx.is_admin = admin
+    ctx.event.sender.user_id = "other"
+    assert not policy_admin_allowed(ctx)
+    assert not policy_tool_recovery_allowed(ctx, "update_behavior_policy")
+    args = {"key": "reply.autonomous_activation.enabled", "value_json": "true"}
+    with pytest.raises(PermissionError):
+        tools.update_behavior_policy(ctx, **args)
+    assert execute(ctx, args).status == "permission_required"
+    assert policy.list_group_policies("one") == {}
+    policy.set_group_policy("one", "tool.show_behavior_policy.disabled", True, ttl_turns=2)
+    assert "show_behavior_policy" in service.prepare_agent_run([], ctx, None).disabled_tools
+
+
+@pytest.mark.parametrize("name", ["Send_Mood_Emoji", "SEND_MOOD_EMOJI", "Solve_Math_Question"])
+def test_case_variant_tool_keys_are_rejected_without_registry_dependency(name):
+    clear_registry()
+    tools.register_tools()
+    key = "tool." + name + ".disabled"
+    with pytest.raises(ValueError):
+        tools.update_behavior_policy(context(admin=True), key, value_json="true", ttl_turns=2)
+    with pytest.raises(ValueError):
+        policy.set_group_policy("one", key, True, ttl_turns=2)
+    assert execute(context(admin=True), {"key": key, "value_json": "true", "ttl_turns": 2}).status != "ok"
+    with sqlite3.connect(str(store.sqlite_path())) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM behavior_policies").fetchone()[0] == 0
+
+
+def test_pure_legacy_migration_preserves_retired_aliases_without_registry_import(tmp_path, monkeypatch):
+    import builtins
+    from plugins.arteta_agent import tool_policy
+
+    source = tmp_path / "tools.json"
+    monkeypatch.setenv("ARTETA_AGENT_TOOL_POLICY_PATH", str(source))
+    write_json(source, {"groups": {"one": {"tools": {
+        "solve_math_question": {"remaining_turns": 2}, "update_ui_preference": {"remaining_turns": 2},
+    }}}})
+    original_import = builtins.__import__
+
+    def deny_registry(name, *args, **kwargs):
+        if "registry" in name:
+            raise AssertionError("pure migration imported registry")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", deny_registry)
+    assert tool_policy.get_disabled_tools("one") == {
+        "solve_math_question", "solve_science_question", "update_ui_preference", "update_behavior_policy",
+    }
+    assert policy.get_disabled_tools("two") == set()
+
+
+def test_member_omitted_ttl_preserves_active_finite_block_in_handler_and_executor():
+    clear_registry()
+    tools.register_tools()
+    key = "tool.send_mood_emoji.disabled"
+    tools.update_behavior_policy(context(), key, value_json="true", ttl_turns=3)
+    policy.consume_group_policy_turn("one")
+    tools.update_behavior_policy(context(), key, value_json="true", reason="same finite block")
+    assert execute(context(), {"key": key, "value_json": "true"}).status == "ok"
+    assert policy.get_group_policy("one", key)["ttl_turns"] == 2
+    for args in [{"value_json": "false"}, {"value_json": "true", "ttl_turns": 0},
+                 {"value_json": "true", "ttl_turns": 1}]:
+        with pytest.raises(PermissionError):
+            tools.update_behavior_policy(context(), key, **args)
+        assert execute(context(), dict(args, key=key)).status == "permission_required"
+    assert policy.get_group_policy("one", key)["ttl_turns"] == 2
+    tools.update_behavior_policy(context(admin=True), key, value_json="true", ttl_turns=0)
+    assert execute(context(), {"key": key, "value_json": "true"}).status == "permission_required"
+
+
+@pytest.mark.parametrize("release", [False, True])
+def test_actual_agent_completion_retains_answer_and_reports_bounded_ttl_contention(monkeypatch, release):
+    from plugins.arteta_agent import planner
+
+    policy.set_group_policy("one", "render.reply_body", {"bold": True}, ttl_turns=2)
+    writer = sqlite3.connect(str(store.sqlite_path()), isolation_level=None)
+    ctx = context()
+    ticks = []
+
+    async def answer(*args, **kwargs):
+        writer.execute("BEGIN IMMEDIATE")
+        if release:
+            asyncio.get_running_loop().call_later(0.09, lambda: writer.execute("ROLLBACK"))
+        return {"role": "assistant", "content": "generated reply"}
+
+    async def run():
+        async def tick():
+            while True:
+                ticks.append(time.monotonic())
+                await asyncio.sleep(0.005)
+
+        task = asyncio.create_task(tick())
+        try:
+            return await planner.run_agent_loop([{"role": "user", "content": "hello"}], ctx, "unused", "unused")
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    monkeypatch.setattr(planner, "call_llm_with_tools", answer)
+    try:
+        started = time.monotonic()
+        assert asyncio.run(run()) == "generated reply"
+        assert time.monotonic() - started < 2
+        assert len(ticks) >= 5
+        assert ctx.extra["policy_turn_consumption"] == ("consumed" if release else "not_consumed_busy")
+        assert ctx.extra["render_policy_snapshot"]["body"] == {"bold": True}
+        assert policy.get_group_policy("one", "render.reply_body")["ttl_turns"] == (1 if release else 2)
+    finally:
+        if writer.in_transaction:
+            writer.execute("ROLLBACK")
+        writer.close()
+    next_run = service.prepare_agent_run([], ctx, None)
+    assert service.finish_agent_run("next reply", ctx, next_run) == "next reply"
+    remaining = policy.get_group_policy("one", "render.reply_body")
+    assert remaining == {} if release else remaining["ttl_turns"] == 1
+
+
+@pytest.mark.parametrize("release", [False, True])
+def test_runtime_policy_writes_retry_without_blocking_loop_or_leaking_errors(release):
+    clear_registry()
+    tools.register_tools()
+    policy.set_group_policy("one", "emoji.enabled", True)
+    writer = sqlite3.connect(str(store.sqlite_path()), isolation_level=None)
+    writer.execute("BEGIN IMMEDIATE")
+    ticks = []
+
+    async def run():
+        if release:
+            asyncio.get_running_loop().call_later(0.09, lambda: writer.execute("ROLLBACK"))
+
+        async def tick():
+            while True:
+                ticks.append(1)
+                await asyncio.sleep(0.005)
+
+        task = asyncio.create_task(tick())
+        try:
+            return await execute_tool_call_result({"function": {
+                "name": "update_behavior_policy", "arguments": '{"key":"emoji.enabled","value_json":"false"}',
+            }}, context())
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    try:
+        result = asyncio.run(run())
+        assert len(ticks) >= 5
+        assert result.status == ("ok" if release else "error")
+        assert str(store.sqlite_path()) not in result.content
+        assert policy.get_group_policy("one", "emoji.enabled")["value"] is (not release)
+    finally:
+        if writer.in_transaction:
+            writer.execute("ROLLBACK")
+        writer.close()
+
+
+def test_unix_backup_directory_flush_precedes_migration_marker(tmp_path, monkeypatch):
+    source = tmp_path / "policy.json"
+    monkeypatch.setenv("ARTETA_AGENT_BEHAVIOR_POLICY_PATH", str(source))
+    write_json(source, {"groups": {"one": {"policies": {"emoji.enabled": {"value": False}}}}})
+    calls = []
+    original_import = policy._import_legacy_groups
+
+    def flush(directory):
+        assert source.with_name(source.name + ".bak").read_bytes() == source.read_bytes()
+        calls.append(directory)
+
+    def check_import(*args):
+        assert calls == [source.parent]
+        return original_import(*args)
+
+    monkeypatch.setattr(store, "sync_backup_directory", flush)
+    monkeypatch.setattr(policy, "_import_legacy_groups", check_import)
+    assert policy.get_group_policy("one", "emoji.enabled")["value"] is False
+
+
+def test_failed_backup_directory_flush_cannot_commit_migration(tmp_path, monkeypatch):
+    source = tmp_path / "policy.json"
+    monkeypatch.setenv("ARTETA_AGENT_BEHAVIOR_POLICY_PATH", str(source))
+    write_json(source, {"groups": {"one": {"policies": {"emoji.enabled": {"value": False}}}}})
+
+    def fail_flush(directory):
+        raise OSError("directory sync failed")
+
+    with monkeypatch.context() as local:
+        local.setattr(store, "sync_backup_directory", fail_flush)
+        with pytest.raises(OSError, match="directory sync"):
+            policy.list_group_policies("one")
+    with sqlite3.connect(str(store.sqlite_path())) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM behavior_policy_migrations").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM behavior_policies").fetchone()[0] == 0
+    assert policy.get_group_policy("one", "emoji.enabled")["value"] is False
+
+
+def test_directory_fsync_uses_unix_descriptor_and_closes_on_failure(monkeypatch):
+    events = []
+
+    def fail_sync(descriptor):
+        events.append(("fsync", descriptor))
+        raise OSError("fsync failed")
+
+    monkeypatch.setattr(store, "os", SimpleNamespace(
+        name="posix", O_RDONLY=0, open=lambda path, flags: events.append(("open", path)) or 123,
+        close=lambda descriptor: events.append(("close", descriptor)), fsync=fail_sync))
+    with pytest.raises(OSError, match="fsync failed"):
+        store.sync_backup_directory("directory")
+    assert events == [("open", "directory"), ("fsync", 123), ("close", 123)]
+
+
+def test_windows_backup_directory_contract_does_not_open_directory(monkeypatch):
+    monkeypatch.setattr(store, "os", SimpleNamespace(name="nt"))
+    store.sync_backup_directory("directory")
+
+
+@pytest.mark.parametrize("message,expected", [
+    ("飞鸟这个名字改成深绿", {"phrase": "飞鸟", "color": "#006400"}),
+    ("把飞鸟这个名字改成深绿好吗？", {"phrase": "飞鸟", "color": "#006400"}),
+    ("请把飞鸟这个名字改成深绿，可以吗？", {"phrase": "飞鸟", "color": "#006400"}),
+    ("把abcdef这个词加粗", {"phrase": "abcdef", "bold": True}),
+    ("把重点这个词放大100%", {"phrase": "重点", "font_scale": 1.0}),
+    ("把重点这个词改成100%", {"phrase": "重点", "font_scale": 1.0}),
+    ("把重点这个词改成#abc", {"phrase": "重点", "color": "#abc"}),
+    ("把重点这个词改成abc", {"phrase": "重点", "color": "#abc"}),
+    ("以后在回复里，飞鸟这个名字改成深绿，颜色是006400", {"phrase": "飞鸟", "color": "#006400"}),
+    ("把红色这个词加粗", {"phrase": "红色", "bold": True}),
+    ("把5倍这个词加粗", {"phrase": "5倍", "bold": True}),
+    ('把“把飞鸟”这个词加粗', {"phrase": "把飞鸟", "bold": True}),
+])
+def test_phrase_style_intent_separates_target_color_and_scale(message, expected):
+    from plugins.arteta_agent.routing.heuristic_router import route_message
+
+    assert ui_preferences.detect_phrase_style_preference(message) == expected
+    decision = route_message([{"role": "user", "content": message}], context())
+    call = next(call for call in decision.required_tools if call.name == "update_behavior_policy")
+    assert json.loads(call.arguments["value_json"]) == expected

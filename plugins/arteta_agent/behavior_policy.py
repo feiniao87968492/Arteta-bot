@@ -43,7 +43,7 @@ def validate_policy_key(key: str) -> str:
         raise ValueError("unsafe behavior policy key")
     if lowered.startswith(("reports.", "entertainment.", "reply.autonomous_activation.", "reply.profile_refresh.")) and value not in OPERATIONAL_KEYS:
         raise ValueError("unsupported operational policy key")
-    if lowered.startswith("tool.") and not re.fullmatch(r"tool\.[A-Za-z_][A-Za-z0-9_]*\.disabled", value):
+    if lowered.startswith("tool.") and not re.fullmatch(r"tool\.[a-z_][a-z0-9_]*\.disabled", value):
         raise ValueError("tools only support disabling preferences")
     if lowered.startswith("render.") and value not in {
         "render." + target for target in ALLOWED_TARGETS
@@ -69,10 +69,11 @@ def _weakens_tool_block(key, value, ttl, current_value, remaining):
 
 
 def policy_update_requires_admin(group_id, key, mode=None, ttl_turns=None, value=None):
-    if policy_requires_admin(key, mode=mode, ttl_turns=ttl_turns, value=value):
-        return True
     current = get_group_policy(group_id, key) if str(key or "").startswith("tool.") else {}
-    return bool(current and _weakens_tool_block(key, value, _normalize_ttl(ttl_turns), current.get("value"), current.get("ttl_turns")))
+    effective_ttl = current.get("ttl_turns") if current and ttl_turns is None else ttl_turns
+    if policy_requires_admin(key, mode=mode, ttl_turns=effective_ttl, value=value):
+        return True
+    return bool(current and _weakens_tool_block(key, value, _normalize_ttl(effective_ttl), current.get("value"), current.get("ttl_turns")))
 
 
 def _normalize_mode(mode: str) -> str:

@@ -370,6 +370,6 @@ def test_unquoted_explicit_phrase_styles_force_canonical_policy_tool(message):
     assert decision.constraints["execute_single_required_tool"]
 
 
-@pytest.mark.parametrize("message", ["把我的名字改成飞鸟", "飞鸟这个名字是绿色的吗？", "为什么飞鸟这个名字显示为深绿？", "把飞鸟这个名字改成深绿好吗？"])
+@pytest.mark.parametrize("message", ["把我的名字改成飞鸟", "飞鸟这个名字是绿色的吗？", "为什么飞鸟这个名字显示为深绿？"])
 def test_nonstyle_or_question_wording_does_not_swallow_nickname_requests(message):
     assert ui_preferences.detect_phrase_style_preference(message) == {}

@@ -92,41 +92,42 @@ def detect_phrase_style_preference(text: str) -> dict:
     value = str(text or "").strip()
     if not value:
         return {}
-    explicit_style_request = re.search(r"(?:把|将|让)\s*([^，,。；;！？?\n]{1,40}?)\s*(?:这个名字|这个词|这个短语|这句话)\s*(?:改成|换成|设为|设置为|标成|显示为|加粗|放大)", value)
-    if "回复" not in value and not explicit_style_request:
+    if any(marker in value for marker in ("为什么", "为何", "是否")):
         return {}
-    if "回复" not in value and any(marker in value for marker in ("?", "？", "为什么", "为何", "是否")):
-        return {}
-    phrase_match = re.search(r"[，,、]\s*([^，,。；;]+?)\s*(?:这个名字|这个词|这个短语|这句话)", value)
+    phrase_match = re.search(r"[\"“']([^\"”']+)[\"”']\s*(?:这个名字|这个词|这个短语|这句话)?", value)
+    quoted_phrase = phrase_match is not None
     if not phrase_match:
-        phrase_match = re.search(r"[\"“']([^\"”']+)[\"”']\s*(?:这个名字|这个词|这个短语|这句话)?", value)
-    if not phrase_match:
-        phrase_match = explicit_style_request
+        phrase_match = re.search(r"(?:^|[，,、])\s*([^，,。；;！？?\n]{1,40}?)\s*(?:这个名字|这个词|这个短语|这句话)", value)
     if not phrase_match:
         return {}
     phrase = phrase_match.group(1).strip()
+    if not quoted_phrase:
+        phrase = re.sub(r"^(?:(?:请|麻烦|帮我|劳驾)\s*)?(?:把|将|让)\s*", "", phrase).strip()
     if not phrase:
         return {}
+    style_text = value[phrase_match.end():]
+    if "回复" not in value and not re.match(r"\s*(?:改成|换成|设为|设置为|标成|显示为|加粗|放大|标红|标蓝)", style_text):
+        return {}
     color = ""
-    hex_match = re.search(r"(?:#|颜色是|色值是|换成|改成)?\s*([0-9a-fA-F]{6}|[0-9a-fA-F]{3})(?![0-9a-fA-F])", value)
+    hex_match = re.search(r"(?:#\s*|(?:颜色|色值)(?:是|为|设为|改成|[:：])\s*#?|(?:改成|换成|设为|设置为|标成|显示为)\s*#?)([0-9a-fA-F]{6}|[0-9a-fA-F]{3})(?![0-9a-fA-F]|\s*(?:%|倍|[xX]))", style_text)
     if hex_match:
         color = "#{0}".format(hex_match.group(1).lower())
-    if "标红" in value or "红色" in value or "紅色" in value:
+    if "标红" in style_text or "红色" in style_text or "紅色" in style_text:
         color = "red"
-    elif "标蓝" in value or "蓝色" in value or "藍色" in value:
+    elif "标蓝" in style_text or "蓝色" in style_text or "藍色" in style_text:
         color = "blue"
-    elif "深绿" in value or "深綠" in value or "dark green" in value.lower():
+    elif "深绿" in style_text or "深綠" in style_text or "dark green" in style_text.lower():
         color = "#006400"
-    elif "浅绿" in value or "淺綠" in value or "light green" in value.lower():
+    elif "浅绿" in style_text or "淺綠" in style_text or "light green" in style_text.lower():
         color = "#86efac"
-    elif "亮绿" in value or "亮綠" in value:
+    elif "亮绿" in style_text or "亮綠" in style_text:
         color = "#22c55e"
-    elif "绿色" in value or "綠色" in value:
+    elif "绿色" in style_text or "綠色" in style_text:
         color = "green"
-    elif "金色" in value:
+    elif "金色" in style_text:
         color = "gold"
-    bold = True if ("加粗" in value or "粗体" in value or "粗體" in value) else None
-    scale = extract_font_scale_from_text(value)
+    bold = True if ("加粗" in style_text or "粗体" in style_text or "粗體" in style_text) else None
+    scale = extract_font_scale_from_text(style_text)
     if not color and bold is None and not scale:
         return {}
     out = {"phrase": phrase}

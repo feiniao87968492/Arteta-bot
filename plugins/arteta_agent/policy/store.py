@@ -10,6 +10,10 @@ from pathlib import Path
 LOCK_TIMEOUT_SECONDS = 0.05
 
 
+def is_busy_error(error):
+    return "locked" in str(error).lower() or "busy" in str(error).lower()
+
+
 def sqlite_path() -> Path:
     configured = os.environ.get("ARTETA_AGENT_BEHAVIOR_POLICY_DB_PATH")
     if configured:
@@ -60,15 +64,27 @@ def _schema_ready(conn):
     return {"remaining_turns", "mode", "revision"} <= columns and "revision" in policy_columns
 
 
+def sync_backup_directory(directory):
+    if os.name == "nt":
+        return
+    descriptor = os.open(str(directory), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def preserve_legacy_backup(path, content):
     backup = path.with_name(path.name + ".bak")
     if backup.exists():
         if backup.read_bytes() == content:
+            sync_backup_directory(path.parent)
             return backup
         backup = path.with_name(path.name + ".bak." + hashlib.sha256(content).hexdigest())
         if backup.exists():
             if backup.read_bytes() != content:
                 raise OSError("legacy content-addressed backup does not match source")
+            sync_backup_directory(path.parent)
             return backup
     temporary = None
     try:
@@ -86,6 +102,7 @@ def preserve_legacy_backup(path, content):
                 return preserve_legacy_backup(path, content)
         if backup.read_bytes() != content:
             raise OSError("legacy backup verification failed")
+        sync_backup_directory(path.parent)
         return backup
     finally:
         if temporary is not None:
