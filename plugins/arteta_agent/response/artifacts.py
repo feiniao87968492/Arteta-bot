@@ -22,6 +22,7 @@ MAX_RENDER_CONTINUATION_FILES = 64
 MAX_USER_RENDER_CONTINUATION_FILES = 16
 MAX_USER_RENDER_CONTINUATION_STORAGE_BYTES = 2 * MAX_RENDER_CONTINUATION_BYTES
 RENDER_CONTINUATION_RETENTION_SECONDS = 86400
+RENDER_CONTINUATION_ACTIVE_LEASE_SECONDS = 300
 _CONTINUATION_NAME = re.compile(r"(?:render_continuation_(?:[0-9a-f]{16}_)?[0-9a-f]{32}\.txt|link_snapshot_(?:[0-9a-f]{16}_)?[0-9a-f]{32}\.png\.txt)$")
 _continuation_lock = threading.Lock()
 _active_continuations = set()
@@ -73,6 +74,45 @@ def _continuation_storage_lock(base):
             release()
 
 
+def _continuation_storage_base(path):
+    folder = Path(path).resolve()
+    if not folder.is_dir():
+        folder = folder.parent
+    return folder.parent if folder.name == "link_snapshots" else folder
+
+
+def _continuation_lease_path(path):
+    resolved = Path(path).resolve()
+    return resolved.with_name(resolved.name + ".lease")
+
+
+def _active_lease(path, now=None):
+    lease = _continuation_lease_path(path)
+    try:
+        age = (time.time() if now is None else now) - lease.stat().st_mtime
+    except FileNotFoundError:
+        return False
+    return age < RENDER_CONTINUATION_ACTIVE_LEASE_SECONDS
+
+
+def _write_continuation_lease(path):
+    if path.is_symlink():
+        raise OSError("render continuation lease must not be a symlink")
+    flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(str(path), flags, 0o600)
+    with os.fdopen(descriptor, "w", encoding="ascii") as lease:
+        lease.write(str(os.getpid()))
+
+
+def _refresh_continuation_lease(path):
+    if path.is_symlink():
+        raise OSError("render continuation lease must not be a symlink")
+    flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(str(path), flags)
+    os.close(descriptor)
+    os.utime(str(path), None)
+
+
 def write_render_text_artifact(ctx, text, root, name=None):
     if ctx is None:
         raise ValueError("render continuations require a request context")
@@ -100,7 +140,10 @@ def write_render_text_artifact(ctx, text, root, name=None):
                     continue
                 resolved_candidate = candidate.resolve()
                 resolved_candidate.relative_to(trusted_directory)
-                active = str(resolved_candidate) in _active_continuations
+                active = (
+                    str(resolved_candidate) in _active_continuations
+                    or _active_lease(resolved_candidate)
+                )
                 try:
                     stat = candidate.stat()
                 except FileNotFoundError:
@@ -110,6 +153,10 @@ def write_render_text_artifact(ctx, text, root, name=None):
                         candidate.unlink()
                     except FileNotFoundError:
                         continue
+                    try:
+                        _continuation_lease_path(resolved_candidate).unlink()
+                    except FileNotFoundError:
+                        pass
                 else:
                     count += 1
                     total += stat.st_size
@@ -140,8 +187,33 @@ def activate_render_text_artifact(ctx, path):
     with _continuation_lock:
         resolved = resolve_render_text_artifact(ctx, path)
         if resolved is not None:
+            try:
+                with _continuation_storage_lock(_continuation_storage_base(resolved)):
+                    lease = _continuation_lease_path(resolved)
+                    _write_continuation_lease(lease)
+            except OSError:
+                return None
             _active_continuations.add(str(resolved))
         return resolved
+
+
+def refresh_render_text_artifact_lease(ctx, path):
+    resolved = resolve_render_text_artifact(ctx, path)
+    if resolved is None or str(resolved) not in _active_continuations:
+        return False
+    folder = ctx.extra.get("managed_render_text_artifacts", {}).get(str(resolved))
+    if folder is None:
+        registration = ctx.extra.get("render_text_artifacts", {}).get(str(resolved))
+        if isinstance(registration, (tuple, list)) and len(registration) == 4:
+            folder = registration[3]
+    if folder is None:
+        return False
+    try:
+        with _continuation_storage_lock(_continuation_storage_base(folder)):
+            _refresh_continuation_lease(_continuation_lease_path(resolved))
+    except OSError:
+        return False
+    return True
 
 
 def release_render_text_artifact(ctx, path):
@@ -150,16 +222,24 @@ def release_render_text_artifact(ctx, path):
         if resolved is None:
             return
         folder = ctx.extra.get("managed_render_text_artifacts", {}).get(str(resolved))
+        registration = ctx.extra.get("render_text_artifacts", {}).get(str(resolved))
+        if folder is None and isinstance(registration, (tuple, list)) and len(registration) == 4:
+            folder = registration[3]
         if folder is None or not _CONTINUATION_NAME.fullmatch(resolved.name) or resolved.is_symlink():
             return
         resolved.relative_to(Path(folder).resolve())
-        ctx.extra["managed_render_text_artifacts"].pop(str(resolved), None)
-        ctx.extra["render_text_artifacts"].pop(str(resolved), None)
-        _active_continuations.discard(str(resolved))
-        try:
-            resolved.unlink()
-        except FileNotFoundError:
-            pass
+        with _continuation_storage_lock(_continuation_storage_base(folder)):
+            ctx.extra["managed_render_text_artifacts"].pop(str(resolved), None)
+            ctx.extra["render_text_artifacts"].pop(str(resolved), None)
+            _active_continuations.discard(str(resolved))
+            try:
+                resolved.unlink()
+            except FileNotFoundError:
+                pass
+            try:
+                _continuation_lease_path(resolved).unlink()
+            except FileNotFoundError:
+                pass
 
 
 def extract_artifact_markers(text: str) -> List[str]:

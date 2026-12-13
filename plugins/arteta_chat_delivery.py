@@ -27,11 +27,15 @@ class AcceptedReplyReceipt:
         self.log = log or logger.warning
         self.main_chars = 0
         self.parts = []
-        self.timestamp = int(time.time())
+        self.timestamp = None
         self.result = ReplyDeliveryResult()
         if getattr(ctx, "extra", None) is None:
             ctx.extra = {}
         ctx.extra["reply_delivery_result"] = self.result
+
+    def mark_delivery_started(self):
+        if self.timestamp is None:
+            self.timestamp = int(time.time())
 
     def include(self, delivery):
         if delivery is None:
@@ -83,7 +87,7 @@ async def deliver_chat_reply(
         receipt = AcceptedReplyReceipt(ctx, context_answer if visible_answer is None else visible_answer,
                                        record_memory, record_history, log, memory_answer=context_answer)
         try:
-            decision = await send_main(receipt.record_main)
+            decision = await send_main(receipt.record_main, receipt.mark_delivery_started)
             receipt.include(decision.delivery)
             for artifact in image_artifacts:
                 resolved = resolve_image(artifact)
@@ -92,7 +96,10 @@ async def deliver_chat_reply(
                     receipt.result.error = FileNotFoundError("image artifact unavailable")
                     break
                 try:
-                    delivered = await send_reply_parts(send_image, None, resolved.read_bytes(), can_send=can_send)
+                    delivered = await send_reply_parts(
+                        send_image, None, resolved.read_bytes(), can_send=can_send,
+                        on_delivery_start=receipt.mark_delivery_started,
+                    )
                     receipt.include(delivered)
                     if not delivered:
                         break
@@ -104,6 +111,7 @@ async def deliver_chat_reply(
                 delivered = await send_render_text_artifacts(
                     send_text, text_artifacts, ctx, send_allowed=can_send,
                     on_text_sent=receipt.record_text, notify_incomplete=False,
+                    on_delivery_start=receipt.mark_delivery_started,
                 )
                 receipt.include(delivered)
             await report_incomplete_delivery(send_text, receipt.result, can_send)
@@ -130,7 +138,7 @@ async def deliver_algorithm_reply(
             delivery = await send_reply_parts(
                 send_image, send_text, image_bytes, continuation, can_send=can_send,
                 on_text_sent=receipt.record_main, on_image_sent=record_image,
-                image_recovery_text=answer,
+                image_recovery_text=answer, on_delivery_start=receipt.mark_delivery_started,
             )
             delivery.render_error = render_error
             receipt.include(delivery)

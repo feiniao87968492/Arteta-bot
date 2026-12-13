@@ -796,3 +796,30 @@ lookup. That final assertion now restores the production timeout budget, while
 the forced timeouts and capacity assertions remain unchanged. The final623 run
 includes the correction; production DNS behavior was not changed. No live
 browser/network/provider/QQ, runtime-data change, merge or deployment occurred.
+
+## Current-head delivery review follow-up
+
+Empty image/text delivery inputs now return an incomplete result instead of a
+false success. Playwright startup and Chromium launch each have a bounded
+deadline; late successful startup is cleaned up asynchronously and the shared
+browser lock is released on timeout. Continuation consumers write a short
+cross-process lease under the existing artifact-directory lock, refresh it per
+bounded text block, and remove it during owned cleanup. Expiry scans honor a
+live lease while stale leases remain eligible for normal retention cleanup.
+
+The accepted-history timestamp is captured by the bounded sender after the
+render step and immediately before its first transport attempt. Dashboard group
+participant aggregation excludes the existing `Arteta` assistant rows from
+`daily_messages` while retaining their message-history data. Preview-unavailable
+Dashboard responses explicitly use the text format and their TypeScript DTO
+allows a null optional preview. The documented public-fetch install command now
+pins HTTPX/httpcore within the project-supported ranges.
+
+Focused regression coverage includes empty delivery, both browser startup hang
+stages, cross-process continuation lease protection, post-render timestamp
+capture, bot participant exclusion, Dashboard text fallback, and install bounds.
+The final affected selection passed **301 tests in95.90s**. The offline render
+verifier passed template, PIL tactical-adapter and quoted-image cases; the
+Playwright Chromium case was skipped because Chromium is unavailable. Python 3.8
+grammar parsing passed for all **15 changed Python files** using host Python3.10;
+native Python3.8 execution is not claimed.

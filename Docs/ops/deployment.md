@@ -31,7 +31,7 @@ git clone https://github.com/feiniao87968492/Arteta-bot.git
 cd Arteta-bot
 
 # 2. 安装依赖
-pip install nonebot2 nonebot-adapter-onebot nonebot-plugin-apscheduler httpx aiosqlite pillow 'matplotlib>=3.7,<3.8' duckduckgo_search loguru
+pip install nonebot2 nonebot-adapter-onebot nonebot-plugin-apscheduler 'httpx>=0.27,<0.29' 'httpcore>=1.0,<1.1' aiosqlite pillow 'matplotlib>=3.7,<3.8' duckduckgo_search loguru
 
 # 3. 配置环境变量
 cp .env.dev .env

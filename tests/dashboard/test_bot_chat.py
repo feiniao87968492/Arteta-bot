@@ -48,8 +48,10 @@ async def test_dashboard_retains_complete_reply_when_preview_is_bounded(monkeypa
     assert result["reply"] == answer
     assert result["reply"].endswith("RECOVERABLE_END")
     if preview_fails:
+        assert result["reply_format"] == "text"
         assert result["reply_image"] is None
     else:
+        assert result["reply_format"] == "image"
         assert result["reply_image"] == "data:image/png;base64," + base64.b64encode(b"bounded-preview").decode("ascii")
 
 

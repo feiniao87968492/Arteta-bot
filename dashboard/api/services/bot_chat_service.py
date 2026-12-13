@@ -303,7 +303,7 @@ class BotChatService:
     def _image_data_url(self, img_bytes: bytes) -> str:
         return "data:image/png;base64," + base64.b64encode(img_bytes).decode("ascii")
 
-    async def _render_reply_image(self, answer: str) -> str:
+    async def _render_reply_image(self, answer: str) -> Optional[str]:
         try:
             if needs_html_render(answer):
                 html_answer = answer.replace("[red]", '<span class="arsenal-red">')
@@ -363,7 +363,7 @@ class BotChatService:
         reply_image = await self._render_reply_image(answer)
         return {
             "reply": answer,
-            "reply_format": "image",
+            "reply_format": "image" if reply_image else "text",
             "reply_image": reply_image,
             "group_id": clean_group_id,
             "user_id": clean_user_id,
@@ -403,7 +403,7 @@ class BotChatService:
         reply_image = await self._render_reply_image(rendered_answer)
         return {
             "reply": answer,
-            "reply_format": "image",
+            "reply_format": "image" if reply_image else "text",
             "reply_image": reply_image,
             "group_id": clean_group_id,
             "user_id": clean_user_id,

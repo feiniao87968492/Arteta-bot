@@ -451,6 +451,51 @@ def test_browser_startup_and_close_are_serialized(monkeypatch):
     assert arteta_render._playwright_browser is None
 
 
+@pytest.mark.parametrize("stage", ["startup", "launch"])
+def test_hung_browser_startup_is_bounded_and_releases_lock(monkeypatch, stage):
+    import sys
+    import types
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    playwright = types.SimpleNamespace(stop=AsyncMock())
+
+    async def launch(**kwargs):
+        started.set()
+        await release.wait()
+        return object()
+
+    playwright.chromium = types.SimpleNamespace(launch=launch)
+
+    async def start():
+        if stage == "startup":
+            started.set()
+            await release.wait()
+        return playwright
+
+    monkeypatch.setattr(arteta_render, "_playwright", None)
+    monkeypatch.setattr(arteta_render, "_playwright_browser", None)
+    monkeypatch.setattr(arteta_render, "_browser_lock", None)
+    monkeypatch.setattr(arteta_render, "_BROWSER_STARTUP_TIMEOUT_SECONDS", 0.01)
+    api = types.ModuleType("playwright.async_api")
+    api.async_playwright = lambda: types.SimpleNamespace(start=start)
+    monkeypatch.setitem(sys.modules, "playwright", types.ModuleType("playwright"))
+    monkeypatch.setitem(sys.modules, "playwright.async_api", api)
+
+    async def exercise():
+        with pytest.raises(TimeoutError, match="startup deadline"):
+            await arteta_render._get_browser()
+        assert started.is_set()
+        assert not arteta_render._get_browser_lock().locked()
+        if stage == "launch":
+            playwright.stop.assert_awaited_once()
+        release.set()
+        await asyncio.sleep(0)
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("cancel_close", [False, True])
 def test_browser_close_overlaps_acquire_and_preserves_cleanup_on_cancellation(monkeypatch, cancel_close):
     import sys

@@ -33,6 +33,7 @@ _playwright_browser = None
 _browser_lock = None
 _browser_cleanup_task = None
 _BROWSER_CLEANUP_TIMEOUT_SECONDS = 5.0
+_BROWSER_STARTUP_TIMEOUT_SECONDS = 15.0
 
 # 缓存的 Jinja2 环境
 _TEMPLATE_ENV = None
@@ -53,6 +54,67 @@ def _get_browser_lock():
     return _browser_lock
 
 
+def _consume_async_task(task):
+    if task.cancelled():
+        return
+    try:
+        task.exception()
+    except Exception:
+        return
+
+
+async def _bounded_browser_start(awaitable, label, late_cleanup=None):
+    task = asyncio.ensure_future(awaitable)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=_BROWSER_STARTUP_TIMEOUT_SECONDS)
+        if not done:
+            task.cancel()
+            if late_cleanup is not None:
+                task.add_done_callback(
+                    lambda completed: _schedule_late_browser_cleanup(completed, late_cleanup)
+                )
+            else:
+                task.add_done_callback(_consume_async_task)
+            raise TimeoutError("{} exceeded startup deadline".format(label))
+        return task.result()
+    except asyncio.CancelledError:
+        task.cancel()
+        if late_cleanup is not None:
+            task.add_done_callback(
+                lambda completed: _schedule_late_browser_cleanup(completed, late_cleanup)
+            )
+        else:
+            task.add_done_callback(_consume_async_task)
+        raise
+
+
+def _schedule_late_browser_cleanup(task, cleanup):
+    if task.cancelled():
+        return
+    try:
+        value = task.result()
+    except Exception:
+        return
+    asyncio.create_task(_bounded_browser_cleanup(cleanup(value)))
+
+
+async def _bounded_browser_cleanup(awaitable):
+    task = asyncio.ensure_future(awaitable)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=_BROWSER_CLEANUP_TIMEOUT_SECONDS)
+        if not done:
+            task.cancel()
+            task.add_done_callback(_consume_async_task)
+        else:
+            task.result()
+    except asyncio.CancelledError:
+        task.cancel()
+        task.add_done_callback(_consume_async_task)
+        raise
+    except Exception:
+        logger.exception("浏览器启动失败后的清理异常")
+
+
 async def _get_browser():
     global _playwright, _playwright_browser
     async with _get_browser_lock():
@@ -60,11 +122,20 @@ async def _get_browser():
             return _playwright_browser
         await _close_browser_locked()
         from playwright.async_api import async_playwright
-        playwright = await async_playwright().start()
+        playwright = await _bounded_browser_start(
+            async_playwright().start(),
+            "Playwright startup",
+            lambda value: value.stop(),
+        )
+        browser = None
         try:
-            browser = await playwright.chromium.launch(headless=True)
+            browser = await _bounded_browser_start(
+                playwright.chromium.launch(headless=True),
+                "Chromium launch",
+                lambda value: value.close(),
+            )
         except BaseException:
-            await playwright.stop()
+            await _bounded_browser_cleanup(playwright.stop())
             raise
         _playwright = playwright
         _playwright_browser = browser

@@ -221,6 +221,7 @@ async def send_agent_answer_message(
     user_requested_image: bool = False,
     send_allowed=None,
     on_text_sent=None,
+    on_delivery_start=None,
 ):
     decision = choose_reply_transport(
         answer,
@@ -272,7 +273,7 @@ async def send_agent_answer_message(
             lambda chunk: bot.send(event, MessageSegment.text(chunk)),
             img_bytes, continuation, can_send=send_allowed,
             on_text_sent=on_text_sent, on_image_sent=image_sent,
-            image_recovery_text=answer,
+            image_recovery_text=answer, on_delivery_start=on_delivery_start,
         )
     delivery.render_error = render_error
     return ReplyTransportDecision(decision.mode, decision.reason, delivery)
@@ -2248,10 +2249,11 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
 
                 can_send = lambda: is_bot_enabled() and not is_muted(group_id)
 
-                async def send_main(on_text_sent):
+                async def send_main(on_text_sent, on_delivery_start):
                     return await send_agent_answer_message(
                         bot, event, answer, agent_image_artifacts,
                         send_allowed=can_send, on_text_sent=on_text_sent,
+                        on_delivery_start=on_delivery_start,
                     )
 
                 async def record_history(text, timestamp):

@@ -33,6 +33,14 @@ def test_unicode_continuation_chunks_are_transport_bounded_and_lossless():
     assert list(iter_reply_text_chunks("&[🚀", max_bytes=5)) == ["&", "[", "🚀"]
 
 
+def test_empty_reply_delivery_is_incomplete_and_does_not_report_success():
+    result = asyncio.run(send_reply_parts(None, None))
+
+    assert not result.complete
+    assert not result.any_sent
+    assert isinstance(result.error, ValueError)
+
+
 @pytest.mark.parametrize("stop_after", [0, 1, 2, 100])
 @pytest.mark.parametrize("async_gate", [False, True])
 def test_send_gate_is_rechecked_before_image_and_each_continuation(stop_after, async_gate):

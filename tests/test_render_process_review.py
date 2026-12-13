@@ -1,8 +1,10 @@
 import asyncio
 import json
 import logging
+import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -58,6 +60,38 @@ else:
     artifacts.release_render_text_artifact(ctx, path)
     assert "path" in child_write()
     assert sum(item.stat().st_size for item in root.glob("*.txt")) == 4
+
+
+def test_active_continuation_lease_is_honored_across_processes(tmp_path, monkeypatch):
+    root = tmp_path / "shared-artifacts"
+    ctx = SimpleNamespace(group_id="group", user_id="parent", request_id="parent", extra={})
+    path = Path(artifacts.write_render_text_artifact(ctx, "body", root))
+    assert artifacts.activate_render_text_artifact(ctx, path) == path.resolve()
+
+    old = time.time() - artifacts.RENDER_CONTINUATION_RETENTION_SECONDS - 1
+    os.utime(path, (old, old))
+
+    script = """
+import sys
+from types import SimpleNamespace
+from plugins.arteta_agent.response import artifacts
+root=sys.argv[1]
+artifacts.MAX_RENDER_CONTINUATION_FILES=1
+ctx=SimpleNamespace(group_id='child',user_id='child',request_id='child',extra={})
+try:
+    artifacts.write_render_text_artifact(ctx, 'new', root)
+except OSError as error:
+    print(str(error))
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(root)],
+        text=True, capture_output=True, check=True, timeout=15,
+    )
+    assert "capacity" in completed.stdout
+    assert path.exists()
+
+    artifacts.release_render_text_artifact(ctx, path)
+    assert not path.exists()
 
 
 def test_snapshot_subresource_timeout_is_observable_without_sensitive_message(monkeypatch, caplog):

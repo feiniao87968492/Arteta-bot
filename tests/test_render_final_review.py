@@ -91,7 +91,7 @@ def test_partial_main_still_attempts_independent_artifacts_under_gate(tmp_path, 
     text = artifacts.write_render_text_artifact(ctx, "tool text", tmp_path)
     sent = []
 
-    async def main(record):
+    async def main(record, _delivery_started):
         record("accepted main")
         return SimpleNamespace(delivery=ReplyDeliveryResult(complete=False, text_chars=13))
 

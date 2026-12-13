@@ -131,14 +131,20 @@ def iter_reply_text_chunks(text, max_bytes=MAX_REPLY_TEXT_BYTES):
 async def send_reply_parts(
     send_image, send_text, image_bytes=None, continuation=None, can_send=None,
     on_text_sent=None, on_image_sent=None, sleep=None, image_recovery_text=None,
-    group_id=None,
+    group_id=None, on_delivery_start=None,
 ):
     if group_id is not None:
         async with reply_delivery_scope(group_id):
             return await send_reply_parts(
                 send_image, send_text, image_bytes, continuation, can_send,
                 on_text_sent, on_image_sent, sleep, image_recovery_text,
+                on_delivery_start=on_delivery_start,
             )
+    if image_bytes is None and not continuation:
+        return ReplyDeliveryResult(
+            complete=False,
+            error=ValueError("reply delivery requires an image or text continuation"),
+        )
     result = ReplyDeliveryResult()
     accepted_cancellation = None
 
@@ -149,12 +155,15 @@ async def send_reply_parts(
         return bool(await result) if inspect.isawaitable(result) else bool(result)
 
     async def deliver(sender, payload):
-        nonlocal accepted_cancellation
+        nonlocal accepted_cancellation, on_delivery_start
         delays = (0.1, 0.3)
         for attempt in range(len(delays) + 1):
             if not await allowed():
                 return False
             try:
+                if on_delivery_start is not None:
+                    on_delivery_start()
+                    on_delivery_start = None
                 response, cancelled = await _bounded_send(sender, payload)
                 if response is False or (
                     isinstance(response, dict) and (
@@ -287,8 +296,14 @@ async def finish_cream_reply(matcher, text, can_send=None, group_id=None):
     return result
 
 
-async def send_render_text_artifacts(send_text, paths, ctx, send_allowed=None, on_text_sent=None, notify_incomplete=True):
-    from plugins.arteta_agent.response.artifacts import activate_render_text_artifact, release_render_text_artifact
+async def send_render_text_artifacts(
+    send_text, paths, ctx, send_allowed=None, on_text_sent=None,
+    notify_incomplete=True, on_delivery_start=None,
+):
+    from plugins.arteta_agent.response.artifacts import (
+        activate_render_text_artifact, refresh_render_text_artifact_lease,
+        release_render_text_artifact,
+    )
 
     result = ReplyDeliveryResult()
     try:
@@ -304,9 +319,13 @@ async def send_render_text_artifacts(send_text, paths, ctx, send_allowed=None, o
                         block = source.read(1600)
                         if not block:
                             break
+                        if not refresh_render_text_artifact_lease(ctx, resolved):
+                            result.complete = False
+                            result.error = OSError("render continuation lease was lost")
+                            break
                         delivered = await send_reply_parts(
                             None, send_text, continuation=block, can_send=send_allowed,
-                            on_text_sent=on_text_sent,
+                            on_text_sent=on_text_sent, on_delivery_start=on_delivery_start,
                         )
                         result.text_chars += delivered.text_chars
                         result.recording_failures += delivered.recording_failures

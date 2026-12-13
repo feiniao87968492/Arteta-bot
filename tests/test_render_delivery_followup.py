@@ -353,6 +353,37 @@ def test_actual_chat_flush_retains_delivery_start_timestamp_before_interleaved_u
     assert len(case["saved"]) == 1 and case["ctx"].extra["reply_delivery_result"].complete
 
 
+def test_chat_history_timestamp_is_captured_after_render_before_transport(monkeypatch):
+    from plugins.arteta_chat_delivery import deliver_chat_reply
+
+    clock = [100]
+    timestamps = []
+    monkeypatch.setattr(arteta_chat_delivery, "time", SimpleNamespace(time=lambda: clock[0]))
+    ctx = ToolContext(None, None, "user", "group")
+
+    async def send_main(record_text, delivery_started):
+        clock[0] = 150
+        result = await send_reply_parts(
+            None, AsyncMock(), continuation="answer", on_text_sent=record_text,
+            on_delivery_start=delivery_started,
+        )
+        return SimpleNamespace(delivery=result)
+
+    async def record_history(text, timestamp):
+        timestamps.append((text, timestamp))
+
+    async def record_memory(_text):
+        return None
+
+    result = asyncio.run(deliver_chat_reply(
+        ctx, "answer", [], [], send_main, AsyncMock(), AsyncMock(), lambda _path: None,
+        lambda: True, record_history, record_memory,
+    ))
+
+    assert result.complete
+    assert timestamps == [("answer", 150)]
+
+
 def test_link_artifacts_resolve_from_stable_root_when_cwd_differs(monkeypatch, tmp_path):
     from typing import Optional
 
@@ -445,8 +476,11 @@ def test_reversed_generation_completion_keeps_actual_delivery_order_and_associat
         async def record_memory(text):
             memories.append((user_id, text))
 
-        async def send_main(on_text_sent):
-            result = await send_reply_parts(None, send_text, continuation=answer, on_text_sent=on_text_sent)
+        async def send_main(on_text_sent, on_delivery_start):
+            result = await send_reply_parts(
+                None, send_text, continuation=answer, on_text_sent=on_text_sent,
+                on_delivery_start=on_delivery_start,
+            )
             return SimpleNamespace(delivery=result)
 
         result = await deliver_chat_reply(

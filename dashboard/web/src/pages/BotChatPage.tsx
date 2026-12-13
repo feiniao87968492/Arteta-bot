@@ -4,7 +4,7 @@ import { apiPost } from '../api/client';
 type ChatResponse = {
   reply: string;
   reply_format: 'image' | 'text';
-  reply_image?: string;
+  reply_image?: string | null;
   group_id: string;
   user_id: string;
   nickname: string;

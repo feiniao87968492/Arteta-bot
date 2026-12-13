@@ -81,7 +81,7 @@ def test_actual_history_skip_prevents_vector_memory_without_persisted_row(tmp_pa
     async def history(text, timestamp):
         return await functions["save_bot_reply_to_daily_messages"]("bot", "group", "Arteta", text, row_id=0, timestamp=timestamp)
 
-    async def main(record):
+    async def main(record, _delivery_started):
         record(answer)
         return SimpleNamespace(delivery=ReplyDeliveryResult(images_sent=1))
 
@@ -168,7 +168,7 @@ def test_completed_sender_then_cancel_records_only_known_accepted_reply(image_se
     async def memory(text):
         memories.append(text)
 
-    async def main(record):
+    async def main(record, _delivery_started):
         parent = asyncio.current_task()
 
         async def send(payload):
@@ -489,7 +489,7 @@ def test_visible_trace_history_is_distinct_from_accepted_memory(accepted):
     visible = answer + "\ntrace actual tools"
     history, memory = AsyncMock(), AsyncMock()
 
-    async def main(record):
+    async def main(record, _delivery_started):
         record(visible[:accepted])
         return SimpleNamespace(delivery=ReplyDeliveryResult(complete=True))
 
