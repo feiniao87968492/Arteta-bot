@@ -243,9 +243,9 @@ generic phrase read/delete scope and member attempts to weaken active blocks.
 ### Ten-finding follow-up after be8b20d
 
 Initial policy snapshot reads, executor disable checks and storage-dependent
-authorization run in worker threads. Reads have at most three attempts, a one
-second async wait per attempt, and 20/40 ms async delays only for SQLite busy
-errors. Initial snapshot failure stops the request before model/tool execution;
+authorization run in the dedicated policy worker pool. Each async storage
+boundary has a total one-second deadline across at most three completed attempts,
+with 20/40 ms async delays only for SQLite busy errors. Initial snapshot failure stops the request before model/tool execution;
 executor lookup failure returns an unavailable result without executing a tool.
 There is no empty-policy fallback that could implicitly enable effects. A slow
 timed-out read may finish migration in its worker, but it cannot start the
@@ -326,8 +326,10 @@ removal, shortening, conversion to permanent, permanent-block updates and hard
 overrides retain their administrator checks. Explicit renewal is unchanged.
 
 Actual async request completion and registered canonical policy writes perform
-up to three SQLite attempts in an executor thread, with async delays of 20 and
-40 ms and the existing 50 ms SQLite lock budget. They do not sleep or wait for
+up to three completed SQLite attempts within one total async deadline, with
+async delays of 20 and 40 ms and the existing per-attempt 50 ms SQLite lock budget.
+Initialization and migration can involve several SQLite operations and filesystem
+I/O; the 50 ms lock setting does not bound their combined duration. They do not sleep or wait for
 writer locks on the event loop. Exhausted tool writes report a sanitized error
 and do not claim persistence. Exhausted completion retries retain the generated
 reply and request-start render snapshot, record `policy_turn_consumption` as
@@ -365,6 +367,69 @@ must retain their scheduling/activation/report consumers and this central
 validation, key-aware parsing, migration markers, and identity-bound permission
 checks. This change supplies preference storage and validation; it does not
 implement those consumers or claim their future functionality is complete.
+
+### Root-boundary follow-up after deb9c0e
+
+All async policy I/O uses one dedicated four-worker pool with a nonblocking
+capacity reservation before submission. A reservation remains held until the
+underlying concurrent future completes, even after its async waiter times out
+or is cancelled. Saturated capacity reports policy unavailability without queuing
+more work or occupying the default executor. The one-second deadline bounds the
+awaiter, not arbitrary disk operations or worker termination. Busy retries apply
+only to completed failed attempts; timed-out in-flight writes are never replayed.
+
+`process_chat` obtains the group snapshot off the event loop before composing
+the policy prompt. Its internal `run_agent_loop` / `AgentRequest.policy_snapshot`
+argument passes that same server-created snapshot into planning, preference
+callbacks, TTL revision consumption and final rendering. This argument is not a
+model tool parameter or Dashboard client field. Context `extra` is output and
+diagnostic metadata, never the authority from which service entry loads a
+snapshot. Other internal callers omit the argument and service entry obtains its
+own bounded snapshot. A supplied invalid or differently scoped snapshot fails
+closed. A concurrent renewal after chat preparation cannot be consumed under the
+older snapshot revision. Actual effect/permission checks still read current
+safety state at execution; a snapshot does not authorize revoked effects.
+The existing explicit no-reply retry starts another AgentRequest using the same
+prepared preferences; each completed service invocation can consume matching
+TTL revisions and resets its logical-write cache. This is not a claim of one
+consumption or persistent idempotency per outer chat turn.
+
+Both initial chat preparation and service entry stop before model/tool execution
+on policy outage. Service entry installs an empty group-bound render snapshot
+first, so the actual availability-response rendering path cannot reread broken
+storage. Mood finalization, trace formatting and registered trace fallback use
+the request snapshot or the shared bounded I/O helper. Completion timeout retains
+the generated answer and known render snapshot and records
+`policy_turn_consumption=not_confirmed_timeout`. A cancellation flag requests
+rollback before COMMIT; the final-check/COMMIT race remains an unknown outcome.
+There is no automatic replay and no promise of exact turn consumption after
+failed or timed-out storage.
+
+Public phrase-style value dictionaries reject metadata and unknown fields.
+Mode and source travel through explicit arguments; creating hard mode requires
+explicit authority, and existing hard rows remain protected. A missing configured
+legacy source with an orphan backup but no completed/pending evidence fails
+closed with a reconciliation instruction. It neither silently skips the orphan
+nor infers a successful import or resurrects an arbitrary older backup.
+
+`render.reply_body.target_names` is the canonical highlight selection. Combined
+`name_highlight.target_names` writes adapt to it transactionally; separate names
+override historical embedded names, and color-only patches retain the selection.
+Explicit empty names, deletion and expiry do not resurrect old embedded names.
+Both affected rows retain their hard permission, lifetime and revision rules;
+ordinary members cannot bypass either hard alias. Combined reads use one read
+transaction for their two rows; ordinary single-key reads acquire no transaction
+or writer lock after initialization.
+
+Final root-boundary verification: **662 passed in 83.47s**, retaining the full
+previous 635-case selection plus 27 boundary cases. The earlier 661-pass run
+exposed a historical delayed-caller test harness missing the new explicit
+snapshot variable; that harness was updated and the complete selection rerun.
+The two earlier ordinary-read transaction regressions were fixed by restricting
+the multi-read BEGIN to combined highlights. All three isolated verifier cases
+passed (`artifacts/verify/20261213-181207/report.json`); **34 complete-PR Python
+files** passed Python 3.8 AST and annotation checks on Python 3.10. The complete
+chat command suite is included. No production bot/QQ startup was used.
 
 No runtime data, production services, renderer, or web backend are changed or
 used for verification. No real QQ sends or ECS deployment are performed. Bot

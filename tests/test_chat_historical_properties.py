@@ -74,6 +74,7 @@ def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_
         "prompt": "hello", "user_message": "hello", "messages": [],
         "event": None, "bot": SimpleNamespace(send=unexpected_send),
         "tool_context": SimpleNamespace(extra={}), "ADMIN_QQ": "admin",
+        "initial_policy_snapshot": None,
         "agent_visual_trace_enabled": lambda group: False,
         "agent_progress_enabled": lambda group: progress_enabled,
         "USE_AGENT_REGISTRY": True, "AGENT_PROGRESS_RECALL_ENABLED": True,

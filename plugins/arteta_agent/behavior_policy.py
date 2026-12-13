@@ -71,6 +71,9 @@ def _weakens_tool_block(key, value, ttl, current_value, remaining):
 
 def policy_update_requires_admin(group_id, key, mode=None, ttl_turns=None, value=None):
     current = get_group_policy(group_id, key)
+    alias = _highlight_alias(key, value)
+    if alias and get_group_policy(group_id, alias).get("mode", "soft") != "soft":
+        return True
     if key == "render.phrase_style":
         phrase = (value or {}).get("phrase") if isinstance(value, dict) else None
         return policy_requires_admin(key, mode, ttl_turns, value) or any(
@@ -90,6 +93,14 @@ def _normalize_mode(mode: str) -> str:
     if value not in ("soft", "hard"):
         raise ValueError("unsupported behavior policy mode")
     return value
+
+
+def _highlight_alias(key, value):
+    if key == "render.reply_body.target_names":
+        return "render.reply_body.name_highlight"
+    if key == "render.reply_body.name_highlight" and isinstance(value, dict) and "target_names" in value:
+        return "render.reply_body.target_names"
+    return ""
 
 
 def _normalize_ttl(ttl_turns) -> int:
@@ -182,6 +193,8 @@ def _migrate_json_to_sqlite_if_needed(conn):
         if _migration_complete(conn, identity, path):
             continue
         if not path.exists() and not conn.execute("SELECT 1 FROM behavior_policy_pending_sources WHERE source_path=?", (identity,)).fetchone():
+            if path.with_name(path.name + ".bak").exists() or next(path.parent.glob(path.name + ".bak.*"), None) is not None:
+                raise OSError("orphan legacy backup without migration evidence; reconcile configured source before cutover")
             continue
         for attempt in range(3):
             if _migrate_source(conn, kind, path, identity):
@@ -368,17 +381,24 @@ def set_group_policy(group_id: str, key: str, value: Any, mode=None, ttl_turns=N
     preserve_mode = mode is None
     mode = _normalize_mode(mode)
     ttl = _normalize_ttl(ttl_turns)
+    alias = _highlight_alias(key, value)
     if key == "render.phrase_style":
-        phrase_patch = dict(value, source=source)
-        if not preserve_mode:
-            phrase_patch["mode"] = mode
+        phrase_patch = {name: field for name, field in value.items() if name != "phrase"}
         rule = set_phrase_style(group_id, value["phrase"], phrase_patch, reason=reason,
-                               ttl_turns=ttl_turns, allow_hard_override=allow_hard_override, renew=renew)
+                               ttl_turns=ttl_turns, allow_hard_override=allow_hard_override, renew=renew,
+                               mode=None if preserve_mode else mode, source=source)
         item = {"key": key, "value": rule, "mode": rule.get("mode", "soft"), "reason": reason, "source": source}
         if rule.get("ttl_turns"):
             item["ttl_turns"] = rule["ttl_turns"]
         return item
     with _transaction() as conn:
+        canonical_names = conn.execute("""SELECT value_json FROM behavior_policies WHERE group_id=? AND policy_key='render.reply_body.target_names'
+            AND (remaining_turns IS NULL OR remaining_turns>0)""", (_group_id(group_id),)).fetchone() if key == "render.reply_body.name_highlight" else None
+        alias_row = conn.execute("""SELECT value_json, mode, reason, source, remaining_turns, revision
+            FROM behavior_policies WHERE group_id=? AND policy_key=?
+            AND (remaining_turns IS NULL OR remaining_turns>0)""", (_group_id(group_id), alias)).fetchone() if alias else None
+        if alias_row and alias_row[1] != "soft" and not allow_hard_override:
+            raise PermissionError("hard highlight alias requires administrator permission")
         existing = conn.execute("SELECT mode, value_json, remaining_turns, revision FROM behavior_policies WHERE group_id=? AND policy_key=? AND (remaining_turns IS NULL OR remaining_turns>0)", (_group_id(group_id), key)).fetchone()
         if existing and existing[0] != "soft" and not allow_hard_override:
             raise PermissionError("hard policy requires administrator permission")
@@ -395,21 +415,55 @@ def set_group_policy(group_id: str, key: str, value: Any, mode=None, ttl_turns=N
             row = conn.execute("SELECT value_json FROM behavior_policies WHERE group_id=? AND policy_key=? AND (remaining_turns IS NULL OR remaining_turns>0)", (_group_id(group_id), key)).fetchone()
             if row and key == "render.reply_body.name_highlight":
                 current = _repair_stored_name_highlight(row[0])
+                if canonical_names:
+                    current["target_names"] = _normalize_value("render.reply_body.target_names", json.loads(canonical_names[0]))
             else:
                 current = _repair_stored_style(row[0]) if row else {}
             value = _normalize_value(key, merge_style(current, value))
+        stored_value = value
+        if key == "render.reply_body.name_highlight" and isinstance(value, dict) and (alias or canonical_names):
+            stored_value = {name: field for name, field in value.items() if name != "target_names"}
         revision = None
         if existing:
             if ttl_turns is None:
                 ttl = existing[2] or 0
-            if not renew and ttl and existing[2] and existing[0] == mode and _stored_value_matches(existing[1], value):
+            if not renew and ttl and existing[2] and existing[0] == mode and _stored_value_matches(existing[1], stored_value):
                 ttl = min(ttl, existing[2])
                 revision = existing[3]
-        _insert_policy(conn, group_id, key, value, mode, reason, source, ttl, revision=revision)
+        _insert_policy(conn, group_id, key, stored_value, mode, reason, source, ttl, revision=revision)
+        if alias:
+            if key == "render.reply_body.name_highlight":
+                alias_value = value["target_names"]
+            else:
+                alias_value = _repair_stored_name_highlight(alias_row[0]) if alias_row else None
+                if alias_value is not None:
+                    alias_value.pop("target_names", None)
+            if alias_value is not None:
+                alias_mode = alias_row[1] if alias_row else mode
+                alias_ttl = (alias_row[4] or 0) if alias_row else ttl
+                if key == "render.reply_body.name_highlight" and ttl_turns is not None:
+                    alias_ttl = _normalize_ttl(ttl_turns)
+                alias_revision = None
+                if alias_row and not renew and _stored_value_matches(alias_row[0], alias_value):
+                    if alias_ttl and alias_row[4]:
+                        alias_ttl = min(alias_ttl, alias_row[4])
+                    if alias_ttl == (alias_row[4] or 0):
+                        alias_revision = alias_row[5]
+                _insert_policy(conn, group_id, alias, _normalize_value(alias, alias_value), alias_mode,
+                               alias_row[2] if alias_row else reason, alias_row[3] if alias_row else source,
+                               alias_ttl, revision=alias_revision)
     item = {"key": key, "value": value, "mode": mode, "reason": reason, "source": source}
     if ttl:
         item["ttl_turns"] = ttl
     return item
+
+
+def _resolve_highlight_names(items):
+    highlight = items.get("render.reply_body.name_highlight", {})
+    names = items.get("render.reply_body.target_names")
+    if names and isinstance(highlight.get("value"), dict):
+        highlight["value"] = dict(highlight["value"], target_names=names["value"])
+    return items
 
 
 def list_group_policies(group_id: str) -> Dict[str, Dict[str, Any]]:
@@ -426,7 +480,7 @@ def list_group_policies(group_id: str) -> Dict[str, Dict[str, Any]]:
             item = _policy_item_from_sqlite_row(row)
             if item:
                 result[row[0]] = item
-        return result
+        return _resolve_highlight_names(result)
     finally:
         conn.close()
 
@@ -440,10 +494,20 @@ def get_group_policy(group_id: str, key: str) -> Dict[str, Any]:
         return snapshot["items"].get(key, {})
     conn = _with_sqlite()
     try:
+        if key == "render.reply_body.name_highlight":
+            conn.execute("BEGIN")
         row = conn.execute("""SELECT policy_key, value_json, mode, reason, source, remaining_turns
             FROM behavior_policies WHERE group_id=? AND policy_key=?
             AND (remaining_turns IS NULL OR remaining_turns>0)""", (_group_id(group_id), str(key or ""))).fetchone()
-        return _policy_item_from_sqlite_row(row)
+        item = _policy_item_from_sqlite_row(row)
+        if key == "render.reply_body.name_highlight" and isinstance(item.get("value"), dict):
+            names_row = conn.execute("""SELECT policy_key, value_json, mode, reason, source, remaining_turns
+                FROM behavior_policies WHERE group_id=? AND policy_key='render.reply_body.target_names'
+                AND (remaining_turns IS NULL OR remaining_turns>0)""", (_group_id(group_id),)).fetchone()
+            names = _policy_item_from_sqlite_row(names_row)
+            if names:
+                item["value"] = dict(item["value"], target_names=names["value"])
+        return item
     finally:
         conn.close()
 
@@ -453,6 +517,13 @@ def delete_group_policy(group_id: str, key: str) -> bool:
         if key == "render.phrase_style":
             return bool(conn.execute("DELETE FROM behavior_phrase_styles WHERE group_id=?", (_group_id(group_id),)).rowcount)
         cursor = conn.execute("DELETE FROM behavior_policies WHERE group_id=? AND policy_key=?", (_group_id(group_id), key))
+        if key == "render.reply_body.target_names":
+            row = conn.execute("""SELECT value_json, mode, reason, source, remaining_turns FROM behavior_policies
+                WHERE group_id=? AND policy_key='render.reply_body.name_highlight'""", (_group_id(group_id),)).fetchone()
+            if row:
+                value = _repair_stored_name_highlight(row[0])
+                value.pop("target_names", None)
+                _insert_policy(conn, group_id, "render.reply_body.name_highlight", value, row[1], row[2], row[3], row[4])
         return bool(cursor.rowcount)
 
 
@@ -464,6 +535,7 @@ def snapshot_policy_state(group_id: str):
             FROM behavior_policies WHERE group_id=? AND (remaining_turns IS NULL OR remaining_turns>0)
             ORDER BY policy_key""", (_group_id(group_id),)).fetchall()
         items = {row[0]: item for row in rows for item in [_policy_item_from_sqlite_row(row)] if item}
+        _resolve_highlight_names(items)
         phrase_rows = conn.execute("""SELECT value_json, remaining_turns, mode FROM behavior_phrase_styles
             WHERE group_id=? AND (remaining_turns IS NULL OR remaining_turns>0) ORDER BY phrase""", (_group_id(group_id),)).fetchall()
         policies = conn.execute("SELECT policy_key, revision FROM behavior_policies WHERE group_id=? AND remaining_turns>0", (_group_id(group_id),)).fetchall()
@@ -564,14 +636,18 @@ def _visible_phrase_style(value):
 
 
 def set_phrase_style(group_id: str, phrase: str, value: Dict[str, Any], reason: str = "", ttl_turns=None,
-                     allow_hard_override=False, renew=False) -> Dict[str, Any]:
+                     allow_hard_override=False, renew=False, mode=None, source=None) -> Dict[str, Any]:
     renew = validate_policy_renewal(renew, ttl_turns)
     phrase = str(phrase or "").strip()
     if not phrase:
         raise ValueError("empty behavior policy phrase")
-    patch = normalize_style(value, allow_metadata=True)
-    if "mode" in patch:
-        patch["mode"] = _normalize_mode(patch["mode"])
+    patch = normalize_style(value)
+    if mode is not None:
+        patch["mode"] = _normalize_mode(mode)
+        if patch["mode"] == "hard" and not allow_hard_override:
+            raise PermissionError("hard phrase style requires administrator permission")
+    if source is not None:
+        patch["source"] = str(source)
     ttl = _normalize_ttl(ttl_turns)
     with _transaction() as conn:
         row = conn.execute("SELECT value_json, mode, remaining_turns, revision FROM behavior_phrase_styles WHERE group_id=? AND phrase=? AND (remaining_turns IS NULL OR remaining_turns>0)", (_group_id(group_id), phrase)).fetchone()

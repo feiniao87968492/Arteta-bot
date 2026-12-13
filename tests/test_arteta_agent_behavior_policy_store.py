@@ -136,7 +136,7 @@ def test_behavior_policy_sqlite_phrase_style_updates_do_not_lose_concurrent_fiel
     monkeypatch.delenv("ARTETA_AGENT_UI_PREFS_PATH", raising=False)
     monkeypatch.delenv("ARTETA_AGENT_TOOL_POLICY_PATH", raising=False)
 
-    behavior_policy.set_phrase_style("group-1", "focus", {"base": True})
+    behavior_policy.set_phrase_style("group-1", "focus", {"bold": True})
 
     barrier = threading.Barrier(2)
     original_connect = behavior_policy._connect_sqlite
@@ -176,16 +176,16 @@ def test_behavior_policy_sqlite_phrase_style_updates_do_not_lose_concurrent_fiel
     with ThreadPoolExecutor(max_workers=2) as executor:
         list(executor.map(
             lambda item: behavior_policy.set_phrase_style("group-1", "focus", item),
-            [{"color": "red"}, {"font_weight": 700}],
+            [{"color": "red"}, {"font_scale": 2}],
         ))
 
     monkeypatch.setattr(behavior_policy, "_connect_sqlite", original_connect)
 
     assert behavior_policy.get_phrase_styles("group-1") == [
         {
-            "base": True,
+            "bold": True,
             "color": "red",
-            "font_weight": 700,
+            "font_scale": 2.0,
             "phrase": "focus",
         }
     ]

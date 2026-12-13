@@ -171,7 +171,8 @@ def _name_highlight_rules(group_id: str) -> list:
     raw_pref = _policy_value(group_id, "render.reply_body.name_highlight")
     if isinstance(raw_pref, dict):
         pref = dict(raw_pref)
-        names = _split_target_names(pref.get("target_names"))
+        names_policy = behavior_policy.get_group_policy(group_id, "render.reply_body.target_names")
+        names = _split_target_names(names_policy.get("value") if names_policy else pref.get("target_names"))
     else:
         pref = {"color": raw_pref}
         names = _split_target_names(_policy_value(group_id, "render.reply_body.target_names"))

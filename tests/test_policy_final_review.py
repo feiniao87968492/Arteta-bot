@@ -148,16 +148,16 @@ def test_corrupt_combined_highlight_repairs_fields_without_losing_hard_authority
 
 
 def test_phrase_metadata_only_change_keeps_revision_and_remaining_turns():
-    policy.set_phrase_style("one", "focus", {"color": "red", "source": "old"}, ttl_turns=3)
+    policy.set_phrase_style("one", "focus", {"color": "red"}, source="old", ttl_turns=3)
     snapshot = policy.snapshot_policy_state("one")
     policy.consume_group_policy_turn("one")
-    policy.set_phrase_style("one", "focus", {"source": "new"}, reason="new reason", ttl_turns=3)
+    policy.set_phrase_style("one", "focus", {}, source="new", reason="new reason", ttl_turns=3)
     current = policy.snapshot_policy_state("one")
     assert current["expiring"] == snapshot["expiring"]
     assert current["phrase_styles"][0]["ttl_turns"] == 2
     policy.consume_group_policy_turn("one", snapshot=snapshot["expiring"])
     assert policy.get_phrase_styles("one")[0]["ttl_turns"] == 1
-    policy.set_phrase_style("one", "focus", {"source": "new"}, ttl_turns=3, renew=True)
+    policy.set_phrase_style("one", "focus", {}, source="new", ttl_turns=3, renew=True)
     assert policy.snapshot_policy_state("one")["expiring"] != current["expiring"]
 
 

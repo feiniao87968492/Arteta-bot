@@ -19,6 +19,7 @@ from .policy.service import consume_policy_turn_if_needed, should_consume_policy
 from .policy.service import mood_emoji_enabled
 from .policy import store
 from .policy.io import read_policy
+from .policy.write_guard import WriteGuard, guarded_write
 from .registry import get_tool, list_enabled_tools
 from .response.composer import compose_final_response, compose_trace_response
 from .response.contract import append_reply_contract, effective_temperature
@@ -63,6 +64,7 @@ class AgentRequest:
     max_total_observation_chars: int
     chat_model_call: object
     progress_observer: object = None
+    policy_snapshot: Optional[dict] = None
 
 
 def prepare_agent_run(
@@ -115,19 +117,24 @@ async def complete_agent_run(value: str, ctx: ToolContext, prepared: PreparedAge
     ctx.extra = dict(ctx.extra or {})
     ctx.extra["policy_turn_consumption"] = "not_needed"
     if prepared.consume_policy_turn:
-        consume = partial(consume_policy_turn_if_needed, ctx.group_id, True, snapshot=prepared.expiring_policy_snapshot)
-        for attempt in range(3):
-            try:
-                await asyncio.get_running_loop().run_in_executor(None, consume)
-                ctx.extra["policy_turn_consumption"] = "consumed"
-                break
-            except (sqlite3.Error, OSError) as error:
-                if not store.is_busy_error(error) or attempt == 2:
-                    ctx.extra["policy_turn_consumption"] = "not_consumed_busy" if store.is_busy_error(error) else "not_consumed_unavailable"
-                    logger.warning("Policy turn not consumed (%s); generated reply retained", type(error).__name__)
-                    break
-                else:
-                    await asyncio.sleep(0.02 * (attempt + 1))
+        guard = WriteGuard()
+
+        def consume():
+            with guarded_write(guard):
+                consume_policy_turn_if_needed(ctx.group_id, True, snapshot=prepared.expiring_policy_snapshot)
+
+        try:
+            await read_policy(consume)
+            ctx.extra["policy_turn_consumption"] = "consumed"
+        except (asyncio.TimeoutError, asyncio.CancelledError) as error:
+            guard.cancelled.set()
+            if isinstance(error, asyncio.CancelledError):
+                raise
+            ctx.extra["policy_turn_consumption"] = "not_confirmed_timeout"
+            logger.warning("Policy consumption outcome unknown (%s); generated reply retained, no automatic replay", type(error).__name__)
+        except (sqlite3.Error, OSError) as error:
+            ctx.extra["policy_turn_consumption"] = "not_consumed_busy" if store.is_busy_error(error) else "not_consumed_unavailable"
+            logger.warning("Policy turn not consumed (%s); generated reply retained", type(error).__name__)
     return finish_agent_run(value, ctx, prepared, consume=False)
 
 
@@ -152,12 +159,31 @@ async def run_agent_request(request: AgentRequest) -> str:
     ctx = request.ctx
     ctx.extra = dict(ctx.extra or {})
     ctx._policy_write_actions = {}
+    empty_snapshot = {"group_id": str(ctx.group_id or "global"), "items": {}, "phrase_styles": [], "expiring": {"policies": [], "phrases": []}}
+    ctx.extra["policy_request_snapshot"] = empty_snapshot
+    ctx.extra["render_policy_snapshot"] = {"group_id": str(ctx.group_id), "rules": [], "body": {}}
     try:
-        policy_snapshot = await read_policy(partial(snapshot_policy_state, ctx.group_id))
-    except (sqlite3.Error, OSError, asyncio.TimeoutError) as error:
+        policy_snapshot = request.policy_snapshot
+        if policy_snapshot is None:
+            policy_snapshot = await read_policy(partial(snapshot_policy_state, ctx.group_id))
+        if (not isinstance(policy_snapshot, dict)
+                or policy_snapshot.get("group_id") != empty_snapshot["group_id"]
+                or not isinstance(policy_snapshot.get("items"), dict)
+                or not isinstance(policy_snapshot.get("phrase_styles"), list)
+                or not isinstance(policy_snapshot.get("expiring"), dict)
+                or not all(isinstance(policy_snapshot["expiring"].get(key), list) for key in ("policies", "phrases"))):
+            raise ValueError("Invalid internal request policy snapshot")
+    except (sqlite3.Error, OSError, asyncio.TimeoutError, ValueError) as error:
         ctx.extra["policy_store_status"] = "unavailable"
         logger.warning("Policy snapshot unavailable (%s); request stopped before execution", type(error).__name__)
         return "行为策略暂时不可用，请稍后重试。此次未执行工具或生成回复。"
+    ctx.extra["policy_request_snapshot"] = policy_snapshot
+    ctx.extra["render_policy_snapshot"] = snapshot_text_preferences(ctx.group_id, policy_snapshot)
+
+    def request_emoji_enabled(group_id):
+        with policy_read_snapshot(policy_snapshot):
+            return mood_emoji_enabled(group_id)
+
     with policy_read_snapshot(policy_snapshot):
         request.temperature = effective_temperature(ctx.group_id, request.temperature)
     disabled_tools = set()
@@ -220,11 +246,13 @@ async def run_agent_request(request: AgentRequest) -> str:
             freshness_reason_codes=list(getattr(route_decision.freshness, "reason_codes", []) or []),
             required_current_information_tool_call_ids=required_current_call_ids,
             chat_model_call=request.chat_model_call,
-            emoji_enabled=mood_emoji_enabled,
+            emoji_enabled=request_emoji_enabled,
             progress_observer=request.progress_observer,
         )
         if initial_plan.constraints.get("direct_trace_response"):
-            return await complete_agent_run(compose_trace_response(trace), ctx, prepared)
+            with policy_read_snapshot(policy_snapshot):
+                trace_response = compose_trace_response(trace)
+            return await complete_agent_run(trace_response, ctx, prepared)
         return await complete_agent_run(initial_result, ctx, prepared)
 
     return await complete_agent_run(await run_loop_from_state(
@@ -246,6 +274,6 @@ async def run_agent_request(request: AgentRequest) -> str:
         max_same_tool_call_repeats=request.max_same_tool_call_repeats,
         max_total_observation_chars=request.max_total_observation_chars,
         chat_model_call=request.chat_model_call,
-        emoji_enabled=mood_emoji_enabled,
+        emoji_enabled=request_emoji_enabled,
         progress_observer=request.progress_observer,
     ), ctx, prepared)

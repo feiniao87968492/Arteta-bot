@@ -58,17 +58,16 @@ def _guarded_update(ctx, arguments, guard):
 
 
 async def _update_with_retry(ctx, arguments, guard):
-    for attempt in range(3):
-        guard.check()
-        try:
-            return await asyncio.get_running_loop().run_in_executor(
-                None, partial(_guarded_update, ctx, arguments, guard))
-        except sqlite3.OperationalError as error:
-            if not store.is_busy_error(error):
-                raise
-            if attempt == 2:
-                raise RuntimeError("behavior policy store busy; retry later") from None
-            await asyncio.sleep(0.02 * (attempt + 1))
+    guard.check()
+    try:
+        return await read_policy(partial(_guarded_update, ctx, arguments, guard))
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        guard.cancelled.set()
+        raise
+    except sqlite3.OperationalError as error:
+        if not store.is_busy_error(error):
+            raise
+        raise RuntimeError("behavior policy store busy; retry later") from None
 
 
 async def update_behavior_policy_with_retry(ctx: ToolContext, **arguments) -> str:

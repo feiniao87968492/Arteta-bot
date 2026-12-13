@@ -19,6 +19,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 import asyncio
 import json
+from functools import partial
 from typing import Dict, Optional, Tuple
 from loguru import logger
 from dashboard.api.services.prompt_service import get_prompt
@@ -78,8 +79,9 @@ from plugins.arteta_agent.prompts import AGENT_TOOL_PRINCIPLES
 from plugins.arteta_agent.trace import format_trace_block, new_trace, set_fallback
 from plugins.arteta_agent.tools import register_all_tools
 from plugins.arteta_agent.tools.qq_actions import send_pending_mood_emojis
-from plugins.arteta_agent.ui_preferences import apply_text_preferences
-from plugins.arteta_agent.behavior_policy import format_group_policies
+from plugins.arteta_agent.ui_preferences import apply_text_preferences, snapshot_text_preferences
+from plugins.arteta_agent.behavior_policy import format_group_policies, snapshot_policy_state, policy_read_snapshot
+from plugins.arteta_agent.policy.io import read_policy
 try:
     from duckduckgo_search import DDGS
     HAS_WEB_SEARCH = True
@@ -1955,9 +1957,16 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
         f"如果他说话风格粗鲁，你可以严厉一些；如果他礼貌认真，你也可以更温和。"
         f"表现出你记得和这名球员之间的过往互动。"
     )
+    try:
+        initial_policy_snapshot = await read_policy(partial(snapshot_policy_state, group_id))
+    except (sqlite3.Error, OSError, asyncio.TimeoutError) as error:
+        logger.warning("Policy snapshot unavailable ({}); chat stopped before execution", type(error).__name__)
+        await bot.send(event, Message("行为策略暂时不可用，请稍后重试。此次未执行工具或生成回复。"))
+        return
     if USE_AGENT_REGISTRY:
         runtime_context += "\n\n" + AGENT_TOOL_PRINCIPLES
-        runtime_context += "\n\n【当前群行为策略】：\n" + format_group_policies(group_id)
+        with policy_read_snapshot(initial_policy_snapshot):
+            runtime_context += "\n\n【当前群行为策略】：\n" + format_group_policies(group_id)
 
     # 构建用户消息
     user_message = prompt
@@ -2040,6 +2049,8 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
             "image_urls": img_urls,
             "document_urls": document_urls,
             "detected_urls": detected_urls,
+            "policy_request_snapshot": initial_policy_snapshot,
+            "render_policy_snapshot": snapshot_text_preferences(group_id, initial_policy_snapshot),
         },
     )
 
@@ -2073,6 +2084,7 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                         temperature=DEEPSEEK_TEMPERATURE,
                         request_timeout=AGENT_RESPONSE_TIMEOUT,
                         model_call_timeout=AGENT_MODEL_CALL_TIMEOUT,
+                        policy_snapshot=initial_policy_snapshot,
                     ),
                     timeout=AGENT_RESPONSE_TIMEOUT,
                 )
@@ -2163,9 +2175,10 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
 
                 trace_block = ""
                 if show_trace:
-                    trace_block = format_trace_block(trace)
-                    if trace_block:
-                        answer = append_agent_visual_trace(answer, trace)
+                    with policy_read_snapshot(tool_context.extra.get("policy_request_snapshot", initial_policy_snapshot)):
+                        trace_block = format_trace_block(trace)
+                        if trace_block:
+                            answer = append_agent_visual_trace(answer, trace)
 
                 transport_decision = await send_agent_answer_message(
                     bot,
