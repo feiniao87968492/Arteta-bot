@@ -62,7 +62,7 @@ def test_delete_user_profile_endpoint_clears_profile_json(monkeypatch, tmp_path)
     conn = sqlite3.connect(str(db_path))
     stored = conn.execute("SELECT profile_json FROM players WHERE group_id = ? AND user_id = ?", ("g1", "u1")).fetchone()[0]
     conn.close()
-    assert stored == "{}"
+    assert json.loads(stored) == {"_profile_cleared": True}
 
 
 def test_profile_edit_rejects_missing_baseline_or_conflicting_refresh(monkeypatch, tmp_path):

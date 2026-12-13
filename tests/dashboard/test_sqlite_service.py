@@ -125,6 +125,52 @@ def test_user_detail_uses_latest_profile_update_when_player_profile_is_empty(tmp
     assert detail["personality_profile"] == {"personality": "最新画像"}
 
 
+def test_history_profile_read_edit_clear_read_preserves_audit(tmp_path):
+    db_path = tmp_path / "arsenal_data.db"
+    _make_db(str(db_path))
+    original = {"personality": "稳重", "interests": ["摄影", "徒步"]}
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute("UPDATE players SET profile_json = '{}'")
+        conn.execute(
+            "INSERT INTO profile_updates VALUES (?, ?, ?, ?, ?, ?)",
+            ("u1", "g1", "{}", json.dumps(original), "legacy", "2026-05-23"),
+        )
+    service = SQLiteService(str(db_path))
+    baseline = service.get_user_detail("g1", "u1")["profile"]
+    assert baseline == original
+    submitted = dict(baseline, personality="热情")
+    saved = service.update_user_profile("g1", "u1", submitted, base_profile=baseline)
+    assert saved["profile"] == submitted
+    cleared = service.delete_user_profile("g1", "u1")
+    assert cleared["profile"] == {}
+    assert service.get_user_detail("g1", "u1")["profile"] == {}
+    with sqlite3.connect(str(db_path)) as conn:
+        history = conn.execute("SELECT old_profile, new_profile FROM profile_updates ORDER BY rowid").fetchall()
+    assert len(history) == 2
+    assert json.loads(history[-1][0]) == original
+    assert json.loads(history[-1][1]) == submitted
+    restored = service.update_user_profile("g1", "u1", {"interests": "音乐"}, base_profile={})
+    assert restored["profile"] == {"interests": "音乐"}
+    emptied = service.update_user_profile("g1", "u1", {}, base_profile=restored["profile"])
+    assert emptied["profile"] == {}
+    assert service.get_user_detail("g1", "u1")["profile"] == {}
+
+
+def test_clearing_history_only_user_does_not_resurrect_profile(tmp_path):
+    db_path = tmp_path / "arsenal_data.db"
+    _make_db(str(db_path))
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute("DELETE FROM players")
+        conn.execute(
+            "INSERT INTO profile_updates VALUES (?, ?, ?, ?, ?, ?)",
+            ("u1", "g1", "{}", '{"personality":"legacy"}', "legacy", "2026-05-23"),
+        )
+    service = SQLiteService(str(db_path))
+    assert service.get_user_detail("g1", "u1")["profile"] == {"personality": "legacy"}
+    assert service.delete_user_profile("g1", "u1")["profile"] == {}
+    assert service.get_user_detail("g1", "u1")["profile"] == {}
+
+
 def test_group_password_is_hashed_and_verified(tmp_path):
     db_path = tmp_path / "arsenal_data.db"
     _make_db(str(db_path))

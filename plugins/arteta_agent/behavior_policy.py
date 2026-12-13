@@ -29,6 +29,7 @@ FORBIDDEN_KEY_PARTS = (
 PROFILE_REFRESH_POLICY_BOUNDS = {
     "reply.profile_refresh.interval_seconds": (3600, 2592000),
     "reply.profile_refresh.cooldown_seconds": (60, 86400),
+    "reply.profile_refresh.group_cooldown_seconds": (60, 86400),
 }
 PROFILE_REFRESH_POLICY_KEYS = frozenset(PROFILE_REFRESH_POLICY_BOUNDS)
 
@@ -625,10 +626,7 @@ def parse_policy_value(value: str = "", value_json: str = "", key: str = ""):
         return False
     if lowered == "null":
         return None
-    if raw.isdigit() and key in (
-        "reply.profile_refresh.interval_seconds",
-        "reply.profile_refresh.cooldown_seconds",
-    ):
+    if raw.isdigit() and key in PROFILE_REFRESH_POLICY_KEYS:
         return int(raw)
     return raw
 

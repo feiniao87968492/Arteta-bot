@@ -2600,7 +2600,7 @@ async def handle_update_profile(bot: Bot, event: MessageEvent):
         await update_profile_cmd.finish("档案更新失败，请稍后重试。")
     if updated:
         await update_profile_cmd.finish("个人档案已更新，后续对话会采用新的画像。")
-    await update_profile_cmd.finish("档案暂未更新：冷却中，或暂时没有可用发言/有效分析结果。")
+    await update_profile_cmd.finish("档案暂未更新：本人或本群正在刷新/冷却，或暂时没有可用发言/新增内容，请稍后重试。")
 
 # bot 退出时清理 Playwright 浏览器
 @driver.on_shutdown

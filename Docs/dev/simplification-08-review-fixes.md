@@ -50,3 +50,21 @@ tool/permission/policy tests, and `tests/test_arteta_chat_commands.py`.
 Added focused regression coverage for target identity, contradictory fact
 confirmation, no-op updates, scalar replacement, missing-player display names,
 and production-created indexes.
+
+## Follow-up on head 48d21cc
+
+- Dashboard read/edit share the effective history-backed baseline. Intentional
+  clearing uses an internal marker without deleting audit history; lifecycle
+  tests cover read, edit, clear, read and a later explicit edit.
+- Legacy list fields survive string output; bounded affirmative interest
+  wrappers are recognized in generated and saved data. Negations and truncated
+  final fields do not earn fingerprints.
+- Explicit service errors are distinct from ineligibility in both command and
+  Agent paths. Provider/validation/database regressions assert unchanged data
+  and no successful history.
+- A SQLite group claim adds a protected shared cooldown and running lease to
+  the existing user claim. Independent worker/thread event loops demonstrate
+  concurrent-user rejection, group isolation and successful post-cooldown calls.
+- The older inventory finding quoted the main-branch AGENTS snapshot. This
+  branch already listed `profile_refresh_state`; inventories now also include
+  the new shared `profile_refresh_group_state` table.

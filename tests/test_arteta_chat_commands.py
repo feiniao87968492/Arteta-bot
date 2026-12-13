@@ -516,6 +516,49 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
         finally:
             restore_modules(previous)
 
+    def test_explicit_profile_command_distinguishes_service_failure_and_cooldown(self):
+        from plugins.arteta_agent.profile_refresh import ProfileRefreshError
+
+        arteta_chat, previous = load_arteta_chat_module()
+        try:
+            replies = []
+            outcome = [False]
+
+            class ReplyFinished(Exception):
+                pass
+
+            async def finish(message):
+                replies.append(message)
+                raise ReplyFinished()
+
+            async def player_data(*args):
+                return "青训生", 0
+
+            async def refresh(*args, **kwargs):
+                self.assertTrue(kwargs["explicit"])
+                if isinstance(outcome[0], Exception):
+                    raise outcome[0]
+                return outcome[0]
+
+            arteta_chat.update_profile_cmd.finish = finish
+            arteta_chat.get_player_data = player_data
+            arteta_chat.update_user_profile = refresh
+            event = arteta_chat.GroupMessageEvent()
+            event.group_id = "g1"
+            event.get_user_id = lambda: "u1"
+            event.sender = types.SimpleNamespace(card="球员", nickname="球员")
+            for value in (False, ProfileRefreshError("provider"), True):
+                outcome[0] = value
+                with self.assertRaises(ReplyFinished):
+                    asyncio.run(arteta_chat.handle_update_profile(None, event))
+            self.assertIn("本群", replies[0])
+            self.assertIn("冷却", replies[0])
+            self.assertIn("更新失败", replies[1])
+            self.assertNotIn("冷却", replies[1])
+            self.assertIn("已更新", replies[2])
+        finally:
+            restore_modules(previous)
+
     def test_can_clear_group_memory_allows_admin_in_group(self):
         arteta_chat, previous = load_arteta_chat_module()
         try:

@@ -195,7 +195,7 @@ class SQLiteService:
         if not self._table_exists(conn, "profile_updates"):
             return {}
         row = conn.execute(
-            "SELECT new_profile FROM profile_updates WHERE group_id = ? AND user_id = ? ORDER BY timestamp DESC LIMIT 1",
+            "SELECT new_profile FROM profile_updates WHERE group_id = ? AND user_id = ? ORDER BY timestamp DESC, rowid DESC LIMIT 1",
             (group_id, user_id),
         ).fetchone()
         if not row or not row[0]:
@@ -204,6 +204,17 @@ class SQLiteService:
             return json.loads(row[0])
         except ValueError:
             return {"raw": row[0]}
+
+    def _effective_profile(self, conn, group_id, user_id, raw_profile):
+        try:
+            profile = json.loads(raw_profile or "{}")
+        except (TypeError, ValueError):
+            return {"raw": raw_profile} if raw_profile else {}
+        if not isinstance(profile, dict):
+            return {}
+        if profile.get("_profile_cleared") is True:
+            return {}
+        return profile or self._latest_profile_update(conn, group_id, user_id)
 
     def get_user_detail(self, group_id: str, user_id: str) -> Dict[str, Any]:
         with self._connect() as conn:
@@ -242,14 +253,9 @@ class SQLiteService:
                     (group_id, user_id),
                 ).fetchall()
             user_dict = dict(user) if user else None
-            personality_profile = {}
-            if user_dict and user_dict.get("profile_json"):
-                try:
-                    personality_profile = json.loads(user_dict["profile_json"])
-                except ValueError:
-                    personality_profile = {"raw": user_dict["profile_json"]}
-            if not personality_profile:
-                personality_profile = self._latest_profile_update(conn, group_id, user_id)
+            personality_profile = self._effective_profile(
+                conn, group_id, user_id, user_dict.get("profile_json") if user_dict else None,
+            )
         detail = {
             "user_id": user_id,
             "current_nickname": user_dict.get("nickname", "") if user_dict else "",
@@ -381,28 +387,26 @@ class SQLiteService:
                 (group_id, user_id),
             ).fetchone()
             raw_profile = existing["profile_json"] if existing else None
-            old_profile = raw_profile or "{}"
-            try:
-                current_profile = json.loads(old_profile)
-            except (TypeError, ValueError):
-                current_profile = {}
+            current_profile = self._effective_profile(conn, group_id, user_id, raw_profile)
             if not isinstance(current_profile, dict):
                 current_profile = {}
+            old_profile = json.dumps(current_profile, ensure_ascii=False)
             merged_profile = self._merge_profile_update(
                 current_profile,
                 profile if isinstance(profile, dict) else {},
                 base_profile if isinstance(base_profile, dict) else None,
             )
             serialized = json.dumps(merged_profile, ensure_ascii=False)
+            stored_profile = serialized if merged_profile else '{"_profile_cleared": true}'
             if existing:
                 conn.execute(
                     "UPDATE players SET profile_json = ? WHERE group_id = ? AND user_id = ? AND profile_json IS ?",
-                    (serialized, group_id, user_id, raw_profile),
+                    (stored_profile, group_id, user_id, raw_profile),
                 )
             else:
                 conn.execute(
                     "INSERT INTO players (user_id, group_id, nickname, level, favorability, last_seen, profile_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (user_id, group_id, user_id, "青训生", 0, 0, serialized),
+                    (user_id, group_id, user_id, "青训生", 0, 0, stored_profile),
                 )
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS profile_updates ("
@@ -456,9 +460,18 @@ class SQLiteService:
 
     def delete_user_profile(self, group_id: str, user_id: str) -> Dict[str, Any]:
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT user_id FROM players WHERE group_id = ? AND user_id = ?", (group_id, user_id),
+            ).fetchone()
+            if not existing:
+                conn.execute(
+                    "INSERT INTO players (user_id, group_id, nickname, level, favorability, last_seen, profile_json) "
+                    "VALUES (?, ?, ?, '青训生', 0, 0, '{}')", (user_id, group_id, user_id),
+                )
             conn.execute(
                 "UPDATE players SET profile_json = ? WHERE group_id = ? AND user_id = ?",
-                ("{}", group_id, user_id),
+                ('{"_profile_cleared": true}', group_id, user_id),
             )
             conn.commit()
         return self.get_user_detail(group_id, user_id)

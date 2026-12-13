@@ -34,9 +34,9 @@ async def update_user_profile_by_llm(ctx: ToolContext, user_id: str = "", group_
             target_user, target_group, target_nick, level, favorability, explicit=True,
         )
     except Exception:
-        updated = False
+        return "档案刷新失败：服务或数据库暂时不可用，请稍后重试；未记录成功。"
     if not updated:
-        return "档案未更新：最近已尝试更新，或没有可用发言/有效分析结果。"
+        return "档案未更新：本人或本群正在刷新/冷却，或没有可用发言/新增内容，请稍后重试。"
     if target_user == str(ctx.user_id):
         return "已更新你在当前群的个人档案。"
     return "已更新目标用户在当前群的个人档案。"

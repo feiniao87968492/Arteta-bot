@@ -52,7 +52,7 @@ def register_tools() -> None:
         description=(
             "更新当前群的可持久化行为策略。只用于软行为偏好，不用于绕过权限。"
             "例如 emoji.enabled=false、progress.enabled=true、reply.profile_refresh.interval_seconds=86400、"
-            "reply.profile_refresh.cooldown_seconds=600、reply.default_detail_mode=expanded、"
+            "reply.profile_refresh.cooldown_seconds=600、reply.profile_refresh.group_cooldown_seconds=60、reply.default_detail_mode=expanded、"
             "tool.send_mood_emoji.disabled=true、render.reply_body={...}。"
         ),
         parameters={
@@ -60,7 +60,7 @@ def register_tools() -> None:
             "properties": {
                 "key": {
                     "type": "string",
-                    "description": "策略键；允许 emoji.*、progress.*、render.*、reply.*、trace.*、tool.* 这类软行为策略。画像频率可用 reply.profile_refresh.interval_seconds 和 reply.profile_refresh.cooldown_seconds",
+                    "description": "策略键；允许 emoji.*、progress.*、render.*、reply.*、trace.*、tool.* 这类软行为策略。画像频率可用 reply.profile_refresh.interval_seconds、reply.profile_refresh.cooldown_seconds 和 reply.profile_refresh.group_cooldown_seconds；仅管理员可修改画像频率",
                 },
                 "value": {
                     "type": "string",

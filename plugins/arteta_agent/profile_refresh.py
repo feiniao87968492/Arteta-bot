@@ -38,12 +38,17 @@ class ProfileRefreshPolicy:
     interval_seconds: int = 86400
     cooldown_seconds: int = 600
     explicit_cooldown_seconds: int = 60
+    group_cooldown_seconds: int = 60
     lease_seconds: int = 120
     max_messages: int = 20
     max_message_chars: int = 1000
     max_context_chars: int = 12000
     max_detection_chars: int = 2000
     max_fact_hashes: int = 32
+
+
+class ProfileRefreshError(RuntimeError):
+    pass
 
 
 def resolve_profile_refresh_policy(group_id, reader=None):
@@ -63,6 +68,7 @@ def resolve_profile_refresh_policy(group_id, reader=None):
     return ProfileRefreshPolicy(
         interval_seconds=seconds("interval_seconds", 86400, 3600, 2592000),
         cooldown_seconds=seconds("cooldown_seconds", 600, 60, 86400),
+        group_cooldown_seconds=seconds("group_cooldown_seconds", 60, 60, 86400),
     )
 
 
@@ -72,6 +78,8 @@ def parse_profile(raw):
     except (TypeError, ValueError):
         return {}
     if not isinstance(value, dict):
+        return {}
+    if value.get("_profile_cleared") is True:
         return {}
     if "nicknames" in value:
         value["nicknames"] = normalize_profile_nicknames(value.get("nicknames"))
@@ -146,7 +154,7 @@ def _meaningful_fact_details(messages, profile, policy):
                 match = re.fullmatch(pattern, clause, flags=re.I)
                 if not match:
                     continue
-                known_values = _profile_items(profile.get(field, ""))
+                known_values = _confirmed_items(profile.get(field, ""), field)
                 if field in SINGLE_VALUE_PROFILE_FIELDS:
                     known_values = {_normalized(profile.get(field, ""))}
                 fact_values = _profile_values(match.group(1)) if field == "interests" else [_normalized(match.group(1))]
@@ -211,6 +219,8 @@ def merge_profile(current, generated, now, message_count):
             value = value.strip()[:2000]
         if value:
             existing = updated.get(key)
+            if key != "nicknames" and isinstance(existing, list):
+                value = existing + ([] if value in existing else [value])
             if key != "nicknames" and isinstance(existing, str) and existing.strip():
                 existing = existing.strip()
                 if key in SINGLE_VALUE_PROFILE_FIELDS:
@@ -251,10 +261,30 @@ def _has_generated_update(current, generated):
     return False
 
 
-def _confirms_fact(generated_value, fact_value):
+def _confirmed_items(value, field=""):
+    if field == "interests":
+        candidates = value if isinstance(value, list) else [value]
+        safe_candidates = [
+            item for item in candidates if isinstance(item, str)
+            and not re.search(r"不喜欢|不爱|讨厌|并非|不是|不再|曾经|以前", item)
+        ]
+        items = set()
+        for item in safe_candidates:
+            items.update(_profile_items(item))
+    else:
+        items = _profile_items(value)
+    if field == "interests":
+        items = {
+            re.sub(r"^(?:喜欢|爱好是|爱好)", "", item, count=1)
+            for item in items
+        }
+    return items
+
+
+def _confirms_fact(generated_value, fact_value, field=""):
     if isinstance(generated_value, str) and _normalized(generated_value) == fact_value:
         return True
-    return fact_value in _profile_items(generated_value)
+    return fact_value in _confirmed_items(generated_value, field)
 
 
 def _failure_category(exc):
@@ -422,6 +452,23 @@ class ProfileRefreshService(object):
                     await db.commit()
                     return False
                 await db.execute(
+                    "INSERT OR IGNORE INTO profile_refresh_group_state (group_id) VALUES (?)", (group_id,),
+                )
+                async with db.execute(
+                    "SELECT last_attempt_at, lease_until FROM profile_refresh_group_state WHERE group_id = ?",
+                    (group_id,),
+                ) as cursor:
+                    group_state = await cursor.fetchone()
+                if group_state[1] > now or (
+                    group_state[0] and now - group_state[0] < self.policy.group_cooldown_seconds
+                ):
+                    await db.commit()
+                    return False
+                await db.execute(
+                    "UPDATE profile_refresh_group_state SET last_attempt_at = ?, lease_until = ?, attempt_token = ? "
+                    "WHERE group_id = ?", (now, now + self.policy.lease_seconds, token, group_id),
+                )
+                await db.execute(
                     "UPDATE profile_refresh_state SET last_attempt_at = CASE WHEN ? THEN last_attempt_at ELSE ? END, "
                     "last_explicit_attempt_at = CASE WHEN ? THEN ? ELSE last_explicit_attempt_at END, "
                     "lease_until = ?, attempt_token = ? "
@@ -436,6 +483,8 @@ class ProfileRefreshService(object):
                 await db.commit()
             generated = await generate(snapshot)
             finished_at = int(self.clock())
+            if not isinstance(generated, dict) or not any(generated.get(key) for key in PROFILE_FIELDS):
+                raise ValueError("profile response contains no usable fields")
             if not _has_generated_update(snapshot["profile"], generated):
                 return False
             updated = merge_profile(snapshot["profile"], generated, finished_at, snapshot["message_count"])
@@ -445,7 +494,7 @@ class ProfileRefreshService(object):
             accepted_facts = []
             for fingerprint, field, fact_value in snapshot["fact_details"]:
                 updated_value = updated.get(field, "")
-                if _confirms_fact(generated.get(field), fact_value) and _confirms_fact(updated_value, fact_value):
+                if _confirms_fact(generated.get(field), fact_value, field) and _confirms_fact(updated_value, fact_value, field):
                     accepted_facts.append(fingerprint)
             hashes = list(dict.fromkeys(
                 snapshot["state"]["fact_hashes"] + accepted_facts
@@ -482,6 +531,8 @@ class ProfileRefreshService(object):
                 "[Profile] refresh failed category=%s error_type=%s detail=%s",
                 _failure_category(exc), type(exc).__name__, _safe_failure_detail(exc),
             )
+            if explicit:
+                raise ProfileRefreshError("profile refresh failed: " + _failure_category(exc)) from None
             return False
         finally:
             if lease_claimed:
@@ -492,6 +543,10 @@ class ProfileRefreshService(object):
                             "WHERE user_id = ? AND group_id = ? AND attempt_token = ?",
                             (user_id, group_id, token),
                         )
+                        await db.execute(
+                            "UPDATE profile_refresh_group_state SET lease_until = 0, attempt_token = '' "
+                            "WHERE group_id = ? AND attempt_token = ?", (group_id, token),
+                        )
                         await db.commit()
                 except Exception as exc:
                     logger.warning(
@@ -501,6 +556,11 @@ class ProfileRefreshService(object):
 
     async def _ensure_schema(self, db):
         await db.execute(SCHEMA)
+        await db.execute(
+            "CREATE TABLE IF NOT EXISTS profile_refresh_group_state ("
+            "group_id TEXT PRIMARY KEY, last_attempt_at INTEGER NOT NULL DEFAULT 0, "
+            "lease_until INTEGER NOT NULL DEFAULT 0, attempt_token TEXT NOT NULL DEFAULT '')"
+        )
         async with db.execute("PRAGMA table_info(profile_refresh_state)") as cursor:
             columns = {row[1] for row in await cursor.fetchall()}
         if "last_explicit_attempt_at" not in columns:
