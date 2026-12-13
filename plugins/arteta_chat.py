@@ -799,6 +799,7 @@ def init_db_safely():
                  group_id TEXT NOT NULL,
                  message TEXT NOT NULL,
                  timestamp INTEGER NOT NULL)''')
+    c.execute("CREATE INDEX IF NOT EXISTS idx_messages_user_group_id ON messages(user_id, group_id, id)")
     # 迁移：添加 profile_json 列（存储人格画像 JSON）
     try:
         c.execute("ALTER TABLE players ADD COLUMN profile_json TEXT DEFAULT '{}'")
@@ -1100,7 +1101,7 @@ async def update_user_profile(user_id: str, group_id: str, nickname: str, level:
             "profile.analysis",
             PROFILE_ANALYSIS_PROMPT,
             variables={
-                "current_profile": snapshot["raw_profile"],
+                "current_profile": snapshot["prompt_profile"],
                 "count": len(rows),
                 "recent_messages": recent_messages,
                 "nickname": nickname,
@@ -1134,6 +1135,15 @@ async def update_user_profile(user_id: str, group_id: str, nickname: str, level:
         return value
 
     return await service.refresh(user_id, group_id, generate, explicit=explicit)
+
+
+async def update_user_profile_safely(user_id: str, group_id: str, nickname: str,
+                                     level: str, favorability: int):
+    try:
+        return await update_user_profile(user_id, group_id, nickname, level, favorability)
+    except Exception as exc:
+        logger.warning("[Profile] background refresh failed: %s", type(exc).__name__)
+        return False
 
 async def get_profile_section(user_id: str, group_id: str) -> str:
     """获取用户画像的 prompt 片段"""
@@ -2071,7 +2081,7 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
 
                 # 检查是否需要更新画像
                 if await should_update_profile(user_id, group_id):
-                    asyncio.create_task(update_user_profile(user_id, group_id, nickname, lvl, fav))
+                    asyncio.create_task(update_user_profile_safely(user_id, group_id, nickname, lvl, fav))
 
                 known_aliases = await get_known_aliases(user_id, group_id, nickname)
                 memory_store.add_memory(

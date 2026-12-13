@@ -8,6 +8,7 @@ import pytest
 from plugins.arteta_agent.profile_refresh import (
     ProfileRefreshPolicy,
     ProfileRefreshService,
+    SCHEMA,
     has_displayable_profile,
     merge_profile,
     meaningful_fact_hashes,
@@ -111,7 +112,8 @@ def test_daily_refresh_uses_existing_profile_timestamp_and_keeps_stored_profile(
 def test_meaningful_fact_refresh_records_success_and_deduplicates_fact(tmp_path):
     db_path = tmp_path / "profiles.db"
     make_db(db_path, {"personality": "谨慎"}, ["我叫张三"])
-    profile_service = service(db_path)
+    current = [NOW]
+    profile_service = service(db_path, clock=lambda: current[0])
     calls = []
 
     async def generate(snapshot):
@@ -119,7 +121,6 @@ def test_meaningful_fact_refresh_records_success_and_deduplicates_fact(tmp_path)
         return {"real_name": "张三"}
 
     assert asyncio.run(profile_service.refresh("u1", "g1", generate))
-    assert not asyncio.run(profile_service.eligible("u1", "g1"))
     assert len(calls) == 1
     connection = sqlite3.connect(str(db_path))
     stored_hashes = json.loads(connection.execute(
@@ -127,6 +128,8 @@ def test_meaningful_fact_refresh_records_success_and_deduplicates_fact(tmp_path)
     ).fetchone()[0])
     assert stored_hashes == meaningful_fact_hashes(["我叫张三"], {"personality": "谨慎"}, ProfileRefreshPolicy())
     connection.close()
+    current[0] += 601
+    assert not asyncio.run(profile_service.eligible("u1", "g1"))
 
 
 def test_unincorporated_fact_remains_eligible_after_cooldown(tmp_path):
@@ -213,7 +216,8 @@ def test_profile_prompt_context_is_bounded(tmp_path):
     assert asyncio.run(snapshot_service.refresh("u1", "g1", generate))
     assert len(snapshots[0]["rows"]) <= 5
     assert all(len(message) <= 20 for message, _ in snapshots[0]["rows"])
-    assert sum(len(message) for message, _ in snapshots[0]["rows"]) <= 70
+    assert sum(len(message) + 32 for message, _ in snapshots[0]["rows"]) + len(snapshots[0]["prompt_profile"]) <= 70
+    assert len(snapshots[0]["prompt_profile"]) <= 2
 
 
 def test_profile_refresh_policy_uses_common_policy_keys_and_rejects_bad_values(monkeypatch):
@@ -236,6 +240,10 @@ def test_profile_refresh_policy_uses_common_policy_keys_and_rejects_bad_values(m
         lambda group_id, key: {"value": "invalid"} if key.endswith("interval_seconds") else {},
     )
     assert resolve_profile_refresh_policy("g1").interval_seconds == 86400
+    failed = resolve_profile_refresh_policy(
+        "g1", reader=lambda group_id, key: (_ for _ in ()).throw(RuntimeError("policy unavailable")),
+    )
+    assert (failed.interval_seconds, failed.cooldown_seconds) == (86400, 600)
 
 
 def test_profile_refresh_policy_updates_use_shared_persisted_policy_store(tmp_path, monkeypatch):
@@ -294,6 +302,9 @@ def test_profile_refresh_merges_only_known_fields_and_limits_values():
     assert updated["message_count_at_update"] == 25
     assert "admin" not in updated
     assert merge_profile({"nicknames": ["旧别名", "重复"]}, {"nicknames": ["新别名", "重复"]}, NOW, 25)["nicknames"] == ["旧别名", "重复", "新别名"]
+    preserved = merge_profile({"background": "住在上海并在当地工作"}, {"background": "程序员"}, NOW, 25)
+    assert "住在上海并在当地工作" in preserved["background"]
+    assert "程序员" in preserved["background"]
     with pytest.raises(ValueError):
         merge_profile(current, {"admin": True}, NOW, 25)
 
@@ -301,6 +312,28 @@ def test_profile_refresh_merges_only_known_fields_and_limits_values():
 def test_profile_content_is_displayable_without_personality_field():
     assert has_displayable_profile({"real_name": "张三"})
     assert not has_displayable_profile({"personality": "", "real_name": ""})
+
+
+def test_large_legacy_profile_and_message_history_index(tmp_path):
+    import aiosqlite
+
+    db_path = tmp_path / "profiles.db"
+    make_db(db_path, {"personality": "开朗", "background": "背景信息" * 5000}, ["普通消息"])
+    profile_service = service(db_path)
+
+    async def read_snapshot():
+        async with aiosqlite.connect(str(db_path)) as db:
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_messages_user_group_id ON messages(user_id, group_id, id)")
+            await db.execute(SCHEMA)
+            snapshot = await profile_service._snapshot(db, "u1", "g1", NOW)
+            async with db.execute("PRAGMA index_list(messages)") as cursor:
+                index_names = [row[1] for row in await cursor.fetchall()]
+            return snapshot, index_names
+
+    snapshot, index_names = asyncio.run(read_snapshot())
+    assert len(snapshot["prompt_profile"]) <= 4000
+    assert isinstance(json.loads(snapshot["prompt_profile"]), dict)
+    assert "idx_messages_user_group_id" in index_names
 
 
 def test_explicit_refresh_can_create_missing_player_but_requires_saved_messages(tmp_path):

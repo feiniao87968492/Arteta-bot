@@ -1,6 +1,9 @@
 # Task 08 Review Follow-up
 
-This note tracks the 12 Sourcery findings reported against the initial PR head.
+This note tracks the initial 12 Sourcery findings and the follow-up review. The
+follow-up repeated several concerns and added bounded legacy-profile prompt
+context, profile-field preservation, per-user message-query indexing, and the
+database table inventory.
 
 | Finding | Resolution |
 | --- | --- |
@@ -16,6 +19,12 @@ This note tracks the 12 Sourcery findings reported against the initial PR head.
 | Fact deduplication assertion was masked by cooldown | The test asserts the persisted fingerprint set and a separate test proves omitted facts remain eligible after cooldown. |
 | Context bounds were not inspected by the test | An eligible refresh captures the provider snapshot and asserts count, per-message, and total-character bounds. |
 | Chatter fixture had fewer than five rows | The fixture now uses five chatter-only message rows and verifies they remain ineligible. |
+| Shorter model output discarded stored profile details | Existing nonempty string details are retained and new details are appended within a bounded merged field; existing aliases are kept before new unique aliases. |
+| Large legacy profiles exceeded the prompt context budget | The service constructs a valid bounded JSON profile subset using the context remaining after message excerpts; raw stored JSON remains untouched for conditional writes. |
+| Policy-store read errors prevented automatic eligibility | Each policy key read falls back to its validated default; service construction also logs and falls back if policy resolution fails. |
+| Eligibility scans lacked a useful message index | Create `idx_messages_user_group_id` on `(user_id, group_id, id)` idempotently in database initialization and the service schema. |
+| SQLite inventory omitted the new state table | Add `profile_refresh_state` purpose and columns to `Docs/dev/overview.md`. |
+| Detached background task could still leak an unexpected exception | Schedule through `update_user_profile_safely()`, which logs and absorbs unexpected task failures. |
 
 Verification for this follow-up: `tests/test_profile_refresh.py`, focused profile
 tool/permission/policy tests, and `tests/test_arteta_chat_commands.py`.

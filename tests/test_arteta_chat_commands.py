@@ -423,6 +423,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
                     result = await generate({
                         "rows": [("最近阿森纳怎么样", 1700000000)],
                         "raw_profile": "{}",
+                        "prompt_profile": "{}",
                         "message_count": 3,
                     })
                     return bool(explicit and result)

@@ -50,7 +50,10 @@ def resolve_profile_refresh_policy(group_id, reader=None):
         reader = get_group_policy
 
     def seconds(key, default, minimum, maximum):
-        value = reader(group_id, POLICY_PREFIX + key).get("value", default)
+        try:
+            value = reader(group_id, POLICY_PREFIX + key).get("value", default)
+        except Exception:
+            value = default
         if isinstance(value, bool) or not isinstance(value, int):
             return default
         return max(minimum, min(value, maximum))
@@ -146,15 +149,27 @@ def merge_profile(current, generated, now, message_count):
         if key == "nicknames":
             if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
                 continue
-            value = list(dict.fromkeys(
-                [item[:80].strip() for item in current.get(key, []) if isinstance(item, str) and item.strip()]
-                + [item[:80].strip() for item in value[:32] if item.strip()]
-            ))[:32]
+            existing = list(dict.fromkeys(
+                item.strip() for item in current.get(key, []) if isinstance(item, str) and item.strip()
+            ))
+            incoming = [item[:80].strip() for item in value[:32] if item.strip()]
+            value = existing + list(item for item in incoming if item not in existing)[:max(0, 32 - len(existing))]
         elif not isinstance(value, str):
             continue
         else:
             value = value.strip()[:2000]
         if value:
+            existing = updated.get(key)
+            if key != "nicknames" and isinstance(existing, str) and existing.strip():
+                existing = existing.strip()
+                if existing in value:
+                    pass
+                elif value in existing:
+                    value = existing
+                else:
+                    separator = "；"
+                    available = max(0, 4000 - len(existing) - len(separator))
+                    value = existing if not available else existing + separator + value[:available]
             updated[key] = value
             accepted = True
     if not accepted:
@@ -162,6 +177,41 @@ def merge_profile(current, generated, now, message_count):
     updated["last_profile_update"] = now
     updated["message_count_at_update"] = message_count
     return updated
+
+
+def _bounded_profile_json(profile, max_chars):
+    bounded = {}
+    for key in PROFILE_FIELDS:
+        value = profile.get(key)
+        if isinstance(value, str):
+            value = value.strip()
+            if not value:
+                continue
+            candidate = dict(bounded)
+            candidate[key] = value
+            if len(json.dumps(candidate, ensure_ascii=False)) <= max_chars:
+                bounded[key] = value
+                continue
+            low, high = 0, len(value)
+            while low < high:
+                middle = (low + high + 1) // 2
+                candidate[key] = value[:middle]
+                if len(json.dumps(candidate, ensure_ascii=False)) <= max_chars:
+                    low = middle
+                else:
+                    high = middle - 1
+            if low:
+                bounded[key] = value[:low]
+        elif isinstance(value, list):
+            items = [item[:80] for item in value[:32] if isinstance(item, str) and item.strip()]
+            for item in items:
+                candidate = dict(bounded)
+                candidate[key] = bounded.get(key, []) + [item]
+                if len(json.dumps(candidate, ensure_ascii=False)) > max_chars:
+                    break
+                bounded[key] = candidate[key]
+    serialized = json.dumps(bounded, ensure_ascii=False)
+    return serialized if len(serialized) <= max_chars else "{}"
 
 
 def has_displayable_profile(profile):
@@ -212,19 +262,23 @@ class ProfileRefreshService(object):
         bounded_rows = []
         budget = self.policy.max_context_chars
         for message, timestamp in rows:
-            message = str(message or "")[:min(self.policy.max_message_chars, budget)]
-            if not budget:
+            message_budget = budget - 32
+            if message_budget <= 0:
                 break
+            message = str(message or "")[:min(self.policy.max_message_chars, message_budget)]
             bounded_rows.append((message, timestamp))
-            budget -= len(message)
+            budget -= len(message) + 32
         profile = parse_profile(player[0])
         try:
             stored_hashes = json.loads(state[3])
         except (TypeError, ValueError):
             stored_hashes = []
         hashes = [item for item in stored_hashes if isinstance(item, str)] if isinstance(stored_hashes, list) else []
+        message_chars = sum(len(message) + 32 for message, _ in bounded_rows)
+        profile_budget = min(4000, max(2, self.policy.max_context_chars - message_chars))
         return {
             "raw_profile": player[0], "profile": profile, "rows": bounded_rows,
+            "prompt_profile": _bounded_profile_json(profile, profile_budget),
             "state": dict(zip(
                 ("observed_at", "last_attempt_at", "last_success_at", "fact_hashes", "lease_until"),
                 (state[0], state[1], state[2], hashes[-self.policy.max_fact_hashes:], state[4]),
@@ -234,6 +288,7 @@ class ProfileRefreshService(object):
 
     async def eligible(self, user_id, group_id, explicit=False):
         async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_messages_user_group_id ON messages(user_id, group_id, id)")
             await db.execute(SCHEMA)
             snapshot = await self._snapshot(db, user_id, group_id, int(self.clock()))
             await db.commit()
@@ -245,6 +300,7 @@ class ProfileRefreshService(object):
         lease_claimed = False
         try:
             async with aiosqlite.connect(self.db_path) as db:
+                await db.execute("CREATE INDEX IF NOT EXISTS idx_messages_user_group_id ON messages(user_id, group_id, id)")
                 await db.execute(SCHEMA)
                 await db.execute("BEGIN IMMEDIATE")
                 snapshot = await self._snapshot(db, user_id, group_id, now, create_missing=explicit)
