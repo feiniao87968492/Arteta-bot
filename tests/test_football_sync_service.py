@@ -1,0 +1,337 @@
+import asyncio
+import ast
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from test_arteta_football_news import FakeFootballNewsCollection, load_module
+from plugins.arteta_football_intelligence.scheduler import register_scheduled_jobs
+
+
+NOW = int(time.time())
+SOURCE = {
+    "name": "fixture", "source": "新浪体育",
+    "url": "https://example.com/news", "base_url": "https://example.com",
+    "category": "premier_league", "max_items": 10,
+}
+
+
+async def fetch_news(source):
+    return '<a href="/arsenal.html">阿森纳继续追逐英超冠军</a>'
+
+
+def event(user_id):
+    return SimpleNamespace(get_user_id=lambda: user_id)
+
+
+def args(text=""):
+    return SimpleNamespace(extract_plain_text=lambda: text)
+
+
+def make_service(module, tmp_path, chroma_store=None, fetcher=fetch_news):
+    sqlite_store = module.FootballNewsSQLiteStore(str(tmp_path / "news.db"))
+    sqlite_store.initialize()
+    if chroma_store is None:
+        chroma_store = module.FootballNewsChromaStore(collection=FakeFootballNewsCollection())
+    service = module.build_sync_service([SOURCE], sqlite_store, chroma_store, fetcher)
+    module._default_sync_service = service
+    return service
+
+
+def test_old_sync_names_share_one_handler_and_chat_no_longer_shadows_it():
+    module = load_module()
+    matcher = module.sync_football_intelligence_cmd
+    assert matcher.name == "同步足球情报"
+    assert {"刷新情报", "刷新足球新闻", "足球新闻刷新"} <= matcher.options["aliases"]
+    assert matcher.handlers == [module.handle_sync_football_intelligence]
+    assert module.refresh_football_news_cmd is matcher
+    assert module.handle_refresh_football_news is module.handle_sync_football_intelligence
+    chat = Path(__file__).resolve().parents[1] / "plugins" / "arteta_chat.py"
+    tree = ast.parse(chat.read_text(encoding="utf-8"))
+    registrations = [
+        node.args[0].value for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        and node.func.id == "on_command" and node.args
+        and isinstance(node.args[0], ast.Constant)
+    ]
+    assert "刷新情报" not in registrations
+
+
+@pytest.mark.parametrize("user_id, text, expected", [
+    ("ordinary", "", "只有教练组"),
+    ("ordinary", "rebuild", "只有教练组"),
+    ("2648955710", "rebuild", "不接受参数"),
+])
+def test_sync_denies_unauthorized_users_and_maintenance_arguments(monkeypatch, user_id, text, expected):
+    module = load_module()
+
+    async def unexpected_sync(*unused):
+        pytest.fail("rejected command must not sync")
+
+    monkeypatch.setattr(module, "run_default_sync", unexpected_sync)
+    asyncio.run(module.handle_sync_football_intelligence(None, event(user_id), args(text)))
+    assert len(module.sync_football_intelligence_cmd.messages) == 1
+    assert expected in module.sync_football_intelligence_cmd.messages[0]
+
+
+def test_manual_and_both_schedules_share_service_and_run_history(tmp_path):
+    module = load_module()
+    service = make_service(module, tmp_path)
+
+    async def run_commands():
+        await module.handle_sync_football_intelligence(None, event(module.ADMIN_QQ), args())
+        assert service.sqlite_store.latest_sync_run()["job_type"] == "manual"
+        await module.football_news_morning_job()
+        assert service.sqlite_store.latest_sync_run()["job_type"] == "morning"
+        await module.football_news_evening_job()
+        assert service.sqlite_store.latest_sync_run()["job_type"] == "evening"
+
+    asyncio.run(run_commands())
+    assert module.get_default_sync_service() is service
+    assert service.sqlite_store.count_news_items() == 1
+    assert service.sqlite_store.latest_sync_run()["status"] == "success"
+    assert "新增：1" in module.sync_football_intelligence_cmd.messages[-1]
+
+
+def test_disabled_schedules_do_not_open_stores(monkeypatch):
+    module = load_module()
+    monkeypatch.setattr(module, "FOOTBALL_NEWS_ENABLED", False)
+    monkeypatch.setattr(module, "get_default_sync_service", lambda: pytest.fail("disabled job opened stores"))
+    asyncio.run(module.football_news_morning_job())
+    asyncio.run(module.football_news_evening_job())
+
+
+@pytest.mark.parametrize("action", ["status", "retry", "rebuild", "状态", "重试", "重建"])
+def test_maintenance_rejects_non_admin_before_any_store_access(monkeypatch, action):
+    module = load_module()
+    monkeypatch.setattr(module, "get_default_sync_service", lambda: pytest.fail("unauthorized vector access"))
+    monkeypatch.setattr(module, "get_default_sqlite_store", lambda: pytest.fail("unauthorized SQLite access"))
+    with pytest.raises(PermissionError):
+        asyncio.run(module.run_football_maintenance(action, "ordinary"))
+
+
+@pytest.mark.parametrize("action", ["", "delete", "rebuild all", "retry 999999", "status; DROP TABLE", "../config"])
+def test_maintenance_rejects_unknown_or_extra_arguments_before_store_access(monkeypatch, action):
+    module = load_module()
+    monkeypatch.setattr(module, "get_default_sync_service", lambda: pytest.fail("invalid action opened stores"))
+    with pytest.raises(ValueError, match="用法"):
+        asyncio.run(module.run_football_maintenance(action, module.ADMIN_QQ))
+
+
+@pytest.mark.parametrize("handler_name, matcher_name", [
+    ("handle_football_intelligence_status", "football_intelligence_status_cmd"),
+    ("handle_retry_football_index", "retry_football_index_cmd"),
+    ("handle_rebuild_football_index", "rebuild_football_index_cmd"),
+])
+def test_legacy_maintenance_adapters_enforce_same_admin_boundary(handler_name, matcher_name):
+    module = load_module()
+    asyncio.run(getattr(module, handler_name)(None, event("ordinary")))
+    assert getattr(module, matcher_name).messages == ["只有教练组可以维护足球情报。"]
+
+
+def test_status_works_without_chroma_and_does_not_claim_failed_run_succeeded(monkeypatch, tmp_path):
+    module = load_module()
+    service = make_service(module, tmp_path)
+    run = service.sqlite_store.start_sync_run("manual", "failed-run", now=NOW)
+    run.status = "failed"
+    service.sqlite_store.finish_sync_run(run, now=NOW)
+    monkeypatch.setattr(module, "get_default_sqlite_store", lambda: service.sqlite_store)
+    monkeypatch.setattr(module, "get_default_sync_service", lambda: pytest.fail("status initialized Chroma"))
+    text = asyncio.run(module.run_football_maintenance("状态", module.ADMIN_QQ))
+    assert "任务状态：failed" in text
+    assert "最近任务时间" in text
+    assert "最后成功时间" not in text
+
+
+def test_failed_index_survives_dedupe_then_retry_and_rebuild_preserve_sqlite(tmp_path):
+    module = load_module()
+
+    class RecoveringChroma(object):
+        failing = True
+
+        def __init__(self):
+            self.items = {}
+
+        def add_item(self, item):
+            if self.failing:
+                raise RuntimeError("index unavailable")
+            self.items[item.content_hash] = item
+
+        def add_digest(self, items, fetched_at):
+            pass
+
+        def delete_ids(self, ids):
+            pass
+
+    chroma = RecoveringChroma()
+    service = make_service(module, tmp_path, chroma)
+    first = asyncio.run(service.run_sync(now=NOW))
+    assert first.failed_index_items == 1
+    assert first.run.status == "partial"
+    assert "索引失败：1" in module.format_sync_result(first)
+    old_row = service.sqlite_store.list_recent_items(90, now=NOW)[0]
+    second = asyncio.run(service.run_sync(now=NOW + 60))
+    assert second.duplicate_items == 1
+    assert service.sqlite_store.count_items_by_index_status("failed") == 1
+    assert "失败 1" in asyncio.run(module.run_football_maintenance("retry", module.ADMIN_QQ))
+    chroma.failing = False
+    assert "修复 1" in asyncio.run(module.run_football_maintenance("重试", module.ADMIN_QQ))
+    assert "重建 1" in asyncio.run(module.run_football_maintenance("rebuild", module.ADMIN_QQ))
+    row = service.sqlite_store.list_recent_items(90, now=NOW + 60)[0]
+    for key in ("id", "chroma_id", "content_hash", "title", "url", "fetched_at"):
+        assert row[key] == old_row[key]
+    assert row["index_status"] == "ready"
+    assert service.sqlite_store.count_news_items() == 1
+
+
+def test_manual_failure_is_reported_without_leaking_exception(monkeypatch):
+    module = load_module()
+
+    async def fail_sync():
+        raise RuntimeError("internal details")
+
+    monkeypatch.setattr(module, "run_default_sync", fail_sync)
+    asyncio.run(module.handle_sync_football_intelligence(None, event(module.ADMIN_QQ), args()))
+    assert module.sync_football_intelligence_cmd.messages[-1] == "足球情报同步失败，请检查日志。"
+
+
+def test_sync_and_index_maintenance_cannot_overlap(tmp_path):
+    module = load_module()
+
+    async def run_overlapping():
+        started = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def slow_fetch(source):
+            started.set()
+            await finish.wait()
+            return await fetch_news(source)
+
+        service = make_service(module, tmp_path, fetcher=slow_fetch)
+        first_task = asyncio.create_task(module.run_default_sync("manual"))
+        await started.wait()
+        second = await module.run_default_sync("morning")
+        assert second.run.status == "skipped"
+        assert "已有任务" in module.format_sync_result(second)
+        assert "正在运行" in await module.run_football_maintenance("retry", module.ADMIN_QQ)
+        finish.set()
+        first = await first_task
+        assert first.run.status == "success"
+        assert service.sqlite_store.count_news_items() == 1
+
+    asyncio.run(run_overlapping())
+
+
+def test_cancelled_sync_records_failure_and_releases_lock(tmp_path):
+    module = load_module()
+
+    async def run_cancellation():
+        started = asyncio.Event()
+
+        async def cancelled_fetch(source):
+            started.set()
+            await asyncio.Event().wait()
+
+        service = make_service(module, tmp_path, fetcher=cancelled_fetch)
+        task = asyncio.create_task(service.run_sync())
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert service.sqlite_store.latest_sync_run()["status"] == "failed"
+        assert await service.maintain_index("retry") == {"attempted": 0, "repaired": 0, "failed": 0}
+
+    asyncio.run(run_cancellation())
+
+
+def test_all_sources_failing_records_failed_run_and_preserves_existing_items(tmp_path):
+    module = load_module()
+
+    async def failed_fetch(source):
+        raise RuntimeError("source offline")
+
+    service = make_service(module, tmp_path)
+    asyncio.run(service.run_sync(now=NOW))
+    original = service.sqlite_store.list_recent_items(90, now=NOW)
+    service.discover = module.build_sync_service(
+        [SOURCE], service.sqlite_store, service.chroma_store, failed_fetch,
+    ).discover
+    result = asyncio.run(service.run_sync(now=NOW + 60))
+    assert result.run.status == "failed"
+    assert result.run.failed_source_count == 1
+    assert "同步失败" in module.format_sync_result(result)
+    assert service.sqlite_store.list_recent_items(90, now=NOW + 60) == original
+
+
+def test_digest_failure_keeps_news_and_reports_partial_result(tmp_path):
+    module = load_module()
+    service = make_service(module, tmp_path)
+
+    def fail_digest(*unused):
+        raise RuntimeError("digest unavailable")
+
+    service.chroma_store.add_digest = fail_digest
+    result = asyncio.run(service.run_sync(now=NOW))
+    assert result.run.status == "partial"
+    assert result.digest_warning
+    assert service.sqlite_store.count_items_by_index_status("ready") == 1
+    assert "总览写入失败" in module.format_sync_result(result)
+
+
+def test_cleanup_vector_failure_keeps_expired_sqlite_for_retry(tmp_path):
+    module = load_module()
+    service = make_service(module, tmp_path)
+    old_time = NOW - 91 * 86400
+    old = module.NewsItem(
+        "阿森纳旧新闻保留", "https://example.com/old", "新浪体育",
+        "premier_league", "历史数据", old_time, old_time,
+    ).with_hash()
+    service.sqlite_store.insert_item(old, "legacy-chroma-id")
+
+    def fail_delete(ids):
+        raise RuntimeError("vector cleanup unavailable")
+
+    service.chroma_store.delete_ids = fail_delete
+    result = asyncio.run(service.run_sync(now=NOW))
+    assert result.run.status == "partial"
+    assert result.cleanup_warning
+    assert result.cleanup_deleted == 0
+    assert service.sqlite_store.count_news_items() == 2
+    service.chroma_store.delete_ids = lambda ids: None
+    result = asyncio.run(service.run_sync(now=NOW + 60))
+    assert result.cleanup_deleted == 1
+    assert service.sqlite_store.count_news_items() == 1
+
+
+def test_configured_scheduler_reuses_one_service_for_both_jobs():
+    jobs = {}
+    factory_calls = []
+    sync_calls = []
+
+    class Scheduler(object):
+        def scheduled_job(self, *unused, **options):
+            def decorate(function):
+                jobs[options["id"]] = (function, options)
+                return function
+            return decorate
+
+    class Service(object):
+        async def run_sync(self, job_type):
+            sync_calls.append(job_type)
+
+    def factory():
+        factory_calls.append(True)
+        return Service()
+
+    settings = SimpleNamespace(
+        enabled=True, deep_sync_cron="15 6 * * *",
+        incremental_sync_cron="15 18 * * *", timezone="Asia/Shanghai",
+    )
+    assert len(register_scheduled_jobs(Scheduler(), factory, settings)) == 2
+    for job, options in jobs.values():
+        asyncio.run(job())
+        assert options["timezone"] == settings.timezone
+    assert factory_calls == [True]
+    assert sync_calls == ["deep", "incremental"]

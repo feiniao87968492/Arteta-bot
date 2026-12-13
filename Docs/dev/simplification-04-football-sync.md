@@ -1,0 +1,117 @@
+# 任务 04：统一足球情报同步与维护入口
+
+## 发散检查与收敛范围
+
+原有“刷新情报”直接清空聊天战术缓存、请求战术报告并渲染战术板，没有管理员校验；
+“刷新足球新闻”和“同步足球情报”分别注册、重复权限与异常处理，但都抓取同一批门户源。
+另有未接入默认门户任务的 `FootballSyncOrchestrator`，重复实现同步、入库和失败统计。
+维护命令分别直接操作 SQLite/Chroma，手动任务与早晚定时任务没有共享互斥。
+
+本轮将抓取、写事实、写向量、去重、审计与失败处理收敛至一个 `FootballSyncService`。
+门户解析和结构化候选转换作为来源适配器，保留原来的来源、分类配额、内容哈希、URL、
+Chroma collection 名称与 ID 规则；不改写既有记录，不新增配置或迁移版本。
+结构化写透仍复用已有 `FootballIngestionService`，没有另造入库链路。
+
+相邻能力纳入本轮：维护动作白名单、管理员硬边界、状态查询不依赖 Chroma、同步互斥、
+失败与取消的运行记录、失败索引的显式修复、清理失败后的重试。
+暂不扩展来源、联网工具、Agent 权限、Behavior Policy、Dashboard 开关或生产定时计划；
+同步和索引维护属于管理员动作，不将其开放给普通用户或 Agent 的安全读取工具。
+
+## 用户入口和权限
+
+规范同步命令：`同步足球情报`，不接受额外参数。
+
+以下名称由同一个 NoneBot matcher、同一个 handler 处理：
+
+- `刷新情报`
+- `刷新足球新闻`
+- `足球新闻刷新`
+- `同步足球情报`（保留已有斜线别名）
+
+这些入口都只允许既有 `ADMIN_QQ` 对应的全局管理员。普通群管理员和群主没有自动获得
+全局数据库写入权限。原来公开的“刷新情报”现在也执行相同的权限校验，不再清空战术缓存、
+请求聊天战术报告或生成旧战术板。这是本轮有意的行为变化；聊天内部的战术报告 TTL 不变。
+
+维护统一使用 `足球情报维护 <action>`：
+
+| action | 中文等价名称 | 行为 |
+| --- | --- | --- |
+| `status` | `状态` | 读取 SQLite 最近运行状态与索引计数 |
+| `retry` | `重试` | 按既有限额修复 pending/failed 向量索引 |
+| `rebuild` | `重建` | 按既有时间窗口从 SQLite 重新建立向量索引 |
+
+动作先校验管理员身份，再校验完整参数白名单，之后才打开存储。不接受额外参数、路径、
+SQL、任意方法名或删除动作。`run_football_maintenance` 自身执行校验，不能绕过 matcher
+直接进入维护调度。
+
+旧 `足球情报同步状态`、`重试足球索引`、`重建足球新闻索引` 保留为固定动作适配器；
+它们全部调用统一维护调度。`status` 不初始化 Chroma，索引不可用时仍可检查事实库。
+维护异常在边界统一处理，不向聊天回显内部异常细节。
+
+## 服务和调度
+
+- `sync_service.py::FootballSyncService` 是唯一同步执行循环，复用 `FootballIngestionService`。
+- `arteta_football_news.py::build_sync_service` 提供门户来源解析和配额适配。
+- `sync_football_news(...)` 保留已有显式存储调用 API，委托相同服务，方便离线调用和验证。
+- `get_default_sync_service()` 延迟创建并缓存运行时服务，手动、早晨、傍晚任务共享实例和锁。
+- 原 `FootballSyncOrchestrator` 仅作结构化来源适配，保留 `FootballSyncRun` 返回 API；
+  没有显式 request 时从现有 source config 的 topic packs 生成请求，定时调用不再空转。
+- 可选 `register_scheduled_jobs` 对两种任务复用一个 factory 实例，并传递已有 timezone。
+  默认门户 cron 时间、任务 ID 与 `FOOTBALL_NEWS_ENABLED` 行为不变；该开关仍只控制定时同步。
+
+重复触发同步返回 skipped，不创建并发抓取或覆盖正在运行的记录。retry/rebuild 与同步
+共享互斥；status 为只读，允许在同步中查询。此锁只覆盖同一服务实例、同一 Bot 进程，
+不是多进程分布式锁；显式传入存储的离线 API 由调用方负责避免同时操作生产库。
+
+## 数据保全和失败路径
+
+SQLite 仍为事实源，先插入 pending，再写向量，成功后标 ready；Chroma 写失败标 failed，
+保留新闻原文。去重不反复插入失败记录，管理员可用 retry 显式修复；rebuild 不清空 SQLite，
+不删除整个 collection，仍使用既有重建窗口和 ID。失败重试次数和重建范围沿用旧实现。
+
+每轮将 manual/morning/evening、来源计数、新增、重复和错误摘要写入已有
+`football_sync_runs`。同一秒的多轮任务按 SQLite rowid 决定最近一轮。
+所有源失败显示失败；索引、总览或清理失败显示部分完成，保留可继续修复的数据；
+单源失败继续处理其它来源并显示失败源数。任务取消仍记录失败并释放锁。
+状态中的失败/运行中任务使用“最近任务时间”，不会标为“最后成功时间”。
+
+门户原有 90 天保留周期不变。清理先列出过期 ID，再删除 Chroma，最后删除 SQLite；
+Chroma 删除失败时保留过期事实记录，下一轮可重新尝试。SQLite 删除阶段失败时仍保留事实，
+需要时可从事实重建索引。没有进行历史数据清空、运行时数据修改或 ECS 部署。
+
+## 验证与并发协作
+
+新增 `tests/test_football_sync_service.py` 覆盖：
+
+- 旧名称共用 matcher/handler、聊天模块不再抢占“刷新情报”、非管理员拒绝与参数白名单；
+- 新旧维护入口的权限、Chroma 不可用时的 SQLite 状态、失败任务时间标识；
+- 手动与定时共用服务和审计、关闭定时任务、配置化调度复用实例及 timezone；
+- 并发同步/维护拒绝、取消后的失败审计及解锁；
+- 全源失败保留事实、向量失败与去重、retry/rebuild 后旧 ID/原文/时间不变；
+- 总览失败降级、清理失败保留旧事实并在下一轮修复。
+
+定向回归命令：
+
+```text
+python -m pytest tests/test_football_sync_service.py tests/test_arteta_football_news.py tests/test_football_intelligence_orchestrator.py tests/test_football_intelligence_storage.py -q
+python -m pytest tests -q -k "football_intelligence or football_sync_service or arteta_football_news"
+```
+
+Python 3.8 AST 检查覆盖本轮所有修改的 Python 文件及整个 football intelligence 包。
+实际运行 Python 为本机 3.10；AST 检查不替代 Python 3.8 上的依赖安装验证。
+验证使用临时 SQLite 与假 Chroma collection，不请求真实足球网站，不向 QQ 发消息。
+
+本轮实际结果：足球范围筛选回归 `100 passed`；Python 3.8 AST `30 files passed`；
+空配置、真实 NoneBot 和 APScheduler 加载足球插件成功，规范 matcher 仅注册一个 handler。
+未进行 NapCat/QQ 联调或持续运行 `python bot.py`，避免接入真实运行时和发送消息。
+
+额外单跑 `python -m pytest tests/test_arteta_chat_commands.py -q` 时出现 27 项导入失败：
+该文件的 `behavior_policy` stub 缺少 `get_group_policy`，导致 `response.contract` 导入失败。
+用 `git show HEAD:plugins/arteta_chat.py` 取得本任务修改前源码，在内存替换相同测试 loader
+后重跑同一文件，仍为相同的 `27 failed`，确认这不是本次删除旧 matcher 导致的回归。
+该独立运行结果需与完整测试集合中的既知 memory/render stub 失败分别记录；
+本任务不修改这些共享测试或渲染实现，也不将其记作足球测试通过。
+
+共享文件只改 `plugins/arteta_chat.py` 的旧 matcher 与 handler，共删除 16 行。
+协调器合并其它聊天/渲染任务时应保留此删除，不重新引入同名 matcher；
+帮助菜单或总命令目录由协调器统一更新为规范入口。本任务未修改共享帮助文件。

@@ -9,7 +9,7 @@ def format_sync_status(sqlite_store) -> str:
     finished_text = datetime.fromtimestamp(finished_at).strftime("%Y-%m-%d %H:%M:%S") if finished_at else "未知"
     lines = [
         "足球情报同步状态",
-        "最后成功时间：%s" % finished_text,
+        "%s：%s" % ("最后成功时间" if latest.get("status") == "success" else "最近任务时间", finished_text),
         "最后任务类型：%s" % (latest.get("job_type") or "unknown"),
         "任务状态：%s" % (latest.get("status") or "unknown"),
         "搜索主题数：%s" % int(latest.get("query_count") or 0),
@@ -30,6 +30,13 @@ def register_scheduled_jobs(scheduler, orchestrator_factory, settings):
     if not getattr(settings, "enabled", False):
         return []
     jobs = []
+    service = None
+
+    def get_service():
+        nonlocal service
+        if service is None:
+            service = orchestrator_factory()
+        return service
 
     def add_job(job_id, cron_text, job_type):
         fields = str(cron_text or "").split()
@@ -45,11 +52,11 @@ def register_scheduled_jobs(scheduler, orchestrator_factory, settings):
             month=month,
             day_of_week=day_of_week,
             id=job_id,
+            timezone=getattr(settings, "timezone", "Asia/Shanghai"),
             misfire_grace_time=300,
         )
         async def _job():
-            orchestrator = orchestrator_factory()
-            await orchestrator.run_sync(job_type)
+            await get_service().run_sync(job_type)
 
         jobs.append(job_id)
 

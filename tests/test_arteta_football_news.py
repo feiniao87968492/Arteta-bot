@@ -18,22 +18,36 @@ def load_module():
     nonebot = types.ModuleType("nonebot")
 
     class DummyMatcher(object):
+        def __init__(self, name, **options):
+            self.name = name
+            self.options = options
+            self.handlers = []
+            self.messages = []
+
         def handle(self):
             def decorator(func):
+                self.handlers.append(func)
                 return func
             return decorator
+
+        async def send(self, message):
+            self.messages.append(message)
+
+        async def finish(self, message):
+            self.messages.append(message)
 
     class DummyDriver(object):
         def __init__(self):
             self.config = types.SimpleNamespace(dict=lambda: {}, model_dump=lambda: {})
 
-    nonebot.on_command = lambda *args, **kwargs: DummyMatcher()
+    nonebot.on_command = lambda name, **kwargs: DummyMatcher(name, **kwargs)
     nonebot.get_driver = lambda: DummyDriver()
     remember("nonebot", nonebot)
 
     adapter = types.ModuleType("nonebot.adapters.onebot.v11")
     adapter.Bot = object
     adapter.GroupMessageEvent = object
+    adapter.Message = object
     remember("nonebot.adapters.onebot.v11", adapter)
 
     params = types.ModuleType("nonebot.params")

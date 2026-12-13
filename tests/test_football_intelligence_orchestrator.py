@@ -89,3 +89,16 @@ def test_orchestrator_rejects_concurrent_sync_run(tmp_path):
     assert first.status == "success"
     assert second.status == "skipped"
     assert "already running" in second.error_summary
+
+
+def test_orchestrator_default_requests_use_existing_topic_packs(tmp_path):
+    source = StaticSource("official", [_candidate()])
+    orchestrator, store = _orchestrator(tmp_path, [source])
+
+    result = asyncio.run(orchestrator.run_sync("deep", now=1780000000))
+
+    assert result.status == "success"
+    assert result.query_count == sum(len(pack.queries) for pack in orchestrator.source_config.topic_packs)
+    assert result.inserted_count == 1
+    assert result.duplicate_count == result.query_count - 1
+    assert store.count_news_items() == 1

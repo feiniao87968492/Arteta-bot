@@ -163,6 +163,19 @@ class FootballNewsSQLiteStore(object):
         finally:
             conn.close()
 
+    def list_expired_chroma_ids(self, days: int, now: Optional[int] = None) -> List[str]:
+        current = int(now or time.time())
+        cutoff = current - int(days) * 86400
+        conn = sqlite3.connect(self.db_path)
+        try:
+            rows = conn.execute(
+                "SELECT chroma_id FROM football_news_items WHERE fetched_at < ? ORDER BY fetched_at ASC",
+                (cutoff,),
+            ).fetchall()
+            return [row[0] for row in rows]
+        finally:
+            conn.close()
+
     def delete_older_than(self, days: int, now: Optional[int] = None) -> List[str]:
         current = int(now or time.time())
         cutoff = current - int(days) * 86400
@@ -241,7 +254,7 @@ class FootballNewsSQLiteStore(object):
                 """
                 SELECT *
                 FROM football_sync_runs
-                ORDER BY started_at DESC
+                ORDER BY started_at DESC, rowid DESC
                 LIMIT 1
                 """
             ).fetchone()
