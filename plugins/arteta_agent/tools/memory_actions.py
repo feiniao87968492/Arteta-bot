@@ -1,12 +1,7 @@
 from ..context import ToolContext
+from .. import management
 from ..registry import ToolSpec, ensure_tool
 from ..ui_preferences import detect_phrase_style_preference, set_phrase_preference
-
-
-def _get_arteta_chat():
-    from plugins import arteta_chat
-
-    return arteta_chat
 
 
 def _get_arteta_memory():
@@ -16,8 +11,7 @@ def _get_arteta_memory():
 
 
 def clear_group_memory(ctx: ToolContext, group_id: str = "") -> str:
-    target_group = str(group_id or ctx.group_id)
-    return _get_arteta_chat().clear_group_memory_for_group(target_group)
+    return management.clear_group_memory(ctx, group_id)
 
 
 def remember_user_preference(ctx: ToolContext, memory: str) -> str:
@@ -42,7 +36,7 @@ def remember_user_preference(ctx: ToolContext, memory: str) -> str:
 def register_tools() -> None:
     ensure_tool(ToolSpec(
         name="clear_group_memory",
-        description="清空当前群或指定群的长期对话记忆。会删除状态，必须用户确认后执行。",
+        description="清空当前群或指定群的长期对话记忆。仅管理员可请求，必须二次确认后执行并审计。",
         parameters={
             "type": "object",
             "properties": {
@@ -51,7 +45,7 @@ def register_tools() -> None:
             "required": [],
         },
         handler=clear_group_memory,
-        permission="confirm_write",
+        permission="admin_action",
         category="memory",
         timeout_seconds=30.0,
     ))

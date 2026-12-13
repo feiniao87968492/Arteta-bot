@@ -73,9 +73,10 @@ class BuildHelpTextTests(unittest.TestCase):
             text = arteta_help.build_help_text()
 
             self.assertIn(
-                "clear/清除记忆/清空记忆：清空当前群的长期对话记忆（仅管理员）。",
+                "clear/清除记忆/清空记忆：管理员确认后清空当前群的长期对话记忆。",
                 text,
             )
+            self.assertIn("确认/确认执行/confirm [ID]", text)
         finally:
             restore_modules(previous)
 

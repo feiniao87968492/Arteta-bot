@@ -5,8 +5,9 @@ import time
 
 from .audit import record_tool_audit
 from .context import ToolContext
+from .management import confirmed_management_execution
 from .pending import store_from_context
-from .permissions import check_permission, group_scope_allowed
+from .permissions import check_permission, group_scope_allowed, management_authorization
 from .registry import ToolArgumentError, get_tool, parse_and_validate_arguments
 from .response.artifacts import legacy_artifacts_for_tool
 from .result import (
@@ -292,8 +293,9 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
                 confirmed_action_id=confirmed_action_id,
             )
             return result
-        if spec.permission == "admin_action" and not ctx.is_admin:
-            content = "[PermissionRequired] tool {0} requires administrator permission.".format(name)
+        authorized, denial = management_authorization(spec, ctx, args)
+        if not authorized or (spec.permission == "admin_action" and not ctx.is_admin):
+            content = "[PermissionRequired] " + (denial or "tool {0} requires administrator permission.".format(name))
             result = _make_result(trace, name, spec.permission, args, TOOL_STATUS_PERMISSION_REQUIRED, content)
             _record_executor_audit(
                 ctx,
@@ -307,7 +309,8 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
                 error_code=result.error_code,
             )
             return result
-        result = await _run_tool_handler(spec, args, ctx, trace, name)
+        with confirmed_management_execution(ctx, name, args, confirmed_action_id):
+            result = await _run_tool_handler(spec, args, ctx, trace, name)
         _record_executor_audit(
             ctx,
             name,
@@ -334,7 +337,7 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
     # return a pending/denied result instead of performing side effects.
     allowed, reason = check_permission(spec, ctx, args)
     if not allowed:
-        if spec.permission in ("confirm_write", "admin_action") and (
+        if management_authorization(spec, ctx, args)[0] and spec.permission in ("confirm_write", "admin_action") and (
             spec.permission != "admin_action" or ctx.is_admin
         ):
             action_id = store_from_context(ctx).create_action(

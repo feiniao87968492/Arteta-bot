@@ -406,6 +406,25 @@ class ArtetaMemoryTests(unittest.TestCase):
 
         self.assertEqual(0, deleted)
 
+    def test_strict_clear_raises_when_store_is_not_ready(self):
+        store = load_arteta_memory_module().MemoryStore()
+        store._ready = False
+        with self.assertRaises(RuntimeError):
+            store.clear_group_memories("100", strict=True)
+
+    def test_strict_clear_propagates_failure_without_changing_other_groups(self):
+        store = load_arteta_memory_module().MemoryStore()
+        store._ready = True
+
+        class BrokenCollection:
+            def get(self, **kwargs):
+                raise RuntimeError("vector store unavailable")
+
+        store.collection = BrokenCollection()
+        with self.assertRaises(RuntimeError):
+            store.clear_group_memories("100", strict=True)
+        self.assertEqual(0, store.clear_group_memories("100"))
+
 
 if __name__ == "__main__":
     unittest.main()

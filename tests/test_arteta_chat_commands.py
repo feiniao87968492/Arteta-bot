@@ -407,6 +407,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
         arteta_chat, previous = load_arteta_chat_module()
         try:
             captured_payload = {}
+            mutations = []
 
             class FakeCursor:
                 def __init__(self, rows=None, row=None):
@@ -425,6 +426,11 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
                 async def fetchall(self):
                     return self.rows
 
+                def __await__(self):
+                    async def resolve():
+                        return self
+                    return resolve().__await__()
+
             class FakeDb:
                 async def __aenter__(self):
                     return self
@@ -439,9 +445,11 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
                         return FakeCursor(row=(3,))
                     if "SELECT message, timestamp" in sql:
                         return FakeCursor(rows=[("最近阿森纳怎么样", 1700000000)])
+                    mutations.append(sql)
                     return FakeCursor()
 
                 async def commit(self):
+                    mutations.append("COMMIT")
                     return None
 
             class FakeResponse:
@@ -467,8 +475,12 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
             arteta_chat.aiosqlite.connect = lambda *args, **kwargs: FakeDb()
             arteta_chat.httpx.AsyncClient = FakeClient
 
-            asyncio.run(arteta_chat.update_user_profile("u1", "g1", "球员", "一线队", 100))
+            result = asyncio.run(arteta_chat.update_user_profile("u1", "g1", "球员", "一线队", 100))
 
+            self.assertIs(result, True)
+            self.assertTrue(any("UPDATE players SET profile_json" in query for query in mutations))
+            self.assertTrue(any("INSERT INTO profile_updates" in query for query in mutations))
+            self.assertIn("COMMIT", mutations)
             self.assertLessEqual(captured_payload["max_tokens"], 600)
             self.assertEqual("json_object", captured_payload["response_format"]["type"])
         finally:
@@ -515,16 +527,17 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
         try:
             calls = []
 
-            def fake_clear(group_id):
+            def fake_clear(group_id, strict=False):
                 calls.append(group_id)
                 return 3
 
             arteta_chat.memory_store.clear_group_memories = fake_clear
 
-            message = arteta_chat.clear_group_memory_for_group("543915926")
+            with self.assertRaises(PermissionError):
+                arteta_chat.clear_group_memory_for_group("543915926")
 
-            self.assertEqual(["543915926"], calls)
-            self.assertIn("3 条", message)
+            self.assertEqual([], calls)
+            self.assertIn("3 条", arteta_chat.build_clear_group_memory_message(3))
         finally:
             restore_modules(previous)
 

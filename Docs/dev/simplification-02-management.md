@@ -1,0 +1,138 @@
+# Task 02 — confirmed and audited management services
+
+## Divergence check and scope
+
+The review covered command aliases, fixed administrator identity, Agent
+permissions, PendingAction creation/consumption, cross-group operations,
+confirmation replay/expiry, audit availability, Chroma failures, favor levels,
+profile target facts, and partial QQ/SQLite failure. Previously `/下放` directly
+called QQ and executed its own SQL deduction, while `/clear` directly deleted
+Chroma memories. Agent clear-memory was a generic confirm-write action available
+to ordinary users. Direct management handlers could mutate without the executor.
+
+These paths now converge on `arteta_agent.management` and the existing executor,
+PendingAction store, and audit store. `management_commands` adapts command
+contexts and requests to the same registered tools. No second confirmation
+database, destructive command implementation, or management configuration was
+introduced. Both modules import without matcher registration or NoneBot driver
+initialization; live profile runtime is loaded only when that operation executes.
+
+## Behavior
+
+- `/下放`, `/禁言`, and `/红牌` preserve the existing administrator-only identity
+  and denial/missing-target messages. A valid @ target creates a `mute_member`
+  PendingAction containing duration 600 and `deduct_favor=true`. Nothing is muted
+  or deducted yet. Agent `mute_member` uses the same service; its default does
+  not deduct favor unless explicitly requested and confirmed.
+- `/clear`, `/清除记忆`, and `/清空记忆` preserve group-only/admin denial messages
+  and request `clear_group_memory`. This tool is now `admin_action`, matching
+  the legacy command's authorization. Nonadmin requests produce no PendingAction.
+- `/确认 <ID>`, `/确认执行 <ID>`, and `/confirm <ID>` execute the existing explicit
+  confirmation path independently of the Agent feature switch or an LLM call.
+  Existing Agent confirmation phrasing remains available. A request is bound to
+  the original actor, originating group, tool, and stored arguments, expires after
+  the existing five-minute TTL, and can be consumed once. The originating group
+  remains the confirmation scope even for an authorized cross-group target.
+- `update_favor` and discipline deductions share the existing SQLite favor
+  service, including level recalculation. The former duplicate SQL subtraction
+  is removed. Group-qualified writes preserve other groups' values.
+- Self-profile refresh still needs confirmation. Refreshing another user in
+  the current group requires administrator identity. Profile refresh across
+  groups is denied for all callers, including administrators, before creating a
+  PendingAction or calling a provider. Preexisting cross-group pending requests
+  are denied again at confirmation. Target refresh uses target
+  nickname/level/favor facts, instead of borrowing the requester's profile.
+
+Executor schema validation and disabled-tool/public-read restrictions remain in
+force for command requests and confirmations. Administrator identity remains the
+existing server-side `ctx.is_admin`/fixed command account; group roles and
+user-provided tool arguments do not create that identity.
+
+## Confirmation and audit boundary
+
+After consuming a matching PendingAction and checking current authorization, the
+executor issues a task-local execution receipt around the handler. Management
+services require that receipt, context identity, tool, target group/user, and
+current admin status. Supplying `confirmed_tool` or `confirmed_action_id` in a
+direct handler call does not authorize a mutation. Legacy
+`clear_group_memory_for_group` remains a guarded adapter; its old unconfirmed
+call now raises `PermissionError`.
+
+The receipt becomes inactive when the handler exits, including for child tasks
+that inherited its context. Explicit confirmation temporarily sets the action ID
+and restores the prior context afterward. Permission is checked again after
+confirmation, so revocation cannot execute an earlier administrator request.
+
+The existing executor audits request, denial, confirmation execution, and failure.
+Each service also writes an authorization audit containing the consumed action
+ID before side effects. Failure to write this audit prevents mutation. Successful
+clear/favor/mute/profile operations write their specific outcome. Legacy command
+denials are audited without creating an action.
+
+## Failure and preservation
+
+QQ mute and SQLite favor updates cannot form a distributed transaction. The
+canonical discipline path mutes first and deducts only after QQ succeeds. Failed
+mute never deducts. If mute succeeds and favor fails, the result explicitly says
+mute completed but deduction failed, returns error status, and retains the
+single-use confirmation constraint. Post-mute outcome-audit failures likewise
+report which effects completed. There is no automatic replay of QQ actions.
+
+`MemoryStore.clear_group_memories(..., strict=True)` raises on an unavailable
+store or Chroma error. Confirmed deletion uses strict mode so failed deletion
+cannot be presented as an empty successful clear. The default compatibility API
+keeps its prior zero-on-error behavior for existing non-management callers.
+Only the requested group's Chroma IDs are removed; relational profiles, other
+groups, and runtime configuration remain intact.
+
+The existing profile updater now returns `True` only after the profile/history
+transaction commits and `False` on skip/failure. The management wrapper requires
+that success result before reporting successful refresh. Existing automatic
+callers can continue to ignore the return value. No profile scheduler changes
+are included.
+
+Pending actions are consumed before side effects, as in the existing executor.
+An action failure requires a fresh request; a consumed action cannot be retried
+silently. A process interruption between consumption and execution may therefore
+require a new request. Pre-authorization audit preserves intent, but does not
+make QQ/Chroma/SQLite mutations transactional with audit outcome writes.
+
+## Verification and integration
+
+Focused tests exercise the real command-to-executor-to-service path with isolated
+SQLite and fake QQ/Chroma: no mutation before confirmation, actor/group/tool
+binding, target argument preservation, five-minute expiry semantics, concurrent
+confirmation, replay rejection, administrator denial/revocation, admin
+cross-group profile denial before pending/provider, audit records,
+audit failure, partial discipline failure, strict memory failure, group
+preservation, guarded direct handlers, and receipt lifetime. Profile tests verify
+target facts and actual updater commit results; UI/memory preference behavior is
+otherwise unchanged by this task.
+
+The final focused pytest selection passed **340 tests**. Four targeted strict
+memory/clear tests passed separately. The two selected management verifier cases
+passed in both registry and permissions suites (four executions). Python 3.8
+AST/annotation checks passed for all **18 changed Python files**; CRLF-aware
+diff whitespace validation passed. A profile test was strengthened to await and
+verify the profile/history write and commit, rather than only capturing provider
+parameters while the updater swallowed its stub's write failure.
+
+Exact commands/results are recorded in the PR and primary coordinator
+`result-02.json`. The registry verifier now expects admin permission for clear
+memory and requests its PendingAction as an administrator. Python 3.8 syntax and
+annotation checks cover every changed Python file. No live QQ action, NapCat
+startup, ECS deployment, user runtime-data mutation, or unrelated baseline
+render/historical-witness repair is performed.
+
+Shared-file merge notes: task06 also changes `permissions.py`, memory tool
+metadata, verifier expectations, and registry tests. Preserve its policy
+administration checks alongside this task's management authorization. Task08
+changes the profile updater: retain its scheduling behavior and the explicit
+committed-success result handling required here. Its pure refresh service,
+`explicit=True`, detailed result statuses/reasons, daily interval and cooldown
+policy must be retained during integration alongside this task's consumed
+confirmation receipt. The baseline boolean check here must not replace richer
+task08 failure reasons or restore the old every-five-message trigger on rebase.
+Task09/task11 change chat entry/render paths: this task modifies only the
+clear-command block and profile result return
+sites there. User/help docs change only the affected management commands.

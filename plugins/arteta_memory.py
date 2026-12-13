@@ -169,9 +169,11 @@ class MemoryStore:
 
         return formatted
 
-    def clear_group_memories(self, group_id: str) -> int:
+    def clear_group_memories(self, group_id: str, strict: bool = False) -> int:
         """清除指定群的长期对话记忆，返回删除条数"""
         if not self._ready:
+            if strict:
+                raise RuntimeError("memory store is not ready")
             return 0
 
         try:
@@ -186,6 +188,8 @@ class MemoryStore:
             return len(ids)
         except Exception as e:
             logger.warning(f"[MemoryStore] clear_group_memories 失败: {e}")
+            if strict:
+                raise
             return 0
 
 
