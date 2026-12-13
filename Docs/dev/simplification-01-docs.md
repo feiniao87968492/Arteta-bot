@@ -1,0 +1,57 @@
+# 精简任务 01：文档与帮助对齐当前实现
+
+日期：2026-12-13。分支：`refactor/simplify-01-accurate-docs`。
+
+## 发散检查与收敛范围
+
+检查了命令注册、消息前缀、模型网关、主聊天发送、评分、群静音、全局电源、定时任务、传统权限和 Registry 权限的相邻边界。重点风险为不存在的入口、过期供应商配置、把已实现写成已开启、把固定特权账号误写为普通群管理员，以及手动周报被误认为全群广播。
+
+本轮将 README、用户功能表、指令表和运行时帮助统一到现有实现；不引入第二套配置或命令注册表，不增加新的开关，不为不存在的 Pro 画图保留假兼容入口。现有 `画图` 与消息前缀 `图生图` 已共用一套生图服务，不存在待删除的 Pro 实现。所有命令和别名从插件 AST 核对，避免为了生成帮助而 import 含注册副作用的插件。
+
+帮助菜单补全现有命令，并在 HTML 失败时使用既有战术板，两个渲染器均失败时发送文本。此处沿用帮助自己的渲染路径；主聊天 Cream HTML → Cream PIL 不受影响。帮助公开可读，展示管理命令不授予权限，不访问群数据、不调用管理动作。
+
+## 源码依据与准确边界
+
+| 主题 | 源码依据 | 对外说明 |
+| --- | --- | --- |
+| 模型配置 | `arteta_model_gateway.py`、`dashboard-provider-configuration.md` | 非生图统一 Magpie `group/artetabot`；生图独立；旧上游模型配置不再作为有效接入指南。 |
+| Cream 回复 | `arteta_chat.send_agent_answer_message` | 短句也先 HTML；失败用 Cream PIL；专用命令不作同样承诺。 |
+| 信任度 | `response/favorability.py`、`apply_favor_change` | 确定性 0/+2/+3/-1/-3/-8；旧 marker 不评分；特权账号例外，新成员首写保护。 |
+| 指令清单 | 顶层 `plugins/*.py` 的 `on_command` 与 `arteta_image.img2img_cmd` | 完整命令/别名；图生图不是斜杠命令；积分榜只经对话查询。 |
+| 手动周报 | `handle_weekly_manual` | 固定特权账号，`group_ids=[event.group_id]`，只发当前群，仍更新共享知识库。 |
+| 定时周报 | `weekly_news_job`、`publish_to_groups` | 开关、电源及可用 bot 决定能否发送，目标为 bot 加入的所有群。 |
+| 日报 | `arteta_daily.py` | 手动当前群；定时当天有记录的群；定时开关不拦截手动入口。 |
+| 足球资料 | `arteta_football_news.py`、`arteta_football_intelligence/config.py` | 普通缓存刷新与全局新闻同步不同；新情报链路有独立启用条件。 |
+| 群/全局开关 | `arteta_mute.py`、`arteta_power.py` | 任意成员可群静音；不是统一阻止全部命令的硬开关。 |
+| 权限 | 传统 handler 的 `ADMIN_QQ`、Registry Executor | 固定特权账号不是任意群管理员；传统入口不自动走工具二次确认。 |
+| 旧修复台账 | `refactor-evidence.md` | 按追加指示更新 c3f309e/af7f59d 的无进度消息 witness；验证又发现 2898f9a/d26002f 的 Cream witness 已改名，同步修正。 |
+
+Registry 缺省关闭；自主唤醒配置在当前源码缺省为 true，但还依赖 Registry。新足球情报、knowledge-first 和 write-through 缺省关闭。本文没有读取或断言线上环境值。
+
+## 并发任务与共享契约
+
+已读取主协调器的 `artifacts/simplification-20261213/architecture-contract.md`。其中未来统一策略键、默认关闭的订阅/娱乐、管理员控制的群发布等是后续任务约束，当前分支尚无对应实现，不能预先宣传已完成。其他任务改动合并后应重新核对用户文档与命令清单。
+
+本轮除用户追加指定的 `Docs/dev/refactor-evidence.md` witness 台账及对应说明外，不修改其他任务的职责文件。保留传统命令、数据和现有权限，无数据库迁移、无新依赖、无 ECS 部署、无实际 QQ 发送。旧 `Docs/dev/image-generation.md`、`favorability.md`、`overview.md` 中尚有历史描述漂移，超出独占范围；以本轮入口文档及当前源码为准，由协调器后续安排专项整理。
+
+## 验证
+
+新增文档契约测试覆盖全部注册命令/别名、消息前缀、链接、权限标注和启用条件。帮助测试覆盖公开读取、完整菜单、HTML 成功、直接 PIL、HTML 失败回退、双渲染失败纯文本及单次发送。周报测试从真实 handler AST 隔离执行，验证普通成员/群管理员/群主拒绝、手动当前群、定时全群、开关/电源与生成失败；不 import 插件，不触发数据写入或 QQ 副作用。
+
+实际验证结果：
+
+```text
+python -m pytest tests/test_arteta_help.py tests/test_accurate_docs.py tests/test_arteta_favorability.py tests/test_chat_historical_properties.py tests/test_historical_properties.py::test_default_qq_reply_always_uses_cream_and_sends_exactly_one_image tests/test_refactor_witnesses.py::test_historical_fix_ledger_names_real_checks_for_every_baseline_fix tests/test_refactor_knowledge_properties.py::test_all_runtime_python_sources_parse_as_python38 -q --junitxml=artifacts/simplification-01/focused-tests.xml
+41 passed in 49.54s
+
+python tools/verify_features.py --suite commands
+2 passed: plugin_imports (16 modules), local_feature_health
+report: artifacts/verify/20261213-112648/report.json
+
+python -c "from plugins.arteta_agent.response import contract; import pytest; raise SystemExit(pytest.main(['tests/test_arteta_chat_commands.py', '-q', '--maxfail=1']))"
+27 passed in 0.43s
+```
+
+修改的三个 Python 文件另以 `ast.parse(..., feature_version=(3, 8))` 全部通过。上面的全仓运行时 AST 检查也通过；AST 只证明语法兼容，不替代完整 Python 3.8 环境或 QQ/NapCat 联调。
+
+首次扩大回归发现既有聊天测试的隔离 stub 缺少 `get_group_policy`，单跑 `python -m pytest tests/test_arteta_chat_commands.py -q --maxfail=1` 同样在导入 `response.contract` 时失败。预先导入真实 `response.contract` 后 27 项通过，证明存在收集顺序依赖；本轮不修改该文件或把这次失败算成普通 pytest 通过。历史 witness 首轮还指向已改名的 Cream 测试，修正后上面的 ledger 全量名称校验通过。已知 memory 渲染 stub 基线问题不在本轮修复范围，未用全量测试覆盖本轮失败。

@@ -1,8 +1,11 @@
+import ast
+import asyncio
 import importlib.util
 import sys
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 
 HELP_MODULE_PATH = Path(__file__).resolve().parents[1] / "plugins" / "arteta_help.py"
@@ -76,6 +79,72 @@ class BuildHelpTextTests(unittest.TestCase):
                 "clear/清除记忆/清空记忆：清空当前群的长期对话记忆（仅管理员）。",
                 text,
             )
+        finally:
+            restore_modules(previous)
+
+    def test_help_lists_every_registered_command_and_image_editing(self):
+        arteta_help, previous = load_arteta_help_module()
+        try:
+            text = arteta_help.build_help_text()
+            for path in HELP_MODULE_PATH.parent.glob("*.py"):
+                for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "on_command":
+                        self.assertIn(ast.literal_eval(node.args[0]), text, str(path))
+            self.assertIn("图生图 [修改要求]", text)
+            self.assertIn("发誓 /CLEAR", text)
+            for obsolete in ("画图-pro", "画图pro", "画图2", "IMAGE2_", "DEEPSEEK_API_KEY"):
+                self.assertNotIn(obsolete, text)
+        finally:
+            restore_modules(previous)
+
+    def test_help_explains_permissions_scope_and_enablement(self):
+        arteta_help, previous = load_arteta_help_module()
+        try:
+            text = arteta_help.build_help_text()
+            self.assertIn("仅固定特权账号，非任意群管理员", text)
+            self.assertIn("手动生成并只发布到当前群", text)
+            self.assertIn("周报每周一 09:00 发机器人加入的所有群", text)
+            self.assertIn("已实现不代表当前已启用", text)
+            self.assertIn("任意群成员可切换当前群主聊天命令", text)
+            self.assertIn("Cream PIL", text)
+            self.assertIn("确定性规则", text)
+        finally:
+            restore_modules(previous)
+
+    def test_public_help_sends_one_html_image_without_running_actions(self):
+        self.assert_help_delivery(True, False, False, b"html", 1, 0)
+
+    def test_help_uses_tactical_board_when_html_is_not_needed(self):
+        self.assert_help_delivery(False, False, False, b"board", 0, 1)
+
+    def test_help_falls_back_to_board_when_browser_fails(self):
+        self.assert_help_delivery(True, True, False, b"board", 1, 1)
+
+    def test_help_falls_back_to_text_when_both_renderers_fail(self):
+        self.assert_help_delivery(True, True, True, None, 1, 1)
+
+    def test_help_falls_back_to_text_when_board_alone_fails(self):
+        self.assert_help_delivery(False, False, True, None, 0, 1)
+
+    def assert_help_delivery(self, use_html, html_fails, board_fails, expected, html_calls, board_calls):
+        arteta_help, previous = load_arteta_help_module()
+        try:
+            arteta_help.needs_html_render = Mock(return_value=use_html)
+            arteta_help.html_to_image = AsyncMock(
+                return_value=b"html",
+                side_effect=RuntimeError("browser unavailable") if html_fails else None,
+            )
+            arteta_help.text_to_tactical_board = Mock(
+                return_value=b"board",
+                side_effect=RuntimeError("font unavailable") if board_fails else None,
+            )
+            arteta_help.help_cmd.finish = AsyncMock()
+            asyncio.run(arteta_help.handle_help(object(), object()))
+            arteta_help.help_cmd.finish.assert_awaited_once_with(
+                arteta_help.build_help_text() if expected is None else expected,
+            )
+            self.assertEqual(arteta_help.html_to_image.await_count, html_calls)
+            self.assertEqual(arteta_help.text_to_tactical_board.call_count, board_calls)
         finally:
             restore_modules(previous)
 
