@@ -16,7 +16,7 @@
 | --- | --- | --- |
 | 模型配置 | `arteta_model_gateway.py`、`dashboard-provider-configuration.md` | 非生图统一 Magpie `group/artetabot`；生图独立；旧上游模型配置不再作为有效接入指南。 |
 | Cream 回复 | `arteta_chat.send_agent_answer_message` | 短句也先 HTML；失败用 Cream PIL；专用命令不作同样承诺。 |
-| 信任度 | `process_chat`、`response/favorability.py`、`apply_favor_change` | 主聊天依次清理旧 marker、按输入/回复确定性评分、写入结果；0/+2/+3/-1/-3/-8，不调用旧 `extract_favor_marker` / `check_keyword_penalty` 双轨评分 helper；特权账号例外，新成员首写保护。 |
+| 信任度 | `process_chat`、`response/favorability.py`、`apply_favor_change` | 主聊天依次清理旧 marker、按输入/回复确定性评分、写入结果；0/+2/+3/-1/-3/-8，价值贡献规则先于持续贡献规则；不调用旧 `extract_favor_marker` / `check_keyword_penalty` 双轨评分 helper；特权账号例外，新成员首写保护。 |
 | 指令清单 | 顶层 `plugins/*.py` 的 `on_command` 与 `arteta_image.img2img_cmd` | 完整命令/别名；图生图不是斜杠命令；积分榜只经对话查询。 |
 | 手动周报 | `handle_weekly_manual`、`_generate_and_save` | 固定特权账号，`group_ids=[event.group_id]`，目标当前群；`publish_to_groups` 仍遍历所有 bot，同群多 bot 会重复投递。知识文件写入失败也被忽略，仍可能发布并提示成功；并发生成没有写入锁，较早生成、较晚完成的报告可能覆盖更新的知识文件。 |
 | 定时周报 | `weekly_news_job`、`publish_to_groups` | 开关、电源及可用 bot 决定能否发送；多 bot 时群列表会被覆盖，最终 targets 再由每个 bot 遍历，存在漏发和重复发送风险。手动/定时投递与写入失败由任务 10 跟进修复。 |
@@ -25,7 +25,7 @@
 | 图片预处理 | `arteta_image.preprocess_reference_image` | 非正方形参考图按比例完整贴到白色正方形画布，再缩放 1024×1024；不是裁剪，已有文档描述与当前实现一致。 |
 | 独立积分榜模块 | `plugins/arteta_standings.py` | 文件仅保留 DEPRECATED 说明，不注册命令；实时积分榜问题当前走主 Agent 路由。用户提供的 AGENTS/CLAUDE 目录树是历史快照，本轮不改写。 |
 | 足球资料 | `arteta_chat.handle_refresh`、`arteta_football_news.py`、`arteta_football_intelligence/config.py` | `刷新情报` 仅清理自身缓存并获取/展示本次情报；主聊天不读取这份缓存，不能宣称影响后续聊天。全局新闻同步另有入口，新情报链路有独立启用条件。 |
-| 群/全局开关 | `arteta_mute.py`、`arteta_chat.py`、`arteta_power.py` | 主聊天处理读取群静音状态；目前静音 handler 没有角色校验，任意成员可影响全群聊天；也不是统一阻止所有命令/入口的硬开关。任务 09 跟进权限及各触发路径边界。 |
+| 群/全局开关 | `arteta_mute.py`、`arteta_chat.py`、`arteta_power.py` | 显式 `chat_cmd` 检查静音；`handle_mute` 无角色校验，任意成员能禁用该路径。独立 `at_cmd` 没有相同 mute 检查，静音后 @ 仍可能收到回复；任务 09 跟进授权及全路径静音边界。 |
 | 权限 | 传统 handler 的 `ADMIN_QQ`、Registry Executor | 固定特权账号不是任意群管理员；传统入口不自动走工具二次确认。 |
 | 旧修复台账 | `refactor-evidence.md` | 按追加指示更新 c3f309e/af7f59d 的无进度消息 witness；验证又发现 2898f9a/d26002f 的 Cream witness 已改名，同步修正。 |
 
@@ -96,4 +96,4 @@ Python 3.8 AST: 3 files passed
 
 随后 Sourcery 在 head `9aeedeb` 新增 8 项复核意见，处理结果：周报并发写覆盖和定时日报重复有源码确认，已在用户/开发文档披露并归任务 10；图生图“裁切”意见与源码不符，`preprocess_reference_image()` 实际保留整张图片并白边补方形，新增实际像素测试；帮助新增小写 `a`，并将别名断言加强为同一命令行上的完整 token；异常日志测试断言 renderer 异常类型可见、异常正文不可见；standings 入口明确由主 Agent 承担，旧独立插件 `DEPRECATED=True` 且无 matcher；favorability 文档明确 runtime 是当前权威，AGENTS/CLAUDE 是未改写的历史快照。新 head `a364a1a` 的 55 项定向结果、3 文件 Python 3.8 AST 和 commands verifier 2 项均通过，报告 `artifacts/verify/20261213-124445/report.json`。
 
-Sourcery 对 `a364a1a` 的 fresh review 再提出 1 项测试强度意见：命令清单与好感度主链断言需证明真实注册/评分 delta 传递。现在 matcher 登记测试只执行模块顶层 `on_command` matcher 赋值的隔离 AST 语句，不计入未调用函数里的 matcher，并加入该误放场景测试；聊天历史属性测试执行 `process_chat` 的实际延迟回复主体并断言传给 `apply_favor_change` 的 delta 等于运行时 deterministic evaluator 结果。最终重跑验证：56 passed；四个相关 Python 源通过 Python 3.8 AST；commands verifier 2 项通过，报告 `artifacts/verify/20261213-125606/report.json`。
+Sourcery 对 `a364a1a` 的 fresh review 再提出 1 项测试强度意见：命令清单与好感度主链断言需证明真实注册/评分 delta 传递。现在 matcher 登记测试只执行模块顶层 `on_command` matcher 赋值的隔离 AST 语句，不计入未调用函数里的 matcher，并加入该误放场景测试；聊天历史属性测试执行 `process_chat` 的实际延迟回复主体并断言传给 `apply_favor_change` 的 delta 等于运行时 deterministic evaluator 结果。随后复审确认普通群成员仍可切换静音且 `at_cmd` 路径未检查静音；文档明确区分该不安全授权和 @ 绕过限制，均归任务 09，不在 task01 改运行代码。README quick start 也修正为 PowerShell 的 `Activate.ps1`。价值规则重叠时按代码优先级明确为 +2。最新复审后的结果：57 passed；四个相关 Python 源通过 Python 3.8 AST；commands verifier 2 项通过，报告 `artifacts/verify/20261213-130819/report.json`。静音授权属于未修运行代码的 task09 线程，将保持未解决以等待其 owner 修复。

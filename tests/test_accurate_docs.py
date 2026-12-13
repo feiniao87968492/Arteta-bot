@@ -136,6 +136,16 @@ def test_docs_disclose_confirmed_daily_and_refresh_boundaries():
     assert "不写入后续主聊天上下文" in features
 
 
+def test_docs_disclose_mute_trigger_gap_powershell_activation_and_score_precedence():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    commands = COMMANDS_PATH.read_text(encoding="utf-8")
+    features = (ROOT / "Docs/user/features.md").read_text(encoding="utf-8")
+    assert r".\.venv\Scripts\Activate.ps1" in readme
+    assert "at_cmd` 路径目前仍可能回复" in commands
+    assert "at_cmd` 路径目前没有 mute 检查" in features
+    assert "两类规则同时命中时先匹配价值贡献，结果为 +2" in features
+
+
 def test_docs_disclose_daily_duplicates_and_overlapping_weekly_write_risk():
     commands = COMMANDS_PATH.read_text(encoding="utf-8")
     features = (ROOT / "Docs/user/features.md").read_text(encoding="utf-8")
@@ -178,6 +188,28 @@ def test_chat_scoring_uses_current_deterministic_pipeline_not_historical_helpers
     assert set(calls) == {"strip_legacy_favor_markers", "evaluate_favorability", "apply_favor_change"}
     assert calls["strip_legacy_favor_markers"].lineno < calls["evaluate_favorability"].lineno < calls["apply_favor_change"].lineno
     assert [argument.id for argument in calls["evaluate_favorability"].args] == ["prompt", "answer"]
+    assignments = {
+        target.id: node for node in ast.walk(function)
+        if isinstance(node, ast.Assign)
+        for target in node.targets if isinstance(target, ast.Name)
+    }
+    assert isinstance(assignments["favor_decision"].value, ast.Call)
+    assert isinstance(assignments["favor_decision"].value.func, ast.Name)
+    assert assignments["favor_decision"].value.func.id == "evaluate_favorability"
+    inc_assignment = next(
+        node for node in ast.walk(function)
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Tuple) and any(isinstance(item, ast.Name) and item.id == "inc" for item in target.elts) for target in node.targets)
+    )
+    inc_value = next(item for item in inc_assignment.value.elts if isinstance(item, ast.Attribute))
+    assert isinstance(inc_value.value, ast.Name) and inc_value.value.id == "favor_decision"
+    assert inc_value.attr == "delta"
+    apply_calls = [
+        node for node in ast.walk(function)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        and node.func.id == "apply_favor_change"
+    ]
+    assert any(any(isinstance(argument, ast.Name) and argument.id == "inc" for argument in call.args) for call in apply_calls)
 
 
 def test_manual_weekly_handler_remains_registered_on_command_matcher():

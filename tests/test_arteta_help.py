@@ -145,7 +145,7 @@ class BuildHelpTextTests(unittest.TestCase):
             self.assertIn("手动目标为当前群；多个 bot 同在该群时可能重复发布", text)
             self.assertIn("周报每周一 09:00 目标为机器人加入的所有群", text)
             self.assertIn("已实现不代表当前已启用", text)
-            self.assertIn("任意群成员可切换当前群主聊天；塔闭嘴无角色校验", text)
+            self.assertIn("任意群成员可切换显式聊天命令；塔闭嘴无角色校验，@ 提及路径仍可能回复", text)
             self.assertIn("不更新后续聊天上下文或全局新闻索引", text)
             self.assertIn("Cream PIL", text)
             self.assertIn("确定性规则", text)
