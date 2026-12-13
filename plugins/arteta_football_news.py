@@ -451,6 +451,14 @@ async def run_football_maintenance(action: str, user_id: str) -> str:
     return "足球新闻索引重建完成：尝试 {attempted}，重建 {rebuilt}，失败 {failed}".format(**result)
 
 
+async def retry_football_news_index(user_id: str = "") -> str:
+    return await run_football_maintenance("retry", user_id)
+
+
+async def rebuild_football_news_index(user_id: str = "") -> str:
+    return await run_football_maintenance("rebuild", user_id)
+
+
 def format_sync_result(result: SyncResult) -> str:
     lines = [
         "足球情报同步%s" % ("完成" if result.run is None else {

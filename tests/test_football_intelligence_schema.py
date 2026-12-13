@@ -89,3 +89,35 @@ def test_schema_migrates_legacy_table_idempotently(tmp_path):
         assert migration_rows == 1
     finally:
         conn.close()
+
+
+def test_schema_preserves_legacy_duplicate_hashes_and_blocks_new_duplicates(tmp_path):
+    conn = sqlite3.connect(str(tmp_path / "legacy-duplicates.db"))
+    try:
+        ensure_football_intelligence_schema(conn)
+        conn.execute("DROP TRIGGER football_news_dedupe_content")
+        for suffix in ("one", "two"):
+            conn.execute(
+                "INSERT INTO football_news_items "
+                "(chroma_id,url,title,source,category,published_at,fetched_at,content_hash) "
+                "VALUES (?,?, 'same title','source','other',100,200,'same-hash')",
+                ("legacy-" + suffix, "https://example.test/" + suffix),
+            )
+        conn.commit()
+        before = conn.execute("SELECT * FROM football_news_items ORDER BY id").fetchall()
+        ensure_football_intelligence_schema(conn)
+        ensure_football_intelligence_schema(conn)
+        assert conn.execute("SELECT * FROM football_news_items ORDER BY id").fetchall() == before
+        try:
+            conn.execute(
+                "INSERT INTO football_news_items "
+                "(chroma_id,url,title,source,category,published_at,fetched_at,content_hash) "
+                "VALUES ('new','https://example.test/three','same title','source','other',100,300,'same-hash')"
+            )
+        except sqlite3.IntegrityError:
+            conn.rollback()
+        else:
+            raise AssertionError("new duplicate hash was accepted")
+        assert conn.execute("SELECT * FROM football_news_items ORDER BY id").fetchall() == before
+    finally:
+        conn.close()

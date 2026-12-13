@@ -1,6 +1,8 @@
 import asyncio
 import ast
 import time
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -403,7 +405,7 @@ def test_digest_retry_does_not_recreate_expired_content_when_cleanup_marking_fai
 
 
 @pytest.mark.parametrize("action", ["retry", "rebuild"])
-def test_maintenance_marks_old_failed_rows_cleanup_pending_without_restoring_vectors(tmp_path, action):
+def test_maintenance_cleans_old_failed_rows_without_restoring_vectors(tmp_path, action):
     module = load_module()
     service = make_service(module, tmp_path)
     old_time = NOW - 91 * 86400
@@ -412,9 +414,9 @@ def test_maintenance_marks_old_failed_rows_cleanup_pending_without_restoring_vec
     service.sqlite_store.mark_index_status("old-id", "failed")
     result = asyncio.run(service.maintain_index(action))
     assert result["attempted"] == 0
-    assert service.sqlite_store.count_items_by_index_status("cleanup_pending") == 1
+    assert service.sqlite_store.count_items_by_index_status("cleanup_pending") == 0
     assert not service.chroma_store.contains_item("old-id")
-    assert service.sqlite_store.count_news_items() == 1
+    assert service.sqlite_store.count_news_items() == 0
 
 
 def test_cleanup_vector_failure_keeps_expired_sqlite_for_retry(tmp_path):
@@ -530,7 +532,7 @@ def test_sqlite_cleanup_failure_keeps_expired_vector_out_of_index_retry(tmp_path
     assert asyncio.run(service.maintain_index("rebuild"))["rebuilt"] == 1
     assert not any(item["id"] == "expired-id" for item in collection.added)
     second = asyncio.run(service.run_sync(now=NOW + 60))
-    assert second.cleanup_deleted == 1
+    assert second.cleanup_deleted == 0
     assert service.sqlite_store.count_news_items() == 1
 
 
@@ -688,3 +690,105 @@ def test_configured_scheduler_reuses_one_service_for_both_jobs():
         assert options["timezone"] == settings.timezone
     assert factory_calls == [True]
     assert sync_calls == ["deep", "incremental"]
+
+
+@pytest.mark.parametrize("action", ["retry", "rebuild"])
+def test_maintenance_retries_failed_expired_vector_cleanup(tmp_path, action):
+    module = load_module()
+    service = make_service(module, tmp_path)
+    old_time = NOW - 91 * 86400
+    old = module.NewsItem("expired", "https://example.test/old", "source", "other", "", old_time, old_time).with_hash()
+    assert service.sqlite_store.insert_item(old, "expired-id")
+    collection = service.chroma_store.collection
+    collection.added.append({"id": "expired-id", "document": "expired", "metadata": {"kind": "item"}})
+    delete = service.chroma_store.delete_ids
+    service.chroma_store.delete_ids = lambda ids: (_ for _ in ()).throw(RuntimeError("offline"))
+    first = asyncio.run(service.run_sync(now=NOW))
+    assert first.cleanup_warning and service.chroma_store.contains_item("expired-id")
+    assert service.sqlite_store.count_items_by_index_status("cleanup_pending") == 1
+    with pytest.raises(RuntimeError, match="offline"):
+        asyncio.run(service.maintain_index(action))
+    assert service.sqlite_store.count_items_by_index_status("cleanup_pending") == 1
+    service.chroma_store.delete_ids = delete
+    result = asyncio.run(service.maintain_index(action))
+    assert result["failed"] == 0
+    assert not service.chroma_store.contains_item("expired-id")
+    assert service.sqlite_store.count_items_by_index_status("cleanup_pending") == 0
+    assert service.sqlite_store.count_news_items() == 1
+
+
+@pytest.mark.parametrize("changed_url", [False, True])
+def test_rediscovery_replaces_expired_duplicate_only_after_confirmed_cleanup(tmp_path, changed_url):
+    module = load_module()
+    service = make_service(module, tmp_path)
+    assert asyncio.run(service.run_sync(now=NOW - 91 * 86400)).inserted_items == 1
+    old = service.sqlite_store.list_recent_items(3650, now=NOW)[0]
+    assert service.chroma_store.contains_item(old["chroma_id"])
+    if changed_url:
+        async def alternate_fetch(source):
+            return '<a href="/another.html">阿森纳继续追逐英超冠军</a>'
+        service.discover = module.build_sync_service([SOURCE], service.sqlite_store, service.chroma_store, alternate_fetch).discover
+    result = asyncio.run(service.run_sync(now=NOW))
+    assert result.run.status == "success"
+    assert result.cleanup_deleted == 1 and result.inserted_items == 1
+    row = service.sqlite_store.list_recent_items(90, now=NOW)[0]
+    assert row["fetched_at"] == NOW and row["chroma_id"] != old["chroma_id"]
+    assert not service.chroma_store.contains_item(old["chroma_id"])
+    assert service.chroma_store.contains_item(row["chroma_id"])
+
+
+def test_status_recovers_crashed_run_but_does_not_misclassify_other_process(tmp_path):
+    module = load_module()
+    service = make_service(module, tmp_path)
+    script = (
+        "import os,sys; "
+        "from plugins.arteta_football_intelligence.storage import FootballNewsSQLiteStore; "
+        "from plugins.arteta_football_intelligence.run_lease import SyncRunLease; "
+        "store=FootballNewsSQLiteStore(sys.argv[1]); "
+        "lease=SyncRunLease(store.db_path); assert lease.acquire(); "
+        "store.start_sync_run('manual','crashed-worker'); "
+        "print('ready',flush=True); input(); os._exit(0)"
+    )
+    child = subprocess.Popen(
+        [sys.executable, "-c", script, service.sqlite_store.db_path],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        assert child.stdout.readline().strip() == "ready"
+        assert service.sqlite_store.latest_sync_run()["status"] == "running"
+        assert asyncio.run(service.run_sync()).run.status == "skipped"
+        assert asyncio.run(service.maintain_index("retry")) is None
+        child.communicate("exit\n", timeout=10)
+        assert child.returncode == 0
+        restarted = module.FootballNewsSQLiteStore(service.sqlite_store.db_path)
+        restarted.initialize()
+        latest = restarted.latest_sync_run()
+        assert latest["status"] == "failed" and latest["finished_at"] > 0
+        assert "interrupted" in latest["error_summary"]
+        assert asyncio.run(service.run_sync()).run.status == "success"
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.communicate(timeout=10)
+
+
+@pytest.mark.parametrize("name,action", [
+    ("retry_football_news_index", "retry"), ("rebuild_football_news_index", "rebuild"),
+])
+def test_importable_maintenance_helpers_require_explicit_admin_and_delegate(monkeypatch, name, action):
+    module = load_module()
+    helper = getattr(module, name)
+    monkeypatch.setattr(module, "get_default_sync_service", lambda: pytest.fail("unauthorized store access"))
+    with pytest.raises(PermissionError):
+        asyncio.run(helper())
+    with pytest.raises(PermissionError):
+        asyncio.run(helper("ordinary"))
+    calls = []
+
+    async def dispatch(selected, user_id):
+        calls.append((selected, user_id))
+        return "delegated"
+
+    monkeypatch.setattr(module, "run_football_maintenance", dispatch)
+    assert asyncio.run(helper(module.ADMIN_QQ)) == "delegated"
+    assert calls == [(action, module.ADMIN_QQ)]

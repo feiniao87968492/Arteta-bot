@@ -8,6 +8,7 @@ from typing import Optional
 
 from .ingestion import FootballIngestionService
 from .models import FootballSyncRun
+from .run_lease import SyncRunLease
 from .vector_index import StoredFootballNewsItem, rebuild_index_from_sqlite, repair_pending_indexes
 
 
@@ -50,12 +51,17 @@ class FootballSyncService(object):
         if self._lock.locked():
             return None
         async with self._lock:
-            if self.retention_days is not None:
-                expired = self.sqlite_store.list_expired_chroma_ids(self.retention_days)
-                self.sqlite_store.mark_indexes_for_cleanup(expired)
-            if action == "retry":
-                return repair_pending_indexes(self.sqlite_store, self.chroma_store)
-            return rebuild_index_from_sqlite(self.sqlite_store, self.chroma_store)
+            lease = SyncRunLease(self.sqlite_store.db_path)
+            if not lease.acquire():
+                return None
+            try:
+                if self.retention_days is not None:
+                    self._cleanup_expired(int(time.time()))
+                if action == "retry":
+                    return repair_pending_indexes(self.sqlite_store, self.chroma_store)
+                return rebuild_index_from_sqlite(self.sqlite_store, self.chroma_store)
+            finally:
+                lease.release()
 
     async def run_sync(self, job_type="manual", requests=None, now=None) -> SyncResult:
         started_at = int(time.time() if now is None else now)
@@ -66,11 +72,28 @@ class FootballSyncService(object):
                 error_summary="sync already running",
             ))
         async with self._lock:
-            run = self.sqlite_store.start_sync_run(
-                job_type, "%s_%s" % (job_type, uuid.uuid4().hex), now=started_at,
-            )
+            lease = SyncRunLease(self.sqlite_store.db_path)
+            if not lease.acquire():
+                return SyncResult(run=FootballSyncRun(
+                    run_id="", job_type=job_type, started_at=started_at,
+                    finished_at=started_at, status="skipped", error_summary="sync already running",
+                ))
+            try:
+                self.sqlite_store.recover_interrupted_sync_runs()
+                run = self.sqlite_store.start_sync_run(
+                    job_type, "%s_%s" % (job_type, uuid.uuid4().hex), now=started_at,
+                )
+            except BaseException:
+                lease.release()
+                raise
             result = SyncResult(run=run)
             try:
+                if self.retention_days is not None:
+                    try:
+                        result.cleanup_deleted = self._cleanup_expired(started_at)
+                    except Exception as exc:
+                        result.cleanup_warning = "%s: %s" % (type(exc).__name__, exc)
+                        self._record_error(run, "cleanup", exc)
                 items = []
                 for request in list(requests) if requests is not None else [None]:
                     if len(items) >= self.max_candidates:
@@ -110,12 +133,6 @@ class FootballSyncService(object):
                         if ingested.index_status != "ready":
                             result.failed_index_items += 1
                             self._record_error(run, "index", ingested.error_summary)
-                if self.retention_days is not None:
-                    try:
-                        result.cleanup_deleted = self._cleanup_expired(started_at)
-                    except Exception as exc:
-                        result.cleanup_warning = "%s: %s" % (type(exc).__name__, exc)
-                        self._record_error(run, "cleanup", exc)
                 if self.write_digest:
                     try:
                         self._write_pending_digests(result, started_at)
@@ -141,6 +158,8 @@ class FootballSyncService(object):
                     logger.exception("[FootballSync] could not persist final sync audit")
                     run.status = "failed"
                     self._record_error(run, "audit", "final run status could not be persisted")
+                finally:
+                    lease.release()
             return result
 
     def _cleanup_expired(self, started_at):

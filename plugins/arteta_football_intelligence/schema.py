@@ -144,7 +144,15 @@ def _create_indexes(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_football_news_pending_digest "
         "ON football_news_items(digest_status, index_status, fetched_at, id)"
     )
-    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_football_news_content_hash ON football_news_items(content_hash)")
+    indexes = conn.execute("PRAGMA index_list(football_news_items)").fetchall()
+    if any(row[1] == "idx_football_news_content_hash" and row[2] for row in indexes):
+        conn.execute("DROP INDEX idx_football_news_content_hash")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_football_news_content_hash ON football_news_items(content_hash)")
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS football_news_dedupe_content BEFORE INSERT ON football_news_items "
+        "WHEN EXISTS (SELECT 1 FROM football_news_items WHERE content_hash = NEW.content_hash) "
+        "BEGIN SELECT RAISE(ABORT, 'duplicate football content hash'); END"
+    )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_football_news_event_time "
         "ON football_news_items(event_type, published_at DESC)"

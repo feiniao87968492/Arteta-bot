@@ -125,5 +125,5 @@ def test_pending_digest_query_uses_bounded_ordered_index(tmp_path):
         assert "idx_football_news_pending_digest" in details
         assert "TEMP B-TREE" not in details
         index_rows = conn.execute("PRAGMA index_list(football_news_items)").fetchall()
-        assert any(row[1] == "idx_football_news_content_hash" and row[2] == 1 for row in index_rows)
+        assert any(row[1] == "idx_football_news_content_hash" and row[2] == 0 for row in index_rows)
     assert store.list_pending_digest_items(limit=1)[0]["chroma_id"] == "legacy-id"

@@ -37,8 +37,8 @@ Chroma collection 名称与 ID 规则；不改写既有记录，不新增配置�
 | action | 中文等价名称 | 行为 |
 | --- | --- | --- |
 | `status` | `状态` | 读取 SQLite 最近运行状态与索引计数 |
-| `retry` | `重试` | 按既有限额修复 pending/failed 向量索引 |
-| `rebuild` | `重建` | 按既有时间窗口从 SQLite 重新建立向量索引 |
+| `retry` | `重试` | 先恢复过期删除，再按既有限额修复 pending/failed 向量索引 |
+| `rebuild` | `重建` | 先恢复过期删除，再按既有时间窗口从 SQLite 重新建立向量索引 |
 
 动作先校验管理员身份，再校验完整参数白名单，之后才打开存储。不接受额外参数、路径、
 SQL、任意方法名或删除动作。`run_football_maintenance` 自身执行校验，不能绕过 matcher
@@ -60,8 +60,10 @@ SQL、任意方法名或删除动作。`run_football_maintenance` 自身执行�
   默认门户 cron 时间、任务 ID 与 `FOOTBALL_NEWS_ENABLED` 行为不变；该开关仍只控制定时同步。
 
 重复触发同步返回 skipped，不创建并发抓取或覆盖正在运行的记录。retry/rebuild 与同步
-共享互斥；status 为只读，允许在同步中查询。此锁只覆盖同一服务实例、同一 Bot 进程，
-不是多进程分布式锁；显式传入存储的离线 API 由调用方负责避免同时操作生产库。
+共享互斥。当前服务还通过 SQLite 路径旁的 `.football-sync.lock` 使用本机操作系统文件锁，
+覆盖不同服务实例与本机进程；进程终止自动释放锁，锁文件保留且不删除，避免锁文件替换竞态。
+status 不打开 Chroma；只有取得该锁、确认当前无活跃同步或维护后，才将遗留 running 审计标为 failed/interrupted。
+这不是多机器分布式锁；外部直接写 SQLite 的集成不在此锁范围内。
 
 ## 数据保全和失败路径
 
@@ -187,3 +189,26 @@ git -c core.whitespace=cr-at-eol diff --check: passed
 - 新增 `(digest_status, index_status, fetched_at, id)` 索引，支持待总览查询的筛选、排序和 limit。测试使用 `EXPLAIN QUERY PLAN` 确认实际使用该索引且无需临时排序。
 
 第三轮验证覆盖上述查询过滤、partial 状态、并发重复内容和查询计划；本轮最终测试、兼容性检查与 review 状态记录在 ignored `result-04.json`。
+
+## 第四轮当前 head 复审（五项）
+
+- 旧数据库可能已有相同内容哈希、不同 URL 的两行。迁移不再要求历史哈希全局唯一：将旧唯一索引转换为普通查找索引，并用 BEFORE INSERT trigger 原子拒绝新重复内容。保留全部旧事实、ID、时间和向量；已有歧义仍经显式 identity conflict 路径报告。迁移重复执行不变更事实，既有并发插入回归仍保证只有一条新内容入库。
+- 保留期清理移到抓取/入库之前，只有向量删除确认和 SQLite 删除均成功，重新发现的同 URL/同哈希事实才可重新入库；失败时保留 cleanup_pending 凭据，任务不能冒充完全成功。
+- retry/rebuild 使用相同已确认向量删除路径恢复过期清理；清理失败直接在维护边界报告失败并保留 SQLite，不复活过期向量。SQLite 清理失败后的普通维护也可重试删除，不必等后续定时同步。
+- 同步开始前持有进程文件锁并恢复遗留 running；锁一直保留到 finally 审计结束。状态查询仅在可获取文件锁时恢复遗留审计，另一个进程的活跃任务仍显示 running。新增子进程先持锁启动任务，再用 os._exit 模拟无 finally 崩溃，验证 running→failed/interrupted、重启可再同步、活跃任务不会被误判；取消和最终审计失败回归保持通过。
+- 原 Python 名称 `retry_football_news_index` / `rebuild_football_news_index` 恢复为 async 兼容适配器，调用方式为 `await helper(user_id)`，委托权限校验后的统一维护调度。省略身份或普通成员均在存储访问前拒绝；不恢复原来无鉴权的同步函数调用契约。现有 QQ 命令适配器与权限保持一致。
+
+验证只用临时数据库、fake Chroma 和本机短生命周期测试子进程，不操作用户运行数据，不连接 QQ/ECS。结果：
+
+```text
+python -c "import pytest; raise SystemExit(pytest.main(['tests/test_football_sync_service.py','tests/test_arteta_football_news.py','tests/test_football_intelligence_orchestrator.py','tests/test_football_intelligence_storage.py','tests/test_football_intelligence_ingestion.py','tests/test_football_intelligence_sources.py','tests/test_football_intelligence_schema.py','tests/test_arteta_help.py','-q','--tb=short']))"
+108 passed in 14.82s
+
+python -c "import pytest; raise SystemExit(pytest.main(['tests','-q','-k','football_intelligence or football_sync_service or arteta_football_news','--tb=short']))"
+139 passed, 1033 deselected, 1 preexisting Pydantic config deprecation warning in 19.72s
+
+Python 3.8 AST: 44 files passed (football package, compatibility plugin, football tests)
+git -c core.whitespace=cr-at-eol diff --check: passed
+```
+
+已重新读取协调器 fix-04、完整 live-pr-3 快照和全部实时未解决线程。五项与当前代码对应，修复后逐条回复；新 head 的 Sourcery 复审需要单独请求，check 绿灯不等于代码审批。任务 01 的文档整合仍由协调器保留最新准确内容；本轮只改足球实现、聚焦测试和本说明。

@@ -9,6 +9,7 @@ from typing import Dict, List, Optional
 
 from .models import FootballSyncRun
 from .schema import ensure_football_intelligence_schema
+from .run_lease import SyncRunLease
 
 
 PENDING_DIGEST_SQL = (
@@ -314,6 +315,12 @@ class FootballNewsSQLiteStore(object):
         return run
 
     def latest_sync_run(self) -> Dict[str, object]:
+        lease = SyncRunLease(self.db_path)
+        if lease.acquire():
+            try:
+                self.recover_interrupted_sync_runs()
+            finally:
+                lease.release()
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         try:
@@ -326,6 +333,19 @@ class FootballNewsSQLiteStore(object):
                 """
             ).fetchone()
             return dict(row) if row is not None else {}
+        finally:
+            conn.close()
+
+    def recover_interrupted_sync_runs(self) -> None:
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute(
+                "UPDATE football_sync_runs SET status = 'failed', finished_at = ?, "
+                "error_summary = substr(error_summary || '; sync interrupted before audit completion', 1, 300) "
+                "WHERE status = 'running'",
+                (int(time.time()),),
+            )
+            conn.commit()
         finally:
             conn.close()
 
