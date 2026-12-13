@@ -195,3 +195,12 @@ Verify 页面将收到的 4xx 拒绝与传输/5xx 的未知提交结果区分，
 返回的路径误满足。线程池中的 filesystem syscall 若被内核/远程挂载无限阻塞，Python
 不能安全终止该线程；因此唯一运维槽会保持占用而非提前释放后并发执行。运维配置应
 使用本机受控文件系统；本轮不引入可泄漏后台线程的“超时退休”机制，也未验证网络挂载。
+
+## 当前 head 复审补充
+
+- 模型回调若把 `tool_context` 声明为 positional-only，运行时按位置传递；关键字回调、`**kwargs` 回调及不可检查回调维持原有兼容方式。
+- Verify 清理在直接子项扫描达到上限时立即 fail-closed，不先创建不受限的候选列表。新建运行目录的清理失败会记录仅含异常类型的日志，并在仍能安全访问原目录时写入 `cleanup-failure.json`，由认证运行列表显示 `cleanup_failed`，不把内部异常文本暴露给调用方。
+- POSIX 根目录替换回归测试运行真正的临时 verifier 子进程；断言 `--output-dir` 指向继承的运行目录描述符，报告写入被移动的原目录而非替换后的 symlink 目标。
+- VerifyPage 重连失败保留所选 run ID 和现有输出，提示可重试重连，不触发第二次 POST。
+
+本轮聚焦验证：相关 pytest 256 passed、4 skipped；离线 verifier `agent_registry/phase5_admin_tools` passed；前端 `node --test dashboard/web/tests/verify-page.test.cjs` 8 passed；变更 Python 文件的 Python 3.8 AST 检查通过。平台跳过及最终当前 head 的 bot review 状态以主交接文件为准。

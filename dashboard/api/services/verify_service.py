@@ -9,9 +9,10 @@ import sys
 import threading
 import time
 import uuid
-from glob import glob, iglob
+from glob import iglob
 from typing import Dict, Generator, List, Optional
 
+from plugins.arteta_agent.developer_logs import _same_file
 from .verify_runner import sync_directory, write_result
 from .verify_artifacts import artifact_reader, artifact_root, create_artifact_file, create_child_directory, open_artifact, read_metadata_at, remove_artifact_tree, write_cleanup_receipt
 
@@ -174,8 +175,8 @@ class VerifyService:
             if created is not None:
                 try:
                     self._remove_incomplete_run(run_dir, created)
-                except (OSError, ValueError):
-                    pass
+                except (OSError, ValueError) as cleanup_error:
+                    self._record_incomplete_cleanup_failure(run_dir, run_id, created, cleanup_error)
             raise
 
     def _start_in_run_dir(self, options, run_id, run_dir, root_descriptor, run_descriptor):
@@ -259,6 +260,30 @@ class VerifyService:
     def _remove_incomplete_run(self, run_dir, created) -> None:
         remove_artifact_tree(self.runs_root, run_dir, expected=created, metadata_only=True)
 
+    def _record_incomplete_cleanup_failure(self, run_dir, run_id, created, error):
+        logger = logging.getLogger(__name__)
+        logger.warning("Incomplete verification artifact cleanup failed for %s (%s); inspect retained run", run_id, type(error).__name__)
+        try:
+            with artifact_root(run_dir) as descriptor:
+                if not _same_file(created, os.fstat(descriptor)):
+                    return
+                marker = {
+                    "owner": RUN_OWNER,
+                    "run_id": run_id,
+                    "created_at": time.time(),
+                    "status": "cleanup_failed",
+                    "error": type(error).__name__,
+                }
+                with create_artifact_file(run_dir, descriptor, "cleanup-failure.json") as output:
+                    json.dump(marker, output, sort_keys=True)
+                    output.flush()
+                    os.fsync(output.fileno())
+                if os.name != "nt":
+                    os.fsync(descriptor)
+                    sync_directory(self.runs_root)
+        except (OSError, ValueError, TypeError) as marker_error:
+            logger.warning("Incomplete verification cleanup evidence unavailable for %s (%s)", run_id, type(marker_error).__name__)
+
     @staticmethod
     def _validate_finished(path, descriptor):
         try:
@@ -311,17 +336,22 @@ class VerifyService:
     def _prune_unlocked(self):
         self._check_start_allowed()
         candidates = []
-        for path in glob(os.path.join(self.runs_root, "*")):
-            run_id = os.path.basename(path)
-            if not re.fullmatch(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{32}", run_id) or os.path.islink(path):
-                continue
-            try:
-                with artifact_root(path) as descriptor:
-                    receipt = self._validate_finished(path, descriptor)
-                result = receipt["result"]
-                candidates.append((float(result["finished_at"]), path, os.lstat(path)))
-            except (OSError, ValueError, KeyError, TypeError, OverflowError):
-                continue
+        if os.path.isdir(self.runs_root):
+            with os.scandir(self.runs_root) as source:
+                for index, entry in enumerate(source):
+                    if index >= MAX_ARTIFACT_ENTRIES:
+                        raise ValueError("verification artifact entry capacity reached; inspect artifacts")
+                    path = entry.path
+                    run_id = entry.name
+                    if not RUN_ID_RE.fullmatch(run_id) or entry.is_symlink():
+                        continue
+                    try:
+                        with artifact_root(path) as descriptor:
+                            receipt = self._validate_finished(path, descriptor)
+                        result = receipt["result"]
+                        candidates.append((float(result["finished_at"]), path, os.lstat(path)))
+                    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+                        continue
         for index, (finished_at, path, expected) in enumerate(sorted(candidates, reverse=True)):
             if index < FINISHED_RUNS_TO_KEEP and finished_at >= time.time() - FINISHED_RETENTION_SECONDS:
                 continue
@@ -440,7 +470,15 @@ class VerifyService:
             if not RUN_ID_RE.fullmatch(entry.name) or entry.is_symlink():
                 continue
             try:
-                state = self.get_run(entry.name)
+                try:
+                    marker = self._read_metadata(os.path.join(self.runs_root, entry.name, "cleanup-failure.json"))
+                except FileNotFoundError:
+                    marker = None
+                if (isinstance(marker, dict) and marker.get("owner") == RUN_OWNER
+                        and marker.get("run_id") == entry.name and marker.get("status") == "cleanup_failed"):
+                    state = marker
+                else:
+                    state = self.get_run(entry.name)
                 if state.get("owner") != RUN_OWNER or state.get("run_id") != entry.name:
                     continue
                 created_at = float(state.get("created_at") or 0)

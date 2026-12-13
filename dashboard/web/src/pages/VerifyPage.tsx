@@ -92,6 +92,8 @@ export function VerifyPage() {
     try {
       await streamRun(runId);
       await loadReport();
+    } catch {
+      setLines(current => [...current, '[dashboard] Reconnect failed; the run is still selected. Retry reconnect; do not start another run.']);
     } finally {
       setRunning(false);
     }

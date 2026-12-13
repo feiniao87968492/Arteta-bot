@@ -247,10 +247,23 @@ def test_run_creation_uses_held_directory_after_root_path_is_replaced(tmp_path, 
     outside = tmp_path / "outside"
     outside.mkdir()
     moved = root.with_name("verify-held")
+    script = tmp_path / "held_directory_verifier.py"
+    script.write_text(
+        "import pathlib,sys\n"
+        "reports=pathlib.Path(sys.argv[sys.argv.index('--output-dir')+1])\n"
+        "reports.mkdir(parents=True)\n"
+        "(reports/'receipt.json').write_text('{}')\n",
+        encoding="utf-8",
+    )
+    service.script_path = str(script)
     calls = []
+    real_popen = verify_service.subprocess.Popen
 
     def fake_spawn(args, **kwargs):
         calls.append((args, kwargs))
+        child = real_popen(args, **kwargs)
+        assert child.wait(timeout=10) == 0
+        return child
 
     monkeypatch.setattr(verify_service.subprocess, "Popen", fake_spawn)
     with verify_artifacts.artifact_root(str(root)) as descriptor:
@@ -260,7 +273,10 @@ def test_run_creation_uses_held_directory_after_root_path_is_replaced(tmp_path, 
 
     assert (moved / run_id / "run.json").exists()
     assert (moved / run_id / "output.log").exists()
+    assert (moved / run_id / "reports" / "receipt.json").exists()
     assert list(outside.iterdir()) == []
+    output_arg = calls[0][0][calls[0][0].index("--output-dir") + 1]
+    assert output_arg == calls[0][0][2] + "/reports"
     assert calls and calls[0][1]["shell"] is False
     assert calls[0][1]["pass_fds"]
 

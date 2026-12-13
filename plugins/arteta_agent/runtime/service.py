@@ -69,6 +69,7 @@ async def _runtime_model_call(
     chat_model_call: ChatModelCall,
 ) -> dict:
     context_kwargs = {}
+    context_args = ()
     try:
         parameters = inspect.signature(chat_model_call).parameters
     except (TypeError, ValueError):
@@ -76,12 +77,18 @@ async def _runtime_model_call(
             parameters = inspect.signature(chat_model_call.__call__).parameters
         except (AttributeError, TypeError, ValueError):
             parameters = {}
-    if "tool_context" in parameters or any(parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()):
+    context_parameter = parameters.get("tool_context")
+    if context_parameter is not None and context_parameter.kind == inspect.Parameter.POSITIONAL_ONLY:
+        ordered_parameters = list(parameters.values())
+        if ordered_parameters.index(context_parameter) == 3:
+            context_args = (runtime_state.ctx,)
+    elif context_parameter is not None or any(parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()):
         context_kwargs["tool_context"] = runtime_state.ctx
     return await chat_model_call(
         state_messages,
         runtime_state.metadata["model"],
         runtime_state.metadata["api_key"],
+        *context_args,
         api_url=runtime_state.metadata["api_url"],
         allowed_permissions=runtime_state.allowed_permissions,
         disabled_tools=runtime_state.disabled_tools | denied_developer_tools(runtime_state.ctx),

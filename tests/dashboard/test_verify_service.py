@@ -720,3 +720,45 @@ def test_prune_disappearing_finished_candidate_does_not_block_requested_start(tm
     assert not previous.exists()
     assert VerifyService(str(tmp_path)).get_run(current)["status"] == "uncompleted"
     assert started[0][1]["shell"] is False
+
+
+def test_prune_bounds_direct_entry_discovery_before_processing(tmp_path, monkeypatch):
+    from dashboard.api.services import verify_service
+
+    service = VerifyService(str(tmp_path))
+    Path(service.runs_root).mkdir(parents=True)
+    for index in range(4):
+        (Path(service.runs_root) / "unowned-{}".format(index)).mkdir()
+    monkeypatch.setattr(verify_service, "MAX_ARTIFACT_ENTRIES", 3)
+
+    with pytest.raises(ValueError, match="entry capacity"):
+        service._prune_unlocked()
+
+    assert len(list(Path(service.runs_root).iterdir())) == 4
+
+
+def test_failed_partial_run_cleanup_is_discoverable(tmp_path, monkeypatch, caplog):
+    from dashboard.api.services import verify_artifacts, verify_service
+
+    service = VerifyService(str(tmp_path))
+
+    def fail_run_start(*args, **kwargs):
+        raise RuntimeError("private startup detail")
+
+    def fail_cleanup(*args, **kwargs):
+        raise OSError("private cleanup detail")
+
+    monkeypatch.setattr(service, "_start_in_run_dir", fail_run_start)
+    monkeypatch.setattr(service, "_remove_incomplete_run", fail_cleanup)
+    with verify_artifacts.artifact_root(service.runs_root, create=True) as root_descriptor:
+        with pytest.raises(RuntimeError, match="private startup detail"):
+            service._start_in_root([], root_descriptor)
+
+    runs = service.list_runs()
+    assert len(runs) == 1
+    run_id = runs[0]["run_id"]
+    marker = json.loads((Path(service.runs_root) / run_id / "cleanup-failure.json").read_text(encoding="utf-8"))
+    assert marker["status"] == "cleanup_failed"
+    assert marker["error"] == "OSError"
+    assert "private" not in caplog.text
+    assert "OSError" in caplog.text

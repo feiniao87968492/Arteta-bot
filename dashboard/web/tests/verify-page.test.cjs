@@ -5,7 +5,7 @@ const vm = require('node:vm');
 const test = require('node:test');
 const ts = require('typescript');
 
-function harness(streamFailure = false, postFailure = false, listFailure = false) {
+function harness(streamFailure = false, postFailure = false, listFailure = false, reconnectFailure = false) {
   const slots = [];
   let index = 0;
   let starts = 0;
@@ -47,6 +47,7 @@ function harness(streamFailure = false, postFailure = false, listFailure = false
     fetch: async url => {
       streams.push(url);
       if (streamFailure && streams.length === 1) throw new Error('lost connection');
+      if (reconnectFailure && streams.length > 1) throw new Error('reconnect lost connection');
       const line = streams.length === 1 ? '[dashboard] stream time limit reached; reconnect for output and completion status' : '[dashboard] verification exited with code 0';
       return new Response('data: accepted output\n\ndata: ' + line + '\n\n');
     }
@@ -134,4 +135,14 @@ test('a received rejection is definitive and never discovers or replays a run', 
   assert.match(page.output(), /提交被拒绝 \(403\)/);
   assert.doesNotMatch(page.output(), /状态未知/);
   assert.deepEqual(page.streams, []);
+});
+
+test('reconnect failure keeps the selected run and reports a retryable message', async () => {
+  const page = harness(false, false, false, true);
+  await page.buttonAt(0).onClick();
+  await page.buttonAt(1).onClick();
+  assert.equal(page.buttonAt(1).disabled, false);
+  assert.match(page.output(), /Reconnect failed; the run is still selected/);
+  assert.equal(page.starts(), 1);
+  assert.deepEqual(page.streams, ['/api/verify/runs/retained-run/events', '/api/verify/runs/retained-run/events']);
 });

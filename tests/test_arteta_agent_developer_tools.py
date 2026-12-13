@@ -470,6 +470,20 @@ def test_fully_uninspectable_callback_uses_original_contract_once(ctx, monkeypat
     assert calls == [[]]
 
 
+def test_positional_only_tool_context_is_forwarded_positionally(ctx):
+    from plugins.arteta_agent.runtime.service import _runtime_model_call, build_runtime_state
+
+    calls = []
+
+    async def callback(messages, model, key, tool_context, /, *, api_url, allowed_permissions, disabled_tools, temperature, request_timeout):
+        calls.append((messages, tool_context))
+        return {"content": "done"}
+
+    state = build_runtime_state([], ctx, "test", "unused", "", set(), set(), set(), None, 0.5, 10.0)
+    assert asyncio.run(_runtime_model_call([], state, callback))["content"] == "done"
+    assert calls == [([], ctx)]
+
+
 def test_bounded_log_tail_reads_no_more_than_cap_and_omits_partial_first_line(ctx, tmp_path, monkeypatch):
     from plugins.arteta_agent import developer_logs
 
