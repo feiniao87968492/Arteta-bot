@@ -40,7 +40,7 @@ Registry 缺省关闭；自主唤醒配置在当前源码缺省为 true，但还
 
 新增文档契约测试覆盖全部注册命令/别名、消息前缀、链接、权限标注和启用条件。帮助测试覆盖公开读取、完整菜单、HTML 成功、直接 PIL、HTML 失败回退、双渲染失败纯文本及单次发送。周报测试从真实 handler AST 隔离执行，验证普通成员/群管理员/群主拒绝、手动当前群、定时全群、开关/电源与生成失败；不 import 插件，不触发数据写入或 QQ 副作用。
 
-实际验证结果：
+原 PR head 的首次实现验证结果：
 
 ```text
 python -m pytest tests/test_arteta_help.py tests/test_accurate_docs.py tests/test_arteta_favorability.py tests/test_chat_historical_properties.py tests/test_historical_properties.py::test_default_qq_reply_always_uses_cream_and_sends_exactly_one_image tests/test_refactor_witnesses.py::test_historical_fix_ledger_names_real_checks_for_every_baseline_fix tests/test_refactor_knowledge_properties.py::test_all_runtime_python_sources_parse_as_python38 -q --junitxml=artifacts/simplification-01/focused-tests.xml
@@ -55,5 +55,18 @@ python -c "from plugins.arteta_agent.response import contract; import pytest; ra
 ```
 
 修改的三个 Python 文件另以 `ast.parse(..., feature_version=(3, 8))` 全部通过。上面的全仓运行时 AST 检查也通过；AST 只证明语法兼容，不替代完整 Python 3.8 环境或 QQ/NapCat 联调。
+
+复审修复 head 的最终聚焦验证：
+
+```text
+python -m pytest tests/test_arteta_help.py tests/test_accurate_docs.py tests/test_arteta_favorability.py tests/test_chat_historical_properties.py tests/test_historical_properties.py::test_default_qq_reply_always_uses_cream_and_sends_exactly_one_image tests/test_refactor_witnesses.py::test_historical_fix_ledger_names_real_checks_for_every_baseline_fix -q
+40 passed in 49.47s
+
+python tools/verify_features.py --suite commands
+2 passed: plugin_imports (16 modules), local_feature_health
+
+python -c "import ast, pathlib; paths=[pathlib.Path('plugins/arteta_help.py'), pathlib.Path('tests/test_arteta_help.py')]; [ast.parse(p.read_text(encoding='utf-8'), filename=str(p), feature_version=(3, 8)) for p in paths]; print('Python 3.8 AST: 2 files passed')"
+Python 3.8 AST: 2 files passed
+```
 
 首次扩大回归发现既有聊天测试的隔离 stub 缺少 `get_group_policy`，单跑 `python -m pytest tests/test_arteta_chat_commands.py -q --maxfail=1` 同样在导入 `response.contract` 时失败。预先导入真实 `response.contract` 后 27 项通过，证明存在收集顺序依赖；本轮不修改该文件或把这次失败算成普通 pytest 通过。历史 witness 首轮还指向已改名的 Cream 测试，修正后上面的 ledger 全量名称校验通过。已知 memory 渲染 stub 基线问题不在本轮修复范围，未用全量测试覆盖本轮失败。
