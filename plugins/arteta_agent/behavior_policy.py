@@ -586,12 +586,13 @@ def delete_group_policy(group_id: str, key: str, allow_hard_override=False) -> b
                     raise PermissionError("hard policy requires administrator permission")
         cursor = conn.execute("DELETE FROM behavior_policies WHERE group_id=? AND policy_key=?", (_group_id(group_id), key))
         if key == "render.reply_body.target_names":
-            row = conn.execute("""SELECT value_json, mode, reason, source, remaining_turns FROM behavior_policies
+            row = conn.execute("""SELECT value_json, mode, reason, source, remaining_turns, revision FROM behavior_policies
                 WHERE group_id=? AND policy_key='render.reply_body.name_highlight'""", (_group_id(group_id),)).fetchone()
             if row and (row[4] is None or row[4] > 0):
                 value = _repair_stored_name_highlight(row[0])
-                value.pop("target_names", None)
-                _insert_policy(conn, group_id, "render.reply_body.name_highlight", value, row[1], row[2], row[3], row[4])
+                if "target_names" in value:
+                    value.pop("target_names")
+                    _insert_policy(conn, group_id, "render.reply_body.name_highlight", value, row[1], row[2], row[3], row[4], revision=row[5])
         return bool(cursor.rowcount)
 
 

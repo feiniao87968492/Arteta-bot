@@ -202,7 +202,7 @@ TOOLS = [
 
 # --- 工具执行器 ---
 
-async def call_deepseek_tool(messages: List[dict]) -> List[dict]:
+async def call_deepseek_tool(messages: List[dict], temperature=None) -> List[dict]:
     """单次调用 DeepSeek，返回完整响应 messages（含可能的 tool_calls）"""
     async with httpx.AsyncClient(timeout=80.0) as client:
         resp = await client.post(
@@ -213,7 +213,7 @@ async def call_deepseek_tool(messages: List[dict]) -> List[dict]:
                 "messages": messages,
                 "tools": TOOLS,
                 "tool_choice": "auto",
-                "temperature": DEEPSEEK_TEMPERATURE
+                "temperature": chat_temperature(temperature, DEEPSEEK_TEMPERATURE)
             }
         )
         if resp.status_code != 200:
@@ -331,14 +331,14 @@ async def _run_legacy_tool_loop(user_messages, ctx, policy_snapshot, policy_turn
     from plugins.arteta_agent.routing.heuristic_router import route_message
     from plugins.arteta_agent.behavior_policy import policy_read_snapshot
 
+    with policy_read_snapshot(policy_snapshot):
+        temperature = effective_temperature(ctx.group_id, DEEPSEEK_TEMPERATURE)
     decision = route_message(user_messages, ctx)
     if decision is not None and decision.constraints.get("current_information_required"):
         from plugins.arteta_agent.planner import run_agent_loop
         from plugins.arteta_agent.tools import register_all_tools
 
         register_all_tools()
-        with policy_read_snapshot(policy_snapshot):
-            temperature = effective_temperature(ctx.group_id, DEEPSEEK_TEMPERATURE)
         return await run_agent_loop(
             user_messages, ctx, DEEPSEEK_MODEL, DEEPSEEK_API_KEY,
             api_url=DEEPSEEK_API_URL,
@@ -354,7 +354,7 @@ async def _run_legacy_tool_loop(user_messages, ctx, policy_snapshot, policy_turn
         if round_index >= 5 and not style_repair_pending:
             break
         style_repair_pending = False
-        resp_msgs = await call_deepseek_tool(messages)
+        resp_msgs = await call_deepseek_tool(messages, temperature=temperature)
         messages.extend(resp_msgs)
 
         last = resp_msgs[-1]

@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from plugins import arteta_tools
-from plugins.arteta_agent import behavior_policy as policy, planner, service
+from plugins.arteta_agent import behavior_policy as policy, service
 from plugins.arteta_agent.context import PublicInformationContext
 from plugins.arteta_agent.policy import store
 from plugins.arteta_agent.tools import behavior_policy as tools
@@ -101,35 +101,39 @@ def test_every_highlight_patch_respects_hard_canonical_names(patch):
     policy.set_group_policy("two", "render.reply_body.name_highlight", patch)
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-def test_actual_dashboard_reply_reads_group_blocks_without_draining_ttl(monkeypatch, legacy):
+def test_actual_dashboard_legacy_reply_dispatches_blocked_tool_without_backend_or_ttl_mutation(monkeypatch):
     from dashboard.api.services import bot_chat_service as dashboard
 
-    monkeypatch.setenv("ARTETA_USE_AGENT_REGISTRY", "false" if legacy else "true")
     policy.set_group_policy("one", "emoji.enabled", False, ttl_turns=1)
     policy.set_phrase_style("one", "focus", {"bold": True}, ttl_turns=1)
     policy.set_tool_disabled("one", "send_mood_emoji", turns=1)
+    policy.set_tool_disabled("one", "get_arsenal_result", turns=1)
     before = raw_rows()
-    contexts = []
+    contexts, backend_calls = [], []
 
-    async def model(*args, **kwargs):
-        disabled = args[5] if len(args) > 5 else kwargs["disabled_tools"]
-        assert "send_mood_emoji" in disabled
-        return {"role": "assistant", "content": "dashboard answer"}
-
-    async def legacy_model(messages):
+    async def legacy_model(messages, temperature=None):
+        observations = [item["content"] for item in messages if item["role"] == "tool"]
+        if not observations:
+            return [{"role": "assistant", "tool_calls": [{
+                "id": "dashboard-call", "function": {"name": "get_arsenal_result", "arguments": "{}"},
+            }]}]
+        assert observations == (["该工具已被本群行为策略禁用。"] if contexts[-1].group_id == "one" else ["live result"])
         return [{"role": "assistant", "content": "dashboard answer"}]
+
+    async def backend():
+        backend_calls.append(True)
+        return "live result"
 
     async def loop(messages, ctx):
         contexts.append(ctx)
-        assert ctx.group_id == "one" and ctx.extra["public_information_only"]
+        assert ctx.group_id in {"one", "two"} and ctx.extra["public_information_only"]
         return await arteta_tools.run_tool_loop(messages, ctx=ctx)
 
     async def render(answer):
         return "fake-png"
 
-    monkeypatch.setattr(planner, "call_llm_with_tools", model)
     monkeypatch.setattr(arteta_tools, "call_deepseek_tool", legacy_model)
+    monkeypatch.setattr(arteta_tools, "_get_arsenal_result", backend)
     monkeypatch.setattr(dashboard, "run_tool_loop", loop)
     monkeypatch.setattr(dashboard, "memory_store", SimpleNamespace(add_memory=lambda *args, **kwargs: None))
     instance = dashboard.BotChatService.__new__(dashboard.BotChatService)
@@ -141,6 +145,10 @@ def test_actual_dashboard_reply_reads_group_blocks_without_draining_ttl(monkeypa
     result = asyncio.run(instance.reply("hello", "one", "user", "player"))
     assert result["reply"] == "dashboard answer"
     assert contexts[0].extra["policy_turn_consumption"] == "not_consumed_simulation"
+    assert backend_calls == []
+    other = asyncio.run(instance.reply("hello", "two", "user", "player"))
+    assert other["reply"] == "dashboard answer" and backend_calls == [True]
+    assert contexts[1].extra["policy_turn_consumption"] == "not_consumed_simulation"
     assert raw_rows() == before
 
 

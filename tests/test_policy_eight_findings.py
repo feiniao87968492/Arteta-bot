@@ -166,7 +166,7 @@ def test_actual_legacy_completion_uses_start_revisions_preserves_answer_and_rend
     policy.set_group_policy("one", "progress.enabled", False, ttl_turns=2)
     ctx = context()
 
-    async def model(messages):
+    async def model(messages, temperature=None):
         if renew:
             policy.set_group_policy("one", "progress.enabled", False, ttl_turns=5, renew=True)
         policy.set_group_policy("one", "trace.enabled", True, ttl_turns=4)
@@ -289,7 +289,7 @@ def test_actual_qq_no_reply_outer_turn_consumes_once_after_final_answer(monkeypa
                 monkeypatch.setattr(service, "consume_policy_turn_if_needed", lambda *args, **kwargs: (_ for _ in ()).throw(OSError("storage failed")))
         return {"role": "assistant", "content": "[NO_REPLY]" if len(calls) == 1 else "generated final answer"}
 
-    async def legacy_model(messages):
+    async def legacy_model(messages, temperature=None):
         return [await generate(messages)]
 
     async def no_op(*args, **kwargs):

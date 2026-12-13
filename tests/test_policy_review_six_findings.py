@@ -106,7 +106,7 @@ def test_legacy_loop_threads_real_scope_and_blocks_before_data_backend(monkeypat
         backend_calls.append(True)
         return "live"
 
-    async def model(messages):
+    async def model(messages, temperature=None):
         model_calls.append(True)
         if len(model_calls) > 1:
             assert any("该工具已被本群行为策略禁用" in str(item.get("content", "")) for item in messages)
@@ -150,7 +150,7 @@ def test_private_legacy_loop_keeps_safe_reads_and_private_block_policy(monkeypat
 
     monkeypatch.setattr(arteta_tools, "_get_arsenal_result", backend)
     monkeypatch.setattr(arteta_tools, "_get_pl_table", lambda: backend())
-    async def private_model(messages):
+    async def private_model(messages, temperature=None):
         response = await model(messages)
         if len(model_calls) < 3:
             return response

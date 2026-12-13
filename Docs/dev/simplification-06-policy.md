@@ -614,7 +614,7 @@ the original revision and never implicitly extends it. Existing tool-block
 weakening permission checks still apply.
 
 `tests/test_policy_nine_findings.py` covers these boundaries, actual Dashboard
-reply through registry/legacy loops, bounded migration failures and retained
+legacy tool dispatch, bounded migration failures and retained
 evidence. The production QQ delayed-response witness now executes both loop
 paths with one-turn and two-turn body styles plus a one-turn phrase style,
 asserting the exact text received by transport after completion. It replaces
@@ -624,3 +624,43 @@ sets the identical explicit policy DB path for Bot and Dashboard Supervisor
 processes; an isolated two-process/different-cwd regression verifies shared
 on-disk visibility. This is source/configuration evidence, not a claim that
 production has been deployed or inspected.
+
+The four subsequent review items are checked against the actual callers.
+Clearing canonical target names now leaves a highlight row untouched when it
+has no embedded names. A retained legacy combined row has only its embedded
+names cleared, preserving its existing revision, TTL and metadata. An in-flight
+request can therefore still consume the original finite highlight budget; an
+expired style cannot return merely because new names are added later.
+
+The ordinary legacy model loop now passes the effective request-start policy
+temperature into every model round, including empty-answer/style retries. The
+existing current-information delegation uses the same value. The optional
+`call_deepseek_tool(..., temperature=None)` parameter preserves configured
+temperature for direct callers. No global configuration mutation or storage
+reread is needed. The new HTTP-payload regression uses the real loop and model
+adapter with a fake HTTP client, an older supplied snapshot and a later policy
+renewal, checking both group-policy and configured-default cases.
+
+Unsupported phrase-style fields were already rejected: `_normalize_value`
+removes only `phrase`, then `normalize_style` rejects every key outside the
+style-field allowlist. `mode`, `source`, `reason`, `ttl_turns` and unknown keys
+inside the value now have explicit direct-handler, low-level and executor
+regressions proving rejection and unchanged raw rows. Trusted admin metadata
+continues through the separate authorized arguments. This finding needed
+evidence and tests, not a second validator.
+
+The actual Dashboard legacy witness now returns a known legacy tool call,
+requests a group-disabled `get_arsenal_result`, and asserts the model receives
+the denial while the backend remains untouched. The same Dashboard caller in
+another group reaches a controlled fake backend once, with all live policy
+rows/TTLs unchanged. This tests actual dispatch rather than merely returning
+a final answer or toggling an environment variable unused by that caller.
+Focused witnesses are in `tests/test_policy_four_findings.py` and the updated
+Dashboard test; exact final validation and review state remain in PRIMARY
+result-06.json. No deployment, live QQ, or real operational job is used.
+
+Final four-item validation: expanded full regression selection **909 passed in
+120.17s**; changed-path focused selection **233 passed in 17.52s**; isolated
+verifier **3 passed**; Python3.8 AST/annotation checks **44 complete-PR Python
+files passed**. Current-head bot review and coordinator approval remain separate
+gates from these tests and from the security check.
