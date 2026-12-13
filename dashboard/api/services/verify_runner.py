@@ -6,6 +6,7 @@ import time
 
 
 MAX_OUTPUT_BYTES = 2 * 1024 * 1024
+CHILD_STOP_TIMEOUT_SECONDS = 2
 
 
 def sync_directory(path):
@@ -46,10 +47,51 @@ def record_result(run_dir, result):
         print("[dashboard] terminal receipt unavailable ({}); outcome unknown to Dashboard; inspect output and reconcile manually, do not replay".format(type(exc).__name__), file=sys.stderr, flush=True)
 
 
+def _stop_child(process):
+    try:
+        if process.poll() is None:
+            process.terminate()
+    except Exception:
+        try:
+            process.terminate()
+        except Exception:
+            pass
+    try:
+        return process.wait(timeout=CHILD_STOP_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        try:
+            process.kill()
+        except Exception:
+            pass
+        try:
+            return process.wait(timeout=CHILD_STOP_TIMEOUT_SECONDS)
+        except Exception:
+            return None
+    except Exception:
+        try:
+            process.kill()
+            return process.wait(timeout=CHILD_STOP_TIMEOUT_SECONDS)
+        except Exception:
+            return None
+
+
+def _run_directory_fd(run_dir):
+    if os.name == "nt" or not run_dir.startswith("/dev/fd/"):
+        return None
+    try:
+        return int(run_dir.rsplit("/", 1)[1])
+    except ValueError:
+        return None
+
+
 def main():
     run_dir = sys.argv[1]
     try:
-        process = subprocess.Popen(sys.argv[2:], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, shell=False)
+        options = {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "shell": False}
+        run_fd = _run_directory_fd(run_dir)
+        if run_fd is not None:
+            options["pass_fds"] = (run_fd,)
+        process = subprocess.Popen(sys.argv[2:], **options)
     except (OSError, ValueError) as exc:
         record_result(run_dir, {"returncode": None, "error": type(exc).__name__})
         return
@@ -80,7 +122,18 @@ def main():
                 output_unavailable = True
         result = {"returncode": process.wait(), "output_truncated": omitted, "output_unavailable": output_unavailable}
     except Exception as exc:
-        print(type(exc).__name__, file=sys.stderr)
+        child_returncode = _stop_child(process)
+        try:
+            print("[dashboard] verifier output or wait failed ({}); outcome unknown".format(type(exc).__name__), file=sys.stderr, flush=True)
+        except OSError:
+            pass
+        record_result(run_dir, {
+            "returncode": None,
+            "status": "unknown",
+            "error": type(exc).__name__,
+            "child_returncode": child_returncode,
+            "output_unavailable": True,
+        })
         return
     record_result(run_dir, result)
 

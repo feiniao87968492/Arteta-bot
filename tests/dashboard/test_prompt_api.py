@@ -8,7 +8,12 @@ def _client(monkeypatch, tmp_path, readonly=False):
     monkeypatch.setenv("DASHBOARD_READONLY", "true" if readonly else "false")
     monkeypatch.setenv("DASHBOARD_LOGS_DIR", str(tmp_path / "logs"))
     monkeypatch.setenv("DASHBOARD_WEB_DIST", str(tmp_path / "dist"))
-    return TestClient(create_app())
+    monkeypatch.setenv("DASHBOARD_ADMIN_PASSWORD", "prompt-test-password")
+    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "prompt-test-signing-key")
+    client = TestClient(create_app())
+    login = client.post("/api/auth/login", json={"password": "prompt-test-password"})
+    client.headers.update({"Authorization": "Bearer " + login.json()["data"]["token"]})
+    return client
 
 
 def test_prompt_api_lists_builtin_entries(monkeypatch, tmp_path):

@@ -124,5 +124,6 @@ def test_overview_never_reads_or_exposes_verification_reports(monkeypatch, tmp_p
         {"Authorization": "Bearer " + jwt.encode({"sub": "admin"}, DEV_SECRET_KEY, algorithm=ALGORITHM)}
         if authorization == "forged" else _auth_headers(client))
     response = client.get("/api/overview", headers=headers)
-    assert response.status_code == 200
-    assert response.json()["data"]["latest_report"] is None
+    assert response.status_code == (200 if authorization == "valid" else 401)
+    if authorization == "valid":
+        assert response.json()["data"]["latest_report"] is None

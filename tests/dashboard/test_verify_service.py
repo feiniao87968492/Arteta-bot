@@ -96,7 +96,7 @@ def test_stream_timeout_does_not_claim_completion_and_is_reconnectable(tmp_path)
     run_id = "20261213-000000-" + "a" * 32
     run_dir = Path(service.runs_root) / run_id
     run_dir.mkdir(parents=True)
-    (run_dir / "run.json").write_text(json.dumps({"run_id": run_id}), encoding="utf-8")
+    (run_dir / "run.json").write_text(json.dumps({"owner": "arteta-verify-v1", "run_id": run_id}), encoding="utf-8")
     (run_dir / "output.log").write_text("accepted output\n", encoding="utf-8")
     assert service.get_run(run_id)["status"] == "uncompleted"
     assert list(service.stream_lines(run_id, max_seconds=0)) == ["[dashboard] stream time limit reached; reconnect for output and completion status"]
@@ -110,6 +110,18 @@ def test_unknown_or_outside_runs_fail_closed(tmp_path, run_id):
     service = VerifyService(str(tmp_path))
     with pytest.raises(KeyError):
         service.get_run(run_id)
+    with pytest.raises(KeyError):
+        list(service.stream_lines(run_id))
+
+
+def test_run_directory_rejects_unowned_metadata_and_output(tmp_path):
+    service = VerifyService(str(tmp_path))
+    run_id = "20261213-000000-" + "b" * 32
+    run_dir = Path(service.runs_root) / run_id
+    run_dir.mkdir(parents=True)
+    (run_dir / "run.json").write_text(json.dumps({"owner": "someone-else", "run_id": run_id}), encoding="utf-8")
+    (run_dir / "output.log").write_text("private unrelated output", encoding="utf-8")
+
     with pytest.raises(KeyError):
         list(service.stream_lines(run_id))
 
@@ -224,28 +236,92 @@ def test_launch_claim_and_cancellation_share_one_boundary(tmp_path, monkeypatch)
     assert service.get_run(run_id)["status"] == "uncompleted"
 
 
+def test_cancellation_before_prune_delete_claim_preserves_completed_evidence(tmp_path, monkeypatch):
+    from dashboard.api.services import verify_artifacts, verify_service
+    from test_verify_artifacts import owned_run
+    from dashboard.api.services.verify_service import VerificationCancelled, VerificationLaunchGate
+
+    service = VerifyService(str(tmp_path))
+    run = owned_run(service)
+    before = {path.name: path.read_bytes() for path in run.iterdir()}
+    service.launch_gate = VerificationLaunchGate()
+    original_clear = verify_artifacts._clear_directory
+    calls = []
+
+    def cancel_after_preflight(path, descriptor, metadata_only=False, delete=True):
+        result = original_clear(path, descriptor, metadata_only=metadata_only, delete=delete)
+        if not delete and path == str(run):
+            calls.append(True)
+            service.launch_gate.cancel()
+        return result
+
+    monkeypatch.setattr(verify_artifacts, "_clear_directory", cancel_after_preflight)
+    with pytest.raises(VerificationCancelled):
+        service._prune_finished_runs()
+    assert calls
+    assert {path.name: path.read_bytes() for path in run.iterdir()} == before
+
+
+def test_prune_keeps_terminal_proof_when_payload_delete_fails(tmp_path, monkeypatch):
+    import errno
+    from dashboard.api.services import verify_service
+    from test_verify_artifacts import owned_run
+
+    service = VerifyService(str(tmp_path))
+    run = owned_run(service)
+    (run / "a-payload.txt").write_text("payload", encoding="utf-8")
+    (run / "z-payload.txt").write_text("retained", encoding="utf-8")
+    original_unlink = os.unlink
+
+    def fail_payload(path, *args, **kwargs):
+        if os.path.basename(path) == "z-payload.txt":
+            raise OSError(errno.EIO, "injected cleanup failure")
+        return original_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(verify_service.os, "unlink", fail_payload)
+    with pytest.raises(OSError, match="injected cleanup failure"):
+        service._prune_finished_runs()
+    assert (run / "run.json").exists()
+    assert (run / "result.json").exists()
+    assert (run / "z-payload.txt").exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows reader-sharing witness")
+def test_prune_defers_candidate_held_by_active_output_reader(tmp_path):
+    from dashboard.api.services.verify_artifacts import open_artifact
+    from test_verify_artifacts import owned_run
+
+    service = VerifyService(str(tmp_path))
+    run = owned_run(service)
+    (run / "output.log").write_text("held output", encoding="utf-8")
+    context = open_artifact(service.runs_root, str(run / "output.log"), text=True)
+    source = context.__enter__()
+    try:
+        service._prune_finished_runs()
+        assert run.exists()
+        assert (run / "run.json").exists()
+    finally:
+        context.__exit__(None, None, None)
+
+
 def test_successful_spawn_is_not_relabeled_when_parent_output_close_fails(tmp_path, monkeypatch, caplog):
-    import builtins
     from contextlib import contextmanager
+    from dashboard.api.services import verify_service
 
     service = VerifyService(str(tmp_path))
     script = tmp_path / "injected.py"
     script.write_text("print('started once')\n", encoding="utf-8")
     service.script_path = str(script)
-    original = builtins.open
+    original = verify_service.create_artifact_file
 
     @contextmanager
-    def output_file(path, mode, *args, **kwargs):
-        with original(path, mode, *args, **kwargs) as output:
+    def output_file(root, directory_descriptor, name, binary=False):
+        with original(root, directory_descriptor, name, binary=binary) as output:
             yield output
-        raise OSError("secret-close-detail")
+        if name == "output.log":
+            raise OSError("secret-close-detail")
 
-    def patched_open(path, mode="r", *args, **kwargs):
-        if str(path).endswith("output.log") and mode == "xb":
-            return output_file(path, mode, *args, **kwargs)
-        return original(path, mode, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "open", patched_open)
+    monkeypatch.setattr(verify_service, "create_artifact_file", output_file)
     run_id = service.start_run(["core"], [], False, False)
     assert list(VerifyService(str(tmp_path)).stream_lines(run_id, max_seconds=10)) == ["started once", "[dashboard] verification exited with code 0"]
     assert "secret-close-detail" not in caplog.text
@@ -429,6 +505,7 @@ def test_runner_records_only_known_spawn_failures(tmp_path, monkeypatch):
 
 
 def test_runner_does_not_label_started_process_as_failed_to_start(tmp_path, monkeypatch, capsys):
+    import json
     from types import SimpleNamespace
     from dashboard.api.services import verify_runner
 
@@ -452,25 +529,26 @@ def test_runner_does_not_label_started_process_as_failed_to_start(tmp_path, monk
     monkeypatch.setattr(verify_runner.subprocess, "Popen", started)
     verify_runner.main()
     assert len(starts) == 1
-    assert not (tmp_path / "result.json").exists()
-    assert capsys.readouterr().err == "OSError\n"
+    result = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
+    assert result["status"] == "unknown"
+    assert result["returncode"] is None
+    assert "OSError" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("failure", ["open", "write", "close"])
 def test_metadata_failure_cleans_only_new_incomplete_directory_without_consuming_capacity(tmp_path, monkeypatch, failure):
-    import builtins
     from contextlib import contextmanager
     from dashboard.api.services import verify_service
 
     service = VerifyService(str(tmp_path))
-    original_open = builtins.open
+    original_create = verify_service.create_artifact_file
     monkeypatch.setattr(verify_service, "MAX_STORED_RUNS", 1)
 
     @contextmanager
-    def broken_metadata(path, *args, **kwargs):
+    def broken_metadata(root, directory_descriptor, name, binary=False):
         if failure == "open":
             raise OSError("private-metadata-open")
-        with original_open(path, *args, **kwargs) as output:
+        with original_create(root, directory_descriptor, name, binary=binary) as output:
             if failure == "write":
                 class BrokenWriter:
                     def write(self, value):
@@ -483,10 +561,10 @@ def test_metadata_failure_cleans_only_new_incomplete_directory_without_consuming
         if failure == "close":
             raise OSError("private-metadata-close")
 
-    def open_file(path, mode="r", *args, **kwargs):
-        if str(path).endswith("run.json") and mode == "x":
-            return broken_metadata(path, mode, *args, **kwargs)
-        return original_open(path, mode, *args, **kwargs)
+    def create_file(root, directory_descriptor, name, binary=False):
+        if name == "run.json":
+            return broken_metadata(root, directory_descriptor, name, binary)
+        return original_create(root, directory_descriptor, name, binary)
 
     def no_spawn(*args, **kwargs):
         pytest.fail("metadata failure must not create any child")
@@ -494,7 +572,7 @@ def test_metadata_failure_cleans_only_new_incomplete_directory_without_consuming
     outside = tmp_path / "unowned"
     outside.mkdir()
     (outside / "original.txt").write_text("preserved", encoding="utf-8")
-    monkeypatch.setattr(builtins, "open", open_file)
+    monkeypatch.setattr(verify_service, "create_artifact_file", create_file)
     monkeypatch.setattr(verify_service.subprocess, "Popen", no_spawn)
     for unused in range(3):
         with pytest.raises(OSError, match="private-metadata"):

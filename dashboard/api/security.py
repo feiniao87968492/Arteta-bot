@@ -39,7 +39,7 @@ def decode_access_token(token: str) -> Dict[str, str]:
 
 
 def require_auth(authorization: str = Header("")) -> Dict[str, str]:
-    return {"sub": "admin"}
+    return require_verified_auth(authorization)
 
 
 def require_verified_auth(authorization: str = Header("")) -> Dict[str, str]:

@@ -35,6 +35,33 @@ def artifact_root(root, create=False):
 
 
 @contextmanager
+def create_child_directory(root, parent_descriptor, name):
+    if not name or name in {".", ".."} or os.path.basename(name) != name or "/" in name or "\\" in name:
+        raise ValueError("verification artifact directory name not allowed")
+    target = os.path.join(root, name)
+    if os.name == "nt":
+        os.mkdir(target)
+    else:
+        os.mkdir(name, dir_fd=parent_descriptor)
+    with _child_directory(root, parent_descriptor, name) as descriptor:
+        yield target, descriptor
+
+
+@contextmanager
+def create_artifact_file(root, directory_descriptor, name, binary=False):
+    if not name or name in {".", ".."} or os.path.basename(name) != name or "/" in name or "\\" in name:
+        raise ValueError("verification artifact file name not allowed")
+    mode = "xb" if binary else "x"
+    if os.name == "nt":
+        with open(os.path.join(root, name), mode, **({} if binary else {"encoding": "utf-8"})) as output:
+            yield output
+        return
+    descriptor = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory_descriptor)
+    with os.fdopen(descriptor, "wb" if binary else "w", **({} if binary else {"encoding": "utf-8"})) as output:
+        yield output
+
+
+@contextmanager
 def open_artifact(root, path, text=False):
     root = os.path.abspath(root)
     path = os.path.abspath(path)
@@ -98,6 +125,7 @@ def _clear_directory(path, descriptor, metadata_only=False, delete=True):
     names = os.listdir(path if os.name == "nt" else descriptor)
     if metadata_only and any(name != "run.json" for name in names):
         raise ValueError("incomplete verification artifact has unexpected data")
+    names.sort(key=lambda name: (name in {"result.json", "run.json"}, name))
     for name in names:
         info = _stat_at(path, descriptor, name)
         if _is_plain_file(info, directory=True) and not metadata_only:
@@ -115,7 +143,7 @@ def _clear_directory(path, descriptor, metadata_only=False, delete=True):
             raise ValueError("verification artifact link or file not allowed")
 
 
-def remove_artifact_tree(root, path, expected=None, metadata_only=False, validate=None):
+def remove_artifact_tree(root, path, expected=None, metadata_only=False, validate=None, before_delete=None):
     root, path = os.path.abspath(root), os.path.abspath(path)
     if os.path.dirname(path) != root or path == root:
         raise ValueError("verification artifact path not allowed")
@@ -128,5 +156,7 @@ def remove_artifact_tree(root, path, expected=None, metadata_only=False, validat
             if validate is not None:
                 validate(path, child)
             _clear_directory(path, child, metadata_only=metadata_only, delete=False)
+            if before_delete is not None:
+                before_delete()
             _clear_directory(path, child, metadata_only=metadata_only)
         _remove_empty_at(root, parent, name, opened)

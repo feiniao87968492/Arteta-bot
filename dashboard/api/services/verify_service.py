@@ -12,7 +12,7 @@ from glob import glob
 from typing import Dict, Generator, List, Optional
 
 from .verify_runner import sync_directory, write_result
-from .verify_artifacts import artifact_root, open_artifact, read_metadata_at, remove_artifact_tree
+from .verify_artifacts import artifact_root, create_artifact_file, create_child_directory, open_artifact, read_metadata_at, remove_artifact_tree
 
 
 MAX_STORED_RUNS = 100
@@ -64,6 +64,19 @@ class VerificationLaunchGate:
             self.cancelled = True
             if self.phase == "preparing":
                 self.phase = "cancelled"
+
+    def claim_prune(self, authorize=None):
+        with self.lock:
+            if self.cancelled:
+                self.phase = "cancelled"
+                raise VerificationCancelled("Verification cancelled before artifact cleanup")
+            try:
+                if authorize is not None:
+                    authorize()
+            except PermissionError as error:
+                self.phase = "access_denied"
+                raise VerificationAccessDenied("Verification access revoked before artifact cleanup") from error
+            self.phase = "pruning"
 
     def publish(self, run_id):
         with self.lock:
@@ -124,8 +137,14 @@ class VerifyService:
             self._prune_finished_runs()
             self._check_capacity()
             self._check_start_allowed()
-            with artifact_root(self.runs_root, create=True):
-                return self._start_in_root(options)
+        if os.path.lexists(self.runs_root):
+            with artifact_root(self.runs_root) as root_descriptor:
+                return self._start_in_root(options, root_descriptor)
+        self._prune_finished_runs()
+        self._check_capacity()
+        self._check_start_allowed()
+        with artifact_root(self.runs_root, create=True) as root_descriptor:
+            return self._start_in_root(options, root_descriptor)
 
     def _check_start_allowed(self):
         if self.launch_gate is not None:
@@ -133,10 +152,28 @@ class VerifyService:
         if self.before_start is not None:
             self.before_start()
 
-    def _start_in_root(self, options):
+    def _start_in_root(self, options, root_descriptor):
         run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex
         run_dir = os.path.join(self.runs_root, run_id)
+        created = None
+        try:
+            with create_child_directory(self.runs_root, root_descriptor, run_id) as (run_dir, run_descriptor):
+                created = os.fstat(run_descriptor)
+                return self._start_in_run_dir(options, run_id, run_dir, root_descriptor, run_descriptor)
+        except Exception:
+            if created is not None:
+                try:
+                    self._remove_incomplete_run(run_dir, created)
+                except (OSError, ValueError):
+                    pass
+            raise
+
+    def _start_in_run_dir(self, options, run_id, run_dir, root_descriptor, run_descriptor):
+        if os.name != "nt" and not os.path.isdir("/dev/fd"):
+            raise ValueError("descriptor-based verification output paths are unavailable")
+        run_argument = run_dir if os.name == "nt" else "/dev/fd/{}".format(run_descriptor)
         args = [sys.executable, self.script_path] + options + ["--output-dir", os.path.join(run_dir, "reports")]
+        runner_args = [sys.executable, self.script_path] + options + ["--output-dir", os.path.join(run_argument, "reports")]
         metadata = json.dumps({"run_id": run_id, "owner": RUN_OWNER, "args": args, "created_at": time.time()})
         if len(metadata) > 65536:
             raise ValueError("verification metadata exceeds limits")
@@ -144,41 +181,36 @@ class VerifyService:
             self.launch_gate.check_cancelled()
         if self.before_start is not None:
             self.before_start()
-        os.makedirs(run_dir)
-        created = os.lstat(run_dir)
-        try:
-            with open(os.path.join(run_dir, "run.json"), "x", encoding="utf-8") as output:
-                output.write(metadata)
-                output.flush()
-                os.fsync(output.fileno())
-            sync_directory(run_dir)
-            sync_directory(self.runs_root)
-        except Exception:
-            try:
-                self._remove_incomplete_run(run_dir, created)
-            except (OSError, ValueError) as cleanup_error:
-                logging.getLogger(__name__).warning("%s", type(cleanup_error).__name__)
-            raise
+        with create_artifact_file(run_dir, run_descriptor, "run.json") as output:
+            output.write(metadata)
+            output.flush()
+            os.fsync(output.fileno())
+        if os.name != "nt":
+            os.fsync(run_descriptor)
+            os.fsync(root_descriptor)
         if self.launch_gate is not None:
             self.launch_gate.publish(run_id)
         runner = os.path.join(os.path.dirname(__file__), "verify_runner.py")
         started = False
         try:
-            with open(os.path.join(run_dir, "output.log"), "xb") as output:
+            with create_artifact_file(run_dir, run_descriptor, "output.log", binary=True) as output:
                 if self.launch_gate is not None:
                     self.launch_gate.claim(run_id, self.before_start)
                 elif self.before_start is not None:
                     self.before_start()
                 try:
-                    subprocess.Popen(
-                        [sys.executable, runner, run_dir] + args,
-                        cwd=self.repo_root,
-                        stdin=subprocess.DEVNULL,
-                        stdout=output,
-                        stderr=subprocess.STDOUT,
-                        shell=False,
-                        env=dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1"),
-                    )
+                    command = [sys.executable, runner, run_argument] + runner_args
+                    popen_options = {
+                        "cwd": self.repo_root,
+                        "stdin": subprocess.DEVNULL,
+                        "stdout": output,
+                        "stderr": subprocess.STDOUT,
+                        "shell": False,
+                        "env": dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1"),
+                    }
+                    if os.name != "nt":
+                        popen_options["pass_fds"] = (run_descriptor,)
+                    subprocess.Popen(command, **popen_options)
                     started = True
                 except (OSError, ValueError) as exc:
                     self._write_terminal_receipt(run_dir, run_id, {"status": "failed_to_start", "returncode": None, "error": type(exc).__name__})
@@ -266,13 +298,29 @@ class VerifyService:
             if index < FINISHED_RUNS_TO_KEEP and finished_at >= time.time() - FINISHED_RETENTION_SECONDS:
                 continue
             try:
-                remove_artifact_tree(self.runs_root, path, expected=expected, validate=self._validate_prune_allowed)
+                remove_artifact_tree(
+                    self.runs_root,
+                    path,
+                    expected=expected,
+                    validate=self._validate_prune_allowed,
+                    before_delete=self._claim_prune_effect,
+                )
             except FileNotFoundError:
                 continue
+            except PermissionError as error:
+                if os.name == "nt" and getattr(error, "winerror", None) in {32, 33}:
+                    continue
+                raise
 
     def _validate_prune_allowed(self, path, descriptor):
         self._validate_finished(path, descriptor)
         self._check_start_allowed()
+
+    def _claim_prune_effect(self):
+        if self.launch_gate is not None:
+            self.launch_gate.claim_prune(self.before_start)
+        elif self.before_start is not None:
+            self.before_start()
 
     def _check_capacity(self) -> None:
         if not os.path.isdir(self.runs_root):
@@ -306,8 +354,10 @@ class VerifyService:
             raise KeyError("unknown verification run: " + run_id)
         run_dir = os.path.join(self.runs_root, run_id)
         try:
-            self._read_metadata(os.path.join(run_dir, "run.json"))
+            metadata = self._read_metadata(os.path.join(run_dir, "run.json"))
         except FileNotFoundError:
+            raise KeyError("unknown verification run: " + run_id)
+        if metadata.get("owner") != RUN_OWNER or metadata.get("run_id") != run_id:
             raise KeyError("unknown verification run: " + run_id)
         return run_dir
 

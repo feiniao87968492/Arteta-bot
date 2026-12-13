@@ -1,13 +1,14 @@
 import io
 import json
 import os
+import stat
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from dashboard.api.services import verify_runner, verify_service
+from dashboard.api.services import verify_artifacts, verify_runner, verify_service
 from dashboard.api.services.verify_service import VerificationCancelled, VerificationLaunchGate, VerifyService
 from test_verify_artifacts import owned_run
 
@@ -91,7 +92,15 @@ def test_failed_metadata_durability_never_spawns(tmp_path, monkeypatch, failure)
     if failure == "file":
         monkeypatch.setattr(verify_service.os, "fsync", unavailable)
     else:
-        monkeypatch.setattr(verify_service, "sync_directory", unavailable)
+        if os.name == "nt":
+            pytest.skip("directory fsync is not supported on Windows")
+        real_fsync = os.fsync
+        def directory_sync_unavailable(descriptor):
+            if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+                unavailable()
+            return real_fsync(descriptor)
+
+        monkeypatch.setattr(verify_service.os, "fsync", directory_sync_unavailable)
     monkeypatch.setattr(verify_service.subprocess, "Popen", lambda *args, **kwargs: pytest.fail("non-durable receipt spawned"))
     with pytest.raises(OSError, match="durability"):
         service.start_run(["core"], [], False, False)
@@ -104,21 +113,19 @@ def test_receipt_file_and_directory_flushes_precede_popen(tmp_path, monkeypatch)
     real_fsync = os.fsync
 
     def synced(descriptor):
-        observed.append("file")
+        info = os.fstat(descriptor)
+        observed.append(Path(service.runs_root).name if stat.S_ISDIR(info.st_mode) and Path(service.runs_root).exists() and os.path.samefile(descriptor, service.runs_root) else "directory" if stat.S_ISDIR(info.st_mode) else "file")
         return real_fsync(descriptor)
-
-    def directory_synced(path):
-        observed.append(Path(path).name)
 
     def spawned(*args, **kwargs):
         run = next(Path(service.runs_root).iterdir())
         assert json.loads((run / "run.json").read_text(encoding="utf-8"))["run_id"] == run.name
-        assert observed[-3:] == ["file", run.name, "verify"]
+        expected_syncs = ["file"] if os.name == "nt" else ["file", "directory", "directory"]
+        assert observed == expected_syncs
         observed.append("spawn")
         return object()
 
     monkeypatch.setattr(verify_service.os, "fsync", synced)
-    monkeypatch.setattr(verify_service, "sync_directory", directory_synced)
     monkeypatch.setattr(verify_service.subprocess, "Popen", spawned)
     service.start_run(["core"], [], False, False)
     assert observed[-1] == "spawn"
@@ -170,6 +177,91 @@ def test_failed_truncation_marker_still_waits_for_true_child_and_records_exit(tm
     result = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
     assert result["returncode"] == 9 and result["output_unavailable"] and result["output_truncated"]
     assert "private-marker-failure" not in json.dumps(result)
+
+
+def test_runner_read_failure_stops_child_and_records_unknown(tmp_path, monkeypatch):
+    import subprocess
+
+    child_source = tmp_path / "injected_child.py"
+    child_source.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+    spawned = []
+    real_popen = subprocess.Popen
+
+    class BrokenReader:
+        def __init__(self, source):
+            self.source = source
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.source.close()
+
+        def read1(self, limit):
+            raise OSError("private read failure")
+
+    class TrackedProcess:
+        def __init__(self, child):
+            self.child = child
+            self.stdout = BrokenReader(child.stdout)
+            self.terminated = False
+
+        def poll(self):
+            return self.child.poll()
+
+        def terminate(self):
+            self.terminated = True
+            self.child.terminate()
+
+        def kill(self):
+            self.child.kill()
+
+        def wait(self, timeout=None):
+            return self.child.wait(timeout=timeout)
+
+    def spawn(*args, **kwargs):
+        process = TrackedProcess(real_popen(*args, **kwargs))
+        spawned.append(process)
+        return process
+
+    monkeypatch.setattr(verify_runner.sys, "argv", ["runner", str(tmp_path), sys.executable, str(child_source)])
+    monkeypatch.setattr(verify_runner.subprocess, "Popen", spawn)
+    verify_runner.main()
+
+    assert len(spawned) == 1 and spawned[0].terminated
+    result = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
+    assert result["status"] == "unknown"
+    assert result["returncode"] is None
+    assert result["child_returncode"] is not None
+    assert result["error"] == "OSError"
+    assert "private read failure" not in json.dumps(result)
+
+
+def test_run_creation_uses_held_directory_after_root_path_is_replaced(tmp_path, monkeypatch):
+    if os.name == "nt" or not os.path.isdir("/dev/fd"):
+        pytest.skip("descriptor-backed child path is POSIX-specific")
+    service = VerifyService(str(tmp_path))
+    root = Path(service.runs_root)
+    root.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    moved = root.with_name("verify-held")
+    calls = []
+
+    def fake_spawn(args, **kwargs):
+        calls.append((args, kwargs))
+
+    monkeypatch.setattr(verify_service.subprocess, "Popen", fake_spawn)
+    with verify_artifacts.artifact_root(str(root)) as descriptor:
+        root.rename(moved)
+        root.symlink_to(outside, target_is_directory=True)
+        run_id = service._start_in_root([], descriptor)
+
+    assert (moved / run_id / "run.json").exists()
+    assert (moved / run_id / "output.log").exists()
+    assert list(outside.iterdir()) == []
+    assert calls and calls[0][1]["shell"] is False
+    assert calls[0][1]["pass_fds"]
 
 
 @pytest.mark.parametrize("created_at", [[1], {"invalid": True}])
