@@ -516,11 +516,68 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
         finally:
             restore_modules(previous)
 
+    def test_cleared_and_large_profiles_are_normalized_for_chat_and_display(self):
+        import json
+        import sqlite3
+        import tempfile
+        import aiosqlite
+
+        real_aiosqlite = aiosqlite
+        arteta_chat, previous = load_arteta_chat_module()
+        try:
+            arteta_chat.aiosqlite = real_aiosqlite
+            captured = []
+            arteta_chat.text_to_tactical_board = lambda text: captured.append(text) or b"image"
+            arteta_chat.MessageSegment = types.SimpleNamespace(image=lambda image: image)
+            event = arteta_chat.GroupMessageEvent()
+            event.group_id = "g1"
+            event.get_user_id = lambda: "u1"
+            event.get_message = lambda: []
+            with tempfile.TemporaryDirectory() as temp_dir:
+                arteta_chat.DB_PATH = str(Path(temp_dir) / "profiles.db")
+                with sqlite3.connect(arteta_chat.DB_PATH) as connection:
+                    connection.execute(
+                        "CREATE TABLE players(user_id TEXT,group_id TEXT,nickname TEXT,level TEXT,"
+                        "favorability INTEGER,last_seen INTEGER,profile_json TEXT)"
+                    )
+                    connection.execute("INSERT INTO players VALUES('u1','g1','球员','青训生',0,0,'{}')")
+                    connection.execute("CREATE TABLE nicknames(user_id TEXT,group_id TEXT,nickname TEXT,first_seen INTEGER,last_seen INTEGER)")
+                    connection.execute("CREATE TABLE messages(user_id TEXT,group_id TEXT,message TEXT,timestamp INTEGER)")
+                connection.close()
+                for payload in ({"_profile_cleared": True}, {"background": "长" * 50000, "notable_events": "事" * 50000}):
+                    raw = json.dumps(payload, ensure_ascii=False)
+                    with sqlite3.connect(arteta_chat.DB_PATH) as connection:
+                        connection.execute("UPDATE players SET profile_json=?", (raw,))
+                    connection.close()
+                    profile = asyncio.run(arteta_chat.get_user_profile("u1", "g1"))
+                    context = asyncio.run(arteta_chat.get_profile_section("u1", "g1"))
+                    asyncio.run(arteta_chat.handle_profile(None, event))
+                    self.assertNotIn("_profile_cleared", json.dumps(profile, ensure_ascii=False))
+                    self.assertLess(len(context), 4500)
+                    self.assertLess(len(captured[-1]), 5000)
+                    if payload.get("_profile_cleared"):
+                        self.assertEqual({}, profile["personality_profile"])
+                        self.assertEqual("", context)
+                    else:
+                        self.assertEqual(500, len(profile["personality_profile"]["background"]))
+                        self.assertIn("长", context)
+                    with sqlite3.connect(arteta_chat.DB_PATH) as connection:
+                        self.assertEqual(raw, connection.execute("SELECT profile_json FROM players").fetchone()[0])
+                    connection.close()
+        finally:
+            restore_modules(previous)
+
     def test_explicit_profile_command_distinguishes_service_failure_and_cooldown(self):
         from plugins.arteta_agent.profile_refresh import ProfileRefreshError
 
         arteta_chat, previous = load_arteta_chat_module()
         try:
+            spec = importlib.util.spec_from_file_location(
+                "arteta_profile_for_command_test", CHAT_MODULE_PATH.with_name("arteta_profile.py"),
+            )
+            profile_plugin = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(profile_plugin)
+            profile_plugin._get_arteta_chat = lambda: arteta_chat
             replies = []
             outcome = [False]
 
@@ -540,7 +597,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
                     raise outcome[0]
                 return outcome[0]
 
-            arteta_chat.update_profile_cmd.finish = finish
+            profile_plugin.update_profile_cmd.finish = finish
             arteta_chat.get_player_data = player_data
             arteta_chat.update_user_profile = refresh
             event = arteta_chat.GroupMessageEvent()
@@ -550,7 +607,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
             for value in (False, ProfileRefreshError("provider"), True):
                 outcome[0] = value
                 with self.assertRaises(ReplyFinished):
-                    asyncio.run(arteta_chat.handle_update_profile(None, event))
+                    asyncio.run(profile_plugin.handle_update_profile(None, event))
             self.assertIn("本群", replies[0])
             self.assertIn("冷却", replies[0])
             self.assertIn("更新失败", replies[1])

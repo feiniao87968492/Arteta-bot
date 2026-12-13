@@ -49,6 +49,59 @@ def test_update_user_profile_endpoint(monkeypatch, tmp_path):
     assert json.loads(stored)["interests"] == "战术板"
 
 
+def test_profile_writes_require_verified_token_and_keep_password_gate(monkeypatch, tmp_path):
+    client, headers, db_path = _client(monkeypatch, tmp_path)
+    original = sqlite3.connect(str(db_path)).execute("SELECT profile_json FROM players").fetchone()[0]
+    payload = {"profile": {"personality": "改动"}, "base_profile": {"personality": "冷静"}}
+    for invalid in ({}, {"Authorization": "Bearer invalid"}, {"Authorization": "Basic admin"}):
+        assert client.post("/api/groups/g1/users/u1/profile", headers=invalid, json=payload).status_code == 401
+        assert client.delete("/api/groups/g1/users/u1/profile", headers=invalid).status_code == 401
+    with sqlite3.connect(str(db_path)) as connection:
+        assert connection.execute("SELECT profile_json FROM players").fetchone()[0] == original
+        assert connection.execute("SELECT COUNT(*) FROM sqlite_master WHERE name='profile_updates'").fetchone()[0] == 0
+    from dashboard.api.services.sqlite_service import SQLiteService
+
+    group_password = "profile-test-only-password"
+    SQLiteService(str(db_path)).set_group_password("g1", group_password)
+    assert client.post("/api/groups/g1/users/u1/profile", headers=headers, json=payload).status_code == 403
+    assert client.delete("/api/groups/g1/users/u1/profile", headers=headers).status_code == 403
+    assert client.post(
+        "/api/groups/g1/users/u1/profile", headers=headers,
+        json={**payload, "password": group_password},
+    ).status_code == 200
+
+
+def test_repeated_unchanged_profile_saves_do_not_append_sqlite_audit(monkeypatch, tmp_path):
+    client, headers, db_path = _client(monkeypatch, tmp_path)
+    payload = {"profile": {"personality": "领袖"}, "base_profile": {"personality": "冷静"}}
+    response = client.post("/api/groups/g1/users/u1/profile", headers=headers, json=payload)
+    assert response.status_code == 200
+    baseline = response.json()["data"]["personality_profile"]
+    for _ in range(5):
+        assert client.post(
+            "/api/groups/g1/users/u1/profile", headers=headers,
+            json={"profile": baseline, "base_profile": baseline},
+        ).status_code == 200
+    with sqlite3.connect(str(db_path)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM profile_updates").fetchone()[0] == 1
+
+
+def test_profile_write_accepts_actual_login_token(monkeypatch, tmp_path):
+    client, _headers, _db_path = _client(monkeypatch, tmp_path)
+    admin_password = "{{SECRET_6ad26e6b}}"
+    monkeypatch.setenv("DASHBOARD_ADMIN_PASSWORD", admin_password)
+    login = client.post("/api/auth/login", json={"password": admin_password})
+    assert login.status_code == 200
+    token = login.json()["data"]["token"]
+    headers = {"Authorization": "Bearer " + token}
+    saved = client.post(
+        "/api/groups/g1/users/u1/profile", headers=headers,
+        json={"profile": {"personality": "领袖"}, "base_profile": {"personality": "冷静"}},
+    )
+    assert saved.status_code == 200
+    assert client.delete("/api/groups/g1/users/u1/profile", headers=headers).status_code == 200
+
+
 def test_delete_user_profile_endpoint_clears_profile_json(monkeypatch, tmp_path):
     client, headers, db_path = _client(monkeypatch, tmp_path)
 

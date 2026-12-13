@@ -68,3 +68,27 @@ and production-created indexes.
 - The older inventory finding quoted the main-branch AGENTS snapshot. This
   branch already listed `profile_refresh_state`; inventories now also include
   the new shared `profile_refresh_group_state` table.
+
+## Follow-up on head 5520f7a
+
+- Private shared claims include the user identity. A concurrent private-chat
+  regression proves one user can refresh while another holds a lease, while a
+  duplicate request by the first user is rejected.
+- Clear intent survives parsing for eligibility and stays off for both daily
+  and new-fact paths until an explicit request/edit. Agent reads expose an empty
+  object, and the effective historical baseline is preserved in refresh merges.
+- Dashboard manual corrections advance a server-owned edit timestamp and message
+  rowid boundary. Automatic snapshots exclude prior statements; later facts can
+  still refresh. Existing generation-versus-edit/clear CAS regressions remain.
+- Profile writes and deletes use verified bearer authentication, retaining
+  readonly/group-password checks. Missing, invalid and wrong-scheme tokens are
+  rejected; an actual login token succeeds. Repeated no-op saves do not append
+  SQLite history. No historical audit rows are removed.
+- Duplicate-column migration races are accepted only after observing the
+  completed column; unrelated SQLite operational failures remain failures.
+- Current ages reconcile obsolete ages, temporary states are not meaningful
+  background, and supported fields are bounded in prompt/display/Agent reads
+  without truncating stored data. Prior affirmative-wrapper/negation tests stay.
+- The refresh command moves to a dedicated thin profile plugin. Old binaries
+  with unconditional writes must be drained before rollout; this requirement is
+  documented explicitly instead of claiming new code can constrain old code.

@@ -2,6 +2,7 @@ import hashlib
 import json
 import logging
 import re
+import sqlite3
 import time
 import uuid
 from dataclasses import dataclass
@@ -86,6 +87,20 @@ def parse_profile(raw):
     return value
 
 
+def profile_was_cleared(raw):
+    try:
+        value = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return False
+    return isinstance(value, dict) and value.get("_profile_cleared") is True
+
+
+def bounded_display_profile(profile):
+    if not isinstance(profile, dict) or profile.get("_profile_cleared") is True:
+        return {}
+    return json.loads(_bounded_profile_json(profile, 4000, field_limit=500))
+
+
 def _normalized(value):
     return re.sub(r"[\s，,。.!！:：]+", "", str(value or "").lower())
 
@@ -93,7 +108,8 @@ def _normalized(value):
 FACT_PATTERNS = (
     ("real_name", r"^我(?:叫|的名字是|的真名是)\s*(.{2,30})$"),
     ("background", r"^我(?:今年)?\s*(\d{1,3}岁)(?:了)?$"),
-    ("background", r"^我(?:现在|目前|已经|最近)?(?:是|住在|搬到|就读于|毕业于|入职了|从事)\s*(.{2,80})$"),
+    ("background", r"^我(?:现在|目前|已经|最近)?(?:住在|搬到|就读于|毕业于|入职了|从事)\s*(.{2,80})$"),
+    ("background", r"^我(?:现在|目前)?是\s*(.{0,60}(?:程序员|工程师|教师|老师|医生|护士|学生|研究生|律师|设计师|会计|厨师|记者|司机|工人))$"),
     ("background", r"^我(?:现在|目前)?在\s*(.{2,60}(?:工作|上学|读书|上班))$"),
     ("favorite_team", r"^我(?:一直|现在)?(?:支持|喜欢的球队是)\s*(.{2,30})$"),
     ("interests", r"^我(?:的爱好是|平时喜欢|一直喜欢|最喜欢|喜欢)\s*(.{2,60})$"),
@@ -190,12 +206,35 @@ def refresh_reason(snapshot, policy, now, explicit=False):
         return ""
     if explicit:
         return "explicit"
-    last_success = max(state["last_success_at"], _timestamp(snapshot["profile"].get("last_profile_update"), now))
+    if snapshot.get("cleared"):
+        return ""
+    last_success = max(
+        state["last_success_at"], _timestamp(snapshot["profile"].get("last_profile_update"), now),
+        _timestamp(snapshot["profile"].get("_profile_manual_edit_at"), now),
+    )
     if now - (last_success or state["observed_at"]) >= policy.interval_seconds:
         return "daily"
     if any(fingerprint not in state["fact_hashes"] for fingerprint in snapshot["facts"]):
         return "meaningful_fact"
     return ""
+
+
+def _reconcile_current_age(existing, incoming):
+    incoming_ages = re.findall(r"(?<!\d)(\d{1,3}岁)(?:了)?(?=$|[；;，,。\s])", incoming)
+    if not incoming_ages or re.search(r"以前|曾经|不是|并非|不再|不到", incoming):
+        return existing
+
+    def strip_age(item):
+        if not isinstance(item, str):
+            return item
+        return re.sub(
+            r"(?:我)?(?:今年)?\s*(?<!\d)(\d{1,3}岁)(?:了)?(?=$|[；;，,。\s])",
+            lambda match: match.group(0) if match.group(1) in incoming_ages else "", item,
+        ).strip(" ；;，,")
+
+    if isinstance(existing, list):
+        return [item for item in (strip_age(item) for item in existing) if item != ""]
+    return strip_age(existing)
 
 
 def merge_profile(current, generated, now, message_count):
@@ -219,6 +258,8 @@ def merge_profile(current, generated, now, message_count):
             value = value.strip()[:2000]
         if value:
             existing = updated.get(key)
+            if key == "background" and isinstance(value, str):
+                existing = _reconcile_current_age(existing, value)
             if key != "nicknames" and isinstance(existing, list):
                 value = existing + ([] if value in existing else [value])
             if key != "nicknames" and isinstance(existing, str) and existing.strip():
@@ -273,6 +314,11 @@ def _confirmed_items(value, field=""):
             items.update(_profile_items(item))
     else:
         items = _profile_items(value)
+    if field == "background":
+        candidates = value if isinstance(value, list) else [value]
+        for item in candidates:
+            if isinstance(item, str) and not re.search(r"以前|曾经|不是|并非|不再|不到", item):
+                items.update(re.findall(r"(?<!\d)(\d{1,3}岁)(?:了)?(?=$|[；;，,。\s])", item))
     if field == "interests":
         items = {
             re.sub(r"^(?:喜欢|爱好是|爱好)", "", item, count=1)
@@ -306,12 +352,12 @@ def _safe_failure_detail(exc):
     return detail
 
 
-def _bounded_profile_json(profile, max_chars):
+def _bounded_profile_json(profile, max_chars, field_limit=4000):
     bounded = {}
     for key in PROFILE_FIELDS:
         value = profile.get(key)
         if isinstance(value, str):
-            value = value.strip()
+            value = value.strip()[:field_limit]
             if not value:
                 continue
             candidate = dict(bounded)
@@ -334,7 +380,8 @@ def _bounded_profile_json(profile, max_chars):
             for item in items:
                 candidate = dict(bounded)
                 candidate[key] = bounded.get(key, []) + [item]
-                if len(json.dumps(candidate, ensure_ascii=False)) > max_chars:
+                if (len(json.dumps(candidate, ensure_ascii=False)) > max_chars
+                        or len(json.dumps(candidate[key], ensure_ascii=False)) > field_limit):
                     break
                 bounded[key] = candidate[key]
     serialized = json.dumps(bounded, ensure_ascii=False)
@@ -360,7 +407,7 @@ class ProfileRefreshService(object):
 
     async def _snapshot(self, db, user_id, group_id, now, create_missing=False, nickname=""):
         async with db.execute(
-            "SELECT message, timestamp FROM messages WHERE user_id = ? AND group_id = ? "
+            "SELECT message, timestamp, rowid FROM messages WHERE user_id = ? AND group_id = ? "
             "ORDER BY id DESC LIMIT ?", (user_id, group_id, self.policy.max_messages),
         ) as cursor:
             rows = await cursor.fetchall()
@@ -390,25 +437,41 @@ class ProfileRefreshService(object):
             "FROM profile_refresh_state WHERE user_id = ? AND group_id = ?", (user_id, group_id),
         ) as cursor:
             state = await cursor.fetchone()
+        profile = parse_profile(player[0])
+        if not profile and not profile_was_cleared(player[0]):
+            async with db.execute(
+                "SELECT new_profile FROM profile_updates WHERE user_id = ? AND group_id = ? "
+                "ORDER BY timestamp DESC, rowid DESC LIMIT 1", (user_id, group_id),
+            ) as cursor:
+                historical = await cursor.fetchone()
+            if historical:
+                profile = parse_profile(historical[0])
+        manual_rowid = profile.get("_profile_manual_message_rowid", 0)
+        if isinstance(manual_rowid, bool) or not isinstance(manual_rowid, int):
+            manual_rowid = 0
+        if not create_missing:
+            rows = [row for row in rows if row[2] > manual_rowid]
         bounded_rows = []
         budget = max(0, self.policy.max_context_chars - 2)
-        for message, timestamp in rows:
+        for message, timestamp, message_rowid in rows:
             message_budget = budget - 32
             if message_budget <= 0:
                 break
             message = str(message or "")[:min(self.policy.max_message_chars, message_budget)]
             bounded_rows.append((message, timestamp))
             budget -= len(message) + 32
-        profile = parse_profile(player[0])
         try:
             stored_hashes = json.loads(state[4])
         except (TypeError, ValueError):
             stored_hashes = []
         hashes = [item for item in stored_hashes if isinstance(item, str)] if isinstance(stored_hashes, list) else []
+        if profile_was_cleared(player[0]):
+            hashes = []
         message_chars = sum(len(message) + 32 for message, _ in bounded_rows)
         profile_budget = min(4000, max(2, self.policy.max_context_chars - message_chars))
         return {
             "raw_profile": player[0], "profile": profile, "rows": bounded_rows,
+            "cleared": profile_was_cleared(player[0]),
             "nickname": player[1], "level": player[2], "favorability": player[3],
             "prompt_profile": _bounded_profile_json(profile, profile_budget),
             "state": dict(zip(
@@ -439,6 +502,7 @@ class ProfileRefreshService(object):
     async def refresh(self, user_id, group_id, generate, explicit=False, nickname=""):
         now = int(self.clock())
         token = uuid.uuid4().hex
+        group_claim_key = "private:" + str(user_id) if group_id == "private" else group_id
         lease_claimed = False
         try:
             async with aiosqlite.connect(self.db_path) as db:
@@ -452,11 +516,11 @@ class ProfileRefreshService(object):
                     await db.commit()
                     return False
                 await db.execute(
-                    "INSERT OR IGNORE INTO profile_refresh_group_state (group_id) VALUES (?)", (group_id,),
+                    "INSERT OR IGNORE INTO profile_refresh_group_state (group_id) VALUES (?)", (group_claim_key,),
                 )
                 async with db.execute(
                     "SELECT last_attempt_at, lease_until FROM profile_refresh_group_state WHERE group_id = ?",
-                    (group_id,),
+                    (group_claim_key,),
                 ) as cursor:
                     group_state = await cursor.fetchone()
                 if group_state[1] > now or (
@@ -466,7 +530,7 @@ class ProfileRefreshService(object):
                     return False
                 await db.execute(
                     "UPDATE profile_refresh_group_state SET last_attempt_at = ?, lease_until = ?, attempt_token = ? "
-                    "WHERE group_id = ?", (now, now + self.policy.lease_seconds, token, group_id),
+                    "WHERE group_id = ?", (now, now + self.policy.lease_seconds, token, group_claim_key),
                 )
                 await db.execute(
                     "UPDATE profile_refresh_state SET last_attempt_at = CASE WHEN ? THEN last_attempt_at ELSE ? END, "
@@ -545,7 +609,7 @@ class ProfileRefreshService(object):
                         )
                         await db.execute(
                             "UPDATE profile_refresh_group_state SET lease_until = 0, attempt_token = '' "
-                            "WHERE group_id = ? AND attempt_token = ?", (group_id, token),
+                            "WHERE group_id = ? AND attempt_token = ?", (group_claim_key, token),
                         )
                         await db.commit()
                 except Exception as exc:
@@ -564,6 +628,12 @@ class ProfileRefreshService(object):
         async with db.execute("PRAGMA table_info(profile_refresh_state)") as cursor:
             columns = {row[1] for row in await cursor.fetchall()}
         if "last_explicit_attempt_at" not in columns:
-            await db.execute(
-                "ALTER TABLE profile_refresh_state ADD COLUMN last_explicit_attempt_at INTEGER NOT NULL DEFAULT 0"
-            )
+            try:
+                await db.execute(
+                    "ALTER TABLE profile_refresh_state ADD COLUMN last_explicit_attempt_at INTEGER NOT NULL DEFAULT 0"
+                )
+            except sqlite3.OperationalError:
+                async with db.execute("PRAGMA table_info(profile_refresh_state)") as cursor:
+                    migrated = {row[1] for row in await cursor.fetchall()}
+                if "last_explicit_attempt_at" not in migrated:
+                    raise

@@ -54,6 +54,233 @@ def service(path, clock=None, policy=None):
     )
 
 
+@pytest.mark.parametrize("chatter", ["我现在是在看比赛", "我目前是在吃饭", "我是在等车", "我最近是很开心"])
+def test_transient_first_person_chatter_is_not_background(chatter):
+    assert meaningful_fact_hashes([chatter], {}, ProfileRefreshPolicy()) == []
+
+
+def test_private_refresh_claims_are_isolated_per_user(tmp_path):
+    db_path = tmp_path / "profiles.db"
+    make_db(db_path, messages=["我叫张三"])
+    with sqlite3.connect(str(db_path)) as connection:
+        connection.execute("UPDATE players SET group_id='private'")
+        connection.execute("UPDATE messages SET group_id='private'")
+        connection.execute("INSERT INTO players(user_id,group_id,nickname) VALUES('u2','private','球员二')")
+        connection.execute("INSERT INTO messages VALUES(2,'u2','private','我叫李四',?)", (NOW,))
+
+    async def run():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def first(snapshot):
+            entered.set()
+            await release.wait()
+            return {"real_name": "张三"}
+
+        async def second(snapshot):
+            return {"real_name": "李四"}
+
+        running = asyncio.create_task(service(db_path).refresh("u1", "private", first, explicit=True))
+        await entered.wait()
+        try:
+            assert await service(db_path).refresh("u2", "private", second, explicit=True)
+            assert not await service(db_path).refresh("u1", "private", second, explicit=True)
+        finally:
+            release.set()
+        assert await running
+
+    asyncio.run(run())
+
+
+def test_clear_disables_automatic_daily_and_fact_refresh_until_explicit_request(tmp_path):
+    db_path = tmp_path / "profiles.db"
+    make_db(db_path, {"_profile_cleared": True}, ["我叫张三"])
+    profile_service = service(db_path)
+    assert not asyncio.run(profile_service.eligible("u1", "g1"))
+    with sqlite3.connect(str(db_path)) as connection:
+        connection.execute("UPDATE profile_refresh_state SET fact_hashes_json='[\"interests:obsolete\"]'")
+    future = service(db_path, clock=lambda: NOW + 86401)
+    assert not asyncio.run(future.eligible("u1", "g1"))
+    calls = []
+
+    async def generate(snapshot):
+        calls.append(snapshot)
+        return {"real_name": "张三"}
+
+    assert not asyncio.run(future.refresh("u1", "g1", generate))
+    assert calls == []
+    assert asyncio.run(future.refresh("u1", "g1", generate, explicit=True))
+    assert len(calls) == 1
+    with sqlite3.connect(str(db_path)) as connection:
+        stored = json.loads(connection.execute("SELECT profile_json FROM players").fetchone()[0])
+        hashes = json.loads(connection.execute("SELECT fact_hashes_json FROM profile_refresh_state").fetchone()[0])
+    assert "_profile_cleared" not in stored
+    assert "interests:obsolete" not in hashes
+
+
+def test_refresh_preserves_effective_history_profile_and_raw_cas_baseline(tmp_path):
+    db_path = tmp_path / "profiles.db"
+    make_db(db_path, messages=["我平时喜欢摄影"])
+    prior = {"real_name": "张三", "background": "程序员", "last_profile_update": NOW}
+    with sqlite3.connect(str(db_path)) as connection:
+        connection.execute(
+            "INSERT INTO profile_updates VALUES(1,'u1','g1','{}',?,'legacy',?)",
+            (json.dumps(prior), NOW - 1),
+        )
+
+    async def generate(snapshot):
+        assert snapshot["raw_profile"] == "{}"
+        assert snapshot["profile"] == prior
+        return {"interests": "摄影"}
+
+    assert asyncio.run(service(db_path).refresh("u1", "g1", generate))
+    with sqlite3.connect(str(db_path)) as connection:
+        stored = json.loads(connection.execute("SELECT profile_json FROM players").fetchone()[0])
+        history = connection.execute("SELECT old_profile FROM profile_updates ORDER BY id DESC LIMIT 1").fetchone()[0]
+    assert stored["real_name"] == "张三"
+    assert stored["background"] == "程序员"
+    assert history == "{}"
+
+
+def test_manual_correction_excludes_old_messages_but_allows_new_facts(tmp_path, monkeypatch):
+    from dashboard.api.services.sqlite_service import SQLiteService
+
+    db_path = tmp_path / "profiles.db"
+    make_db(db_path, {"real_name": "张三", "last_profile_update": NOW - 86401}, ["我叫张三"])
+    monkeypatch.setattr("dashboard.api.services.sqlite_service.time.time", lambda: NOW)
+    dashboard = SQLiteService(str(db_path))
+    monkeypatch.setattr(dashboard, "get_user_detail", lambda *args: {})
+    baseline = {"real_name": "张三", "last_profile_update": NOW - 86401}
+    dashboard.update_user_profile("g1", "u1", {**baseline, "real_name": "李四"}, base_profile=baseline)
+    profile_service = service(db_path)
+    assert not asyncio.run(profile_service.eligible("u1", "g1"))
+    assert not asyncio.run(service(db_path, clock=lambda: NOW + 86401).eligible("u1", "g1"))
+    with sqlite3.connect(str(db_path)) as connection:
+        connection.execute("INSERT INTO messages VALUES(2,'u1','g1','我平时喜欢摄影',?)", (NOW,))
+
+    async def generate(snapshot):
+        assert [row[0] for row in snapshot["rows"]] == ["我平时喜欢摄影"]
+        assert snapshot["profile"]["real_name"] == "李四"
+        return {"interests": "摄影"}
+
+    assert asyncio.run(profile_service.refresh("u1", "g1", generate))
+    with sqlite3.connect(str(db_path)) as connection:
+        stored = json.loads(connection.execute("SELECT profile_json FROM players").fetchone()[0])
+    assert stored["real_name"] == "李四"
+
+
+def test_manual_correction_resets_fact_baseline_for_later_restatements(tmp_path, monkeypatch):
+    from dashboard.api.services.sqlite_service import SQLiteService
+
+    db_path = tmp_path / "profiles.db"
+    baseline = {"real_name": "张三", "last_profile_update": NOW}
+    make_db(db_path, baseline, ["我叫张三"])
+    assert not asyncio.run(service(db_path).eligible("u1", "g1"))
+    with sqlite3.connect(str(db_path)) as connection:
+        previous_hashes = meaningful_fact_hashes(["我叫张三"], {}, ProfileRefreshPolicy())
+        connection.execute("UPDATE profile_refresh_state SET fact_hashes_json=?", (json.dumps(previous_hashes),))
+    dashboard = SQLiteService(str(db_path))
+    monkeypatch.setattr(dashboard, "get_user_detail", lambda *args: {})
+    monkeypatch.setattr("dashboard.api.services.sqlite_service.time.time", lambda: NOW)
+    dashboard.update_user_profile("g1", "u1", {**baseline, "real_name": "李四"}, base_profile=baseline)
+    assert not asyncio.run(service(db_path).eligible("u1", "g1"))
+    with sqlite3.connect(str(db_path)) as connection:
+        assert json.loads(connection.execute("SELECT fact_hashes_json FROM profile_refresh_state").fetchone()[0]) == []
+        connection.execute("INSERT INTO messages VALUES(2,'u1','g1','我叫张三',?)", (NOW + 1,))
+    assert asyncio.run(service(db_path, clock=lambda: NOW + 1).eligible("u1", "g1"))
+
+
+@pytest.mark.parametrize("background", [
+    "今年28岁；住在北京；20岁时去过伦敦",
+    ["今年28岁", "住在北京", "20岁时去过伦敦"],
+])
+@pytest.mark.parametrize("provider_age", ["今年29岁", "今年29岁了"])
+def test_current_age_replaces_obsolete_age_without_losing_other_background(tmp_path, background, provider_age):
+    db_path = tmp_path / "profiles.db"
+    make_db(db_path, {"background": background}, ["我今年29岁"])
+
+    async def generate(snapshot):
+        return {"background": provider_age}
+
+    assert asyncio.run(service(db_path).refresh("u1", "g1", generate))
+    with sqlite3.connect(str(db_path)) as connection:
+        profile = json.loads(connection.execute("SELECT profile_json FROM players").fetchone()[0])
+    saved_background = json.dumps(profile["background"], ensure_ascii=False)
+    assert "28岁" not in saved_background
+    assert "29岁" in saved_background
+    assert "住在北京" in saved_background
+    assert "20岁时去过伦敦" in saved_background
+    assert not asyncio.run(service(db_path, clock=lambda: NOW + 601).eligible("u1", "g1"))
+
+
+def test_schema_migration_handles_duplicate_column_race_and_preserves_real_errors(tmp_path):
+    import aiosqlite
+
+    db_path = tmp_path / "profiles.db"
+    make_db(db_path)
+    old_schema = SCHEMA.replace("    last_explicit_attempt_at INTEGER NOT NULL DEFAULT 0,\n", "")
+    with sqlite3.connect(str(db_path)) as connection:
+        connection.execute(old_schema)
+
+    class MigratingConnection:
+        def __init__(self, connection, fail=False):
+            self.connection = connection
+            self.fail = fail
+
+        def execute(self, sql, *args):
+            if sql.startswith("ALTER TABLE"):
+                if self.fail:
+                    raise sqlite3.OperationalError("disk I/O error")
+                with sqlite3.connect(str(db_path)) as concurrent:
+                    concurrent.execute(sql)
+            return self.connection.execute(sql, *args)
+
+    async def run():
+        async with aiosqlite.connect(str(db_path)) as connection:
+            with pytest.raises(sqlite3.OperationalError, match="disk I/O"):
+                await service(db_path)._ensure_schema(MigratingConnection(connection, fail=True))
+            await service(db_path)._ensure_schema(MigratingConnection(connection))
+            await service(db_path)._ensure_schema(connection)
+
+    asyncio.run(run())
+
+
+def test_existing_current_age_does_not_manufacture_a_success(tmp_path):
+    db_path = tmp_path / "profiles.db"
+    make_db(db_path, {"background": "今年29岁；住在北京"}, ["普通闲聊"])
+
+    async def generate(snapshot):
+        return {"background": "今年29岁"}
+
+    assert not asyncio.run(service(db_path).refresh("u1", "g1", generate, explicit=True))
+    with sqlite3.connect(str(db_path)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM profile_updates").fetchone()[0] == 0
+        assert connection.execute("SELECT last_success_at FROM profile_refresh_state").fetchone()[0] == 0
+
+
+def test_display_profile_bounds_each_field_total_and_internal_metadata():
+    from plugins.arteta_agent.profile_refresh import bounded_display_profile
+
+    profile = {key: "长" * 5000 for key in ("real_name", "personality", "interests", "background", "notable_events")}
+    profile["nicknames"] = ["名" * 80] * 32
+    profile["_profile_manual_edit_at"] = NOW
+    bounded = bounded_display_profile(profile)
+    assert all(len(json.dumps(value, ensure_ascii=False)) <= 502 for value in bounded.values())
+    assert len(json.dumps(bounded, ensure_ascii=False)) <= 4000
+    assert "_profile_manual_edit_at" not in bounded
+    assert bounded_display_profile({"_profile_cleared": True}) == {}
+    assert len(profile["background"]) == 5000
+
+
+def test_agent_profile_formatter_hides_clear_markers_and_bounds_large_fields():
+    from plugins.arteta_agent.tools.profile import _format_profile
+
+    profile = {"current_nickname": "球员", "personality_profile": {"_profile_cleared": True}}
+    assert json.loads(_format_profile(profile))["personality_profile"] == {}
+    profile["personality_profile"] = {"background": "长" * 50000}
+    assert json.loads(_format_profile(profile))["personality_profile"] == {"background": "长" * 500}
+
+
 def test_chatter_and_message_volume_do_not_trigger_profile_refresh(tmp_path):
     db_path = tmp_path / "profiles.db"
     make_db(db_path, {"personality": "开朗"}, ["哈哈", "今晚比赛真精彩", "收到", "加油", "又赢了" * 200])
@@ -900,7 +1127,9 @@ def test_dashboard_edit_during_generation_rejects_stale_refresh_and_keeps_histor
     connection = sqlite3.connect(str(db_path))
     stored = json.loads(connection.execute("SELECT profile_json FROM players").fetchone()[0])
     history = connection.execute("SELECT old_profile, new_profile FROM profile_updates").fetchall()
-    assert stored == {"personality": "手动编辑"}
+    assert {key: value for key, value in stored.items() if not key.startswith("_profile_")} == {"personality": "手动编辑"}
+    assert stored["_profile_manual_message_rowid"] == 1
+    assert isinstance(stored["_profile_manual_edit_at"], int)
     assert len(history) == 1
     assert json.loads(history[0][0]) == original
     assert json.loads(history[0][1]) == stored

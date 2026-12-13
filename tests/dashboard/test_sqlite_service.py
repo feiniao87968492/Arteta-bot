@@ -140,7 +140,9 @@ def test_history_profile_read_edit_clear_read_preserves_audit(tmp_path):
     assert baseline == original
     submitted = dict(baseline, personality="热情")
     saved = service.update_user_profile("g1", "u1", submitted, base_profile=baseline)
-    assert saved["profile"] == submitted
+    assert {key: value for key, value in saved["profile"].items() if not key.startswith("_profile_")} == submitted
+    assert saved["profile"]["_profile_manual_message_rowid"] == 1
+    assert isinstance(saved["profile"]["_profile_manual_edit_at"], int)
     cleared = service.delete_user_profile("g1", "u1")
     assert cleared["profile"] == {}
     assert service.get_user_detail("g1", "u1")["profile"] == {}
@@ -148,9 +150,10 @@ def test_history_profile_read_edit_clear_read_preserves_audit(tmp_path):
         history = conn.execute("SELECT old_profile, new_profile FROM profile_updates ORDER BY rowid").fetchall()
     assert len(history) == 2
     assert json.loads(history[-1][0]) == original
-    assert json.loads(history[-1][1]) == submitted
+    assert json.loads(history[-1][1]) == saved["profile"]
     restored = service.update_user_profile("g1", "u1", {"interests": "音乐"}, base_profile={})
-    assert restored["profile"] == {"interests": "音乐"}
+    assert restored["profile"]["interests"] == "音乐"
+    assert set(restored["profile"]) == {"interests", "_profile_manual_edit_at", "_profile_manual_message_rowid"}
     emptied = service.update_user_profile("g1", "u1", {}, base_profile=restored["profile"])
     assert emptied["profile"] == {}
     assert service.get_user_detail("g1", "u1")["profile"] == {}
@@ -226,7 +229,10 @@ def test_dashboard_profile_edit_merges_refresh_that_committed_after_form_load(tm
         base_profile={"style": "style"},
     )
 
-    assert result["personality_profile"] == {"style": "refreshed", "interests": "摄影", "background": "manual detail"}
+    assert {key: value for key, value in result["personality_profile"].items() if not key.startswith("_profile_")} == {
+        "style": "refreshed", "interests": "摄影", "background": "manual detail",
+    }
+    assert result["personality_profile"]["_profile_manual_message_rowid"] == 1
     conn = sqlite3.connect(str(db_path))
     history = conn.execute(
         "SELECT old_profile, new_profile, trigger_message FROM profile_updates ORDER BY rowid DESC LIMIT 1"

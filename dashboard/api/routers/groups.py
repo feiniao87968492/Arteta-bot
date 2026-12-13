@@ -5,7 +5,7 @@ from pydantic import BaseModel
 
 from dashboard.api.config import get_settings
 from dashboard.api.schemas import ok
-from dashboard.api.security import require_auth
+from dashboard.api.security import require_auth, require_verified_auth
 from dashboard.api.services.audit_service import AuditService
 from dashboard.api.services.sqlite_service import SQLiteService
 
@@ -106,7 +106,7 @@ def user_detail(group_id: str, user_id: str, x_group_password: str = Header("", 
     return ok(_service().get_user_detail(group_id, user_id))
 
 
-@router.post("/{group_id}/users/{user_id}/profile")
+@router.post("/{group_id}/users/{user_id}/profile", dependencies=[Depends(require_verified_auth)])
 def update_user_profile(group_id: str, user_id: str, request: UpdateProfileRequest):
     settings = get_settings()
     if settings.readonly:
@@ -122,7 +122,7 @@ def update_user_profile(group_id: str, user_id: str, request: UpdateProfileReque
     return ok(result)
 
 
-@router.delete("/{group_id}/users/{user_id}/profile")
+@router.delete("/{group_id}/users/{user_id}/profile", dependencies=[Depends(require_verified_auth)])
 def delete_user_profile(group_id: str, user_id: str, request: DeleteProfileRequest = DeleteProfileRequest()):
     settings = get_settings()
     if settings.readonly:

@@ -81,6 +81,7 @@ from plugins.arteta_agent.tools.qq_actions import send_pending_mood_emojis
 from plugins.arteta_agent.ui_preferences import apply_text_preferences
 from plugins.arteta_agent.behavior_policy import format_group_policies
 from plugins.arteta_agent.profile_refresh import (
+bounded_display_profile,
     ProfileRefreshService,
     ProfileRefreshPolicy,
     has_displayable_profile,
@@ -516,7 +517,6 @@ rank_cmd = on_command("好感度排行", aliases={"排行", "ranking", "信任�
 refresh_cmd = on_command("刷新情报", priority=4, block=True)
 clear_memory_cmd = on_command("clear", aliases={"清除记忆", "清空记忆"}, priority=4, block=True)
 profile_cmd = on_command("档案", aliases={"profile", "个人档案"}, priority=6, block=True)
-update_profile_cmd = on_command("更新档案", aliases={"刷新我的档案"}, priority=5, block=True)
 at_cmd = on_message(rule=_message_should_trigger_agent, priority=11, block=True)
 notice_handler = on_notice(priority=1, block=False)
 
@@ -1182,7 +1182,7 @@ async def get_profile_section(user_id: str, group_id: str) -> str:
     if not row or not row[0] or row[0] == '{}':
         return ""
 
-    profile = parse_profile(row[0])
+    profile = bounded_display_profile(parse_profile(row[0]))
 
     if not has_displayable_profile(profile):
         return ""
@@ -1430,10 +1430,7 @@ async def get_user_profile(user_id: str, group_id: str) -> dict:
                 profile["favorability"] = row[2]
                 profile["last_seen"] = row[3]
                 if row[4] and row[4] != '{}':
-                    try:
-                        profile["personality_profile"] = json.loads(row[4])
-                    except json.JSONDecodeError:
-                        profile["personality_profile"] = {}
+                    profile["personality_profile"] = bounded_display_profile(parse_profile(row[4]))
 
         # 获取历史昵称（最近10个）
         async with db.execute(
@@ -2549,7 +2546,7 @@ async def handle_profile(bot: Bot, event: MessageEvent):
 
     # 人格画像信息
     personality_section = ""
-    pp = profile.get("personality_profile", {})
+    pp = bounded_display_profile(profile.get("personality_profile", {}))
     if has_displayable_profile(pp):
         # 处理外号列表
         nicknames = normalize_profile_nicknames(pp.get('nicknames'))
@@ -2584,23 +2581,6 @@ async def handle_profile(bot: Bot, event: MessageEvent):
     img_bytes = text_to_tactical_board(reply)
     await profile_cmd.finish(MessageSegment.image(img_bytes))
 
-
-@update_profile_cmd.handle()
-async def handle_update_profile(bot: Bot, event: MessageEvent):
-    user_id = event.get_user_id()
-    group_id = str(event.group_id) if isinstance(event, GroupMessageEvent) else "private"
-    nickname = event.sender.card or event.sender.nickname or "未知球员"
-    try:
-        level, favorability = await get_player_data(user_id, group_id, nickname)
-        updated = await update_user_profile(
-            user_id, group_id, nickname, level, favorability, explicit=True,
-        )
-    except Exception as exc:
-        logger.warning("[Profile] explicit refresh failed: %s", type(exc).__name__)
-        await update_profile_cmd.finish("档案更新失败，请稍后重试。")
-    if updated:
-        await update_profile_cmd.finish("个人档案已更新，后续对话会采用新的画像。")
-    await update_profile_cmd.finish("档案暂未更新：本人或本群正在刷新/冷却，或暂时没有可用发言/新增内容，请稍后重试。")
 
 # bot 退出时清理 Playwright 浏览器
 @driver.on_shutdown

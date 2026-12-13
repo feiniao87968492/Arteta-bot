@@ -361,6 +361,8 @@ class SQLiteService:
             raise ValueError("档案版本缺失，请重新加载后保存。")
         missing = object()
         for key in set(base) | set(submitted):
+            if key.startswith("_profile_"):
+                continue
             base_value = base.get(key, missing)
             submitted_value = submitted.get(key, missing)
             if submitted_value == base_value:
@@ -396,6 +398,19 @@ class SQLiteService:
                 profile if isinstance(profile, dict) else {},
                 base_profile if isinstance(base_profile, dict) else None,
             )
+            if not any(not key.startswith("_profile_") for key in merged_profile):
+                merged_profile = {}
+            if merged_profile == current_profile and (merged_profile or raw_profile == '{"_profile_cleared": true}'):
+                conn.commit()
+                return self.get_user_detail(group_id, user_id)
+            if merged_profile:
+                merged_profile["_profile_manual_edit_at"] = int(time.time())
+                if self._table_exists(conn, "messages"):
+                    message_row = conn.execute(
+                        "SELECT COALESCE(MAX(rowid), 0) FROM messages WHERE group_id = ? AND user_id = ?",
+                        (group_id, user_id),
+                    ).fetchone()
+                    merged_profile["_profile_manual_message_rowid"] = message_row[0]
             serialized = json.dumps(merged_profile, ensure_ascii=False)
             stored_profile = serialized if merged_profile else '{"_profile_cleared": true}'
             if existing:
@@ -418,6 +433,11 @@ class SQLiteService:
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (user_id, group_id, old_profile, serialized, "dashboard_edit", int(time.time())),
             )
+            if self._table_exists(conn, "profile_refresh_state"):
+                conn.execute(
+                    "UPDATE profile_refresh_state SET fact_hashes_json = '[]' WHERE group_id = ? AND user_id = ?",
+                    (group_id, user_id),
+                )
             conn.commit()
         return self.get_user_detail(group_id, user_id)
 
