@@ -4,6 +4,7 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass
+from functools import partial
 from typing import Optional
 
 from .ingestion import FootballIngestionService
@@ -13,6 +14,23 @@ from .vector_index import rebuild_index_from_sqlite, repair_pending_indexes, wri
 
 
 logger = logging.getLogger(__name__)
+
+
+async def _run_sync_storage(callback, *args, **kwargs):
+    worker = asyncio.get_running_loop().run_in_executor(None, partial(callback, *args, **kwargs))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                continue
+            except BaseException:
+                break
+        if not worker.cancelled():
+            worker.exception()
+        raise
 
 
 @dataclass
@@ -98,36 +116,22 @@ class FootballSyncService(object):
                     run_id="", job_type=job_type, started_at=started_at,
                     finished_at=started_at, status="skipped", error_summary="sync already running",
                 ))
+            result = SyncResult()
             try:
-                self.sqlite_store.recover_interrupted_sync_runs()
-                if self.sqlite_store.has_unknown_running_sync_runs():
-                    lease.release()
+                await _run_sync_storage(self._begin_sync, result, job_type, started_at)
+                if result.run is None:
                     return SyncResult(run=FootballSyncRun(
                         run_id="", job_type=job_type, started_at=started_at, finished_at=started_at,
                         status="skipped", error_summary="legacy sync running: drain old workers and reconcile legacy audit before cutover",
                     ))
-                run = self.sqlite_store.start_sync_run(
-                    job_type, "%s_%s" % (job_type, uuid.uuid4().hex), now=started_at, lease_owned=True,
-                )
-            except BaseException:
-                lease.release()
-                raise
-            result = SyncResult(run=run)
-            try:
+                run = result.run
                 source_requests = list(requests) if requests is not None else [None]
                 source_requests = [request for request in source_requests
                                    if request is None or int(getattr(request, "max_candidates", self.max_candidates)) > 0]
                 if not source_requests or self.max_candidates == 0:
                     run.status = "success"
                     return result
-                self._initialize_index()
-                self.sqlite_store.ensure_repair_identities()
-                if self.retention_days is not None:
-                    try:
-                        result.cleanup_deleted = self._cleanup_expired(started_at)
-                    except Exception as exc:
-                        result.cleanup_warning = "%s: %s" % (type(exc).__name__, exc)
-                        self._record_error(run, "cleanup", exc)
+                await _run_sync_storage(self._prepare_sync, result, started_at)
                 items = []
                 for request in source_requests:
                     if len(items) >= self.max_candidates:
@@ -153,24 +157,12 @@ class FootballSyncService(object):
                             run.failed_source_count += 1
                             self._record_error(run, "source", exc)
                 run.fetched_count = len(items)
-                selected = self.select_items(items) if self.select_items else items
+                selected = await _run_sync_storage(self.select_items, items) if self.select_items else items
                 result.fetched_items = len(selected)
-                ingestion = FootballIngestionService(self.sqlite_store, self.chroma_store)
-                for item in selected:
-                    ingested = ingestion.ingest_item(item)
-                    if ingested.duplicate:
-                        result.duplicate_items += 1
-                        if ingested.index_status != "ready":
-                            result.failed_index_items += 1
-                            self._record_error(run, "index", ingested.error_summary or "duplicate item remains %s" % ingested.index_status)
-                    elif ingested.inserted:
-                        result.inserted_items += 1
-                        if ingested.index_status != "ready":
-                            result.failed_index_items += 1
-                            self._record_error(run, "index", ingested.error_summary)
+                await _run_sync_storage(self._ingest_sync_items, selected, result)
                 if self.write_digest:
                     try:
-                        self._write_pending_digests(result, started_at)
+                        await _run_sync_storage(self._write_pending_digests, result, started_at)
                     except Exception as exc:
                         result.digest_warning = "%s: %s" % (type(exc).__name__, exc)
                         self._record_error(run, "digest", exc)
@@ -178,24 +170,62 @@ class FootballSyncService(object):
                 if run.failed_source_count or result.failed_index_items or result.digest_warning or result.cleanup_warning:
                     run.status = "partial" if result.sources_succeeded else "failed"
             except asyncio.CancelledError:
-                run.status = "failed"
-                self._record_error(run, "sync", "cancelled")
+                if result.run is not None:
+                    result.run.status = "failed"
+                    self._record_error(result.run, "sync", "cancelled")
                 raise
             except Exception as exc:
-                run.status = "failed"
-                self._record_error(run, "sync", exc)
+                if result.run is None:
+                    raise
+                result.run.status = "failed"
+                self._record_error(result.run, "sync", exc)
             finally:
-                run.inserted_count = result.inserted_items
-                run.duplicate_count = result.duplicate_items
                 try:
-                    self.sqlite_store.finish_sync_run(run, now=now)
-                except Exception:
-                    logger.exception("[FootballSync] could not persist final sync audit")
-                    run.status = "failed"
-                    self._record_error(run, "audit", "final run status could not be persisted")
+                    if result.run is not None:
+                        result.run.inserted_count = result.inserted_items
+                        result.run.duplicate_count = result.duplicate_items
+                        try:
+                            await _run_sync_storage(self.sqlite_store.finish_sync_run, result.run, now=now)
+                        except Exception:
+                            logger.exception("[FootballSync] could not persist final sync audit")
+                            result.run.status = "failed"
+                            self._record_error(result.run, "audit", "final run status could not be persisted")
                 finally:
                     lease.release()
             return result
+
+    def _begin_sync(self, result, job_type, started_at):
+        self.sqlite_store.recover_interrupted_sync_runs()
+        if self.sqlite_store.has_unknown_running_sync_runs():
+            return
+        result.run = self.sqlite_store.start_sync_run(
+            job_type, "%s_%s" % (job_type, uuid.uuid4().hex), now=started_at, lease_owned=True,
+        )
+
+    def _prepare_sync(self, result, started_at):
+        self._initialize_index()
+        self.sqlite_store.ensure_repair_identities()
+        if self.retention_days is not None:
+            try:
+                result.cleanup_deleted = self._cleanup_expired(started_at)
+            except Exception as exc:
+                result.cleanup_warning = "%s: %s" % (type(exc).__name__, exc)
+                self._record_error(result.run, "cleanup", exc)
+
+    def _ingest_sync_items(self, selected, result):
+        ingestion = FootballIngestionService(self.sqlite_store, self.chroma_store)
+        for item in selected:
+            ingested = ingestion.ingest_item(item)
+            if ingested.duplicate:
+                result.duplicate_items += 1
+                if ingested.index_status != "ready":
+                    result.failed_index_items += 1
+                    self._record_error(result.run, "index", ingested.error_summary or "duplicate item remains %s" % ingested.index_status)
+            elif ingested.inserted:
+                result.inserted_items += 1
+                if ingested.index_status != "ready":
+                    result.failed_index_items += 1
+                    self._record_error(result.run, "index", ingested.error_summary)
 
     def _cleanup_expired(self, started_at):
         expired_ids = self.sqlite_store.list_expired_chroma_ids(self.retention_days, now=started_at)

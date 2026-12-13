@@ -441,7 +441,7 @@ renderer、主工作区分支或运行时数据。依然要求排空旧 worker �
 无真实来源访问、QQ 发送、生产部署或合并。最终测试和 head 评审状态写入
 PRIMARY result-04.json；当前 head 的安全检查成功不等于实际代码评审批准。
 
-本轮最终证据：
+协调器同根补充前的验证证据：
 
 ```text
 python -m pytest tests -q -k "football_intelligence or football_sync_service or football_sync_recovery or football_sync_review_fixes or football_sync_current_review or arteta_football_news" --tb=short
@@ -459,3 +459,27 @@ Python 3.8 grammar/annotation checks: 52 files PASS
 最后补测三个正预算/超量来源/无类型旧 request 适配用例，完整204项再次通过。
 本轮 fetch 的 origin/main 仍为 db89601404f40913ddea1d81ce61cf3f4e285752，
 已在本分支历史中，不需要 rebase。工作区及完整 PR 空白检查通过。
+
+### 协调器同根补充：实际 run_sync 响应性
+
+协调器确认维护边界后指出，真正的 run_sync 仍会在 async discover 返回后阻塞
+事件循环。本轮将审计初始化/收尾、索引初始化、清理、同步选择、整批摄入及摘要
+写入逐阶段交给 executor；discover/provider 仍直接 await，保持原 async client
+事件循环归属，没有另建调度器、线程事件循环或 provider 生命周期。
+
+同一个同步租约覆盖全部阶段。存储阶段的 shielded await 收到取消时，异步等待
+该线程完成后再传播取消；重复取消也不能提前进入租约释放。随后在仍持锁期间
+记录已完成摄入计数与取消审计，finally 才释放租约。这不承诺强停或回滚已开始
+的向量写入；若底层存储挂起，取消完成也需要等待该工作结束。维护路径仍采用
+线程自己持有/释放租约的既有边界，两者都不会将未结束的工作视为可并发启动。
+若业务已全部完成、仅收尾审计时调用方取消，审计保留真实的成功业务结果。
+
+新增十个实际 run_sync 测试，用线程事件分别暂停初始化、清理、摄入、摘要和
+审计，验证事件循环心跳、provider loop/thread 身份、竞争同步/维护被拒、重复
+取消时任务仍在等待、结束后事实/向量/审计及租约恢复。97项聚焦回归通过；最终
+完整足球和相关工具回归证据、SHA以及复审状态记录在 PRIMARY result-04.json。
+
+同根补充后的最终源代码验证：完整足球选择 **214 passed in 38.88s**（原187
+加本轮27项）；相关工具/帮助及零预算选择 **209 passed in 4.23s**。命令与
+前述选择相同，包含 `football_sync_current_review`；Python 3.8 静态检查仍为
+**52 files PASS**。未将先前204项结果当作补充修复后的完整结果。

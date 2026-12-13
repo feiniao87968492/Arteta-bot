@@ -228,3 +228,84 @@ def test_positive_caps_limit_oversupplying_source_and_preserve_untyped_request_a
     result = asyncio.run(service.run_sync(requests=[source_request], now=NOW))
     assert result.run.status == "success" and result.inserted_items == expected
     assert service.sqlite_store.count_news_items() == expected
+
+
+@pytest.mark.parametrize("stage", ["initialize", "cleanup", "ingest", "digest", "audit"])
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_actual_sync_storage_keeps_heartbeats_provider_loop_and_lease_until_worker_done(tmp_path, monkeypatch, stage, cancelled):
+    module = load_module()
+    service = make_service(module, tmp_path)
+    started, resume = threading.Event(), threading.Event()
+    callbacks = []
+    providers = []
+    target, attribute = {
+        "initialize": (service, "_initialize_index"),
+        "cleanup": (service, "_cleanup_expired"),
+        "ingest": (service.chroma_store, "add_item"),
+        "digest": (service.chroma_store, "add_digest"),
+        "audit": (service.sqlite_store, "finish_sync_run"),
+    }[stage]
+    original = getattr(target, attribute)
+
+    def blocked(*args, **kwargs):
+        callbacks.append(threading.get_ident())
+        started.set()
+        assert resume.wait(timeout=5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(target, attribute, blocked)
+
+    async def invoke():
+        provider_loop = asyncio.get_running_loop()
+        event_thread = threading.get_ident()
+
+        async def discover(source, request, now):
+            assert asyncio.get_running_loop() is provider_loop
+            assert threading.get_ident() == event_thread
+            providers.append(source)
+            await asyncio.sleep(0)
+            return [news_item(module, "async-discovery", now)]
+
+        service.discover = discover
+        task = asyncio.create_task(service.run_sync(now=NOW))
+        try:
+            async def wait_started():
+                while not started.is_set():
+                    await asyncio.sleep(0.001)
+
+            await asyncio.wait_for(wait_started(), 2)
+            assert callbacks == [callbacks[0]] and callbacks[0] != event_thread
+            ticks = []
+            for index in range(3):
+                ticks.append(index)
+                await asyncio.sleep(0)
+            assert ticks == [0, 1, 2]
+            if cancelled:
+                task.cancel()
+                await asyncio.sleep(0)
+                task.cancel()
+                await asyncio.sleep(0)
+                assert not task.done(), "cancellation must drain the outstanding storage worker"
+            lease = SyncRunLease(service.sqlite_store.db_path)
+            assert not lease.acquire()
+            assert (await service.run_sync(now=NOW)).run.status == "skipped"
+            assert await service.maintain_index("retry") is None
+        finally:
+            resume.set()
+        if cancelled:
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            assert (await task).run.status == "success"
+
+    asyncio.run(invoke())
+    assert len(callbacks) == 1
+    audit = service.sqlite_store.latest_sync_run()
+    assert audit["status"] == ("failed" if cancelled and stage != "audit" else "success")
+    assert len(providers) == (0 if cancelled and stage in {"initialize", "cleanup"} else 1)
+    if stage in {"ingest", "digest", "audit"} or not cancelled:
+        assert service.sqlite_store.count_news_items() == 1
+        assert any(value["metadata"]["kind"] == "item" for value in service.chroma_store.collection.added)
+    lease = SyncRunLease(service.sqlite_store.db_path)
+    assert lease.acquire()
+    lease.release()
