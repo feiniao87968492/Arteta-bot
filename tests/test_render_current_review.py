@@ -461,7 +461,7 @@ def test_actual_marked_template_escapes_raw_html_but_keeps_styles_code_table_for
         pytest.skip("Node is optional for executing the packaged JavaScript regression")
     body = '<img src=x onerror="globalThis.pwned=1"><svg onload="globalThis.pwned=1"></svg>\n\n[bad](javascript:alert(1))\n\n[red]safe[/red]\n\n<span class="arsenal-custom-color" style="color: green">green</span> <span class="arsenal-custom-color" style="color: #abc">hex</span> <span class="arsenal-scale" style="font-size: 2em">large</span>\n\n|a|b|\n|-|-|\n|1|2|\n\n```js\nconst value = 1;\n```'
     if with_math:
-        body += '\n\n$x<y$'
+        body += '\n\n$formula729<rhs314$'
     source = arteta_render.style_tags_to_html(body) if preprocessed else body.replace("[red]safe[/red]", '<span class="arsenal-red">safe</span>')
     html = arteta_render._get_template_env().get_template("arteta_render.html").render(text=source, sticker_image_data_uri="")
     script = html.rsplit("<script>", 1)[1].split("</script>", 1)[0]
@@ -476,8 +476,9 @@ global.document = {getElementById: () => contentNode, images: [], fonts: {ready:
 const result = contentNode.innerHTML;
 if (/<(?:img|svg)\b/i.test(result) || /href="javascript:/i.test(result) || globalThis.pwned) throw Error(result);
 for (const expected of ['arsenal-red','style="color: green"','style="color: #abc"','style="font-size: 2em"','<table>','<code class="language-js">']) if (!result.includes(expected)) throw Error(result);
-if (WITH_MATH && !(result.includes('x') && result.includes('y'))) throw Error(result);
-""".replace("WITH_MATH", json.dumps(with_math))
+if (result.includes(FORMULA_HTML) !== WITH_MATH) throw Error(result);
+""".replace("WITH_MATH", json.dumps(with_math)).replace(
+        "FORMULA_HTML", json.dumps("$formula729&amp;lt;rhs314$" if preprocessed else "$formula729&lt;rhs314$"))
     subprocess.run([node, "-e", harness + script + assertion], check=True, capture_output=True)
 
 

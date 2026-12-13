@@ -27,11 +27,7 @@ class AcceptedReplyReceipt:
         self.log = log or logger.warning
         self.main_chars = 0
         self.parts = []
-        request_timestamp = (getattr(ctx, "extra", {}) or {}).get("request_timestamp")
-        try:
-            self.timestamp = int(request_timestamp)
-        except (TypeError, ValueError):
-            self.timestamp = int(time.time())
+        self.timestamp = int(time.time())
         self.result = ReplyDeliveryResult()
         if getattr(ctx, "extra", None) is None:
             ctx.extra = {}

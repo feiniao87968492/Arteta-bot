@@ -352,15 +352,13 @@ remain intact. Partial text-artifact delivery now reaches the bounded notice pat
 instead of returning early. Actual-chat tests retain exact accepted prefixes and
 show the notice is never included in answer memory or used to replay the body.
 
-The receipt captures the QQ request's existing integer-second event timestamp
-when `process_chat` or `/算法` begins and stores it in the request context. The
-accepted reply row reuses that timestamp through the existing optional SQLite
-writer parameter; no schema migration, queue or sequencing table is added.
-Recent context orders by the existing `(timestamp, id)` fields. A real SQLite
-regression delivers two responses in reversed generation-completion order and
-verifies the accepted reply rows still follow their request timestamps and remain
-paired with the corresponding requests. Same-second ties use existing row IDs;
-the implementation does not claim ordering stronger than that schema permits.
+The receipt captures the integer-second delivery-start timestamp inside the
+conversation delivery lock, then retains it through the final accepted-history
+flush. Recent context orders by the existing `(timestamp, id)` fields. The
+reversed-generation regression checks accepted history follows physical
+delivery, while each request's memory callback receives its own answer.
+Same-second ties use existing row IDs; no arrival queue, sequencing table or
+stronger total-order guarantee is added.
 
 New producer-owned continuation writes are limited to **1 MiB UTF-8 per file**,
 **8 MiB total** and **64 unexpired files**, with **24-hour retention**. Oversize
@@ -485,12 +483,12 @@ propagates after bounded callback cleanup, including when the callback times out
 subsequent chunks are not sent. The production synchronous receipt callbacks
 remain immediate and cancellation-safe.
 
-The daily recorder and chat message log use the original OneBot event timestamp,
-matching the accepted reply's request timestamp. With the existing
-`(timestamp,id)` ordering, a prompt recorded across a wall-clock second boundary
-still sorts before its reply. Events without a usable timestamp keep the local
-clock fallback. This preserves the current request-timestamp contract without
-adding a queue, schema or database transaction across delivery.
+The daily recorder and chat message log use the original OneBot event timestamp
+for incoming user messages. Events without a usable timestamp keep the local
+clock fallback. Reply receipts separately use delivery-start time, captured
+before long continuations, rather than backdating an answer to request arrival.
+The existing `(timestamp,id)` schema remains, with no database transaction across
+delivery.
 
 Link text-snapshot Pillow layout and PNG encoding run through the existing
 asyncio executor boundary when browser capture fails. No new renderer or worker
@@ -750,3 +748,51 @@ One initial full run exposed an outdated test stub patching the two-value
 compatibility renderer instead of the new diagnostic API; the stub was updated,
 and the rerun passed. No browser/network/QQ, production data, deployment or
 merge was used.
+
+## Follow-up to a5e7d48 review
+
+Continuation admission now uses a small non-blocking interprocess lock beside
+the managed artifact directory. The existing in-process lock remains the fast
+path, while the sidecar lock serializes quota scan, expiry cleanup and
+exclusive file creation across bot processes sharing the same root. A busy
+writer fails closed with a bounded retryable capacity error; the lock file is
+outside the producer-owned artifact scan and is never treated as a
+continuation.
+
+The link snapshot route logs only the exception type when a non-root resource
+fetch is aborted. The screenshot may still complete with a partial resource
+set, but operators receive a sanitized diagnostic and no URL, page text or
+provider error body is logged.
+
+History ordering keeps the existing contract: the receipt captures the
+delivery-start timestamp immediately before transport, and recent context
+orders by the existing `(timestamp, id)` fields. It does not add a FIFO queue
+or arrival sequence table. A concurrent reversed-generation test demonstrates
+that physical delivery order and accepted history order are the same, and each
+request's own memory callback receives the corresponding accepted answer.
+
+The template regression requires the complete distinctive formula payload in
+the expected escaped form for raw/preprocessed input, so it cannot pass from
+unrelated hostile HTML or JavaScript input. The scheduled-report regression uses the real `MessageSegment.image`
+path and asserts the first accepted part is an image before revoking the
+power/mute predicate for continuation chunks.
+
+Validation: the previous broad render/history/registry/web selection plus the
+current cases passed **623 tests in139.29s**. The recent complete affected
+selection passed **378 tests in107.46s**, and the final focused DNS/continuation/
+delivery selection passed **28 tests in3.27s**. Exact raw/preprocessed formula
+and process-boundary checks passed **7 tests in1.93s**. The complete-PR Python
+3.8 grammar/annotation and asyncio-API static audits cover **40 files** on host
+Python3.10; no native Python3.8 or POSIX execution is claimed. Offline template
+and tactical-adapter verification passed **2 cases**, report
+`artifacts/verify/20261214-014110/report.json`.
+
+The first focused run exposed a lock sidecar inside the artifact directory and
+the difference between raw/preprocessed formula escaping; the sidecar was moved
+beside the directory and both exact escaped forms were asserted. The first
+broad run had622 passes and one DNS test recovery timeout: its deliberately
+short10ms forced-stall budget also applied to the final successful recovery
+lookup. That final assertion now restores the production timeout budget, while
+the forced timeouts and capacity assertions remain unchanged. The final623 run
+includes the correction; production DNS behavior was not changed. No live
+browser/network/provider/QQ, runtime-data change, merge or deployment occurred.

@@ -53,12 +53,17 @@ def test_exhausted_definite_image_rate_limits_recover_text_under_fresh_gate(cont
 @pytest.mark.parametrize("kind", ["daily", "weekly"])
 @pytest.mark.parametrize("guard", ["mute", "power"])
 def test_scheduled_report_rechecks_permission_between_actual_image_and_chunks(monkeypatch, tmp_path, kind, guard):
+    from nonebot.adapters.onebot.v11 import MessageSegment
+
     root = Path(__file__).resolve().parents[1]
     enabled, muted, sent, attempted = [True], set(), [], []
     body = "report body" * 500
 
     async def render_reply(text):
         return b"png", body
+
+    diagnostic_renderer = AsyncMock(return_value=(b"png", body, None))
+    monkeypatch.setattr(arteta_render, "render_cream_reply_with_error", diagnostic_renderer)
 
     async def send_group_msg(group_id, message):
         attempted.append((group_id, message))
@@ -80,7 +85,7 @@ def test_scheduled_report_rechecks_permission_between_actual_image_and_chunks(mo
         "is_bot_enabled": lambda: enabled[0], "is_muted": lambda group: group in muted,
         "render_cream_reply": render_reply, "send_reply_parts": send_reply_parts,
         "send_cream_reply": send_cream_reply,
-        "MessageSegment": SimpleNamespace(image=lambda payload: ("image", payload), text=lambda payload: ("text", payload)),
+        "MessageSegment": MessageSegment,
     }
     if kind == "weekly":
         selected_functions(str(root / "plugins/arteta_weekly.py"), ["publish_to_groups"], namespace)
@@ -90,8 +95,6 @@ def test_scheduled_report_rechecks_permission_between_actual_image_and_chunks(mo
         with sqlite3.connect(path) as conn:
             conn.execute("CREATE TABLE daily_messages (group_id TEXT, nickname TEXT, message TEXT, timestamp INTEGER)")
             conn.execute("INSERT INTO daily_messages VALUES ('123','player','hello',?)", (int(time.time()),))
-        monkeypatch.setattr(arteta_render, "render_cream_reply", render_reply)
-
         async def summary(messages):
             return body
 
@@ -101,6 +104,9 @@ def test_scheduled_report_rechecks_permission_between_actual_image_and_chunks(mo
     assert len(sent) == 1
     assert attempted == sent and len(attempted) == 1
     assert str(sent[0][0]) == "123"
+    assert sent[0][1].type == "image"
+    if kind == "daily":
+        diagnostic_renderer.assert_awaited_once()
 
 
 def test_snapshot_reuses_actual_safe_root_and_css_with_private_canonical_and_redirect_denied(monkeypatch, tmp_path):
@@ -373,7 +379,7 @@ def test_link_artifacts_resolve_from_stable_root_when_cwd_differs(monkeypatch, t
     assert artifacts.resolve_render_text_artifact(ctx, text_path) == Path(text_path).resolve()
 
 
-def test_daily_user_and_bot_rows_share_the_original_event_timestamp(tmp_path):
+def test_daily_user_event_and_explicit_history_writer_timestamps_are_preserved(tmp_path):
     from test_historical_properties import selected_functions
 
     path = tmp_path / "same-event.db"
@@ -402,11 +408,13 @@ def test_daily_user_and_bot_rows_share_the_original_event_timestamp(tmp_path):
     assert rows == [("user", "prompt", 100), ("bot", "answer", 100)]
 
 
-def test_reversed_generation_completion_keeps_history_in_request_arrival_order(tmp_path):
+def test_reversed_generation_completion_keeps_actual_delivery_order_and_association(tmp_path, monkeypatch):
     from plugins.arteta_chat_delivery import deliver_chat_reply
-    from plugins.arteta_reply_delivery import ReplyDeliveryResult
 
-    path = tmp_path / "arrival-order.db"
+    path = tmp_path / "delivery-order.db"
+    clock = [103]
+    sent, memories = [], []
+    monkeypatch.setattr(arteta_chat_delivery, "time", SimpleNamespace(time=lambda: clock[0]))
     with sqlite3.connect(path) as db:
         db.execute("CREATE TABLE daily_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT, group_id TEXT, nickname TEXT, message TEXT, timestamp INTEGER)")
         db.executemany(
@@ -421,35 +429,51 @@ def test_reversed_generation_completion_keeps_history_in_request_arrival_order(t
                 ("bot", "g", "Arteta", text, timestamp),
             )
 
-    async def record_memory(text):
-        return None
-
     async def send_text(text):
+        sent.append(text)
         return None
 
-    async def deliver_answer(user_id, timestamp, answer):
+    async def deliver_answer(user_id, timestamp, answer, ready, released):
         context = ToolContext(None, None, user_id, "g", extra={"request_timestamp": timestamp})
+        if user_id == "u1":
+            ready.set()
+            await released.wait()
+            clock[0] = 104
+        else:
+            await ready.wait()
+
+        async def record_memory(text):
+            memories.append((user_id, text))
 
         async def send_main(on_text_sent):
-            on_text_sent(answer)
-            return SimpleNamespace(delivery=ReplyDeliveryResult(text_chars=len(answer)))
+            result = await send_reply_parts(None, send_text, continuation=answer, on_text_sent=on_text_sent)
+            return SimpleNamespace(delivery=result)
 
-        return await deliver_chat_reply(
+        result = await deliver_chat_reply(
             context, answer, [], [], send_main, send_text, send_text, lambda _: None,
             lambda: True, record_history, record_memory,
         )
+        if user_id == "u2":
+            released.set()
+        return result
 
     async def run():
-        await deliver_answer("u2", 102, "answer two")
-        await deliver_answer("u1", 101, "answer one")
+        ready, released = asyncio.Event(), asyncio.Event()
+        results = await asyncio.gather(
+            deliver_answer("u1", 101, "answer one", ready, released),
+            deliver_answer("u2", 102, "answer two", ready, released),
+        )
+        assert all(result.complete for result in results)
 
     asyncio.run(run())
     with sqlite3.connect(path) as db:
         rows = db.execute("SELECT user_id,message,timestamp FROM daily_messages ORDER BY timestamp,id").fetchall()
     assert rows == [
-        ("u1", "question one", 101), ("bot", "answer one", 101),
-        ("u2", "question two", 102), ("bot", "answer two", 102),
+        ("u1", "question one", 101), ("u2", "question two", 102),
+        ("bot", "answer two", 103), ("bot", "answer one", 104),
     ]
+    assert sent == ["answer two", "answer one"]
+    assert memories == [("u2", "answer two"), ("u1", "answer one")]
 
 
 def test_actual_main_partial_delivery_reports_once_without_replay_or_notice_in_memory(monkeypatch, tmp_path):

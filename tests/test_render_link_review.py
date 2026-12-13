@@ -219,6 +219,7 @@ def test_actual_command_callers_recheck_permission_during_render_and_each_part(m
 def test_dns_global_saturation_stays_bounded_fail_closed_and_recovers(monkeypatch):
     release = threading.Event()
     pool = ThreadPoolExecutor(max_workers=2)
+    recovery_timeout = security.DNS_LOOKUP_TIMEOUT_SECONDS
     monkeypatch.setattr(security, "_dns_executor", pool)
     monkeypatch.setattr(security, "_dns_capacity", threading.BoundedSemaphore(2))
     monkeypatch.setattr(security, "_dns_caller_counts", {})
@@ -243,6 +244,7 @@ def test_dns_global_saturation_stays_bounded_fail_closed_and_recovers(monkeypatc
                     break
                 await asyncio.sleep(0.005)
         assert security._dns_capacity._value == 2 and security._dns_caller_counts == {}
+        monkeypatch.setattr(security, "DNS_LOOKUP_TIMEOUT_SECONDS", recovery_timeout)
         assert await security._validate_public_http_url_async("https://public.example")
 
     try:

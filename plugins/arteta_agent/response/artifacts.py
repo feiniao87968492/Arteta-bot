@@ -1,8 +1,10 @@
 import hashlib
+import os
 import re
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import List
 
@@ -42,6 +44,35 @@ def continuation_owner_key(ctx):
     return hashlib.sha256(str(getattr(ctx, "user_id", "")).encode("utf-8")).hexdigest()[:16]
 
 
+@contextmanager
+def _continuation_storage_lock(base):
+    lock_path = base.parent / (".{0}.render_continuation.lock".format(base.name))
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+
+            if handle.seek(0, os.SEEK_END) == 0:
+                handle.write(b"0")
+                handle.flush()
+            handle.seek(0)
+            acquire = lambda: msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            release = lambda: msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            acquire = lambda: fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            release = lambda: fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        try:
+            acquire()
+        except OSError:
+            raise OSError("render continuation storage busy; retry after current write") from None
+        try:
+            yield
+        finally:
+            release()
+
+
 def write_render_text_artifact(ctx, text, root, name=None):
     if ctx is None:
         raise ValueError("render continuations require a request context")
@@ -57,7 +88,7 @@ def write_render_text_artifact(ctx, text, root, name=None):
             raise ValueError("continuation name belongs to another user")
         name = prefix + owner + "_" + name[len(prefix):]
     base = folder.parent if folder.name == "link_snapshots" else folder
-    with _continuation_lock:
+    with _continuation_lock, _continuation_storage_lock(base):
         count = total = 0
         owner_count = owner_total = 0
         for directory in (base, base / "link_snapshots"):

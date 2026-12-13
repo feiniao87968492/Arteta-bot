@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import os
 import re
 import time
@@ -16,6 +17,7 @@ from ..response.artifacts import agent_artifact_root, continuation_owner_key, re
 from . import web_access
 
 
+logger = logging.getLogger(__name__)
 SNAPSHOT_DIR = str(agent_artifact_root() / "link_snapshots")
 MAX_LINKS = 3
 MAX_SNAPSHOT_TEXT_CHARS = 6000
@@ -121,7 +123,8 @@ async def _capture_page_screenshot(url: str, fetched=None) -> bytes:
                 body=content["text"], content_type=content.get("content_type") or "text/html",
                 headers={"Content-Security-Policy": SNAPSHOT_CSP},
             )
-        except Exception:
+        except Exception as error:
+            logger.warning("Link snapshot resource fetch failed: %s", type(error).__name__)
             await route.abort()
 
     try:
