@@ -217,6 +217,15 @@ class FakeFootballNewsCollection(object):
         self.deleted_ids.extend(ids)
         self.added = [item for item in self.added if item["id"] not in ids]
 
+    def get(self, ids, include=None):
+        return {"ids": [item["id"] for item in self.added if item["id"] in ids]}
+
+    def update(self, ids, documents, metadatas):
+        for doc_id, document, metadata in zip(ids, documents, metadatas):
+            for item in self.added:
+                if item["id"] == doc_id:
+                    item.update(document=document, metadata=metadata)
+
     def query(self, query_texts, n_results, where=None):
         docs = []
         metas = []

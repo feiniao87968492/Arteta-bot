@@ -119,6 +119,33 @@ class FootballNewsSQLiteStore(object):
         finally:
             conn.close()
 
+    def find_existing_item(self, item) -> Optional[Dict[str, object]]:
+        hashed = _with_hash(item)
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            row = conn.execute(
+                "SELECT * FROM football_news_items WHERE url = ? OR content_hash = ? ORDER BY id LIMIT 1",
+                (
+                    str(getattr(hashed, "url", "") or getattr(hashed, "canonical_url", "") or ""),
+                    str(getattr(hashed, "content_hash", "") or ""),
+                ),
+            ).fetchone()
+            return dict(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def mark_indexes_failed(self, chroma_ids: List[str]) -> None:
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.executemany(
+                "UPDATE football_news_items SET index_status = 'failed', updated_at = ? WHERE chroma_id = ?",
+                [(int(time.time()), str(chroma_id)) for chroma_id in chroma_ids],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
     def list_items_by_index_status(self, status: str, limit: int = 100) -> List[Dict[str, object]]:
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
@@ -176,7 +203,7 @@ class FootballNewsSQLiteStore(object):
         finally:
             conn.close()
 
-    def delete_older_than(self, days: int, now: Optional[int] = None) -> List[str]:
+    def delete_older_than(self, days: int, now: Optional[int] = None, chroma_ids: Optional[List[str]] = None) -> List[str]:
         current = int(now or time.time())
         cutoff = current - int(days) * 86400
         conn = sqlite3.connect(self.db_path)
@@ -185,10 +212,13 @@ class FootballNewsSQLiteStore(object):
                 "SELECT chroma_id FROM football_news_items WHERE fetched_at < ? ORDER BY fetched_at ASC",
                 (cutoff,),
             ).fetchall()
-            chroma_ids = [row[0] for row in rows]
-            conn.execute("DELETE FROM football_news_items WHERE fetched_at < ?", (cutoff,))
+            selected_ids = [row[0] for row in rows if chroma_ids is None or row[0] in chroma_ids]
+            conn.executemany(
+                "DELETE FROM football_news_items WHERE chroma_id = ? AND fetched_at < ?",
+                [(chroma_id, cutoff) for chroma_id in selected_ids],
+            )
             conn.commit()
-            return chroma_ids
+            return selected_ids
         finally:
             conn.close()
 
@@ -257,6 +287,17 @@ class FootballNewsSQLiteStore(object):
                 ORDER BY started_at DESC, rowid DESC
                 LIMIT 1
                 """
+            ).fetchone()
+            return dict(row) if row is not None else {}
+        finally:
+            conn.close()
+
+    def latest_successful_sync_run(self) -> Dict[str, object]:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            row = conn.execute(
+                "SELECT * FROM football_sync_runs WHERE status = 'success' ORDER BY started_at DESC, rowid DESC LIMIT 1"
             ).fetchone()
             return dict(row) if row is not None else {}
         finally:

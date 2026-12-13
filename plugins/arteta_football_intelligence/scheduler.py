@@ -7,9 +7,13 @@ def format_sync_status(sqlite_store) -> str:
         return "足球情报同步状态：尚未运行。"
     finished_at = int(latest.get("finished_at") or latest.get("started_at") or 0)
     finished_text = datetime.fromtimestamp(finished_at).strftime("%Y-%m-%d %H:%M:%S") if finished_at else "未知"
+    successful = sqlite_store.latest_successful_sync_run() if hasattr(sqlite_store, "latest_successful_sync_run") else {}
+    successful_at = int(successful.get("finished_at") or successful.get("started_at") or 0)
+    successful_text = datetime.fromtimestamp(successful_at).strftime("%Y-%m-%d %H:%M:%S") if successful_at else "从未成功"
     lines = [
         "足球情报同步状态",
-        "%s：%s" % ("最后成功时间" if latest.get("status") == "success" else "最近任务时间", finished_text),
+        "最近任务时间：%s" % finished_text,
+        "最后成功时间：%s" % successful_text,
         "最后任务类型：%s" % (latest.get("job_type") or "unknown"),
         "任务状态：%s" % (latest.get("status") or "unknown"),
         "搜索主题数：%s" % int(latest.get("query_count") or 0),

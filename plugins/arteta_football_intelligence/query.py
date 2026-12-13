@@ -95,7 +95,9 @@ def _default_query_max_age(query: FootballKnowledgeQuery) -> int:
 
 
 def _latest_sync_time(sqlite_store) -> int:
-    latest = sqlite_store.latest_sync_run() if hasattr(sqlite_store, "latest_sync_run") else {}
+    latest = sqlite_store.latest_successful_sync_run() if hasattr(sqlite_store, "latest_successful_sync_run") else (
+        sqlite_store.latest_sync_run() if hasattr(sqlite_store, "latest_sync_run") else {}
+    )
     return int((latest or {}).get("finished_at") or (latest or {}).get("started_at") or 0)
 
 

@@ -1,5 +1,7 @@
 import asyncio
 
+import pytest
+
 from plugins.arteta_football_intelligence.sources.base import FootballSourceRequest
 from plugins.arteta_football_intelligence.sources.grok_bridge import GrokBridgeFootballSource
 from plugins.arteta_football_intelligence.sources.legacy_portal import LegacyPortalFootballSource
@@ -15,6 +17,15 @@ class FakeResponse(object):
 
     def json(self):
         return self._data
+
+
+def test_empty_legacy_portal_raises_instead_of_reporting_success():
+    async def denied(source):
+        return "<html>Access denied</html>"
+
+    source = LegacyPortalFootballSource({"name": "legacy", "url": "https://example.com"}, denied)
+    with pytest.raises(RuntimeError, match="no parseable"):
+        asyncio.run(source.discover(FootballSourceRequest(query="football")))
 
 
 class FakeHttpClient(object):

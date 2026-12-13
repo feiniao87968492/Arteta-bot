@@ -1,6 +1,8 @@
 import asyncio
 from pathlib import Path
 
+import pytest
+
 from plugins.arteta_football_intelligence.config import load_source_config
 from plugins.arteta_football_intelligence.entities import load_entity_catalog
 from plugins.arteta_football_intelligence.orchestrator import FootballSyncOrchestrator
@@ -15,8 +17,10 @@ class StaticSource(object):
         self.candidates = candidates or []
         self.fail = fail
         self.delay = delay
+        self.requests = []
 
     async def discover(self, request):
+        self.requests.append(request)
         if self.delay:
             await asyncio.sleep(self.delay)
         if self.fail:
@@ -102,3 +106,44 @@ def test_orchestrator_default_requests_use_existing_topic_packs(tmp_path):
     assert result.inserted_count == 1
     assert result.duplicate_count == result.query_count - 1
     assert store.count_news_items() == 1
+    expected = [
+        (query, list(pack.event_types))
+        for pack in orchestrator.source_config.topic_packs for query in pack.queries
+    ]
+    assert [(request.query, request.event_types) for request in source.requests] == expected
+
+
+def test_empty_structured_search_is_a_legitimate_success(tmp_path):
+    source = StaticSource("official")
+    orchestrator, store = _orchestrator(tmp_path, [source])
+    result = asyncio.run(orchestrator.run_sync("manual", [FootballSourceRequest(query="no current results")], now=1780000000))
+    assert result.status == "success"
+    assert result.failed_source_count == 0
+    assert result.fetched_count == 0
+    assert store.count_news_items() == 0
+
+
+def test_orchestrator_returns_failed_run_on_processing_error(tmp_path, monkeypatch):
+    orchestrator, store = _orchestrator(tmp_path, [StaticSource("official", [_candidate()])])
+    def fail_ingestion(*args):
+        raise RuntimeError("SQLite unavailable")
+    monkeypatch.setattr(store, "insert_pending_item", fail_ingestion)
+    result = asyncio.run(orchestrator.run_sync("manual", [FootballSourceRequest(query="Arsenal")], now=1780000000))
+    assert result.status == "failed"
+    assert "SQLite unavailable" in result.error_summary
+    assert store.latest_sync_run()["status"] == "failed"
+
+
+@pytest.mark.parametrize("maximum", [1, 3, 7, 22])
+def test_global_candidate_cap_bounds_source_query_cross_product(tmp_path, monkeypatch, maximum):
+    monkeypatch.setenv("ARTETA_FOOTBALL_SYNC_MAX_CANDIDATES", str(maximum))
+    sources = [StaticSource("official", [_candidate(str(index)) for index in range(50)]) for source_number in range(3)]
+    orchestrator, store = _orchestrator(tmp_path, sources)
+    result = asyncio.run(orchestrator.run_sync("deep", now=1780000000))
+    assert result.status == "success"
+    assert result.fetched_count <= maximum
+    requests = [request for source in sources for request in source.requests]
+    assert requests
+    assert all(0 < request.max_candidates <= min(20, maximum) for request in requests)
+    assert sum(request.max_candidates for request in requests) <= maximum
+    assert store.count_news_items() <= maximum

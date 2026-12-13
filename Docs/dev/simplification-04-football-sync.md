@@ -114,4 +114,44 @@ Python 3.8 AST 检查覆盖本轮所有修改的 Python 文件及整个 football
 
 共享文件只改 `plugins/arteta_chat.py` 的旧 matcher 与 handler，共删除 16 行。
 协调器合并其它聊天/渲染任务时应保留此删除，不重新引入同名 matcher；
-帮助菜单或总命令目录由协调器统一更新为规范入口。本任务未修改共享帮助文件。
+初始提交未修改共享帮助文件；以下复审修复按协调器要求补齐受影响的足球文档和帮助。
+
+## PR #3 复审修复
+
+在同一 PR/分支上 rebase 至已合并 science 的 `origin/main`，保留 science 与 tool_policy 全部改动。检查了 fix-04.md、架构约定及全部 live review threads；没有创建新 PR、部署或发送 QQ 消息。
+
+### 空结果、失败审计和限额
+
+- 门户适配器对 HTTP 成功但无可解析新闻的页面抛出 source failure。服务仍允许结构化 discovery 合法返回空列表，不将所有空结果一刀切地视为错误。
+- 新增最近成功运行查询；空门户失败不推进最后成功时间，状态同时报告最近任务与最近成功时间，knowledge-first 的 last_synced_at 也读取最近成功运行。
+- 意外 ingestion/处理异常返回并审计 failed FootballSyncRun；取消仍传播并释放锁。即使最后审计写入本身失败，也保留取消语义并明确记录日志，不能声称审计已持久化。
+- orchestrator 从现有 settings 读取 max_candidates，限制整个 source/query 交叉调用采集的总候选数，并把每次请求收窄到剩余额度；不新增开关。顺序执行不会超出 fetch_concurrency。
+
+### SQLite / Chroma 恢复契约
+
+本机 ChromaDB 1.5.9 的实际本地实验显示：重复 ID 的 add 静默保留原文，而不是覆盖或统一抛错。恢复不能依赖某种重复写入异常。retry 先通过 get 检查确定性 ID，已存在则协调 SQLite 为 ready；rebuild 对存在 ID 使用 update，否则 add。测试同时覆盖重复 add 忽略/拒绝两种后端语义，以及部分写入后抛错。StoredFootballNewsItem 保留原 SQLite chroma_id，修复不生成新的历史 ID。
+
+- 未初始化或删除后仍有对应向量时，delete_ids 报错，不删除 SQLite 恢复行。
+- 过期行在向量删除前先持久化 failed 状态；任何删除阶段失败或中断后，常规 retry 都能重新检查/修复，不依赖额外 rebuild。最终仅删除本轮已确认向量删除的那些过期 SQLite ID。
+- rediscovery 去重读取原行真实 index_status，pending/failed 不再被算成全成功，返回 partial 和索引失败计数。URL/内容哈希、原文和旧 ID 不变。
+
+### 文档与并发任务
+
+按复审要求只给 README、Docs/user/features.md、Docs/user/commands.md、plugins/arteta_help.py 增补足球入口信息：规范同步别名、固定特权账号而非任意群管理员、受校验的维护动作、旧维护适配器，以及定时任务不广播新闻。PR #4 的 task01 正在重写这些文件，已在其 PR 评论说明契约；整合时保留其准确文档，不恢复旧的公开战术缓存刷新说明。此处不引入未来配置，不修改 renderer/Web backend，不修改 science/tool_policy。
+
+测试补强：手动/早晚调度必须调用同一个注入服务；真实 query/event types；非空事实保留基线；保存过期向量并断言真实删除；未初始化、部分删除、SQLite 清理失败、重复未索引、部分写入后重试、意外处理异常和取消路径。最终命令、结果与当前 head/review 状态同步到 ignored result-04.json。
+
+复审修复本地证据：
+
+```text
+python -m pytest tests/test_football_sync_service.py tests/test_arteta_football_news.py tests/test_football_intelligence_orchestrator.py tests/test_football_intelligence_storage.py tests/test_football_intelligence_ingestion.py tests/test_football_intelligence_sources.py tests/test_arteta_help.py -q
+88 passed in 11.26s
+
+python -m pytest tests -q -k "football_intelligence or football_sync_service or arteta_football_news"
+120 passed in 15.32s
+
+Python 3.8 AST + annotation check: 32 files passed
+git -c core.whitespace=cr-at-eol diff --check: passed
+```
+
+上述检查覆盖当前修改源码；AST 不等同于完整 Python 3.8 依赖环境。未运行已知不相关的全量 memory/render stub 失败；初始独立 chat 测试的 stub 限制仍按上文单独记录，不将它们算作本轮通过。

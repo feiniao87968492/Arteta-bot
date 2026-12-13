@@ -76,7 +76,12 @@ class FootballIngestionService(object):
         chroma_id = build_item_chroma_id(item)
         inserted = self.sqlite_store.insert_pending_item(item, chroma_id)
         if not inserted:
-            return IngestionResult(inserted=False, duplicate=True, chroma_id=chroma_id)
+            existing = self.sqlite_store.find_existing_item(item)
+            return IngestionResult(
+                inserted=False, duplicate=True,
+                chroma_id=str(existing.get("chroma_id") or chroma_id) if existing else chroma_id,
+                index_status=str(existing.get("index_status") or "pending") if existing else "failed",
+            )
         try:
             self.chroma_store.add_item(item)
         except Exception as exc:

@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import logging
 import time
 import uuid
@@ -31,7 +32,7 @@ class SyncResult:
 class FootballSyncService(object):
     def __init__(
         self, sqlite_store, chroma_store, sources, discover,
-        select_items=None, retention_days=None, write_digest=False,
+        select_items=None, retention_days=None, write_digest=False, max_candidates=1000,
     ):
         self.sqlite_store = sqlite_store
         self.chroma_store = chroma_store
@@ -40,6 +41,7 @@ class FootballSyncService(object):
         self.select_items = select_items
         self.retention_days = retention_days
         self.write_digest = write_digest
+        self.max_candidates = max(1, int(max_candidates))
         self._lock = asyncio.Lock()
 
     async def maintain_index(self, action):
@@ -68,12 +70,23 @@ class FootballSyncService(object):
             try:
                 items = []
                 for request in list(requests) if requests is not None else [None]:
+                    if len(items) >= self.max_candidates:
+                        break
                     run.query_count += 1
                     for source in self.sources:
+                        remaining = self.max_candidates - len(items)
+                        if remaining <= 0:
+                            break
                         result.sources_attempted += 1
                         try:
-                            discovered = await self.discover(source, request, started_at)
-                            items.extend(discovered)
+                            bounded_request = request
+                            if request is not None and hasattr(request, "max_candidates"):
+                                bounded_request = copy.copy(request)
+                                bounded_request.max_candidates = min(
+                                    max(1, int(request.max_candidates or remaining)), remaining,
+                                )
+                            discovered = await self.discover(source, bounded_request, started_at)
+                            items.extend(list(discovered or [])[:remaining])
                             result.sources_succeeded += 1
                         except Exception as exc:
                             run.failed_source_count += 1
@@ -87,6 +100,9 @@ class FootballSyncService(object):
                     ingested = ingestion.ingest_item(item)
                     if ingested.duplicate:
                         result.duplicate_items += 1
+                        if ingested.index_status != "ready":
+                            result.failed_index_items += 1
+                            self._record_error(run, "index", "duplicate item remains %s" % ingested.index_status)
                     elif ingested.inserted:
                         result.inserted_items += 1
                         if ingested.index_status == "ready":
@@ -103,10 +119,7 @@ class FootballSyncService(object):
                         self._record_error(run, "digest", exc)
                 if self.retention_days is not None:
                     try:
-                        old_ids = self.sqlite_store.list_expired_chroma_ids(self.retention_days, now=started_at)
-                        self.chroma_store.delete_ids(old_ids)
-                        deleted_ids = self.sqlite_store.delete_older_than(self.retention_days, now=started_at)
-                        result.cleanup_deleted = len(deleted_ids)
+                        result.cleanup_deleted = self._cleanup_expired(started_at)
                     except Exception as exc:
                         result.cleanup_warning = "%s: %s" % (type(exc).__name__, exc)
                         self._record_error(run, "cleanup", exc)
@@ -120,12 +133,26 @@ class FootballSyncService(object):
             except Exception as exc:
                 run.status = "failed"
                 self._record_error(run, "sync", exc)
-                raise
             finally:
                 run.inserted_count = result.inserted_items
                 run.duplicate_count = result.duplicate_items
-                self.sqlite_store.finish_sync_run(run, now=now)
+                try:
+                    self.sqlite_store.finish_sync_run(run, now=now)
+                except Exception:
+                    logger.exception("[FootballSync] could not persist final sync audit")
+                    run.status = "failed"
+                    self._record_error(run, "audit", "final run status could not be persisted")
             return result
+
+    def _cleanup_expired(self, started_at):
+        expired_ids = self.sqlite_store.list_expired_chroma_ids(self.retention_days, now=started_at)
+        if not expired_ids:
+            return 0
+        self.sqlite_store.mark_indexes_failed(expired_ids)
+        self.chroma_store.delete_ids(expired_ids)
+        return len(self.sqlite_store.delete_older_than(
+            self.retention_days, now=started_at, chroma_ids=expired_ids,
+        ))
 
     def _record_error(self, run, stage, error):
         message = "%s: %s" % (stage, error)

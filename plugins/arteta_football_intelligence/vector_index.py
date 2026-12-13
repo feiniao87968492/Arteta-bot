@@ -22,12 +22,15 @@ class StoredFootballNewsItem(object):
         self.published_at = int(row.get("published_at") or 0)
         self.fetched_at = int(row.get("fetched_at") or 0)
         self.content_hash = str(row.get("content_hash") or "")
+        self.stored_chroma_id = str(row.get("chroma_id") or "")
 
     def with_hash(self):
         return self
 
 
 def build_item_chroma_id(item) -> str:
+    if getattr(item, "stored_chroma_id", ""):
+        return str(item.stored_chroma_id)
     hashed = item.with_hash() if hasattr(item, "with_hash") else item
     content_hash = str(getattr(hashed, "content_hash", "") or "")
     fetched_at = int(getattr(hashed, "fetched_at", 0) or 0)
@@ -118,6 +121,31 @@ class FootballNewsChromaStore(object):
         )
         return chroma_id
 
+    def contains_item(self, chroma_id: str) -> bool:
+        if not self._ready or self.collection is None:
+            raise RuntimeError("football_news collection is not ready")
+        result = self.collection.get(ids=[str(chroma_id)], include=[])
+        return bool(result.get("ids"))
+
+    def update_item(self, item) -> str:
+        if not self._ready or self.collection is None:
+            raise RuntimeError("football_news collection is not ready")
+        hashed = item.with_hash() if hasattr(item, "with_hash") else item
+        chroma_id = build_item_chroma_id(hashed)
+        self.collection.update(
+            ids=[chroma_id],
+            documents=[build_item_document(hashed)],
+            metadatas=[{
+                "kind": "item",
+                "category": getattr(hashed, "category", "") or getattr(hashed, "event_type", ""),
+                "source": getattr(hashed, "source", "") or getattr(hashed, "source_name", ""),
+                "url": getattr(hashed, "url", "") or getattr(hashed, "canonical_url", ""),
+                "published_at": int(getattr(hashed, "published_at", 0) or 0),
+                "fetched_at": int(getattr(hashed, "fetched_at", 0) or 0),
+            }],
+        )
+        return chroma_id
+
     def add_digest(self, items: List[object], fetched_at: int) -> str:
         if not self._ready or self.collection is None:
             raise RuntimeError("football_news collection is not ready")
@@ -141,9 +169,13 @@ class FootballNewsChromaStore(object):
         return chroma_id
 
     def delete_ids(self, chroma_ids: List[str]) -> None:
-        if not chroma_ids or not self._ready or self.collection is None:
+        if not chroma_ids:
             return
+        if not self._ready or self.collection is None:
+            raise RuntimeError("football_news collection is not ready")
         self.collection.delete(ids=chroma_ids)
+        if self.collection.get(ids=chroma_ids, include=[]).get("ids"):
+            raise RuntimeError("football_news vector deletion was incomplete")
 
     def search(
         self,
@@ -208,7 +240,9 @@ def repair_pending_indexes(sqlite_store, chroma_store, limit: int = 100) -> dict
         item = StoredFootballNewsItem(row)
         chroma_id = str(row.get("chroma_id") or build_item_chroma_id(item))
         try:
-            chroma_store.add_item(item)
+            contains_item = getattr(chroma_store, "contains_item", None)
+            if not (callable(contains_item) and contains_item(chroma_id)):
+                chroma_store.add_item(item)
             sqlite_store.mark_index_status(chroma_id, "ready")
             repaired += 1
         except Exception:
@@ -229,11 +263,11 @@ def rebuild_index_from_sqlite(sqlite_store, chroma_store, days: int = 3650, now:
         item = StoredFootballNewsItem(row)
         chroma_id = str(row.get("chroma_id") or build_item_chroma_id(item))
         try:
-            try:
-                chroma_store.delete_ids([chroma_id])
-            except Exception:
-                pass
-            chroma_store.add_item(item)
+            contains_item = getattr(chroma_store, "contains_item", None)
+            if callable(contains_item) and contains_item(chroma_id):
+                chroma_store.update_item(item)
+            else:
+                chroma_store.add_item(item)
             sqlite_store.mark_index_status(chroma_id, "ready")
             rebuilt += 1
         except Exception:

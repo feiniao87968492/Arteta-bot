@@ -373,7 +373,7 @@ async def sync_football_news(sources: List[Dict[str, object]], sqlite_store: Foo
 
 def build_sync_service(sources, sqlite_store, chroma_store, fetcher=fetch_source_html):
     async def discover(source, request, fetched_at):
-        return parse_source_html(
+        items = parse_source_html(
             html_text=await fetcher(source),
             base_url=str(source["base_url"]),
             source=str(source["source"]),
@@ -381,6 +381,9 @@ def build_sync_service(sources, sqlite_store, chroma_store, fetcher=fetch_source
             fetched_at=fetched_at,
             max_items=int(source.get("max_items", 10)),
         )
+        if not items:
+            raise RuntimeError("portal returned no parseable football news")
+        return items
 
     return FootballSyncService(
         sqlite_store, chroma_store, sources, discover,
