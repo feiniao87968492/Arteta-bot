@@ -16,6 +16,7 @@ PROFILE_FIELDS = (
     "rival_teams", "speaking_style", "background", "relationship_with_arteta",
     "notable_events",
 )
+SINGLE_VALUE_PROFILE_FIELDS = ("real_name", "favorite_team")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS profile_refresh_state (
     user_id TEXT NOT NULL,
@@ -166,7 +167,9 @@ def merge_profile(current, generated, now, message_count):
             existing = updated.get(key)
             if key != "nicknames" and isinstance(existing, str) and existing.strip():
                 existing = existing.strip()
-                if existing in value:
+                if key in SINGLE_VALUE_PROFILE_FIELDS:
+                    pass
+                elif existing in value:
                     pass
                 elif value in existing:
                     value = existing
@@ -181,6 +184,57 @@ def merge_profile(current, generated, now, message_count):
     updated["last_profile_update"] = now
     updated["message_count_at_update"] = message_count
     return updated
+
+
+def _has_generated_update(current, generated):
+    if not isinstance(generated, dict):
+        return False
+    for key in PROFILE_FIELDS:
+        value = generated.get(key)
+        existing = current.get(key)
+        if key == "nicknames":
+            prior = set(item.strip() for item in existing if isinstance(item, str)) if isinstance(existing, list) else set()
+            if isinstance(value, list) and any(
+                isinstance(item, str) and item.strip() and item.strip() not in prior
+                for item in value
+            ):
+                return True
+        elif isinstance(value, str) and value.strip():
+            incoming = value.strip()
+            prior = existing.strip() if isinstance(existing, str) else ""
+            if key in SINGLE_VALUE_PROFILE_FIELDS:
+                if incoming != prior:
+                    return True
+            elif not prior or (incoming not in prior and prior not in incoming):
+                return True
+    return False
+
+
+def _confirms_fact(generated_value, fact_value):
+    if isinstance(generated_value, list):
+        candidates = generated_value
+    elif isinstance(generated_value, str):
+        candidates = re.split(r"[，,、;；|/和与及]+", generated_value)
+    else:
+        return False
+    return any(_normalized(candidate) == fact_value for candidate in candidates)
+
+
+def _failure_category(exc):
+    if isinstance(exc, (ValueError, TypeError, KeyError, json.JSONDecodeError)):
+        return "validation"
+    if exc.__class__.__module__.startswith("sqlite3") or "sqlite" in exc.__class__.__module__:
+        return "database"
+    if "timeout" in exc.__class__.__name__.lower() or "http" in exc.__class__.__module__.lower():
+        return "provider"
+    return "unexpected"
+
+
+def _safe_failure_detail(exc):
+    detail = str(exc).replace("\r", " ").replace("\n", " ")[:240]
+    detail = re.sub(r"(?i)(bearer\s+)[^\s,;]+", r"\1<redacted>", detail)
+    detail = re.sub(r"(?i)(api[_-]?key|token|secret|password)(\s*[:=]\s*)[^\s,;]+", r"\1\2<redacted>", detail)
+    return detail
 
 
 def _bounded_profile_json(profile, max_chars):
@@ -232,7 +286,7 @@ class ProfileRefreshService(object):
         self.policy = policy or ProfileRefreshPolicy()
         self.clock = clock or time.time
 
-    async def _snapshot(self, db, user_id, group_id, now, create_missing=False):
+    async def _snapshot(self, db, user_id, group_id, now, create_missing=False, nickname=""):
         async with db.execute(
             "SELECT message, timestamp FROM messages WHERE user_id = ? AND group_id = ? "
             "ORDER BY id DESC LIMIT ?", (user_id, group_id, self.policy.max_messages),
@@ -241,7 +295,8 @@ class ProfileRefreshService(object):
         if not rows:
             return None
         async with db.execute(
-            "SELECT profile_json FROM players WHERE user_id = ? AND group_id = ?", (user_id, group_id),
+            "SELECT profile_json, nickname, level, favorability FROM players "
+            "WHERE user_id = ? AND group_id = ?", (user_id, group_id),
         ) as cursor:
             player = await cursor.fetchone()
         if player is None:
@@ -251,9 +306,9 @@ class ProfileRefreshService(object):
                 "INSERT OR IGNORE INTO players "
                 "(user_id, group_id, nickname, favorability, level, last_seen, profile_json) "
                 "VALUES (?, ?, ?, 0, '青训生', ?, '{}')",
-                (user_id, group_id, user_id, now),
+                (user_id, group_id, nickname or user_id, now),
             )
-            player = ("{}",)
+            player = ("{}", nickname or user_id, "青训生", 0)
         await db.execute(
             "INSERT OR IGNORE INTO profile_refresh_state (user_id, group_id, observed_at) VALUES (?, ?, ?)",
             (user_id, group_id, now),
@@ -282,6 +337,7 @@ class ProfileRefreshService(object):
         profile_budget = min(4000, max(2, self.policy.max_context_chars - message_chars))
         return {
             "raw_profile": player[0], "profile": profile, "rows": bounded_rows,
+            "nickname": player[1], "level": player[2], "favorability": player[3],
             "prompt_profile": _bounded_profile_json(profile, profile_budget),
             "state": dict(zip(
                 ("observed_at", "last_attempt_at", "last_success_at", "fact_hashes", "lease_until"),
@@ -301,7 +357,7 @@ class ProfileRefreshService(object):
             await db.commit()
         return bool(snapshot and refresh_reason(snapshot, self.policy, int(self.clock()), explicit))
 
-    async def refresh(self, user_id, group_id, generate, explicit=False):
+    async def refresh(self, user_id, group_id, generate, explicit=False, nickname=""):
         now = int(self.clock())
         token = uuid.uuid4().hex
         lease_claimed = False
@@ -310,7 +366,9 @@ class ProfileRefreshService(object):
                 await db.execute("CREATE INDEX IF NOT EXISTS idx_messages_user_group_id ON messages(user_id, group_id, id)")
                 await db.execute(SCHEMA)
                 await db.execute("BEGIN IMMEDIATE")
-                snapshot = await self._snapshot(db, user_id, group_id, now, create_missing=explicit)
+                snapshot = await self._snapshot(
+                    db, user_id, group_id, now, create_missing=explicit, nickname=nickname,
+                )
                 if not snapshot or not refresh_reason(snapshot, self.policy, now, explicit):
                     await db.commit()
                     return False
@@ -327,6 +385,8 @@ class ProfileRefreshService(object):
                 await db.commit()
             generated = await generate(snapshot)
             finished_at = int(self.clock())
+            if not _has_generated_update(snapshot["profile"], generated):
+                return False
             updated = merge_profile(snapshot["profile"], generated, finished_at, snapshot["message_count"])
             serialized = json.dumps(updated, ensure_ascii=False)
             generated_fields = set()
@@ -343,7 +403,7 @@ class ProfileRefreshService(object):
                 updated_value = updated.get(field, "")
                 if isinstance(updated_value, list):
                     updated_value = " ".join(updated_value)
-                if field in generated_fields and fact_value in _normalized(updated_value):
+                if field in generated_fields and _confirms_fact(generated.get(field), fact_value):
                     accepted_facts.append(fingerprint)
             hashes = list(dict.fromkeys(
                 snapshot["state"]["fact_hashes"] + accepted_facts
@@ -376,7 +436,10 @@ class ProfileRefreshService(object):
                 await db.commit()
             return True
         except Exception as exc:
-            logger.warning("[Profile] refresh failed: %s", type(exc).__name__)
+            logger.warning(
+                "[Profile] refresh failed category=%s error_type=%s detail=%s",
+                _failure_category(exc), type(exc).__name__, _safe_failure_detail(exc),
+            )
             return False
         finally:
             if lease_claimed:
@@ -389,4 +452,7 @@ class ProfileRefreshService(object):
                         )
                         await db.commit()
                 except Exception as exc:
-                    logger.warning("[Profile] refresh lease cleanup failed: %s", type(exc).__name__)
+                    logger.warning(
+                        "[Profile] refresh lease cleanup failed category=%s error_type=%s detail=%s",
+                        _failure_category(exc), type(exc).__name__, _safe_failure_detail(exc),
+                    )

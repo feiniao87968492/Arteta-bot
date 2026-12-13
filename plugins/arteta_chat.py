@@ -1078,6 +1078,18 @@ def _get_profile_refresh_service(group_id: str):
     return ProfileRefreshService(DB_PATH, policy=policy)
 
 
+async def get_profile_refresh_identity(user_id: str, group_id: str, nickname: str = ""):
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT nickname, level, favorability FROM players WHERE user_id = ? AND group_id = ?",
+            (user_id, group_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+    if row:
+        return str(nickname or row[0] or user_id), str(row[1] or "青训生"), int(row[2] or 0)
+    return str(nickname or user_id), "青训生", 0
+
+
 async def should_update_profile(user_id: str, group_id: str, message_count: int = 0) -> bool:
     """Check daily and bounded meaningful-fact refresh eligibility."""
     try:
@@ -1134,7 +1146,9 @@ async def update_user_profile(user_id: str, group_id: str, nickname: str, level:
             raise ValueError("profile provider returned invalid JSON object")
         return value
 
-    return await service.refresh(user_id, group_id, generate, explicit=explicit)
+    return await service.refresh(
+        user_id, group_id, generate, explicit=explicit, nickname=nickname,
+    )
 
 
 async def update_user_profile_safely(user_id: str, group_id: str, nickname: str,
@@ -1144,6 +1158,18 @@ async def update_user_profile_safely(user_id: str, group_id: str, nickname: str,
     except Exception as exc:
         logger.warning("[Profile] background refresh failed: %s", type(exc).__name__)
         return False
+
+
+async def refresh_profile_if_eligible(user_id: str, group_id: str, nickname: str,
+                                      level: str, favorability: int):
+    try:
+        if await should_update_profile(user_id, group_id):
+            return await update_user_profile_safely(
+                user_id, group_id, nickname, level, favorability,
+            )
+    except Exception as exc:
+        logger.warning("[Profile] detached eligibility failed: %s", type(exc).__name__)
+    return False
 
 async def get_profile_section(user_id: str, group_id: str) -> str:
     """获取用户画像的 prompt 片段"""
@@ -2080,8 +2106,9 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                     df.write(f"[FAV] user={user_id} nick={nickname} inc={inc} reason={reason}\n")
 
                 # 检查是否需要更新画像
-                if await should_update_profile(user_id, group_id):
-                    asyncio.create_task(update_user_profile_safely(user_id, group_id, nickname, lvl, fav))
+                asyncio.create_task(
+                    refresh_profile_if_eligible(user_id, group_id, nickname, lvl, fav)
+                )
 
                 known_aliases = await get_known_aliases(user_id, group_id, nickname)
                 memory_store.add_memory(
@@ -2566,10 +2593,14 @@ async def handle_update_profile(bot: Bot, event: MessageEvent):
     user_id = event.get_user_id()
     group_id = str(event.group_id) if isinstance(event, GroupMessageEvent) else "private"
     nickname = event.sender.card or event.sender.nickname or "未知球员"
-    level, favorability = await get_player_data(user_id, group_id, nickname)
-    updated = await update_user_profile(
-        user_id, group_id, nickname, level, favorability, explicit=True,
-    )
+    try:
+        level, favorability = await get_player_data(user_id, group_id, nickname)
+        updated = await update_user_profile(
+            user_id, group_id, nickname, level, favorability, explicit=True,
+        )
+    except Exception as exc:
+        logger.warning("[Profile] explicit refresh failed: %s", type(exc).__name__)
+        await update_profile_cmd.finish("妗ｆ鏇存柊澶辫触锛岃绋嶅悗閲嶈瘯銆?")
     if updated:
         await update_profile_cmd.finish("个人档案已更新，后续对话会采用新的画像。")
     await update_profile_cmd.finish("档案暂未更新：冷却中，或暂时没有可用发言/有效分析结果。")

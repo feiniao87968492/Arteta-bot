@@ -146,6 +146,14 @@ def test_unincorporated_fact_remains_eligible_after_cooldown(tmp_path):
     assert asyncio.run(profile_service.eligible("u1", "g1"))
 
 
+def test_fact_fingerprint_requires_exact_generated_value_confirmation():
+    from plugins.arteta_agent.profile_refresh import _confirms_fact
+
+    assert _confirms_fact("摄影", "摄影")
+    assert not _confirms_fact("不喜欢摄影", "摄影")
+    assert _confirms_fact("摄影、徒步", "摄影")
+
+
 def test_explicit_refresh_bypasses_daily_interval_but_respects_short_cooldown(tmp_path):
     db_path = tmp_path / "profiles.db"
     make_db(db_path, {"personality": "开朗", "last_profile_update": NOW}, ["普通聊天"])
@@ -305,8 +313,17 @@ def test_profile_refresh_merges_only_known_fields_and_limits_values():
     preserved = merge_profile({"background": "住在上海并在当地工作"}, {"background": "程序员"}, NOW, 25)
     assert "住在上海并在当地工作" in preserved["background"]
     assert "程序员" in preserved["background"]
+    assert merge_profile({"real_name": "张三"}, {"real_name": "李四"}, NOW, 25)["real_name"] == "李四"
     with pytest.raises(ValueError):
         merge_profile(current, {"admin": True}, NOW, 25)
+
+
+def test_noop_nickname_output_does_not_count_as_generated_update():
+    from plugins.arteta_agent.profile_refresh import _has_generated_update
+
+    assert not _has_generated_update({"nicknames": ["旧名"]}, {"nicknames": []})
+    assert not _has_generated_update({"nicknames": ["旧名"]}, {"nicknames": ["旧名"]})
+    assert _has_generated_update({"nicknames": ["旧名"]}, {"nicknames": ["新名"]})
 
 
 def test_profile_content_is_displayable_without_personality_field():
@@ -322,9 +339,8 @@ def test_large_legacy_profile_and_message_history_index(tmp_path):
     profile_service = service(db_path)
 
     async def read_snapshot():
+        await profile_service.eligible("u1", "g1")
         async with aiosqlite.connect(str(db_path)) as db:
-            await db.execute("CREATE INDEX IF NOT EXISTS idx_messages_user_group_id ON messages(user_id, group_id, id)")
-            await db.execute(SCHEMA)
             snapshot = await profile_service._snapshot(db, "u1", "g1", NOW)
             async with db.execute("PRAGMA index_list(messages)") as cursor:
                 index_names = [row[1] for row in await cursor.fetchall()]
@@ -353,8 +369,8 @@ def test_explicit_refresh_can_create_missing_player_but_requires_saved_messages(
         calls.append(snapshot)
         return {"interests": "摄影"}
 
-    assert asyncio.run(service(db_path).refresh("u1", "g1", generate, explicit=True))
-    assert sqlite3.connect(str(db_path)).execute("SELECT nickname FROM players").fetchone()[0] == "u1"
+    assert asyncio.run(service(db_path).refresh("u1", "g1", generate, explicit=True, nickname="显示名"))
+    assert sqlite3.connect(str(db_path)).execute("SELECT nickname FROM players").fetchone()[0] == "显示名"
 
     no_history_path = tmp_path / "empty.db"
     make_db(no_history_path)
@@ -404,6 +420,37 @@ def test_profile_tool_cannot_update_another_users_profile(monkeypatch):
     result = asyncio.run(profile_actions.update_user_profile_by_llm(context))
     assert "已更新" in result
     assert calls == [("u1", "g1", "球员", "", 0)]
+
+
+def test_admin_profile_tool_loads_target_identity(monkeypatch):
+    from types import SimpleNamespace
+    from plugins.arteta_agent.tools import profile_actions
+    from plugins.arteta_agent.context import ToolContext
+
+    calls = []
+
+    async def load_identity(user_id, group_id, nickname):
+        assert (user_id, group_id, nickname) == ("u2", "g1", "")
+        return "目标昵称", "一线队", 150
+
+    async def updater(*args, **kwargs):
+        calls.append((args, kwargs))
+        return True
+
+    chat = SimpleNamespace(
+        get_profile_refresh_identity=load_identity,
+        update_user_profile=updater,
+    )
+    monkeypatch.setattr(profile_actions, "_get_arteta_chat", lambda: chat)
+    context = ToolContext(
+        bot=None, event=None, user_id="admin", group_id="g1", nickname="管理员",
+        is_admin=True, extra={"level": "传奇队长", "favorability": 999},
+    )
+
+    result = asyncio.run(profile_actions.update_user_profile_by_llm(context, user_id="u2"))
+
+    assert "已更新" in result
+    assert calls == [(("u2", "g1", "目标昵称", "一线队", 150), {"explicit": True})]
 
 
 def test_profile_tool_still_requires_explicit_confirmation():

@@ -419,7 +419,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
                 def __init__(self, *args, **kwargs):
                     pass
 
-                async def refresh(self, user_id, group_id, generate, explicit=False):
+                async def refresh(self, user_id, group_id, generate, explicit=False, nickname=""):
                     result = await generate({
                         "rows": [("最近阿森纳怎么样", 1700000000)],
                         "raw_profile": "{}",

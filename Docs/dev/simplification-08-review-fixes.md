@@ -28,3 +28,25 @@ database table inventory.
 
 Verification for this follow-up: `tests/test_profile_refresh.py`, focused profile
 tool/permission/policy tests, and `tests/test_arteta_chat_commands.py`.
+
+## Current-head follow-up
+
+- Admin refreshes load the target player's own nickname, level, and favorability;
+  explicit nickname overrides remain available.
+- A fact hash is accepted only when a generated scalar/list item exactly
+  confirms the normalized fact. Replacing `real_name` or `favorite_team` updates
+  the scalar rather than appending the old claim.
+- Empty nickname output and preserved-only output do not count as a successful
+  model update. Daily refresh still succeeds when it generates a genuinely new
+  field.
+- The refresh eligibility check and schema/index work run in a detached,
+  exception-safe task, so database contention cannot delay the main answer.
+  Explicit command lookup and service failures produce a concise failure reply.
+- New player rows use the supplied display nickname. Failure logs include a
+  bounded, sanitized category/detail without logging provider response bodies.
+- The message-index regression now invokes the production eligibility path
+  before checking the index, rather than creating it in the test.
+
+Added focused regression coverage for target identity, contradictory fact
+confirmation, no-op updates, scalar replacement, missing-player display names,
+and production-created indexes.
