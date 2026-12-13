@@ -511,18 +511,20 @@ def test_mixed_empty_and_valid_portals_succeeds_with_failed_source_audit(tmp_pat
     assert service.sqlite_store.count_news_items() == 1
 
 
-def test_uninitialized_chroma_keeps_expired_sqlite_rows_for_cleanup_retry(tmp_path):
+def test_uninitialized_chroma_keeps_expired_sqlite_rows_for_cleanup_retry(tmp_path, monkeypatch):
     module = load_module()
     service = make_service(module, tmp_path)
     old_time = NOW - 91 * 86400
     old = module.NewsItem("preserved expired record", "https://example.com/expired", "source", "other", "", old_time, old_time).with_hash()
     service.sqlite_store.insert_item(old, "expired-id")
     unavailable = module.FootballNewsChromaStore(chroma_dir=str(tmp_path / "missing"))
+    monkeypatch.setattr(unavailable, "initialize", lambda: (_ for _ in ()).throw(RuntimeError("Chroma offline")))
     service.chroma_store = unavailable
     result = asyncio.run(service.run_sync(now=NOW))
-    assert result.cleanup_warning
-    assert service.sqlite_store.count_news_items() == 2
-    assert service.sqlite_store.count_items_by_index_status("cleanup_pending") == 1
+    assert result.run.status == "failed" and "Chroma offline" in result.run.error_summary
+    assert service.sqlite_store.latest_sync_run()["status"] == "failed"
+    assert service.sqlite_store.count_news_items() == 1
+    assert service.sqlite_store.list_recent_items(3650, now=NOW)[0]["chroma_id"] == "expired-id"
 
 
 def test_sqlite_cleanup_failure_keeps_expired_vector_out_of_index_retry(tmp_path):
@@ -592,9 +594,10 @@ def test_retry_reconciles_partial_vector_persistence_without_duplicate_add(tmp_p
     collection.added[0]["document"] = "stale document"
     collection.added[0]["metadata"] = {"kind": "item", "source": "stale source", "fetched_at": 1}
     assert asyncio.run(service.maintain_index("rebuild"))["rebuilt"] == 1
-    assert len(collection.added) == 1
+    assert len(collection.added) == 2
     assert collection.added[0] == expected
     assert collection.added[0]["document"] == build_item_document(StoredFootballNewsItem(row))
+    assert collection.added[1]["metadata"]["kind"] == "daily_digest"
 
 
 def test_incomplete_vector_deletion_keeps_recovery_rows(tmp_path):

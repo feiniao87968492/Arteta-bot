@@ -3,10 +3,8 @@ import re
 from datetime import datetime
 from typing import List, Optional
 
-import chromadb
-from chromadb.config import Settings
-
 from .config import FOOTBALL_NEWS_RETENTION_DAYS
+from .sqlite_compat import ensure_sqlite_compat
 
 COLLECTION_NAME = "football_news"
 SEARCH_DEFAULT_DAYS = 14
@@ -93,6 +91,10 @@ class FootballNewsChromaStore(object):
         if self.collection is not None:
             self._ready = True
             return
+        ensure_sqlite_compat()
+        import chromadb
+        from chromadb.config import Settings
+
         self.client = chromadb.PersistentClient(
             path=self.chroma_dir,
             settings=Settings(anonymized_telemetry=False),
@@ -180,6 +182,16 @@ class FootballNewsChromaStore(object):
         if self.collection.get(ids=chroma_ids, include=[]).get("ids"):
             raise RuntimeError("football_news vector deletion was incomplete")
 
+    def list_expired_digest_ids(self, cutoff: int) -> List[str]:
+        if not self._ready or self.collection is None:
+            raise RuntimeError("football_news collection is not ready")
+        result = self.collection.get(where={"kind": "daily_digest"}, include=["metadatas"])
+        return [
+            str(chroma_id)
+            for chroma_id, metadata in zip(result.get("ids", []), result.get("metadatas", []))
+            if int((metadata or {}).get("fetched_at", 0) or 0) < cutoff
+        ]
+
     def search(
         self,
         query: str,
@@ -197,7 +209,9 @@ class FootballNewsChromaStore(object):
         safe_days = max(1, min(int(days or SEARCH_DEFAULT_DAYS), SEARCH_MAX_DAYS))
         current = int(now or time.time())
         cutoff = current - safe_days * 86400
-        where = {"category": category} if category else None
+        where = {"fetched_at": {"$gte": cutoff}}
+        if category:
+            where = {"$and": [where, {"category": category}]}
         try:
             results = self.collection.query(
                 query_texts=[query],
@@ -233,12 +247,9 @@ def repair_pending_indexes(sqlite_store, chroma_store, limit: int = 100) -> dict
     attempted = 0
     repaired = 0
     failed = 0
-    rows = []
     per_status_limit = max(1, int(limit))
-    rows.extend(sqlite_store.list_items_by_index_status("pending", limit=per_status_limit))
-    if len(rows) < per_status_limit:
-        rows.extend(sqlite_store.list_items_by_index_status("failed", limit=per_status_limit - len(rows)))
-    for row in rows[:per_status_limit]:
+    rows = sqlite_store.list_index_repair_items(limit=per_status_limit)
+    for row in rows:
         attempted += 1
         item = StoredFootballNewsItem(row)
         chroma_id = str(row.get("chroma_id") or build_item_chroma_id(item))
@@ -246,10 +257,10 @@ def repair_pending_indexes(sqlite_store, chroma_store, limit: int = 100) -> dict
             contains_item = getattr(chroma_store, "contains_item", None)
             if not (callable(contains_item) and contains_item(chroma_id)):
                 chroma_store.add_item(item)
-            sqlite_store.mark_index_status(chroma_id, "ready")
+            sqlite_store.mark_index_status(chroma_id, "ready", retry_attempt=True)
             repaired += 1
         except Exception:
-            sqlite_store.mark_index_status(chroma_id, "failed")
+            sqlite_store.mark_index_status(chroma_id, "failed", retry_attempt=True)
             failed += 1
     return {"attempted": attempted, "repaired": repaired, "failed": failed}
 
@@ -257,7 +268,8 @@ def repair_pending_indexes(sqlite_store, chroma_store, limit: int = 100) -> dict
 def rebuild_index_from_sqlite(sqlite_store, chroma_store, days: int = 3650, now: Optional[int] = None) -> dict:
     import time
 
-    rows = sqlite_store.list_recent_items(days=days, now=int(now or time.time()))
+    current = int(now or time.time())
+    rows = sqlite_store.list_recent_items(days=days, now=current)
     attempted = 0
     rebuilt = 0
     failed = 0
@@ -274,8 +286,29 @@ def rebuild_index_from_sqlite(sqlite_store, chroma_store, days: int = 3650, now:
             else:
                 chroma_store.add_item(item)
             sqlite_store.mark_index_status(chroma_id, "ready")
+            sqlite_store.mark_digest_pending([chroma_id])
             rebuilt += 1
         except Exception:
             sqlite_store.mark_index_status(chroma_id, "failed")
             failed += 1
-    return {"attempted": attempted, "rebuilt": rebuilt, "failed": failed}
+    digests = write_pending_digests(sqlite_store, chroma_store, min_fetched_at=current - int(days) * 86400)
+    return {
+        "attempted": attempted, "rebuilt": rebuilt, "failed": failed + digests["failed"],
+        "digests_written": digests["written"], "digest_errors": digests["errors"],
+    }
+
+
+def write_pending_digests(sqlite_store, chroma_store, min_fetched_at=None) -> dict:
+    batches = {}
+    for row in sqlite_store.list_pending_digest_items(limit=None, min_fetched_at=min_fetched_at):
+        batches.setdefault(int(row["fetched_at"]), []).append(row)
+    written = 0
+    errors = []
+    for fetched_at, rows in batches.items():
+        try:
+            chroma_store.add_digest([StoredFootballNewsItem(row) for row in rows], fetched_at)
+            sqlite_store.mark_digest_written([str(row["chroma_id"]) for row in rows])
+            written += 1
+        except Exception as exc:
+            errors.append("%s: %s" % (type(exc).__name__, exc))
+    return {"written": written, "failed": len(errors), "errors": errors}

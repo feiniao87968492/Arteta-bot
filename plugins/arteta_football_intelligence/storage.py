@@ -119,13 +119,20 @@ class FootballNewsSQLiteStore(object):
         finally:
             conn.close()
 
-    def mark_index_status(self, chroma_id: str, status: str) -> None:
+    def mark_index_status(self, chroma_id: str, status: str, retry_attempt: bool = False) -> None:
         conn = sqlite3.connect(self.db_path)
         try:
-            conn.execute(
-                "UPDATE football_news_items SET index_status = ?, updated_at = ? WHERE chroma_id = ?",
-                (str(status or "pending"), int(time.time()), chroma_id),
-            )
+            if retry_attempt:
+                conn.execute(
+                    "UPDATE football_news_items SET index_status = ?, updated_at = MAX(?, "
+                    "COALESCE((SELECT MAX(updated_at) + 1 FROM football_news_items), 0)) WHERE chroma_id = ?",
+                    (str(status or "pending"), int(time.time()), chroma_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE football_news_items SET index_status = ?, updated_at = ? WHERE chroma_id = ?",
+                    (str(status or "pending"), int(time.time()), chroma_id),
+                )
             conn.commit()
         finally:
             conn.close()
@@ -161,13 +168,14 @@ class FootballNewsSQLiteStore(object):
         finally:
             conn.close()
 
-    def list_pending_digest_items(self, limit: int = 100, min_fetched_at: Optional[int] = None) -> List[Dict[str, object]]:
+    def list_pending_digest_items(self, limit: Optional[int] = 100, min_fetched_at: Optional[int] = None) -> List[Dict[str, object]]:
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(
                 PENDING_DIGEST_SQL,
-                (int(min_fetched_at) if min_fetched_at is not None else -9223372036854775808, max(1, int(limit))),
+                (int(min_fetched_at) if min_fetched_at is not None else -9223372036854775808,
+                 max(1, int(limit)) if limit is not None else -1),
             ).fetchall()
             return [dict(row) for row in rows]
         finally:
@@ -181,6 +189,30 @@ class FootballNewsSQLiteStore(object):
                 [(str(chroma_id),) for chroma_id in chroma_ids],
             )
             conn.commit()
+        finally:
+            conn.close()
+
+    def mark_digest_pending(self, chroma_ids: List[str]) -> None:
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.executemany(
+                "UPDATE football_news_items SET digest_status = 'pending' WHERE chroma_id = ?",
+                [(str(chroma_id),) for chroma_id in chroma_ids],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def list_index_repair_items(self, limit: int = 100) -> List[Dict[str, object]]:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute(
+                "SELECT * FROM football_news_items WHERE index_status IN ('pending', 'failed') "
+                "ORDER BY updated_at, fetched_at, id LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+            return [dict(row) for row in rows]
         finally:
             conn.close()
 

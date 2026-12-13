@@ -84,10 +84,12 @@ class FootballIngestionService(object):
                     inserted=False, duplicate=True, index_status="conflict",
                     error_summary=str(exc),
                 )
+            index_status = str(existing.get("index_status") or "pending") if existing else "failed"
             return IngestionResult(
                 inserted=False, duplicate=True,
                 chroma_id=str(existing.get("chroma_id") or chroma_id) if existing else chroma_id,
-                index_status=str(existing.get("index_status") or "pending") if existing else "failed",
+                index_status=index_status,
+                error_summary="duplicate item remains %s" % index_status if index_status != "ready" else "",
             )
         try:
             self.chroma_store.add_item(item)

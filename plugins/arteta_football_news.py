@@ -8,30 +8,6 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
-try:
-    import pysqlite3  # type: ignore
-    import sys
-except ImportError:
-    pysqlite3 = None
-
-if pysqlite3 is not None and callable(getattr(pysqlite3, "connect", None)) and all(
-    hasattr(pysqlite3, name)
-    for name in (
-        "DatabaseError",
-        "Error",
-        "IntegrityError",
-        "NotSupportedError",
-        "OperationalError",
-        "ProgrammingError",
-        "Row",
-        "Warning",
-        "sqlite_version_info",
-    )
-):
-    sys.modules["sqlite3"] = pysqlite3
-
-import chromadb
-from chromadb.config import Settings
 from nonebot import get_driver, on_command
 from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, Message
 from nonebot.params import CommandArg
@@ -413,7 +389,8 @@ _default_sync_service = None
 def get_default_sync_service() -> FootballSyncService:
     global _default_sync_service
     if _default_sync_service is None:
-        sqlite_store, chroma_store = get_default_stores()
+        sqlite_store = get_default_sqlite_store()
+        chroma_store = FootballNewsChromaStore(CHROMA_DB_DIR)
         _default_sync_service = build_sync_service(NEWS_SOURCES, sqlite_store, chroma_store)
     return _default_sync_service
 

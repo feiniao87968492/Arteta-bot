@@ -175,14 +175,18 @@ async def ingest_tool_observation(
     for candidate in candidates:
         item = candidate_to_item(candidate, source_config, entity_catalog, fetched_at=current)
         ingest_result = ingestion.ingest_item(item)
+        if ingest_result.index_status == "conflict":
+            result.rejected += 1
+            _add_reason(result, "identity_conflict")
+            continue
+        if ingest_result.index_status != "ready":
+            result.index_failed += 1
+            _add_reason(result, "index_failed" if ingest_result.index_status == "failed" else "index_not_ready")
         if ingest_result.duplicate:
             result.duplicate += 1
             continue
         if ingest_result.inserted:
             result.accepted += 1
-        if ingest_result.index_status == "failed":
-            result.index_failed += 1
-            _add_reason(result, "index_failed")
     return result
 
 

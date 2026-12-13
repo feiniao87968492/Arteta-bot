@@ -9,7 +9,7 @@ from typing import Optional
 from .ingestion import FootballIngestionService
 from .models import FootballSyncRun
 from .run_lease import SyncRunLease
-from .vector_index import StoredFootballNewsItem, rebuild_index_from_sqlite, repair_pending_indexes
+from .vector_index import rebuild_index_from_sqlite, repair_pending_indexes, write_pending_digests
 
 
 logger = logging.getLogger(__name__)
@@ -55,11 +55,15 @@ class FootballSyncService(object):
             if not lease.acquire():
                 return None
             try:
+                self._initialize_index()
                 if self.retention_days is not None:
                     self._cleanup_expired(int(time.time()))
                 if action == "retry":
                     return repair_pending_indexes(self.sqlite_store, self.chroma_store)
-                return rebuild_index_from_sqlite(self.sqlite_store, self.chroma_store)
+                return rebuild_index_from_sqlite(
+                    self.sqlite_store, self.chroma_store,
+                    days=self.retention_days if self.retention_days is not None else 3650,
+                )
             finally:
                 lease.release()
 
@@ -88,6 +92,11 @@ class FootballSyncService(object):
                 raise
             result = SyncResult(run=run)
             try:
+                source_requests = list(requests) if requests is not None else [None]
+                if not source_requests:
+                    run.status = "success"
+                    return result
+                self._initialize_index()
                 if self.retention_days is not None:
                     try:
                         result.cleanup_deleted = self._cleanup_expired(started_at)
@@ -95,7 +104,7 @@ class FootballSyncService(object):
                         result.cleanup_warning = "%s: %s" % (type(exc).__name__, exc)
                         self._record_error(run, "cleanup", exc)
                 items = []
-                for request in list(requests) if requests is not None else [None]:
+                for request in source_requests:
                     if len(items) >= self.max_candidates:
                         break
                     run.query_count += 1
@@ -164,23 +173,29 @@ class FootballSyncService(object):
 
     def _cleanup_expired(self, started_at):
         expired_ids = self.sqlite_store.list_expired_chroma_ids(self.retention_days, now=started_at)
+        if expired_ids:
+            self.sqlite_store.mark_indexes_for_cleanup(expired_ids)
+        list_digests = getattr(self.chroma_store, "list_expired_digest_ids", None)
+        digest_ids = list_digests(started_at - int(self.retention_days) * 86400) if callable(list_digests) else []
+        if expired_ids or digest_ids:
+            self.chroma_store.delete_ids(expired_ids + digest_ids)
         if not expired_ids:
             return 0
-        self.sqlite_store.mark_indexes_for_cleanup(expired_ids)
-        self.chroma_store.delete_ids(expired_ids)
         return len(self.sqlite_store.delete_older_than(
             self.retention_days, now=started_at, chroma_ids=expired_ids,
         ))
 
     def _write_pending_digests(self, result, started_at):
-        batches = {}
         cutoff = started_at - int(self.retention_days) * 86400 if self.retention_days is not None else None
-        for row in self.sqlite_store.list_pending_digest_items(min_fetched_at=cutoff):
-            batches.setdefault(int(row["fetched_at"]), []).append(row)
-        for fetched_at, rows in batches.items():
-            self.chroma_store.add_digest([StoredFootballNewsItem(row) for row in rows], fetched_at)
-            self.sqlite_store.mark_digest_written([str(row["chroma_id"]) for row in rows])
-            result.digest_written = True
+        digests = write_pending_digests(self.sqlite_store, self.chroma_store, min_fetched_at=cutoff)
+        result.digest_written = bool(digests["written"])
+        if digests["errors"]:
+            raise RuntimeError("; ".join(digests["errors"])[:300])
+
+    def _initialize_index(self):
+        initialize = getattr(self.chroma_store, "initialize", None)
+        if callable(initialize):
+            initialize()
 
     def _record_error(self, run, stage, error):
         message = "%s: %s" % (stage, error)

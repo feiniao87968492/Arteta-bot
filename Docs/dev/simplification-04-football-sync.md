@@ -253,3 +253,50 @@ python -m pytest tests -q -k "football_intelligence or football_sync_service or 
 Python 3.8 AST: 44 files passed
 git -c core.whitespace=cr-at-eol diff --check: passed
 ```
+
+第六轮复审修复（2026-12-13）：
+
+- 摘要清理直接枚举 Chroma 的 `daily_digest` 元数据，以原 fetched_at 判定过期。
+  即使对应 SQLite 新闻已删除，孤立摘要也会进入确认删除流程；删除异常或未实际
+  删除时保留向量及事实恢复义务，下一次同步/维护继续清理。检索在 Chroma 排序及
+  top-k 限额之前应用 fetched_at cutoff，并与 category 联合过滤；仍保留读后防线。
+- Chroma SDK 改为初始化时加载。足球领域包先执行共享 SQLite 兼容检查，直接导入
+  structured orchestrator 也适用，不依赖 NoneBot 插件加载顺序。默认同步服务构建
+  只初始化 SQLite；每次同步创建审计记录后才初始化 Chroma，初始化失败记录 failed，
+  释放锁，后续同一缓存服务可重试。独立 write-through 的 get_default_stores 接口保留。
+- structured orchestrator 将已有 settings.retention_days 传入同一服务；维护先完成
+  过期清理，重建读取也受该保留期限制，避免恢复已过期事实。
+- pending/failed 索引使用共同重试队列，按最早尝试顺序选择。尝试后原子推进
+  updated_at 的单调水位，同一秒内重复运行也会轮换；原 fetched_at、published_at、
+  URL、hash、Chroma ID 不变。持续坏记录不会占满每一批，正常记录能真正写入向量。
+- 摘要写入由同步和重建共用一个 helper。它读取完整待处理集合，按原 fetched_at
+  分批并隔离各批失败；前 100 条属于坏批次时，后续时间批次仍能推进。失败批次保持
+  pending，成功批次才确认 written。重建恢复新闻向量后将其摘要置 pending 并重新处理，
+  Chroma 丢失时能重建原摘要 ID/内容；摘要重建失败计入维护 failed，后续同步继续修复。
+- write-through 先检查身份冲突和未就绪索引：冲突返回 rejected + identity_conflict，
+  不伪装成 benign duplicate；失败/待索引重复项同时报告 index_failed/index_not_ready。
+  现有事实及两端冲突记录均保留。没有新增策略开关、权限或数据存储。
+- 显式 requests=[] 定义为有审计的成功 no-op，不初始化 Chroma、不访问来源，
+  不运行清理或摘要写入；requests=None 仍生成既有默认请求。
+- 旧 raw-SQL scanner 线程指向 08fac46；de02d50 已使用完整固定 trigger DDL。
+  本轮保留该修复及 pending/written 校验，没有引入 SQLAlchemy 或新增依赖。
+
+新增 `tests/test_football_sync_recovery.py` 覆盖孤立摘要清理、删除确认失败后实际恢复、
+整库向量丢失后精确重建、重建摘要失败的后续同步修复、跨默认页大小的批次推进、
+冻结时钟下跨 pending/failed 的公平重试、structured 保留期、手动/两个定时入口的
+首次 Chroma 初始化失败审计与恢复、显式空请求及低版本 SQLite 的直接导入链路。
+扩展 Chroma 测试验证过期/缺失时间向量排在当前向量前面时 top-1 仍返回当前事实，
+扩展 write-through 测试验证实际存储冲突和各索引状态的报告及原记录保留。
+原有权限、无效参数、部分持久化、门户空 HTML fail-closed、digest 状态迁移、
+跨进程锁与取消审计测试继续执行。
+
+本轮足球回归：
+
+```text
+python -m pytest tests -q -k "football_intelligence or football_sync_service or football_sync_recovery or arteta_football_news" --tb=short
+166 passed in 17.75s
+```
+
+仅使用隔离 SQLite、模拟 Chroma/来源及独立导入子进程；没有访问生产数据、
+抓取真实门户、向 QQ 发消息或部署。最终 SHA、Python 3.8 检查及 review 状态
+记录在 ignored result-04.json；当前轮新代码须由 Sourcery 审查后交协调器决定合并。

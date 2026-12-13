@@ -26,6 +26,7 @@ class FootballSyncOrchestrator(object):
         self.service = FootballSyncService(
             sqlite_store, chroma_store, self.sources, self._discover_items,
             max_candidates=self.settings.max_candidates,
+            retention_days=self.settings.retention_days,
         )
 
     async def _discover_items(self, source, request, fetched_at):

@@ -217,8 +217,27 @@ class FakeFootballNewsCollection(object):
         self.deleted_ids.extend(ids)
         self.added = [item for item in self.added if item["id"] not in ids]
 
-    def get(self, ids, include=None):
-        return {"ids": [item["id"] for item in self.added if item["id"] in ids]}
+    def get(self, ids=None, include=None, where=None):
+        items = [
+            item for item in self.added
+            if (ids is None or item["id"] in ids) and self.matches(item["metadata"], where)
+        ]
+        return {"ids": [item["id"] for item in items], "metadatas": [item["metadata"] for item in items]}
+
+    @staticmethod
+    def matches(metadata, where):
+        if not where:
+            return True
+        if "$and" in where:
+            return all(FakeFootballNewsCollection.matches(metadata, part) for part in where["$and"])
+        for key, expected in where.items():
+            actual = metadata.get(key)
+            if isinstance(expected, dict):
+                if "$gte" in expected and (actual is None or actual < expected["$gte"]):
+                    return False
+            elif actual != expected:
+                return False
+        return True
 
     def update(self, ids, documents, metadatas):
         for doc_id, document, metadata in zip(ids, documents, metadatas):
@@ -231,14 +250,8 @@ class FakeFootballNewsCollection(object):
         metas = []
         ids = []
         for item in self.added:
-            if where:
-                matched = True
-                for key, expected in where.items():
-                    if item["metadata"].get(key) != expected:
-                        matched = False
-                        break
-                if not matched:
-                    continue
+            if not self.matches(item["metadata"], where):
+                continue
             docs.append(item["document"])
             metas.append(item["metadata"])
             ids.append(item["id"])
@@ -295,6 +308,27 @@ class FootballNewsChromaTests(unittest.TestCase):
         self.assertNotIn("过期新闻", result)
         self.assertNotIn("无时间新闻", result)
         self.assertEqual(before, collection.added)
+
+    def test_chroma_filters_expired_and_missing_times_before_top_k_with_category(self):
+        module = load_module()
+        now = 1780000000
+        collection = FakeFootballNewsCollection()
+        store = module.FootballNewsChromaStore(collection=collection)
+        cutoff = now - 14 * 86400
+        for index in range(12):
+            metadata = {"kind": "item", "category": "premier_league"}
+            if index % 2:
+                metadata["fetched_at"] = cutoff - 1
+            collection.add(["Title: stale"], [metadata], ["stale-" + str(index)])
+        other = module.NewsItem("other league", "https://example.test/other", "source", "other", "", now, now)
+        fresh = module.NewsItem("fresh match", "https://example.test/fresh", "source", "premier_league", "fresh summary", now, now)
+        store.add_item(other)
+        store.add_item(fresh)
+        result = store.search("match", category="premier_league", now=now, n_results=1)
+        self.assertIn("fresh match", result)
+        self.assertIn("https://example.test/fresh", result)
+        self.assertNotIn("stale", result)
+        self.assertNotIn("other league", result)
 
 
 class FootballNewsParserTests(unittest.TestCase):

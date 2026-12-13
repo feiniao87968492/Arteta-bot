@@ -1,7 +1,10 @@
 import asyncio
 import inspect
 import json
+from dataclasses import replace
 from pathlib import Path
+
+import pytest
 
 from plugins.arteta_agent.context import ToolContext
 from plugins.arteta_agent.result import TOOL_STATUS_ERROR, TOOL_STATUS_OK, ToolResult
@@ -78,6 +81,59 @@ def test_write_through_ingests_structured_football_web_source(tmp_path):
     assert rows[0]["event_type"] == "injury"
     assert rows[0]["index_status"] == "ready"
     assert chroma_store.items[0].title == "Arsenal confirm Saka injury update"
+
+
+@pytest.mark.parametrize("status", ["ready", "pending", "failed", "cleanup_pending"])
+def test_write_through_duplicate_reports_unready_index_without_mutating_original_fact(tmp_path, status):
+    from plugins.arteta_football_intelligence.write_through import ingest_tool_observation
+
+    store = FootballNewsSQLiteStore(str(tmp_path / "news.db"))
+    store.initialize()
+    chroma = RecordingChromaStore()
+    options = dict(sqlite_store=store, chroma_store=chroma, now=1780000000)
+    context = {"is_football": True, "query": "Saka injury", "is_group": True}
+    assert asyncio.run(ingest_tool_observation("web_search", source_result(), context, **options)).accepted == 1
+    row = store.list_recent_items(90, now=1780000000)[0]
+    store.mark_index_status(row["chroma_id"], status)
+    before = store.list_recent_items(90, now=1780000000)
+    options["now"] += 60
+    result = asyncio.run(ingest_tool_observation("web_search", source_result(), context, **options))
+    assert result.duplicate == 1 and result.accepted == 0 and result.rejected == 0
+    assert result.index_failed == (0 if status == "ready" else 1)
+    assert result.reason_codes == ([] if status == "ready" else [
+        "index_failed" if status == "failed" else "index_not_ready",
+    ])
+    assert store.list_recent_items(90, now=1780000060) == before
+    assert len(chroma.items) == 1
+
+
+def test_write_through_rejects_url_hash_conflict_with_explicit_reason_and_preserves_both_rows(tmp_path):
+    from plugins.arteta_football_intelligence.config import load_source_config
+    from plugins.arteta_football_intelligence.entities import load_entity_catalog
+    from plugins.arteta_football_intelligence.ingestion import candidate_to_item
+    from plugins.arteta_football_intelligence.write_through import _candidate_from_source, ingest_tool_observation
+
+    store = FootballNewsSQLiteStore(str(tmp_path / "news.db"))
+    store.initialize()
+    observation = source_result()
+    source_config, entities = load_source_config(""), load_entity_catalog("")
+    context = {"is_football": True, "query": "Saka injury", "is_group": True}
+    candidate = _candidate_from_source("web_search", observation.metadata["sources"][0], context)
+    item = candidate_to_item(candidate, source_config, entities, fetched_at=1780000000)
+    hash_owner = replace(item, canonical_url="https://www.arsenal.com/news/legacy-url")
+    url_owner = replace(item, title="Another stored fact", content_hash="different-hash")
+    assert store.insert_item(hash_owner, "hash-owner")
+    assert store.insert_item(url_owner, "url-owner")
+    before = store.list_recent_items(90, now=1780000000)
+    chroma = RecordingChromaStore()
+    result = asyncio.run(ingest_tool_observation(
+        "web_search", observation, context, sqlite_store=store, chroma_store=chroma,
+        source_config=source_config, entity_catalog=entities, now=1780000060,
+    ))
+    assert result.rejected == 1 and result.reason_codes == ["identity_conflict"]
+    assert result.accepted == result.duplicate == result.index_failed == 0
+    assert store.list_recent_items(90, now=1780000060) == before
+    assert chroma.items == []
 
 
 def test_write_through_rejects_visible_text_url_without_structured_metadata(tmp_path):
