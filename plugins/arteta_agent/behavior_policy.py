@@ -29,6 +29,25 @@ OPERATIONAL_KEYS = {
     "entertainment.oaths.enabled", "entertainment.likes.enabled", "entertainment.poke.enabled",
 }
 CHINESE_NUMBERS = {"一": 1, "两": 2, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+MAX_POLICY_VALUE_CHARS = 8192
+MAX_POLICY_METADATA_CHARS = 512
+
+
+def _bounded_json(value):
+    try:
+        serialized = json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False)
+    except (RecursionError, OverflowError) as error:
+        raise ValueError("policy value is too deeply nested") from error
+    if len(serialized) > MAX_POLICY_VALUE_CHARS:
+        raise ValueError("policy value is too large")
+    return serialized
+
+
+def _metadata(value):
+    text = str(value or "")
+    if len(text) > MAX_POLICY_METADATA_CHARS:
+        raise ValueError("policy metadata is too large")
+    return text
 
 
 def _group_id(group_id: str) -> str:
@@ -122,6 +141,7 @@ def validate_policy_renewal(renew, ttl_turns) -> bool:
 
 
 def _normalize_value(key, value):
+    _bounded_json(value)
     if key in {"render." + target for target in ALLOWED_TARGETS}:
         return normalize_style(value)
     if key == "render.phrase_style":
@@ -161,7 +181,7 @@ def _insert_policy(conn, group_id, key, value, mode, reason, source, ttl, replac
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)"""
     conn.execute(statement, (
             _group_id(group_id), key, json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False),
-            mode, str(reason or ""), str(source or "agent"), ttl or None, uuid.uuid4().hex if revision is None else revision,
+            mode, _metadata(reason), _metadata(source or "agent"), ttl or None, uuid.uuid4().hex if revision is None else revision,
         ))
 
 
@@ -226,7 +246,7 @@ def _migrate_source(conn, kind, path, identity):
         data = json.loads(content.decode("utf-8-sig"))
         if not isinstance(data, dict) or not isinstance(data.get("groups"), dict):
             raise ValueError("invalid legacy policy document")
-    except (OSError, UnicodeError, ValueError):
+    except (OSError, UnicodeError, ValueError, RecursionError):
         if pending:
             raise OSError("pending legacy migration cannot recover its source; restore the source or verified backup")
         logger.warning("Legacy policy source unavailable or malformed; SQLite retained, migration will retry")
@@ -286,12 +306,12 @@ def _import_legacy_groups(conn, kind, groups):
                 remaining = item.get("ttl_turns")
                 if remaining is not None and (isinstance(remaining, bool) or not isinstance(remaining, int)):
                     raise ValueError("invalid legacy expiry")
-                if remaining is not None and (remaining < 0 or (remaining == 0 and item.get("source") != "legacy_tool")):
+                if remaining is not None and remaining < 0:
                     continue
                 ttl = _normalize_ttl(remaining)
                 mode = _normalize_mode(item.get("mode"))
                 if safe_key == "render.phrase_style":
-                    value.update(mode=mode, source=item.get("source") or "legacy_" + kind)
+                    value.update(mode=mode, source=_metadata(item.get("source") or "legacy_" + kind))
                     conn.execute("""INSERT OR IGNORE INTO behavior_phrase_styles
                         (group_id, phrase, value_json, remaining_turns, mode) VALUES (?, ?, ?, ?, ?)""",
                         (_group_id(group_id), value["phrase"], json.dumps(value, ensure_ascii=False, allow_nan=False), ttl or None, mode))
@@ -311,7 +331,7 @@ def _import_legacy_groups(conn, kind, groups):
                     })
                     for name in ("source", "reason"):
                         if name in rule:
-                            value[name] = str(rule[name])
+                            value[name] = _metadata(rule[name])
                     if "mode" in rule:
                         value["mode"] = _normalize_mode(rule["mode"])
                     remaining = rule.get("ttl_turns")
@@ -641,13 +661,15 @@ def set_phrase_style(group_id: str, phrase: str, value: Dict[str, Any], reason: 
     phrase = str(phrase or "").strip()
     if not phrase:
         raise ValueError("empty behavior policy phrase")
+    _bounded_json(phrase)
+    reason = _metadata(reason)
     patch = normalize_style(value)
     if mode is not None:
         patch["mode"] = _normalize_mode(mode)
         if patch["mode"] == "hard" and not allow_hard_override:
             raise PermissionError("hard phrase style requires administrator permission")
     if source is not None:
-        patch["source"] = str(source)
+        patch["source"] = _metadata(source)
     ttl = _normalize_ttl(ttl_turns)
     with _transaction() as conn:
         row = conn.execute("SELECT value_json, mode, remaining_turns, revision FROM behavior_phrase_styles WHERE group_id=? AND phrase=? AND (remaining_turns IS NULL OR remaining_turns>0)", (_group_id(group_id), phrase)).fetchone()
@@ -721,8 +743,13 @@ def get_disabled_tools(group_id: str) -> Set[str]:
 
 
 def parse_policy_value(value: str = "", value_json: str = "", key: str = ""):
+    if len(str(value_json or "")) > MAX_POLICY_VALUE_CHARS or len(str(value or "")) > MAX_POLICY_VALUE_CHARS:
+        raise ValueError("policy value is too large")
     if str(value_json or "").strip():
-        return json.loads(value_json)
+        try:
+            return json.loads(value_json)
+        except RecursionError as error:
+            raise ValueError("policy value is too deeply nested") from error
     raw = str(value or "").strip()
     if key in PROFILE_REFRESH_POLICY_KEYS and raw.isascii() and raw.isdigit():
         return int(raw)
@@ -739,14 +766,16 @@ def format_policy_value(value) -> str:
     return str(value)
 
 
-def format_group_policies(group_id: str) -> str:
+def format_group_policies(group_id: str, include_metadata=False) -> str:
     policies = list_group_policies(group_id)
     lines = []
     for key, item in sorted(policies.items()):
         ttl = " ttl={0}".format(item["ttl_turns"]) if item.get("ttl_turns") else ""
-        reason = " 原因：{0}".format(item["reason"]) if item.get("reason") else ""
+        reason = " 原因：{0}".format(item["reason"]) if include_metadata and item.get("reason") else ""
         lines.append("- {0}={1}{2}{3}".format(key, format_policy_value(item["value"]), ttl, reason))
-    lines.extend("- render.phrase_style=" + format_policy_value(rule) for rule in get_phrase_styles(group_id))
+    lines.extend("- render.phrase_style=" + format_policy_value({
+        name: field for name, field in rule.items() if include_metadata or name not in ("reason", "source")
+    }) for rule in get_phrase_styles(group_id))
     return "当前群行为策略：\n" + "\n".join(lines) if lines else "当前群没有行为策略。"
 
 

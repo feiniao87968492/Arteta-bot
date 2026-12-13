@@ -17,14 +17,22 @@ def is_busy_error(error):
 def sqlite_path() -> Path:
     configured = os.environ.get("ARTETA_AGENT_BEHAVIOR_POLICY_DB_PATH")
     if configured:
-        return Path(configured)
-    legacy = os.environ.get("ARTETA_AGENT_BEHAVIOR_POLICY_PATH")
-    if legacy:
-        return Path(legacy).with_suffix(".db")
-    for variable in ("ARTETA_AGENT_UI_PREFS_PATH", "ARTETA_AGENT_TOOL_POLICY_PATH"):
-        if os.environ.get(variable):
-            return Path(os.environ[variable]).with_name("agent_behavior_policy.db")
-    return Path.cwd() / "config" / "agent_behavior_policy.db"
+        candidate = Path(configured)
+    elif os.environ.get("ARTETA_AGENT_BEHAVIOR_POLICY_PATH"):
+        legacy = Path(os.environ["ARTETA_AGENT_BEHAVIOR_POLICY_PATH"])
+        candidate = legacy.with_suffix(".db")
+        if candidate == legacy:
+            candidate = legacy.with_name(legacy.name + ".sqlite3")
+    else:
+        candidate = Path.cwd() / "config" / "agent_behavior_policy.db"
+        for variable in ("ARTETA_AGENT_UI_PREFS_PATH", "ARTETA_AGENT_TOOL_POLICY_PATH"):
+            if os.environ.get(variable):
+                candidate = Path(os.environ[variable]).with_name("agent_behavior_policy.db")
+                break
+    resolved = str(candidate.resolve()).casefold()
+    if any(resolved == str(source.resolve()).casefold() for kind, source in legacy_paths()):
+        raise OSError("policy database path conflicts with a legacy JSON source")
+    return candidate
 
 
 def legacy_paths():

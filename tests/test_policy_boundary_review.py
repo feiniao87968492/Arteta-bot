@@ -302,6 +302,7 @@ def test_actual_delayed_chat_uses_prepared_snapshot_or_delivers_outage_without_s
         "prompt": "hello", "user_message": "hello", "messages": [{"role": "user", "content": "hello"}],
         "event": None, "bot": SimpleNamespace(send=lambda *args: pytest.fail("unexpected error reply")),
         "tool_context": ctx, "ADMIN_QQ": "user", "agent_visual_trace_enabled": lambda *args: False,
+        "policy_store": store,
         "USE_AGENT_REGISTRY": True, "direct_football_news_answer": "", "run_agent_loop": planner.run_agent_loop,
         "initial_policy_snapshot": None,
         "DEEPSEEK_MODEL": "unused", "DEEPSEEK_API_KEY": "", "DEEPSEEK_API_URL": "",
@@ -380,7 +381,7 @@ def test_actual_chat_preparation_outage_stops_before_policy_prompt_or_agent(monk
 
     tree = ast.parse(Path("plugins/arteta_chat.py").read_text(encoding="utf-8"))
     process = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "process_chat")
-    namespace = {"read_policy": io.read_policy, "partial": partial, "snapshot_policy_state": unavailable,
+    namespace = {"read_policy": io.read_policy, "partial": partial, "snapshot_policy_state": unavailable, "policy_store": store,
                  "group_id": "one", "sqlite3": sqlite3, "asyncio": asyncio,
                  "logger": SimpleNamespace(warning=lambda *args: None), "bot": SimpleNamespace(send=send), "event": None, "Message": str,
                  "USE_AGENT_REGISTRY": True, "format_group_policies": lambda *args: pytest.fail("outage prompt reread storage")}

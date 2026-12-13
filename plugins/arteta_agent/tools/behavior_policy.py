@@ -1,6 +1,5 @@
 import asyncio
 import json
-import sqlite3
 from functools import partial
 
 from .. import behavior_policy
@@ -13,7 +12,7 @@ from ..registry import ToolSpec, ensure_tool
 
 
 def show_behavior_policy(ctx: ToolContext) -> str:
-    return behavior_policy.format_group_policies(ctx.group_id)
+    return behavior_policy.format_group_policies(ctx.group_id, include_metadata=True)
 
 
 def update_behavior_policy(
@@ -64,7 +63,7 @@ async def _update_with_retry(ctx, arguments, guard):
     except (asyncio.TimeoutError, asyncio.CancelledError):
         guard.cancelled.set()
         raise
-    except sqlite3.OperationalError as error:
+    except store.sqlite3.OperationalError as error:
         if not store.is_busy_error(error):
             raise
         raise RuntimeError("behavior policy store busy; retry later") from None

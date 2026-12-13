@@ -1,12 +1,18 @@
 import asyncio
 import logging
-import sqlite3
 from dataclasses import dataclass, field
 from functools import partial
 from typing import List, Optional, Set
 
 from .context import ToolContext
-from .behavior_policy import snapshot_policy_state, policy_read_snapshot
+from .behavior_policy import (
+    MAX_POLICY_METADATA_CHARS,
+    snapshot_policy_state,
+    policy_read_snapshot,
+    validate_policy_key,
+    validate_policy_value,
+)
+from .policy.styles import normalize_style
 from .ui_preferences import snapshot_text_preferences
 from .permissions import policy_tool_recovery_allowed
 from .planning.execution import (
@@ -67,6 +73,58 @@ class AgentRequest:
     policy_snapshot: Optional[dict] = None
 
 
+def validate_request_policy_snapshot(snapshot):
+    for key, item in list(snapshot["items"].items()):
+        if not isinstance(key, str):
+            raise ValueError("Invalid internal policy key")
+        validate_policy_key(key)
+        if not isinstance(item, dict) or "value" not in item or item.get("key", key) != key:
+            raise ValueError("Invalid internal policy item")
+        if set(item) - {"key", "value", "mode", "reason", "source", "ttl_turns"}:
+            raise ValueError("Invalid internal policy fields")
+        item["value"] = validate_policy_value(key, item["value"])
+        if item.get("mode", "soft") not in ("soft", "hard"):
+            raise ValueError("Invalid internal policy mode")
+        for name in ("reason", "source"):
+            metadata = item.get(name, "")
+            if not isinstance(metadata, str) or len(metadata) > MAX_POLICY_METADATA_CHARS:
+                raise ValueError("Invalid internal policy metadata")
+        if "ttl_turns" in item and (type(item["ttl_turns"]) is not int or not 1 <= item["ttl_turns"] <= 100):
+            raise ValueError("Invalid internal policy expiry")
+    for index, rule in enumerate(snapshot["phrase_styles"]):
+        if not isinstance(rule, dict) or not isinstance(rule.get("phrase"), str) or not rule["phrase"].strip():
+            raise ValueError("Invalid internal phrase rule")
+        allowed = {"phrase", "color", "bold", "font_size", "font_scale", "mode", "source", "reason", "ttl_turns"}
+        if set(rule) - allowed:
+            raise ValueError("Invalid internal phrase fields")
+        normalized = normalize_style(rule, allow_metadata=True)
+        normalized["phrase"] = rule["phrase"]
+        snapshot["phrase_styles"][index] = normalized
+        if rule.get("mode", "soft") not in ("soft", "hard"):
+            raise ValueError("Invalid internal phrase mode")
+        for name in ("reason", "source"):
+            metadata = rule.get(name, "")
+            if not isinstance(metadata, str) or len(metadata) > MAX_POLICY_METADATA_CHARS:
+                raise ValueError("Invalid internal phrase metadata")
+        if "ttl_turns" in rule and (type(rule["ttl_turns"]) is not int or not 1 <= rule["ttl_turns"] <= 100):
+            raise ValueError("Invalid internal phrase expiry")
+    if set(snapshot["expiring"]) != {"policies", "phrases"}:
+        raise ValueError("Invalid internal policy revision fields")
+    for kind, rows in snapshot["expiring"].items():
+        if not isinstance(rows, list) or any(
+                not isinstance(row, (list, tuple)) or len(row) != 2
+                or not all(isinstance(field, str) for field in row) for row in rows):
+            raise ValueError("Invalid internal policy revisions")
+        if kind == "policies":
+            for key, revision in rows:
+                if not key:
+                    raise ValueError("Invalid internal policy key")
+                validate_policy_key(key)
+        elif any(not phrase for phrase, revision in rows):
+            raise ValueError("Invalid internal phrase revision")
+    return snapshot
+
+
 def prepare_agent_run(
     messages,
     ctx: ToolContext,
@@ -103,7 +161,7 @@ def finish_agent_run(value: str, ctx: ToolContext, prepared: PreparedAgentRun, c
         try:
             consume_policy_turn_if_needed(ctx.group_id, prepared.consume_policy_turn, snapshot=prepared.expiring_policy_snapshot)
             ctx.extra["policy_turn_consumption"] = "consumed" if prepared.consume_policy_turn else "not_needed"
-        except (sqlite3.Error, OSError) as error:
+        except (store.sqlite3.Error, OSError) as error:
             ctx.extra["policy_turn_consumption"] = "not_consumed_busy" if store.is_busy_error(error) else "not_consumed_unavailable"
             logger.warning("Policy turn not consumed (%s); generated reply retained", type(error).__name__)
     return compose_final_response(
@@ -132,7 +190,7 @@ async def complete_agent_run(value: str, ctx: ToolContext, prepared: PreparedAge
                 raise
             ctx.extra["policy_turn_consumption"] = "not_confirmed_timeout"
             logger.warning("Policy consumption outcome unknown (%s); generated reply retained, no automatic replay", type(error).__name__)
-        except (sqlite3.Error, OSError) as error:
+        except (store.sqlite3.Error, OSError) as error:
             ctx.extra["policy_turn_consumption"] = "not_consumed_busy" if store.is_busy_error(error) else "not_consumed_unavailable"
             logger.warning("Policy turn not consumed (%s); generated reply retained", type(error).__name__)
     return finish_agent_run(value, ctx, prepared, consume=False)
@@ -173,12 +231,14 @@ async def run_agent_request(request: AgentRequest) -> str:
                 or not isinstance(policy_snapshot.get("expiring"), dict)
                 or not all(isinstance(policy_snapshot["expiring"].get(key), list) for key in ("policies", "phrases"))):
             raise ValueError("Invalid internal request policy snapshot")
-    except (sqlite3.Error, OSError, asyncio.TimeoutError, ValueError) as error:
+        policy_snapshot = validate_request_policy_snapshot(policy_snapshot)
+        render_snapshot = snapshot_text_preferences(ctx.group_id, policy_snapshot)
+    except (store.sqlite3.Error, OSError, asyncio.TimeoutError, ValueError, TypeError, OverflowError, RecursionError) as error:
         ctx.extra["policy_store_status"] = "unavailable"
         logger.warning("Policy snapshot unavailable (%s); request stopped before execution", type(error).__name__)
         return "行为策略暂时不可用，请稍后重试。此次未执行工具或生成回复。"
     ctx.extra["policy_request_snapshot"] = policy_snapshot
-    ctx.extra["render_policy_snapshot"] = snapshot_text_preferences(ctx.group_id, policy_snapshot)
+    ctx.extra["render_policy_snapshot"] = render_snapshot
 
     def request_emoji_enabled(group_id):
         with policy_read_snapshot(policy_snapshot):

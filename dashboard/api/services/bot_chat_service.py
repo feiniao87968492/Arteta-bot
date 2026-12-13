@@ -377,7 +377,14 @@ class BotChatService:
             raise HTTPException(status_code=400, detail="message or images required")
         level, favor = self._get_player_data(clean_user_id, clean_group_id, clean_nickname)
         messages = self._build_messages(clean_message, clean_group_id, clean_user_id, clean_nickname, level, favor, image_context=image_context)
-        answer = await run_tool_loop(messages)
+        from plugins.arteta_agent.context import ToolContext
+
+        tool_context = ToolContext(
+            bot=None, event=None, user_id=clean_user_id, group_id=clean_group_id,
+            nickname=clean_nickname, raw_message=clean_message, is_group=False,
+            is_admin=False, extra={"public_information_only": True},
+        )
+        answer = await run_tool_loop(messages, ctx=tool_context)
 
         answer, _legacy_marker = strip_legacy_favor_markers(answer)
         decision = evaluate_favorability(clean_message + (image_context or ""), answer)

@@ -1,12 +1,12 @@
 import asyncio
 import inspect
 import json
-import sqlite3
 import time
 from functools import partial
 
 from .audit import record_tool_audit
 from .context import ToolContext
+from .policy import store as policy_store
 from .pending import store_from_context
 from .policy.io import read_policy
 from .permissions import check_permission, group_scope_allowed, policy_tool_recovery_allowed
@@ -262,7 +262,7 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
 
     try:
         disabled = await read_policy(partial(get_disabled_tools, ctx.group_id))
-    except (sqlite3.Error, OSError, asyncio.TimeoutError):
+    except (policy_store.sqlite3.Error, OSError, asyncio.TimeoutError):
         result = _make_result(trace, name, spec.permission, {}, TOOL_STATUS_UNAVAILABLE,
                               "[ToolUnavailable] Policy store unavailable; no tool executed.", error_code="policy_store_unavailable")
         _record_executor_audit(ctx, name, result.status, "policy_store_unavailable", spec.permission, {})
@@ -357,7 +357,7 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
             allowed, reason = await read_policy(partial(check_permission, spec, ctx, args))
         else:
             allowed, reason = check_permission(spec, ctx, args)
-    except (sqlite3.Error, OSError, asyncio.TimeoutError):
+    except (policy_store.sqlite3.Error, OSError, asyncio.TimeoutError):
         result = _make_result(trace, name, spec.permission, args, TOOL_STATUS_UNAVAILABLE,
                               "[ToolUnavailable] Policy authorization unavailable; no update executed.", error_code="policy_store_unavailable")
         _record_executor_audit(ctx, name, result.status, "policy_store_unavailable", spec.permission, args)

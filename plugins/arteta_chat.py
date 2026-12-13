@@ -57,6 +57,7 @@ from plugins.arteta_vision import (
     detect_image_format as _detect_image_format,
 )
 from plugins.arteta_agent.context import ToolContext
+from plugins.arteta_agent.policy import store as policy_store
 from plugins.arteta_agent.activation import decide_activation_with_agent, is_activation_candidate
 from plugins.arteta_agent.planner import run_agent_loop
 from plugins.arteta_agent.prompts import ARTETA_DEFAULT_PROMPT
@@ -1959,7 +1960,7 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
     )
     try:
         initial_policy_snapshot = await read_policy(partial(snapshot_policy_state, group_id))
-    except (sqlite3.Error, OSError, asyncio.TimeoutError) as error:
+    except (policy_store.sqlite3.Error, OSError, asyncio.TimeoutError) as error:
         logger.warning("Policy snapshot unavailable ({}); chat stopped before execution", type(error).__name__)
         await bot.send(event, Message("行为策略暂时不可用，请稍后重试。此次未执行工具或生成回复。"))
         return
@@ -2094,7 +2095,7 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
             if trace is None:
                 trace = new_trace("legacy_run_tool_loop") if show_trace else None
                 set_fallback(trace, "legacy_run_tool_loop")
-            return await asyncio.wait_for(run_tool_loop(active_messages), timeout=AGENT_RESPONSE_TIMEOUT)
+            return await asyncio.wait_for(run_tool_loop(active_messages, ctx=tool_context), timeout=AGENT_RESPONSE_TIMEOUT)
 
         try:
             answer = await call_answer_model(messages)

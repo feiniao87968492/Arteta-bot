@@ -282,7 +282,7 @@ async def test_bot_chat_service_strips_legacy_favor_marker_without_random_delta(
     monkeypatch.setenv("ARTETA_DB_PATH", str(tmp_path / "arsenal_data.db"))
     monkeypatch.setenv("DEEPSEEK_API_KEY", "unit-test-deepseek")
 
-    async def fake_tool_loop(messages):
+    async def fake_tool_loop(messages, ctx=None):
         assert messages[-1] == {"role": "user", "content": "你好"}
         system_messages = [message for message in messages if message["role"] == "system"]
         assert len(system_messages) == 1
@@ -383,7 +383,7 @@ async def test_bot_chat_service_describes_uploaded_images(monkeypatch, tmp_path)
 
     captured_messages = {}
 
-    async def fake_tool_loop(messages):
+    async def fake_tool_loop(messages, ctx=None):
         captured_messages["messages"] = messages
         return "看了你这张白板，理解了。"
 

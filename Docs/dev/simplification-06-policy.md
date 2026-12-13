@@ -436,3 +436,45 @@ used for verification. No real QQ sends or ECS deployment are performed. Bot
 startup against NapCat is outside this isolated verification. JSON rollback
 requires an explicit operator decision: preserved legacy snapshots do not
 contain policy updates made after SQLite becomes authoritative.
+
+## Review hardening (2026-12-13)
+
+The automatic chat-context formatter omits free-form policy reason/source
+metadata; `show_behavior_policy` remains the explicit audit view. Policy values
+are JSON-size/depth checked and reason/source fields are bounded before a
+write. The legacy `run_tool_loop` and dispatcher now receive the actual
+server-created conversation/user context from QQ or Dashboard, check the
+authoritative scope's disabled-tool set before dispatch, reject cross-group
+member-data reads, and fail closed on policy-store outages. Genuine private QQ
+chat keeps public safe-read tools and its `private` policy scope; group-member
+and relation reads require a real group. Dashboard simulation remains
+non-admin and outside live QQ mutation capabilities. Calls without a
+server-bound scope cannot execute scoped tools. This retains the existing
+environment-controlled legacy rollback while preventing it from bypassing tool
+blocks.
+
+An explicitly configured SQLite path is rejected before connecting if it
+aliases any legacy JSON migration source; path comparison normalizes resolved
+paths and case. JSON policy TTL `0` imports as permanent (SQLite `NULL`),
+negative legacy expiries remain inactive, phrase-style records with explicit
+zero remain inactive, and already-expired SQLite rows are not revived. Policy
+JSON parsing converts excessive nesting to ordinary validation failure.
+Internal request snapshots are validated all the way through item, phrase, and
+revision shapes inside the guarded fail-closed boundary. SQLite exception
+handling uses the driver selected by the policy store, including after the
+application's SQLite compatibility patch.
+
+Focused new witnesses are in `tests/test_policy_review_six_findings.py`; they
+cover audited versus injected metadata, path collisions, nested payload
+rejection, malformed snapshots, legacy group/private dispatch scope/block/outage, TTL
+migration distinctions, and the store driver's exception class. These remain
+within task 06; per-outer-QQ-turn NO_REPLY TTL accounting remains owned by task
+14.
+
+Final review-repair verification: the complete focused Agent/policy/legacy
+selection passed **702 tests** (`tests/test_policy_review_six_findings.py` plus
+the prior policy/runtime/chat/dashboard selection). All **38** changed and
+related Python files passed the Python 3.8 AST/annotation check. The isolated
+registry, permission, and loop verifier suites passed all three selected
+cases; generated artifacts are under the worktree's ignored
+`artifacts/task06-isolated/` directory.

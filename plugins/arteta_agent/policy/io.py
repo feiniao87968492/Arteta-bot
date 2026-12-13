@@ -1,5 +1,4 @@
 import asyncio
-import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
@@ -44,7 +43,7 @@ async def read_policy(operation):
             if remaining <= 0:
                 raise asyncio.TimeoutError()
             return await _IO.run(operation, timeout=remaining)
-        except sqlite3.OperationalError as error:
+        except store.sqlite3.OperationalError as error:
             if not store.is_busy_error(error) or attempt == 2:
                 raise
             await asyncio.sleep(0.02 * (attempt + 1))
