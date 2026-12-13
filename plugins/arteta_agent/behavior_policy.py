@@ -394,8 +394,7 @@ def set_group_policy(group_id: str, key: str, value: Any, mode=None, ttl_turns=N
         if merge:
             row = conn.execute("SELECT value_json FROM behavior_policies WHERE group_id=? AND policy_key=? AND (remaining_turns IS NULL OR remaining_turns>0)", (_group_id(group_id), key)).fetchone()
             if row and key == "render.reply_body.name_highlight":
-                current = _normalize_value(key, json.loads(row[0]))
-                current = current if isinstance(current, dict) else {"color": current}
+                current = _repair_stored_name_highlight(row[0])
             else:
                 current = _repair_stored_style(row[0]) if row else {}
             value = _normalize_value(key, merge_style(current, value))
@@ -545,6 +544,19 @@ def _stored_value_matches(value_json, value):
         return json.loads(value_json) == value
     except (ValueError, TypeError):
         return False
+
+
+def _repair_stored_name_highlight(value_json):
+    result = _repair_stored_style(value_json)
+    try:
+        current = json.loads(value_json)
+        if isinstance(current, dict) and "target_names" in current:
+            result["target_names"] = _normalize_value("render.reply_body.target_names", current["target_names"])
+        elif isinstance(current, str):
+            result["color"] = normalize_color(current)
+    except (ValueError, TypeError, OverflowError):
+        pass
+    return result
 
 
 def _visible_phrase_style(value):

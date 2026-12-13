@@ -276,6 +276,10 @@ setters retain synchronous completion semantics.
 
 Dictionary `name_highlight` patches merge in the same transaction as their read,
 including `target_names`; color-only changes retain names and other valid fields.
+Malformed JSON and individually invalid stored fields are repaired by the same
+bounded field repair used for other styles, with separate target-name retention.
+Independent SQL hard mode is checked before repair; only an authorized admin can
+repair a hard row, and omitted mode/TTL preserve its authority and lifetime.
 Phrase equality ignores `reason`/`source`, so metadata updates preserve the
 revision and remaining finite budget (and a permanent revision). Visible style,
 mode or lifetime changes and explicit authorized renewal retain their distinct
@@ -287,10 +291,17 @@ hard updates.
 `tests/test_policy_final_review.py` exercises recreated-source recovery and
 no-resurrection, actual planner/service outage and completion behavior, atomic
 name patches, metadata revision preservation, direct/executor authority and race
-denials, first-migration/permission event-loop heartbeats, a blocked actual write
+denials, corrupted combined-highlight repair/authority, first-migration/permission event-loop heartbeats, a blocked actual write
 released after timeout, and same-request versus new-request explicit renewal.
 The complete previous 601-case selection is rerun with these regressions; exact
 final commands/counts are recorded in the PR and primary `result-06.json`.
+
+Final observed verification for this follow-up: **635 passed in 86.91s** (the
+previous full 601-case selection plus 34 cases in `test_policy_final_review.py`),
+**3 selected isolated verifier cases passed** at
+`artifacts/verify/20261213-172314/report.json`, and **31 complete-PR Python files**
+passed the Python 3.8 AST/annotation checks. The earlier 625-pass run preceded the
+ten corrupt-highlight repair cases and is superseded by this final run.
 
 Task08 will integrate its third privileged profile group-cooldown key and profile
 consumer after this canonical-store change merges. Preserve its bounds, daily/

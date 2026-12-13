@@ -115,6 +115,38 @@ def test_color_only_name_highlight_patch_keeps_targets_atomically():
     assert policy.get_group_policy("two", "render.reply_body.name_highlight") == {}
 
 
+@pytest.mark.parametrize("mode", ["soft", "hard"])
+@pytest.mark.parametrize("stored,expected", [
+    ("{malformed", {}),
+    ("[]", {}),
+    ('{"color":"invalid","bold":true,"font_scale":99,"target_names":["飞鸟"]}', {"bold": True, "target_names": ["飞鸟"]}),
+    ('{"color":"red","bold":"invalid","font_scale":2,"target_names":42}', {"font_scale": 2.0}),
+    ('"red"', {}),
+])
+def test_corrupt_combined_highlight_repairs_fields_without_losing_hard_authority(mode, stored, expected):
+    clear_registry()
+    tools.register_tools()
+    key = "render.reply_body.name_highlight"
+    tools.update_behavior_policy(context(admin=True), key, value_json='{"color":"red"}', mode=mode, ttl_turns=3)
+    with sqlite3.connect(str(store.sqlite_path())) as conn:
+        conn.execute("UPDATE behavior_policies SET value_json=? WHERE group_id=? AND policy_key=?", (stored, "one", key))
+    args = {"key": key, "value_json": '{"color":"blue"}'}
+    if mode == "hard":
+        with pytest.raises(PermissionError):
+            tools.update_behavior_policy(context(), **args)
+        denied = asyncio.run(executor.execute_tool_call_result(call(args), context()))
+        assert denied.status == "permission_required"
+        with sqlite3.connect(str(store.sqlite_path())) as conn:
+            assert conn.execute("SELECT value_json, mode FROM behavior_policies WHERE group_id=? AND policy_key=?", ("one", key)).fetchone() == (stored, "hard")
+    repaired = asyncio.run(executor.execute_tool_call_result(call(args), context(admin=mode == "hard")))
+    assert repaired.status == "ok"
+    item = policy.get_group_policy("one", key)
+    assert item["value"] == dict(expected, color="blue")
+    assert item["mode"] == mode
+    assert item["ttl_turns"] == 3
+    assert policy.get_group_policy("two", key) == {}
+
+
 def test_phrase_metadata_only_change_keeps_revision_and_remaining_turns():
     policy.set_phrase_style("one", "focus", {"color": "red", "source": "old"}, ttl_turns=3)
     snapshot = policy.snapshot_policy_state("one")
