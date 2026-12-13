@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 
 from dashboard.api.config import ENV_WHITELIST, REPO_ROOT, get_settings
 from dashboard.api.services.env_service import EnvService
@@ -66,7 +67,11 @@ def run_verify_suite(ctx: ToolContext, suite: str = "agent_registry", cases=None
     case_list = cases if isinstance(cases, list) else []
     run_id = _get_verify_service(repo_root).start_run([str(suite or "agent_registry")], case_list, bool(online), bool(allow_side_effects))
     detail = "started verify run {0} suite={1}".format(run_id, suite)
-    record_tool_audit(ctx, "run_verify_suite", "ok", detail)
+    try:
+        record_tool_audit(ctx, "run_verify_suite", "ok", detail)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("%s", type(exc).__name__)
+        return "已启动验证任务：{0}\n审计警告：audit_status=failed；审计未保存，请查看此任务，不要重复启动。".format(run_id)
     return "已启动验证任务：{0}".format(run_id)
 
 

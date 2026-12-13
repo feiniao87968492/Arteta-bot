@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -128,3 +129,251 @@ def test_metadata_and_arguments_are_bounded_and_legacy_report_remains_readable(t
     with pytest.raises(ValueError):
         (legacy / "oversize.json").write_text(" " * 65537, encoding="utf-8")
         service._read_metadata(str(legacy / "oversize.json"))
+
+
+@pytest.mark.parametrize("failure", ["output", "spawn"])
+def test_known_start_failure_is_terminal_and_sanitized(tmp_path, monkeypatch, failure):
+    import builtins
+    from dashboard.api.services import verify_service
+
+    service = VerifyService(str(tmp_path))
+    starts = []
+    original_open = builtins.open
+
+    def open_file(path, mode="r", *args, **kwargs):
+        if str(path).endswith("output.log") and mode == "xb" and failure == "output":
+            raise PermissionError("secret-output-details")
+        return original_open(path, mode, *args, **kwargs)
+
+    def cannot_spawn(*args, **kwargs):
+        starts.append(args)
+        raise OSError("secret-spawn-details")
+
+    monkeypatch.setattr(builtins, "open", open_file)
+    monkeypatch.setattr(verify_service.subprocess, "Popen", cannot_spawn)
+    with pytest.raises(OSError):
+        service.start_run(["core"], [], False, False)
+    assert len(starts) == (1 if failure == "spawn" else 0)
+    run_id = next(Path(service.runs_root).iterdir()).name
+    fresh = VerifyService(str(tmp_path))
+    result = fresh.get_run(run_id)
+    assert result["status"] == "failed_to_start"
+    assert result["error"] == ("OSError" if failure == "spawn" else "PermissionError")
+    output = list(fresh.stream_lines(run_id))
+    assert output == ["[dashboard] verification failed to start ({})".format(result["error"])]
+    assert "secret-" not in json.dumps(result) + str(output)
+
+
+def test_unknown_spawn_outcome_never_claims_failure_or_replays(tmp_path, monkeypatch):
+    from dashboard.api.services import verify_service
+
+    attempts = []
+
+    def interrupted(*args, **kwargs):
+        attempts.append(args)
+        raise RuntimeError("unknown spawn outcome")
+
+    monkeypatch.setattr(verify_service.subprocess, "Popen", interrupted)
+    service = VerifyService(str(tmp_path))
+    with pytest.raises(RuntimeError):
+        service.start_run(["core"], [], False, False)
+    assert len(attempts) == 1
+    run_id = next(Path(service.runs_root).iterdir()).name
+    assert service.get_run(run_id)["status"] == "uncompleted"
+
+
+def test_successful_spawn_is_not_relabeled_when_parent_output_close_fails(tmp_path, monkeypatch, caplog):
+    import builtins
+    from contextlib import contextmanager
+
+    service = VerifyService(str(tmp_path))
+    script = tmp_path / "injected.py"
+    script.write_text("print('started once')\n", encoding="utf-8")
+    service.script_path = str(script)
+    original = builtins.open
+
+    @contextmanager
+    def output_file(path, mode, *args, **kwargs):
+        with original(path, mode, *args, **kwargs) as output:
+            yield output
+        raise OSError("secret-close-detail")
+
+    def patched_open(path, mode="r", *args, **kwargs):
+        if str(path).endswith("output.log") and mode == "xb":
+            return output_file(path, mode, *args, **kwargs)
+        return original(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", patched_open)
+    run_id = service.start_run(["core"], [], False, False)
+    assert list(VerifyService(str(tmp_path)).stream_lines(run_id, max_seconds=10)) == ["started once", "[dashboard] verification exited with code 0"]
+    assert "secret-close-detail" not in caplog.text
+    assert [record.getMessage() for record in caplog.records] == ["OSError"]
+
+
+def test_case_arguments_remain_literal_without_shell_execution(tmp_path):
+    service = VerifyService(str(tmp_path))
+    script = tmp_path / "injected.py"
+    script.write_text("import json,sys\nprint(json.dumps(sys.argv[1:]))\n", encoding="utf-8")
+    service.script_path = str(script)
+    case = 'literal;echo should-not-run & $(marker) `marker` "quoted"'
+    run_id = service.start_run(["core"], [case], False, False)
+    output = list(VerifyService(str(tmp_path)).stream_lines(run_id, max_seconds=10))
+    assert json.loads(output[0])[3] == case
+    assert output[-1] == "[dashboard] verification exited with code 0"
+    assert not (tmp_path / "marker").exists()
+
+
+def test_runner_caps_output_but_drains_child_and_preserves_exit(tmp_path):
+    from dashboard.api.services.verify_runner import MAX_OUTPUT_BYTES
+
+    script = tmp_path / "large.py"
+    script.write_text("import sys\nsys.stdout.write('x' * {})\nsys.exit(9)\n".format(MAX_OUTPUT_BYTES * 3), encoding="utf-8")
+    service = VerifyService(str(tmp_path))
+    service.script_path = str(script)
+    run_id = service.start_run(["core"], [], False, False)
+    output = list(VerifyService(str(tmp_path)).stream_lines(run_id, max_seconds=10))
+    assert output[-2:] == ["[dashboard] verification output truncated at byte limit", "[dashboard] verification exited with code 9"]
+    result = VerifyService(str(tmp_path)).get_run(run_id)
+    assert result["output_truncated"] is True
+    assert result["returncode"] == 9
+    assert (Path(service.runs_root) / run_id / "output.log").stat().st_size < MAX_OUTPUT_BYTES + 100
+
+
+def test_latest_report_uses_creation_order_and_skips_incomplete_reports(tmp_path):
+    service = VerifyService(str(tmp_path))
+    for number, created_at in [(1, 100), (2, 200), (3, 300)]:
+        run_id = "20261213-000000-" + str(number) * 32
+        run = Path(service.runs_root) / run_id
+        report = run / "reports" / "20261213-000000" / "report.json"
+        report.parent.mkdir(parents=True)
+        (run / "run.json").write_text(json.dumps({"created_at": created_at}), encoding="utf-8")
+        report.write_text(json.dumps({"number": number}) if number < 3 else '{"partial":', encoding="utf-8")
+        os.utime(report, (400 - created_at, 400 - created_at))
+    assert service.latest_report() == {"number": 2}
+
+
+def test_latest_report_read_is_bounded_with_valid_legacy_fallback(tmp_path, monkeypatch):
+    from dashboard.api.services import verify_service
+
+    service = VerifyService(str(tmp_path))
+    for stamp, content in [("20260101-000000", '{"legacy":true}'), ("20260102-000000", '{"long":"' + 'x' * 1000 + '"}')]:
+        report = Path(service.runs_root) / stamp / "report.json"
+        report.parent.mkdir(parents=True)
+        report.write_text(content, encoding="utf-8")
+    monkeypatch.setattr(verify_service, "MAX_REPORT_BYTES", 100)
+    assert service.latest_report() == {"legacy": True}
+
+
+def test_retention_only_removes_verified_owned_finished_runs(tmp_path, monkeypatch):
+    from dashboard.api.services import verify_service
+
+    service = VerifyService(str(tmp_path))
+    roots = []
+    for number, owner, finished in [(1, verify_service.RUN_OWNER, True), (2, verify_service.RUN_OWNER, True), (3, verify_service.RUN_OWNER, False), (4, "old-unowned", True)]:
+        run_id = "20261213-000000-" + str(number) * 32
+        run = Path(service.runs_root) / run_id
+        run.mkdir(parents=True)
+        (run / "run.json").write_text(json.dumps({"run_id": run_id, "owner": owner}), encoding="utf-8")
+        if finished:
+            (run / "result.json").write_text(json.dumps({"finished_at": number, "returncode": 0}), encoding="utf-8")
+        roots.append(run)
+    legacy = Path(service.runs_root) / "20260101-000000"
+    legacy.mkdir()
+    monkeypatch.setattr(verify_service, "FINISHED_RUNS_TO_KEEP", 1)
+    monkeypatch.setattr(verify_service.time, "time", lambda: 10)
+    service._prune_finished_runs()
+    assert not roots[0].exists()
+    assert all(root.exists() for root in roots[1:])
+    assert legacy.exists()
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_old_owned_completion_retention_rejects_linked_subtree(tmp_path, monkeypatch, linked):
+    from dashboard.api.services import verify_service
+
+    service = VerifyService(str(tmp_path))
+    run_id = "20261213-000000-" + "a" * 32
+    run = Path(service.runs_root) / run_id
+    run.mkdir(parents=True)
+    (run / "run.json").write_text(json.dumps({"owner": verify_service.RUN_OWNER, "run_id": run_id}), encoding="utf-8")
+    (run / "result.json").write_text(json.dumps({"finished_at": 1, "returncode": 0}), encoding="utf-8")
+    outside = tmp_path / "unowned"
+    outside.mkdir()
+    original = outside / "original.txt"
+    original.write_text("preserve original", encoding="utf-8")
+    if linked:
+        try:
+            (run / "linked").symlink_to(outside, target_is_directory=True)
+        except OSError:
+            pytest.skip("host does not permit creating symlinks")
+    monkeypatch.setattr(verify_service.time, "time", lambda: verify_service.FINISHED_RETENTION_SECONDS + 2)
+    if linked:
+        with pytest.raises(ValueError, match="link"):
+            service._prune_finished_runs()
+        assert run.exists()
+    else:
+        service._prune_finished_runs()
+        assert not run.exists()
+    assert original.read_text(encoding="utf-8") == "preserve original"
+
+
+def test_capacity_rejects_before_creating_child_or_deleting_unowned_data(tmp_path, monkeypatch):
+    from dashboard.api.services import verify_service
+
+    service = VerifyService(str(tmp_path))
+    unowned = Path(service.runs_root) / "legacy"
+    unowned.mkdir(parents=True)
+    (unowned / "original.txt").write_text("keep original", encoding="utf-8")
+    monkeypatch.setattr(verify_service, "MAX_STORED_RUNS", 1)
+
+    def no_spawn(*args, **kwargs):
+        pytest.fail("capacity denial must not start a child")
+
+    monkeypatch.setattr(verify_service.subprocess, "Popen", no_spawn)
+    with pytest.raises(ValueError, match="capacity"):
+        service.start_run(["core"], [], False, False)
+    assert (unowned / "original.txt").read_text(encoding="utf-8") == "keep original"
+    assert list(Path(service.runs_root).iterdir()) == [unowned]
+
+
+def test_runner_records_only_known_spawn_failures(tmp_path, monkeypatch):
+    from dashboard.api.services import verify_runner
+
+    def denied(*args, **kwargs):
+        raise OSError("credential=hidden-spawn-detail")
+
+    monkeypatch.setattr(verify_runner.sys, "argv", ["runner", str(tmp_path), "injected-command"])
+    monkeypatch.setattr(verify_runner.subprocess, "Popen", denied)
+    verify_runner.main()
+    result = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
+    assert result["returncode"] is None
+    assert result["error"] == "OSError"
+    assert "hidden-spawn-detail" not in str(result)
+
+
+def test_runner_does_not_label_started_process_as_failed_to_start(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+    from dashboard.api.services import verify_runner
+
+    class BrokenOutput:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read1(self, limit):
+            raise OSError("credential=hidden-output-detail")
+
+    monkeypatch.setattr(verify_runner.sys, "argv", ["runner", str(tmp_path), "injected-command"])
+    starts = []
+
+    def started(*args, **kwargs):
+        starts.append(args)
+        return SimpleNamespace(stdout=BrokenOutput())
+
+    monkeypatch.setattr(verify_runner.subprocess, "Popen", started)
+    verify_runner.main()
+    assert len(starts) == 1
+    assert not (tmp_path / "result.json").exists()
+    assert capsys.readouterr().err == "OSError\n"

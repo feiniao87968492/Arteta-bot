@@ -13,7 +13,7 @@ const suiteLabels: Record<string, string> = {
   all: '全部'
 };
 
-type VerifyStart = { run_id: string };
+type VerifyStart = { run_id: string; audit_status?: string; warning?: string };
 type Report = Record<string, unknown> | null;
 
 export function VerifyPage() {
@@ -24,6 +24,7 @@ export function VerifyPage() {
   const [lines, setLines] = useState<string[]>([]);
   const [report, setReport] = useState<Report>(null);
   const [running, setRunning] = useState(false);
+  const [runId, setRunId] = useState('');
 
   useEffect(() => { void loadReport(); }, []);
 
@@ -49,7 +50,21 @@ export function VerifyPage() {
     };
     try {
       const data = await apiPost<VerifyStart>('/api/verify/runs', payload);
+      setRunId(data.run_id);
+      if (data.warning) setLines([data.warning]);
       await streamRun(data.run_id);
+      await loadReport();
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  async function reconnect() {
+    if (!runId || running) return;
+    setRunning(true);
+    setLines([]);
+    try {
+      await streamRun(runId);
       await loadReport();
     } finally {
       setRunning(false);
@@ -60,7 +75,7 @@ export function VerifyPage() {
     const response = await fetch(`/api/verify/runs/${runId}/events`, {
       headers: { Authorization: `Bearer ${getToken()}` }
     });
-    if (!response.body) {
+    if (!response.ok || !response.body) {
       setLines(current => [...current, '[dashboard] 输出流不可用']);
       return;
     }
@@ -94,7 +109,9 @@ export function VerifyPage() {
           <label><input type="checkbox" checked={online} onChange={event => setOnline(event.target.checked)} /> 在线检查</label>
           <label><input type="checkbox" checked={allowSideEffects} onChange={event => setAllowSideEffects(event.target.checked)} /> 允许副作用</label>
           <button disabled={running} onClick={start}>{running ? '运行中' : '开始验证'}</button>
+          <button disabled={running || !runId} onClick={reconnect}>重新连接输出</button>
         </div>
+        {runId && <p>任务：{runId}。连接结束或中断后可重新连接；这不会启动新任务。</p>}
       </section>
       <section className="panel page-panel console"><pre>{lines.join('\n') || '暂无运行任务'}</pre></section>
       <section className="panel page-panel"><h2>最新报告</h2><pre>{report ? JSON.stringify(report, null, 2) : '未找到报告'}</pre></section>

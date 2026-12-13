@@ -77,3 +77,35 @@ def test_readonly_blocks_start_but_authenticated_inspection_still_works(verify_c
     assert started.json()["data"]["run_id"] == "injected-run"
     assert calls[-1] == ("start", ["core"], ["fixture"], False, False)
     assert "verify.start" in (tmp_path / "audit.log").read_text(encoding="utf-8")
+
+
+def test_started_run_survives_route_audit_failure(verify_client, tmp_path, monkeypatch, caplog):
+    from dashboard.api.services.verify_service import VerifyService
+
+    client, headers, _ = verify_client
+    script = tmp_path / "injected.py"
+    script.write_text("print('route injected start')\n", encoding="utf-8")
+    starts = []
+
+    class InjectedService(VerifyService):
+        def start_run(self, *args):
+            self.script_path = str(script)
+            run_id = super().start_run(*args)
+            starts.append(run_id)
+            return run_id
+
+    def failed_audit(*args):
+        raise OSError("password=do-not-leak-route-detail")
+
+    monkeypatch.setattr(verify_router, "service", InjectedService(str(tmp_path)))
+    monkeypatch.setattr(verify_router.AuditService, "record", failed_audit)
+    response = client.post("/api/verify/runs", headers=headers, json={"suites": ["core"]})
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert starts == [data["run_id"]]
+    assert data["audit_status"] == "failed"
+    assert "do not start again" in data["warning"]
+    assert "do-not-leak" not in response.text + caplog.text
+    assert [record.getMessage() for record in caplog.records if record.name == verify_router.__name__] == ["OSError"]
+    fresh = VerifyService(str(tmp_path))
+    assert list(fresh.stream_lines(data["run_id"], max_seconds=10)) == ["route injected start", "[dashboard] verification exited with code 0"]

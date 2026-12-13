@@ -1,0 +1,68 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const test = require('node:test');
+const ts = require('typescript');
+
+function harness(streamFailure = false) {
+  const slots = [];
+  let index = 0;
+  let starts = 0;
+  const streams = [];
+  const jsx = (type, props) => ({ type, props: props || {} });
+  const exports = {};
+  const code = ts.transpileModule(fs.readFileSync(path.join(__dirname, '../src/pages/VerifyPage.tsx'), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, jsx: ts.JsxEmit.ReactJSX }
+  }).outputText;
+  const modules = {
+    react: {
+      useEffect() {},
+      useState(initial) {
+        const slot = index++;
+        if (!(slot in slots)) slots[slot] = initial;
+        return [slots[slot], value => { slots[slot] = typeof value === 'function' ? value(slots[slot]) : value; }];
+      }
+    },
+    'react/jsx-runtime': { jsx, jsxs: jsx },
+    '../api/client': {
+      apiGet: async () => null,
+      apiPost: async () => { starts++; return { run_id: 'retained-run', audit_status: 'failed', warning: 'audit persistence failed' }; },
+      getToken: () => 'fixture-token'
+    }
+  };
+  vm.runInNewContext(code, {
+    exports, require: name => modules[name], TextDecoder,
+    fetch: async url => {
+      streams.push(url);
+      if (streamFailure && streams.length === 1) throw new Error('lost connection');
+      const line = streams.length === 1 ? '[dashboard] stream time limit reached; reconnect for output and completion status' : '[dashboard] verification exited with code 0';
+      return new Response('data: accepted output\n\ndata: ' + line + '\n\n');
+    }
+  });
+  function render() { index = 0; return exports.VerifyPage(); }
+  function nodes(node) {
+    if (!node || typeof node !== 'object') return [];
+    const children = [node.props?.children].flat(Infinity);
+    return [node, ...children.flatMap(nodes)];
+  }
+  function button(label) { return nodes(render()).find(node => node.type === 'button' && node.props.children === label).props; }
+  function output() { return nodes(render()).filter(node => node.type === 'pre').map(node => node.props.children).join('\n'); }
+  return { button, output, streams, starts: () => starts };
+}
+
+for (const failed of [false, true]) {
+  test('retains run ID and reconnects without another POST after ' + (failed ? 'network failure' : 'stream limit'), async () => {
+    const page = harness(failed);
+    if (failed) await assert.rejects(page.button('开始验证').onClick(), /lost connection/);
+    else await page.button('开始验证').onClick();
+    assert.equal(page.starts(), 1);
+    assert.equal(page.button('重新连接输出').disabled, false);
+    if (!failed) assert.match(page.output(), /audit persistence failed/);
+    await page.button('重新连接输出').onClick();
+    assert.equal(page.starts(), 1);
+    assert.deepEqual(page.streams, ['/api/verify/runs/retained-run/events', '/api/verify/runs/retained-run/events']);
+    assert.equal(page.output().split('accepted output').length - 1, 1);
+    assert.match(page.output(), /verification exited with code 0/);
+  });
+}

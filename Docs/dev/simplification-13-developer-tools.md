@@ -33,17 +33,24 @@ python bot.py
 
 返回前按长度从长到短掩码进程环境中的凭据、cookie、DATABASE_URL 等敏感值；兼顾历史 key/token/password/cookie/credentials/DATABASE_URL 赋值、Basic/Digest/其他 Authorization 与 Proxy-Authorization、Cookie/Set-Cookie 头和 URL userinfo。头字段会保守掩码其整行剩余内容。脱敏不是任意自由文本、编码或未知凭据格式的形式化保密保证，因此硬开关、管理员及二次确认仍必需。`run_verify_suite` 保留原 suite/case/online/副作用参数及 VerifyService 验证流程，不调用时不创建验证服务。handler 失败由既有 executor 转为只含异常类型的错误，不回传异常细节。
 
-验证任务通过现有 VerifyService 收敛到共享文件产物：`artifacts/verify/<时间戳-UUID>/` 保存有界 `run.json` 元数据、独立 `output.log`、原子写入的退出结果 `result.json` 及 `reports/<时间戳>/report.json`。启动器将子进程输出直接重定向文件，由轻量 runner 等待退出并记录状态；不依赖某个 Agent 调用实例中的 Popen map，也没有无人消费的 stdout PIPE。Bot 和 Dashboard 必须共享同一仓库产物目录及文件权限；新服务实例可通过现有认证 events 路由读取同一 run ID 的完整输出与最终退出码，latest-report 同时兼容旧报告目录。没有新增 API、队列或数据库。
+验证任务通过现有 VerifyService 收敛到共享文件产物：`artifacts/verify/<时间戳-UUID>/` 保存有界 `run.json` 元数据、独立 `output.log`、原子写入的退出结果 `result.json` 及 `reports/<时间戳>/report.json`。启动器将 runner 输出重定向文件；runner 主动持续排空子进程的合并 stdout/stderr，仅保存前 2 MiB，超限后继续排空以避免管道阻塞，并在输出和结果中明确标记 `output_truncated`。真实退出码保留。不依赖某个 Agent 调用实例中的 Popen map。Bot 和 Dashboard 必须共享同一仓库产物目录及文件权限；新服务实例可通过现有认证 events 路由读取同一 run ID 的保留输出与最终退出码。没有新增 API、队列或数据库。
+
+任务成功创建子进程后，Agent handler 和 Verify API 的审计写入失败不改变已经启动的事实：仍返回真实 run ID，分别附带 `audit_status=failed` 文本或 JSON 状态及审计未保存警告，仅在日志记录异常类型，不回传异常细节、不自动重启、不恢复已消费确认。调用方应查看原任务。已知的输出文件打开/系统 Popen 启动失败写入终态 `failed_to_start`，只保存异常类型；无法判定是否产生子进程的异常仍为 `uncompleted`，不能宣称启动失败或自动重试。成功 Popen 后父进程关闭输出句柄失败也不把任务改为启动失败。
+
+新产物带 `owner=arteta-verify-v1`。每次显式启动前只回收该标记、相同 run ID 和有效完成结果均经验证的本服务产物：完成超过 7 天或超出最新 20 个完成任务的目录；未完成任务、旧格式和未标记目录保留，不清理用户运行时数据。递归删除前验证绝对路径位于 runs root 的直接子目录，并拒绝符号链接/reparse 子树。达到 100 个现存目录或累计文件大小 256 MiB 时拒绝新启动，提示管理员归档完成任务；不会为了额度删除未知或仍活动的任务。此启动前额度与完成产物保留不是并发进程的硬磁盘配额，不会强杀运行中的验证任务；报告/测试产物仍由既有 verifier 生成。
+
+`latest_report` 按新任务的 `created_at` 元数据或旧目录时间戳排序，不按完成写入 mtime；逐个有界读取最多 16 MiB，跳过仍写入、格式无效或过大的报告并回退有效旧报告，原文件保留供诊断。日志目录校验从文件系统根（Windows 驱动器/UNC anchor，Unix `/`）逐组件验证到配置目录：Unix 使用 nofollow/dirfd，Windows 持有每一级无共享删除权限的普通目录句柄，拒绝任一 symlink/reparse 祖先，而非只检查最后一级。文件系统根及操作系统命名空间由主机管理员控制。
 
 本轮涉及的 `/api/verify` 路由统一使用现有 `require_verified_auth` 验证真实登录 Bearer token，拒绝缺失、无效或错误认证方案，读取产物也不能绕过验证。启动任务先检查 `DASHBOARD_READONLY`，只读时在调用服务、创建子进程或写审计前返回 403；持有效 token 的只读用户仍可查看报告及输出。未改写全局认证框架或其他路由。API 测试实际调用 login 获取 token，注入临时输出和假启动服务，验证认证拒绝与只读拒绝均没有服务调用。
 
-元数据读取限制为 64 KiB，suite/case 数量和 case 长度也有限制。事件流单次最多持续 300 秒，输出行按最多 64 Ki 字符分段；超时只提示重新连接，不终止任务、不伪造完成，重连从文件开头读取。尚未写入完成结果的状态是 `uncompleted`，并不证明进程仍存活；宿主/runner 被强制终止时可能保持此状态。正常非零退出和子程序启动失败分别保留真实退出码或异常类型。产物属于原有运维验证文件，不修改用户数据库或新建偏好存储。
+元数据读取限制为 64 KiB，suite/case 数量和 case 长度也有限制。事件流单次最多持续 300 秒，输出行按最多 64 Ki 字符分段；超时只提示重新连接，不终止任务、不伪造完成。VerifyPage 保留原 run ID 并提供“重新连接输出”，重连先清空旧视图，再从同一文件开头读取，避免界面重复堆积；不再次 POST。实际 apiPost/VerifyPage 没有自动重试启动请求；显式再次点击“开始验证”表示一个新任务，不新增持久化幂等平台。尚未写入完成结果的状态是 `uncompleted`，并不证明进程仍存活；宿主/runner 被强制终止时可能保持此状态。正常非零退出和子程序启动失败分别保留真实退出码或异常类型。产物属于原有运维验证文件，不修改用户数据库或新建偏好存储。
 
 ## 验证
 
 ```powershell
 python -m pytest tests/test_arteta_agent_developer_tools.py tests/test_arteta_agent_registry.py tests/test_arteta_agent_runtime.py tests/test_arteta_agent_provider.py tests/test_verify_features.py tests/dashboard/test_config_api.py tests/dashboard/test_bot_chat.py tests/dashboard/test_logs_service.py tests/dashboard/test_verify_service.py tests/dashboard/test_verify_api.py -q
 python tools/verify_features.py --suite agent_registry --suite agent_permissions --output-dir artifacts/task13-verifier/results
+node --test dashboard/web/tests/verify-page.test.cjs
 ```
 
 覆盖默认/无效开关、管理员与普通成员、无实时 Bot/事件和模拟上下文、真实 AgentRequest 到 provider schema、模型误调用、确认前关闭/权限撤销/重复执行、轮间关闭、直接 handler 拒绝、脱敏只读、日志文件范围及策略无法复活配置写入。测试全部使用临时 SQLite/环境文件和伪 Bot/provider，无线上消息或真实运维任务。
@@ -52,6 +59,8 @@ python tools/verify_features.py --suite agent_registry --suite agent_permissions
 
 实际 `phase5_admin_tools` verifier 使用无 QQ 方法的假 Bot、匹配事件及独立 env/audit/pending/policy 路径，验证默认关闭时 schema、executor 和直接 handler 的拒绝，再验证开发管理员的只读配置和 audit；不启动真实 verify job。进程环境在 case 结束恢复，另有测试验证。整个 verifier 命令运行时也将 Behavior/UI/tool 路径指向 `artifacts/task13-verifier/`，不触碰运行时策略。
 
-最新完整聚焦回归 365 passed（14.53s），实际两组 verifier 共 14 passed、0 failed。新增覆盖 Verify 路由真实登录与只读门禁、URL userinfo 的结构化 JSON 脱敏、打开 fd 的硬链接拒绝、完整首行保留与 EOF 后追加边界、原生 Windows 目录替换，以及 Agent 确认后启动注入子程序、原发起进程退出后新服务读取超过 200 KB 输出和真实退出码、同秒唯一任务目录、失败与重新连接、旧报告兼容和有界元数据。测试仅启动临时注入程序，不执行真实运维 suite。Unix 测试的普通文件替换分支已修正为真实 rename，不能再误用符号链接分支。
+前轮完整聚焦回归 365 passed（14.53s），实际两组 verifier 共 14 passed、0 failed。本轮保留这些用例并新增直接 handler/API 审计失败后单次启动与跨实例发现、已知启动失败终态、未知结果不重放、成功启动后关闭失败、超限输出继续排空及真实退出码、仅已验证完成产物回收、容量拒绝、报告创建顺序/部分写入/有界旧报告回退，以及父目录链接拒绝。前端以真实组件编译后的异步事件回调配合 hook/fetch 测试桩，覆盖流超时和网络断开后同 ID 重连、无第二次 POST、清空旧视图。测试仅启动临时注入子程序，不执行真实运维 suite。实际 suite/case 参数在固定 Python/仓库脚本 argv 中传递且 shell=False，包含 shell 元字符的 case 按字面量到达注入子程序；内部 runner 不对外开放任意命令入口。
+
+本轮前端异步流程测试 2 passed，Vite production build 和 VerifyPage 单文件及依赖的 TypeScript 检查通过，实际两组 verifier 仍为 14 passed、0 failed。全站 TypeScript 检查在未改且与 origin/main 相同的 `DocsPage.tsx:56` 遇到既有 TS2345（marked 返回 string 或 Promise<string>），不扩散修复。聚焦 pytest 保留前轮全部 365 项并新增 17 项；最终命令及结果写入 result-13.json。runner 已启动子进程后若遇到无法判定完成的输出读取/等待异常，只记录异常类型并保留未完成状态，不伪造 `failed_to_start` 或重试启动。
 
 完整命令、Python 3.8 静态检查及本机证据路径记录于协调器的 result-13.json；前轮聚焦基线为 339 passed。Python 3.8 检查采用主机 Python 的 `ast.parse(..., feature_version=(3, 8))` 及注解检查，不等于原生 Python 3.8 或 Linux 运行验证。Windows 文件句柄路径在本机执行，Unix 分支依赖系统 O_NOFOLLOW/dirfd；不支持时拒绝。`git -c core.whitespace=cr-at-eol diff --check` 检查行尾。完整 NoneBot/NapCat 启动和 Dashboard 浏览器联调不在此离线回归中；未部署 ECS。与 Task06 的恢复路由及 Task07 capability 分支合并时，保留这三个工具的硬开关和每次执行检查；共享 verifier 的变更仅限本任务 phase5 case。

@@ -533,7 +533,7 @@ def test_log_reader_rejects_path_replacement_before_open(tmp_path, monkeypatch, 
         original = developer_logs.os.open
 
         def swapped(target, flags, *args, **kwargs):
-            if kwargs.get("dir_fd") is not None:
+            if target == path.name and kwargs.get("dir_fd") is not None:
                 path.unlink()
                 if replacement_kind == "symlink":
                     path.symlink_to(replacement)
@@ -617,7 +617,7 @@ def test_windows_held_log_directory_blocks_replacement_from_another_process(tmp_
     @contextmanager
     def try_replacement(target, directory=False):
         with original(target, directory) as descriptor:
-            if directory:
+            if directory and os.path.normpath(str(target)) == os.path.normpath(str(logs)):
                 code = "import os,sys\ntry: os.rename(sys.argv[1],sys.argv[2])\nexcept OSError as exc: print(exc.winerror)\nelse: sys.exit(1)"
                 attempt = subprocess.run([sys.executable, "-c", code, str(logs), str(tmp_path / "moved")], capture_output=True, text=True, timeout=10)
                 assert attempt.returncode == 0, attempt.stderr
@@ -655,3 +655,49 @@ def test_confirmed_agent_verify_run_is_readable_by_fresh_dashboard_service(ctx, 
     dashboard = VerifyService(str(tmp_path))
     assert list(dashboard.stream_lines(run_id, max_seconds=10)) == ["injected verifier completed", "[dashboard] verification exited with code 0"]
     assert dashboard.get_run(run_id)["status"] == "finished"
+
+
+def test_direct_verify_handler_preserves_started_run_when_audit_fails(ctx, tmp_path, monkeypatch, caplog):
+    from dashboard.api.services.verify_service import VerifyService
+
+    script = tmp_path / "injected.py"
+    script.write_text("print('single injected start')\n", encoding="utf-8")
+    starts = []
+
+    class InjectedService(VerifyService):
+        def start_run(self, *args):
+            self.script_path = str(script)
+            run_id = super().start_run(*args)
+            starts.append(run_id)
+            return run_id
+
+    def failed_audit(*args):
+        raise OSError("credential=do-not-leak-audit-detail")
+
+    monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
+    monkeypatch.setattr(admin, "VerifyService", InjectedService)
+    monkeypatch.setattr(admin, "record_tool_audit", failed_audit)
+    ctx.extra["repo_root"] = str(tmp_path)
+    content = admin.run_verify_suite(ctx)
+    assert len(starts) == 1
+    assert starts[0] in content
+    assert "audit_status=failed" in content
+    assert "do-not-leak" not in content + caplog.text
+    assert [record.getMessage() for record in caplog.records] == ["OSError"]
+    fresh = VerifyService(str(tmp_path))
+    assert list(fresh.stream_lines(starts[0], max_seconds=10)) == ["single injected start", "[dashboard] verification exited with code 0"]
+
+
+def test_log_reader_rejects_linked_ancestor(tmp_path):
+    from plugins.arteta_agent.developer_logs import read_log_tail
+
+    outside = tmp_path / "outside"
+    (outside / "logs").mkdir(parents=True)
+    (outside / "logs" / "arteta_bot.log").write_text("outside data", encoding="utf-8")
+    linked = tmp_path / "linked"
+    try:
+        linked.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("host does not permit creating symlinks")
+    with pytest.raises((ValueError, OSError)):
+        read_log_tail(linked / "logs", "arteta_bot.log", 10)

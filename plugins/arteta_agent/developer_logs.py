@@ -1,6 +1,7 @@
 import os
 import stat
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
 
 
 MAX_LOG_TAIL_BYTES = 128 * 1024
@@ -44,15 +45,35 @@ def _windows_fd(path, directory=False):
 
 
 @contextmanager
+def _directory_fd(root):
+    parts = Path(root).parts
+    with ExitStack() as stack:
+        parent = None
+        current = parts[0]
+        for part in parts:
+            current = part if parent is None else os.path.join(current, part)
+            if os.name == "nt":
+                expected = os.lstat(current)
+                descriptor = stack.enter_context(_windows_fd(current, directory=True))
+            else:
+                if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
+                    raise ValueError("safe log reads unsupported")
+                expected = os.stat(part, dir_fd=parent, follow_symlinks=False)
+                descriptor = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                stack.callback(os.close, descriptor)
+            opened = os.fstat(descriptor)
+            if not _is_plain_file(expected, directory=True) or not _is_plain_file(opened, directory=True) or not _same_file(expected, opened):
+                raise ValueError("log directory not allowed")
+            parent = descriptor
+        yield parent
+
+
+@contextmanager
 def _log_fd(root, name):
     target = os.path.join(root, name)
-    root_info = os.lstat(root)
-    if not _is_plain_file(root_info, directory=True):
-        raise ValueError("log directory not allowed")
-    if os.name == "nt":
-        with _windows_fd(root, directory=True) as root_fd:
-            if not _same_file(root_info, os.fstat(root_fd)):
-                raise ValueError("log directory changed")
+    with _directory_fd(root) as root_fd:
+        root_info = os.fstat(root_fd)
+        if os.name == "nt":
             expected = os.lstat(target)
             if not _is_plain_file(expected):
                 raise ValueError("log name not allowed")
@@ -61,13 +82,7 @@ def _log_fd(root, name):
                 if not _is_plain_file(opened) or opened.st_nlink != 1 or not _same_file(expected, opened) or not _same_file(root_info, os.lstat(root)):
                     raise ValueError("log file changed")
                 yield descriptor
-    else:
-        if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
-            raise ValueError("safe log reads unsupported")
-        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            if not _same_file(root_info, os.fstat(root_fd)):
-                raise ValueError("log directory changed")
+        else:
             expected = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
             if not _is_plain_file(expected):
                 raise ValueError("log name not allowed")
@@ -79,8 +94,6 @@ def _log_fd(root, name):
                 yield descriptor
             finally:
                 os.close(descriptor)
-        finally:
-            os.close(root_fd)
 
 
 def read_log_tail(logs_dir, name, limit):
