@@ -12,12 +12,28 @@ from test_policy_consolidation import context, write_json
 
 def test_legacy_ui_invalid_nested_target_does_not_shadow_valid_direct_value(tmp_path, monkeypatch):
     source = tmp_path / "ui.json"
-    monkeypatch.setenv("ARTETA_AGENT_UI_PREFERENCES_PATH", str(source))
+    monkeypatch.setenv("ARTETA_AGENT_UI_PREFS_PATH", str(source))
     write_json(source, {"groups": {"one": {
         "targets": {"reply_body": "invalid"},
         "reply_body": {"color": "red", "bold": True},
     }}})
     assert policy.get_render_preference("one", "reply_body") == {"color": "red", "bold": True}
+
+
+def test_legacy_ui_phrase_styles_use_dedicated_importer_without_rejection_count(tmp_path, monkeypatch):
+    source = tmp_path / "ui.json"
+    monkeypatch.setenv("ARTETA_AGENT_UI_PREFS_PATH", str(source))
+    write_json(source, {"groups": {"one": {
+        "phrase_styles": [{"phrase": "focus", "color": "red"}],
+    }}})
+
+    assert policy.get_phrase_styles("one") == [{"phrase": "focus", "color": "red"}]
+    with sqlite3.connect(str(store.sqlite_path())) as conn:
+        rejected = conn.execute(
+            "SELECT rejected_count FROM behavior_policy_migrations WHERE source_path LIKE ?",
+            ("ui:%ui.json",),
+        ).fetchone()
+    assert rejected == (0,)
 
 
 def test_pending_migration_rejects_source_edited_after_backup_publication(tmp_path, monkeypatch):
@@ -132,6 +148,15 @@ def test_huge_temperature_is_rejected_as_value_error_not_overflow():
     })}}
     result = asyncio.run(executor.execute_tool_call_result(call, context()))
     assert result.status == "invalid_arguments"
+
+
+def test_long_ui_policy_request_bounds_reason_before_canonical_write():
+    from plugins.arteta_agent.routing.heuristic_router import route_message
+
+    text = "下次回复文字标红" + ("说明" * 300)
+    decision = route_message([{"role": "user", "content": text}], context())
+    call = next(item for item in decision.required_tools if item.name == "update_behavior_policy")
+    assert len(call.arguments["reason"]) == policy.MAX_POLICY_METADATA_CHARS
 
 
 def test_overlapping_requests_use_their_request_start_ttl_snapshot():

@@ -61,6 +61,54 @@ def test_compatibility_update_rechecks_block_inside_policy_write(monkeypatch):
     assert policy.get_render_preference("one", "reply_body") == {"color": "red"}
 
 
+def test_compatibility_update_normalizes_empty_group_for_global_write_guard(monkeypatch):
+    policy.set_render_preference("global", "reply_body", {"color": "red"})
+    canonical = __import__("plugins.arteta_agent.tools.behavior_policy", fromlist=["update_behavior_policy"])
+    original = canonical.update_behavior_policy
+
+    def block_then_write(ctx, **kwargs):
+        tool_policy.set_group_tool_block("global", "update_behavior_policy", turns=2)
+        return original(ctx, **kwargs)
+
+    monkeypatch.setattr("plugins.arteta_agent.tools.ui_preferences.update_behavior_policy", block_then_write)
+    with pytest.raises(PermissionError, match="ToolDisabled"):
+        update_ui_preference(context(group=""), "reply_body", color="blue")
+    assert policy.get_render_preference("global", "reply_body") == {"color": "red"}
+
+
+def test_compatibility_update_acknowledges_its_saved_value_under_followup_write(monkeypatch):
+    policy.set_render_preference("one", "reply_body", {"color": "green"})
+    canonical = __import__("plugins.arteta_agent.tools.behavior_policy", fromlist=["update_behavior_policy"])
+    original = canonical.update_behavior_policy
+
+    def write_then_follow_up(ctx, **kwargs):
+        saved = original(ctx, **kwargs)
+        policy.set_render_preference("one", "reply_body", {"color": "blue"})
+        return saved
+
+    monkeypatch.setattr("plugins.arteta_agent.tools.ui_preferences.update_behavior_policy", write_then_follow_up)
+    result = update_ui_preference(context(), "reply_body", color="red")
+    assert "color=red" in result
+    assert policy.get_render_preference("one", "reply_body")["color"] == "blue"
+
+
+def test_legacy_tool_dispatch_contains_policy_path_value_error(monkeypatch):
+    from plugins import arteta_tools
+
+    async def unavailable(ctx):
+        raise ValueError("bad database path")
+
+    async def backend_must_not_run():
+        pytest.fail("legacy backend ran without a policy decision")
+
+    monkeypatch.setattr(arteta_tools, "_legacy_disabled_tools", unavailable)
+    monkeypatch.setattr(arteta_tools, "_get_arsenal_result", backend_must_not_run)
+    result = __import__("asyncio").run(arteta_tools.execute_tool_call(
+        {"function": {"name": "get_arsenal_result", "arguments": "{}"}}, context(),
+    ))
+    assert "行为策略暂时不可用" in result
+
+
 def test_invalid_legacy_ui_target_is_counted_as_rejected(tmp_path, monkeypatch):
     source = tmp_path / "legacy-ui.json"
     source.write_text(json.dumps({"groups": {"one": {"targets": {"not-a-target": {"color": "red"}}}}}), encoding="utf-8")

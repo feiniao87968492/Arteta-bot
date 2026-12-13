@@ -203,7 +203,7 @@ def finish_agent_run(value: str, ctx: ToolContext, prepared: PreparedAgentRun, c
         try:
             consume_policy_turn_if_needed(ctx.group_id, prepared.consume_policy_turn, snapshot=prepared.expiring_policy_snapshot)
             ctx.extra["policy_turn_consumption"] = "consumed" if prepared.consume_policy_turn else "not_needed"
-        except (store.sqlite3.Error, OSError) as error:
+        except (store.sqlite3.Error, OSError, ValueError) as error:
             ctx.extra["policy_turn_consumption"] = "not_consumed_busy" if store.is_busy_error(error) else "not_consumed_unavailable"
             logger.warning("Policy turn not consumed (%s); generated reply retained", type(error).__name__)
     return compose_final_response(
@@ -254,7 +254,7 @@ async def complete_policy_turn(ctx, snapshot, policy_turn=None):
             if isinstance(error, asyncio.CancelledError):
                 raise
             logger.warning("Policy consumption outcome unknown (%s); generated reply retained, no automatic replay", type(error).__name__)
-        except (store.sqlite3.Error, OSError) as error:
+        except (store.sqlite3.Error, OSError, ValueError) as error:
             ctx.extra["policy_turn_consumption"] = "not_consumed_busy" if store.is_busy_error(error) else "not_consumed_unavailable"
             logger.warning("Policy turn not consumed (%s); generated reply retained", type(error).__name__)
     if policy_turn is not None:

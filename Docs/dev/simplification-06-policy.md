@@ -1000,3 +1000,26 @@ bounded unavailable reply but skips favorability updates and memory persistence
 when the policy snapshot cannot be read. Phrase-style intent detection strips
 common polite leads such as “我想把” and “能不能把” before interpreting the
 target, while preserving existing question and nickname exclusions.
+## Current PR #8 review repair
+
+The compatibility UI adapter now normalizes an empty group identifier to the
+same `global` scope used by policy reads before its transaction-bound block
+guard runs. Its acknowledgement is built from the canonical write result, so
+a concurrent follow-up write cannot make the first caller report another
+request's style. Legacy UI migration yields invalid nested values for shared
+importer rejection accounting, but only a validated nested target suppresses
+the direct-map fallback. The dedicated `phrase_styles` container is excluded
+from the direct target map, so valid phrase records are not counted as
+rejected UI targets.
+
+User-derived UI request reasons are bounded to the policy metadata limit before
+the canonical tool receives them. Policy `ValueError` failures are handled in
+the legacy executor and completion paths alongside SQLite and filesystem
+failures, preserving the bounded unavailable result and generated reply.
+Focused review repair validation passed **106 tests**:
+`python -m pytest tests/test_policy_sourcery_six.py
+tests/test_policy_compatibility_review.py tests/test_policy_final_review.py
+tests/test_arteta_agent_routing.py -q`.
+The broader task06 selection passed **1022 tests** before the final dedicated
+legacy-dispatch `ValueError` witness was added; that witness is included in the
+106-test focused rerun above.

@@ -162,6 +162,10 @@ def _has_any(text: str, markers) -> bool:
     return any(str(marker).lower() in lowered for marker in markers)
 
 
+def _bounded_policy_reason(text: str) -> str:
+    return str(text or "")[:behavior_policy.MAX_POLICY_METADATA_CHARS]
+
+
 def _has_x_status_url(text: str, extra: dict) -> bool:
     candidates = list((extra or {}).get("detected_urls") or [])
     candidates.extend(re.findall(r"https?://[^\s)）]+", str(text or "")))
@@ -286,7 +290,7 @@ def route_message(messages, ctx: ToolContext = None) -> RouteDecision:
             arguments={
                 "key": "render." + ui_args["target"],
                 "value_json": json.dumps({key: value for key, value in ui_args.items() if key != "target"}, ensure_ascii=False),
-                "reason": text,
+                "reason": _bounded_policy_reason(text),
             },
             reason="update controlled UI preference",
             forced=True,

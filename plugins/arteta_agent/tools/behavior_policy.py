@@ -45,6 +45,7 @@ def update_behavior_policy(
     mode=None,
     renew: bool = False,
     _write_guard=None,
+    _return_item: bool = False,
 ) -> str:
     _require_policy_context(ctx)
     is_policy_admin = policy_admin_allowed(ctx)
@@ -70,11 +71,12 @@ def update_behavior_policy(
     visible_value = item.get("value")
     if key == "render.phrase_style":
         visible_value = {name: field for name, field in visible_value.items() if name not in {"reason", "source"}}
-    return "已更新本群行为策略：{0}={1}{2}".format(
+    response = "已更新本群行为策略：{0}={1}{2}".format(
         item["key"],
         behavior_policy.format_policy_value(visible_value),
         ttl,
     )
+    return item if _return_item else response
 
 
 def _guarded_update(ctx, arguments, guard):

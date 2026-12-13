@@ -262,7 +262,7 @@ async def execute_tool_call(tc: dict, ctx=None) -> str:
     try:
         if name in await _legacy_disabled_tools(ctx):
             return "该工具已被本群行为策略禁用。"
-    except (store.sqlite3.Error, OSError, asyncio.TimeoutError):
+    except (store.sqlite3.Error, OSError, asyncio.TimeoutError, ValueError):
         return "行为策略暂时不可用，此次未执行工具。"
     try:
         args = json.loads(tc["function"]["arguments"])
@@ -280,7 +280,7 @@ async def execute_tool_call(tc: dict, ctx=None) -> str:
     try:
         if name in await _legacy_disabled_tools(ctx):
             return "该工具已被本群行为策略禁用。"
-    except (store.sqlite3.Error, OSError, asyncio.TimeoutError):
+    except (store.sqlite3.Error, OSError, asyncio.TimeoutError, ValueError):
         return "行为策略暂时不可用，此次未执行工具。"
 
     if name == "get_arsenal_result":

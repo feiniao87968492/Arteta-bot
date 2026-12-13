@@ -235,12 +235,19 @@ def _legacy_entries(kind, group):
             if not isinstance(targets, dict):
                 continue
             for target, value in targets.items():
-                if target in {"policies", "targets"}:
+                if target in {"policies", "targets", "phrase_styles", "tools"}:
                     continue
                 key = "render." + str(target)
-                if target not in seen:
-                    seen.add(target)
-                    yield key, {"value": value, "source": "legacy_ui"}
+                if target in seen:
+                    continue
+                record = {"value": value, "source": "legacy_ui"}
+                yield key, record
+                try:
+                    validate_policy_key(key)
+                    _normalize_value(key, value)
+                except (ValueError, TypeError, OverflowError, RecursionError):
+                    continue
+                seen.add(target)
     if kind == "tool":
         seen = set()
         for blocks in (group.get("tools", {}), group):

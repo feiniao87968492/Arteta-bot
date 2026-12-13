@@ -104,7 +104,7 @@ def test_legacy_tool_loop_marks_policy_store_unavailable(monkeypatch):
     assert ctx.extra["policy_store_status"] == "unavailable"
 
 
-@pytest.mark.parametrize("error", [sqlite3.OperationalError("attempt to write a readonly database"), OSError("private-path")])
+@pytest.mark.parametrize("error", [sqlite3.OperationalError("attempt to write a readonly database"), OSError("private-path"), ValueError("bad database path")])
 def test_completion_failure_preserves_generated_reply_render_snapshot_and_budget(monkeypatch, caplog, error):
     policy.set_group_policy("one", "render.reply_body", {"bold": True}, ttl_turns=1)
     ctx = context()
