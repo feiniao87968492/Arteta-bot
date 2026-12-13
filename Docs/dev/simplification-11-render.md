@@ -1,5 +1,50 @@
 # Task 11: Cream rendering with one safe fallback
 
+## Review repair on 08d29af
+
+All UUID-based PNG writers now use exclusive creation, including Markdown/
+tactical artifacts and successful/fallback link screenshots. A forced collision
+fails without changing the first file, matching the generated-image contract.
+
+Continuations retain the shared64-file/8MiB cap and additionally allow at most16
+files/2MiB per user across groups and request contexts. New continuation names
+carry a short SHA256-derived user key (not the raw QQ ID), so counting survives
+new request contexts/process restarts and includes both normal and link folders.
+Link fallback names use the same key, preserving the PNG-to-text association.
+Legacy untagged continuations remain readable/consumable and count globally;
+their owner cannot be reconstructed safely, so they are not retroactively
+attributed or deleted except by the existing expiry/consumption path. No new
+policy database or separate configuration surface is introduced. Tests exercise
+both user count and byte caps, a different user's continued allocation, original
+file preservation and reclaimed capacity after consumption.
+
+If cancellation arrives while the sender has already completed successfully,
+the bounded send helper returns that known result with the pending cancellation.
+The actual image/text acceptance accounting and bounded callback run before
+cancellation propagates; no following part is sent. Explicit false/protocol
+rejection remains unaccepted, and an incomplete sender still has unknown outcome
+and is cancelled without fabricated receipts. Actual chat orchestration tests
+cancel the waiting parent from the sender immediately before successful return,
+then assert exactly one history/memory flush; rejected controls write neither.
+No transport replay or network-spanning database transaction is added.
+
+The help and legacy refresh command adapters pass private:user_id to the existing
+delivery lock, retaining group IDs and existing mute/power guards. Both actual
+handlers are tested with blocked sends from two private users to show independent
+progress. Task04 replaces the legacy refresh command on merge; its canonical
+group/admin sync path must be retained rather than resurrecting the old command.
+Scheduled daily/weekly revocation tests now record attempts before checking
+permission and require exactly the accepted image attempt, exposing an unchecked
+continuation even when the fake adapter would reject it.
+
+Validation: full prior592 selection plus11 new cases **603 passed in131.91s**;
+focused current/followup/delivery/help **112 passed in5.60s**; all37 complete-PR
+Python files passed the Python3.8 grammar/annotation/API audit on host Python3.10
+(not native3.8 execution). Offline verifier **2 passed**, report
+`artifacts/verify/20261213-232819/report.json`. All test runs this round passed
+first time; no source changes followed the full pass. No browser, live requests,
+QQ operations, production data, deployment or merge was used.
+
 ## Review repair on ca0c48a
 
 Generated images now use UUID names and exclusive creation. Two requests sharing

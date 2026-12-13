@@ -77,10 +77,12 @@ async def _bounded_send(sender, payload):
     try:
         done, _ = await asyncio.wait({task}, timeout=SEND_TIMEOUT_SECONDS)
         if task in done:
-            return task.result()
+            return task.result(), None
         task.cancel()
         raise ReplyOutcomeUnknown("send deadline exceeded; acceptance unknown")
-    except asyncio.CancelledError:
+    except asyncio.CancelledError as cancelled:
+        if task.done() and not task.cancelled() and task.exception() is None:
+            return task.result(), cancelled
         task.cancel()
         raise
 
@@ -132,6 +134,7 @@ async def send_reply_parts(
                 on_text_sent, on_image_sent, sleep, image_recovery_text,
             )
     result = ReplyDeliveryResult()
+    accepted_cancellation = None
 
     async def allowed():
         if can_send is None:
@@ -140,19 +143,23 @@ async def send_reply_parts(
         return bool(await result) if inspect.isawaitable(result) else bool(result)
 
     async def deliver(sender, payload):
+        nonlocal accepted_cancellation
         delays = (0.1, 0.3)
         for attempt in range(len(delays) + 1):
             if not await allowed():
                 return False
             try:
-                response = await _bounded_send(sender, payload)
+                response, cancelled = await _bounded_send(sender, payload)
                 if response is False or (
                     isinstance(response, dict) and (
                         response.get("status") == "failed"
                         or response.get("retcode", 0) not in (None, 0)
                     )
                 ):
+                    if cancelled is not None:
+                        raise cancelled
                     raise ReplyRejected("adapter explicitly rejected send")
+                accepted_cancellation = cancelled
                 return True
             except ReplyRateLimited:
                 if attempt == len(delays):
@@ -201,6 +208,8 @@ async def send_reply_parts(
             if accepted:
                 result.images_sent += 1
                 await record(on_image_sent)
+                if accepted_cancellation is not None:
+                    raise accepted_cancellation
             elif rejected:
                 result.complete = False
             else:
@@ -212,6 +221,8 @@ async def send_reply_parts(
                 return result
             result.text_chars += len(chunk)
             await record(on_text_sent, chunk)
+            if accepted_cancellation is not None:
+                raise accepted_cancellation
     except Exception as exc:
         result.complete = False
         result.error = exc

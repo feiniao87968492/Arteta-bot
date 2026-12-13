@@ -54,13 +54,14 @@ def test_exhausted_definite_image_rate_limits_recover_text_under_fresh_gate(cont
 @pytest.mark.parametrize("guard", ["mute", "power"])
 def test_scheduled_report_rechecks_permission_between_actual_image_and_chunks(monkeypatch, tmp_path, kind, guard):
     root = Path(__file__).resolve().parents[1]
-    enabled, muted, sent = [True], set(), []
+    enabled, muted, sent, attempted = [True], set(), [], []
     body = "report body" * 500
 
     async def render_reply(text):
         return b"png", body
 
     async def send_group_msg(group_id, message):
+        attempted.append((group_id, message))
         assert enabled[0] and str(group_id) not in muted
         sent.append((group_id, message))
         if guard == "power":
@@ -98,6 +99,7 @@ def test_scheduled_report_rechecks_permission_between_actual_image_and_chunks(mo
         selected_functions(str(root / "plugins/arteta_daily.py"), ["daily_summary_job"], namespace)
         asyncio.run(namespace["daily_summary_job"]())
     assert len(sent) == 1
+    assert attempted == sent and len(attempted) == 1
     assert str(sent[0][0]) == "123"
 
 

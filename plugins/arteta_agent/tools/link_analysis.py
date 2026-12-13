@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 from ..context import ToolContext
 from ..registry import ToolSpec, ensure_tool
 from ..result import ToolResult, TOOL_STATUS_OK, TOOL_STATUS_ERROR, TOOL_STATUS_TIMEOUT
-from ..response.artifacts import agent_artifact_root, register_image_artifact, write_render_text_artifact
+from ..response.artifacts import agent_artifact_root, continuation_owner_key, register_image_artifact, write_render_text_artifact
 from . import web_access
 
 
@@ -154,8 +154,8 @@ async def _write_text_snapshot_image(page: dict, source_url: str, ctx=None) -> s
     image_bytes, continuation = await asyncio.get_running_loop().run_in_executor(
         None, render_reply_bubble_fallback, body,
     )
-    path = os.path.join(SNAPSHOT_DIR, "link_snapshot_{0}.png".format(uuid.uuid4().hex))
-    with open(path, "wb") as fh:
+    path = os.path.join(SNAPSHOT_DIR, "link_snapshot_{0}_{1}.png".format(continuation_owner_key(ctx), uuid.uuid4().hex))
+    with open(path, "xb") as fh:
         fh.write(image_bytes)
     if continuation is not None:
         try:
@@ -174,7 +174,7 @@ async def _write_snapshot_image(page: dict, source_url: str, ctx=None, fetched=N
     except Exception:
         return await _write_text_snapshot_image(page, source_url, ctx=ctx)
     path = os.path.join(SNAPSHOT_DIR, "link_snapshot_{0}.png".format(uuid.uuid4().hex))
-    with open(path, "wb") as fh:
+    with open(path, "xb") as fh:
         fh.write(image_bytes)
     return path
 

@@ -1,3 +1,4 @@
+import hashlib
 import re
 import threading
 import time
@@ -16,8 +17,10 @@ LEGACY_ARTIFACT_TOOL_NAMES = {
 MAX_RENDER_CONTINUATION_BYTES = 1024 * 1024
 MAX_RENDER_CONTINUATION_STORAGE_BYTES = 8 * MAX_RENDER_CONTINUATION_BYTES
 MAX_RENDER_CONTINUATION_FILES = 64
+MAX_USER_RENDER_CONTINUATION_FILES = 16
+MAX_USER_RENDER_CONTINUATION_STORAGE_BYTES = 2 * MAX_RENDER_CONTINUATION_BYTES
 RENDER_CONTINUATION_RETENTION_SECONDS = 86400
-_CONTINUATION_NAME = re.compile(r"(?:render_continuation_[0-9a-f]{32}\.txt|link_snapshot_[0-9a-f]{32}\.png\.txt)$")
+_CONTINUATION_NAME = re.compile(r"(?:render_continuation_(?:[0-9a-f]{16}_)?[0-9a-f]{32}\.txt|link_snapshot_(?:[0-9a-f]{16}_)?[0-9a-f]{32}\.png\.txt)$")
 _continuation_lock = threading.Lock()
 
 
@@ -34,17 +37,28 @@ def validate_render_continuation(text):
     return encoded
 
 
+def continuation_owner_key(ctx):
+    return hashlib.sha256(str(getattr(ctx, "user_id", "")).encode("utf-8")).hexdigest()[:16]
+
+
 def write_render_text_artifact(ctx, text, root, name=None):
     if ctx is None:
         raise ValueError("render continuations require a request context")
     encoded = validate_render_continuation(text)
     folder = Path(root).resolve()
-    name = name or "render_continuation_{0}.txt".format(uuid.uuid4().hex)
+    owner = continuation_owner_key(ctx)
+    name = name or "render_continuation_{0}_{1}.txt".format(owner, uuid.uuid4().hex)
     if not _CONTINUATION_NAME.fullmatch(name):
         raise ValueError("unsupported producer continuation name")
+    prefix = "link_snapshot_" if name.startswith("link_snapshot_") else "render_continuation_"
+    if not name.startswith(prefix + owner + "_"):
+        if "_" in name[len(prefix):]:
+            raise ValueError("continuation name belongs to another user")
+        name = prefix + owner + "_" + name[len(prefix):]
     base = folder.parent if folder.name == "link_snapshots" else folder
     with _continuation_lock:
         count = total = 0
+        owner_count = owner_total = 0
         for directory in (base, base / "link_snapshots"):
             for candidate in directory.glob("*.txt"):
                 if not _CONTINUATION_NAME.fullmatch(candidate.name) or candidate.is_symlink() or not candidate.is_file():
@@ -56,6 +70,11 @@ def write_render_text_artifact(ctx, text, root, name=None):
                 else:
                     count += 1
                     total += stat.st_size
+                    if candidate.name.startswith(("render_continuation_" + owner + "_", "link_snapshot_" + owner + "_")):
+                        owner_count += 1
+                        owner_total += stat.st_size
+        if owner_count >= MAX_USER_RENDER_CONTINUATION_FILES or owner_total + len(encoded) > MAX_USER_RENDER_CONTINUATION_STORAGE_BYTES:
+            raise OSError("user render continuation capacity reached; consume or retry after expiry")
         if count >= MAX_RENDER_CONTINUATION_FILES or total + len(encoded) > MAX_RENDER_CONTINUATION_STORAGE_BYTES:
             raise OSError("render continuation capacity reached; retry after consumption or expiry")
         folder.mkdir(parents=True, exist_ok=True)

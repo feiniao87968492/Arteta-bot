@@ -21,6 +21,137 @@ from plugins.arteta_reply_delivery import ReplyDeliveryResult
 from test_historical_properties import selected_functions
 
 
+@pytest.mark.parametrize("producer", ["render", "screenshot", "snapshot_fallback"])
+def test_all_uuid_image_writers_preserve_first_file_on_collision(tmp_path, monkeypatch, producer):
+    monkeypatch.setattr(render, "ARTIFACT_DIR", str(tmp_path))
+    monkeypatch.setattr(link_analysis, "SNAPSHOT_DIR", str(tmp_path))
+    monkeypatch.setattr(render.uuid, "uuid4", lambda: SimpleNamespace(hex="b" * 32))
+    monkeypatch.setattr(link_analysis, "_capture_page_screenshot", AsyncMock(return_value=b"first"))
+    monkeypatch.setattr(arteta_render, "render_reply_bubble_fallback", lambda text: (b"first", None))
+    ctx = ToolContext(None, None, "owner", "group")
+
+    def write():
+        if producer == "render":
+            return render._write_artifact("render", b"first")
+        if producer == "screenshot":
+            return asyncio.run(link_analysis._write_snapshot_image({}, "https://public.example", ctx))
+        return asyncio.run(link_analysis._write_text_snapshot_image({}, "https://public.example", ctx))
+
+    path = Path(write())
+    path.write_bytes(b"owned by first request")
+    with pytest.raises(FileExistsError):
+        write()
+    assert path.read_bytes() == b"owned by first request"
+
+
+@pytest.mark.parametrize("bound", ["files", "bytes"])
+def test_continuation_user_quota_survives_new_context_and_leaves_other_users_capacity(tmp_path, monkeypatch, bound):
+    if bound == "files":
+        monkeypatch.setattr(artifacts, "MAX_USER_RENDER_CONTINUATION_FILES", 2)
+    else:
+        monkeypatch.setattr(artifacts, "MAX_USER_RENDER_CONTINUATION_STORAGE_BYTES", 8)
+    owner = ToolContext(None, None, "owner", "first", request_id="first")
+    first = artifacts.write_render_text_artifact(owner, "four", tmp_path)
+    second = artifacts.write_render_text_artifact(owner, "four", tmp_path / "link_snapshots")
+    repeated = ToolContext(None, None, "owner", "another-group", request_id="new")
+    with pytest.raises(OSError, match="user render continuation capacity"):
+        artifacts.write_render_text_artifact(repeated, "next", tmp_path)
+    other = ToolContext(None, None, "another-user", "first", request_id="new")
+    path = artifacts.write_render_text_artifact(other, "next", tmp_path)
+    assert artifacts.resolve_render_text_artifact(other, path).read_text() == "next"
+    assert Path(first).read_text() == Path(second).read_text() == "four"
+    artifacts.release_render_text_artifact(owner, first)
+    replacement = artifacts.write_render_text_artifact(repeated, "next", tmp_path)
+    assert artifacts.resolve_render_text_artifact(repeated, replacement) is not None
+
+
+@pytest.mark.parametrize("image_send", [False, True])
+@pytest.mark.parametrize("accepted", [False, True])
+def test_completed_sender_then_cancel_records_only_known_accepted_reply(image_send, accepted):
+    from plugins.arteta_reply_delivery import send_reply_parts
+
+    saved, memories, attempts = [], [], []
+    ctx = ToolContext(None, None, "owner", "group")
+    body = "actually accepted full answer"
+
+    async def history(text, timestamp):
+        saved.append(text)
+
+    async def memory(text):
+        memories.append(text)
+
+    async def main(record):
+        parent = asyncio.current_task()
+
+        async def send(payload):
+            attempts.append(payload)
+            parent.cancel()
+            return None if accepted else False
+
+        result = await send_reply_parts(send, send, image_bytes=b"png" if image_send else None,
+                                        continuation=None if image_send else body,
+                                        on_image_sent=lambda: record(body), on_text_sent=record)
+        return SimpleNamespace(delivery=result)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(arteta_chat_delivery.deliver_chat_reply(
+            ctx, body, [], [], main, AsyncMock(), AsyncMock(), lambda path: None,
+            lambda: True, history, memory,
+        ))
+    assert attempts == ([b"png"] if image_send else [body])
+    assert saved == memories == ([body] if accepted else [])
+
+
+@pytest.mark.parametrize("command", ["help", "refresh"])
+def test_actual_private_command_adapters_use_distinct_user_delivery_keys(command, monkeypatch):
+    from plugins.arteta_reply_delivery import finish_cream_reply
+
+    entered, release = {}, {}
+    messages, keys = [], []
+
+    async def render_reply(text):
+        return b"png", None
+
+    matcher = SimpleNamespace(finish=AsyncMock())
+
+    async def finish(selected, text, **kwargs):
+        keys.append(kwargs["group_id"])
+        user = kwargs["group_id"].split(":", 1)[1]
+
+        async def send(payload):
+            messages.append(user)
+            entered[user].set()
+            await release[user].wait()
+
+        return await finish_cream_reply(SimpleNamespace(send=send, finish=selected.finish), text, **kwargs)
+
+    monkeypatch.setattr(arteta_render, "render_cream_reply", render_reply)
+    shared = {"Bot": object, "MessageEvent": object, "finish_cream_reply": finish,
+              "is_bot_enabled": lambda: True, "is_muted": lambda group: False}
+    if command == "help":
+        shared.update(help_cmd=matcher, build_help_text=lambda: "help")
+        namespace = selected_functions("plugins/arteta_help.py", ["handle_help"], shared)
+        handler = namespace["handle_help"]
+    else:
+        shared.update(refresh_cmd=matcher, tactical_cache={}, fetch_global_intel=AsyncMock(return_value="news"))
+        namespace = selected_functions("plugins/arteta_chat.py", ["handle_refresh"], shared)
+        handler = namespace["handle_refresh"]
+
+    async def run():
+        for name in ("one", "two"):
+            entered[name], release[name] = asyncio.Event(), asyncio.Event()
+        tasks = [asyncio.create_task(handler(None, SimpleNamespace(get_user_id=lambda name=name: name)), name=name) for name in ("one", "two")]
+        try:
+            await asyncio.wait_for(asyncio.gather(*(event.wait() for event in entered.values())), .5)
+            assert set(messages) == {"one", "two"} and set(keys) == {"private:one", "private:two"}
+        finally:
+            for event in release.values():
+                event.set()
+            await asyncio.gather(*tasks)
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("structured", [False, True])
 def test_actual_snapshot_producer_reaches_executor_with_scoped_png_only(tmp_path, monkeypatch, structured):
     from plugins.arteta_agent import executor, registry

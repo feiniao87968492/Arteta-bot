@@ -26,7 +26,7 @@ def _write_artifact(prefix: str, content: bytes, extension: str = "png") -> str:
     os.makedirs(ARTIFACT_DIR, exist_ok=True)
     filename = "{0}_{1}.{2}".format(prefix, uuid.uuid4().hex, extension)
     path = os.path.join(ARTIFACT_DIR, filename)
-    with open(path, "wb") as fh:
+    with open(path, "xb") as fh:
         fh.write(content)
     return path
 

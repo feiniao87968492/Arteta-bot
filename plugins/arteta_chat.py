@@ -2308,7 +2308,7 @@ async def handle_refresh(bot: Bot, event: MessageEvent):
         f"最新截获数据：\n{intel}\n\n"
         f"[red]各位，保持专注，准备下一场硬仗！[/red]"
     )
-    await finish_cream_reply(refresh_cmd, reply, group_id=getattr(event, "group_id", "private"),
+    await finish_cream_reply(refresh_cmd, reply, group_id=getattr(event, "group_id", "private:" + event.get_user_id()),
                              can_send=lambda: is_bot_enabled() and not is_muted(str(getattr(event, "group_id", "private"))))
 
 @box_cmd.handle()

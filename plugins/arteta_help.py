@@ -39,5 +39,5 @@ def build_help_text() -> str:
 async def handle_help(bot: Bot, event: MessageEvent):
     help_text = build_help_text()
 
-    await finish_cream_reply(help_cmd, help_text, group_id=getattr(event, "group_id", "private"),
+    await finish_cream_reply(help_cmd, help_text, group_id=getattr(event, "group_id", "private:" + event.get_user_id()),
                              can_send=lambda: is_bot_enabled() and not is_muted(str(getattr(event, "group_id", "private"))))
