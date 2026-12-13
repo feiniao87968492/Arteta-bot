@@ -1,3 +1,5 @@
+import asyncio
+
 from ..context import ToolContext
 from ..registry import ToolSpec, ensure_tool
 
@@ -29,22 +31,23 @@ async def query_current_football_knowledge(
     from plugins.arteta_football_intelligence.query import query_current_football_knowledge as query_service
     from plugins.arteta_football_intelligence.query import result_to_json
 
-    store = FootballNewsSQLiteStore(DB_PATH)
-    store.initialize()
-    result = query_service(
-        store,
-        FootballKnowledgeQuery(
-            query=str(query or ""),
-            event_types=list(event_types or []),
-            teams=list(teams or []),
-            players=list(players or []),
-            competitions=list(competitions or []),
-            max_age_seconds=int(max_age_seconds or 0),
-            min_source_level=str(min_source_level or ""),
-            max_results=max(1, min(int(max_results or 6), 10)),
-        ),
+    request = FootballKnowledgeQuery(
+        query=str(query or ""),
+        event_types=list(event_types or []),
+        teams=list(teams or []),
+        players=list(players or []),
+        competitions=list(competitions or []),
+        max_age_seconds=int(max_age_seconds or 0),
+        min_source_level=str(min_source_level or ""),
+        max_results=max(1, min(int(max_results or 6), 10)),
     )
-    return result_to_json(result)
+
+    def read_knowledge():
+        store = FootballNewsSQLiteStore(DB_PATH)
+        store.initialize()
+        return result_to_json(query_service(store, request))
+
+    return await asyncio.get_running_loop().run_in_executor(None, read_knowledge)
 
 
 def register_tools() -> None:

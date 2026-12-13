@@ -68,6 +68,7 @@ def test_repeated_initialization_does_not_normalize_entire_fact_table(tmp_path):
         ensure_football_intelligence_schema(conn)
         ensure_football_intelligence_schema(conn)
         assert not any("UPDATE FOOTBALL_NEWS_ITEMS SET DIGEST_STATUS" in statement.upper() for statement in statements)
+        assert not any("BEGIN IMMEDIATE" in statement.upper() for statement in statements)
 
 
 def test_schema_migrates_legacy_table_idempotently(tmp_path):

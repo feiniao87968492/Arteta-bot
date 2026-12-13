@@ -990,3 +990,52 @@ def test_football_evidence_cannot_supply_executor_authority_or_confirmation(tmp_
     result = asyncio.run(executor.execute_tool_call_result(call, context))
     assert result.status == "permission_required" and effects == []
     assert context.is_admin is is_admin and not context.extra.get("confirmed_action_id")
+
+
+def test_migrated_read_does_not_wait_for_other_writer_and_agent_query_stays_offloop(tmp_path, monkeypatch):
+    from test_football_intelligence_write_through import make_context
+    from plugins.arteta_agent.tools.football_news import query_current_football_knowledge as tool_query
+    from plugins.arteta_football_intelligence.storage import FootballNewsSQLiteStore
+
+    module = load_module()
+    service = make_service(module, tmp_path)
+    monkeypatch.setitem(sys.modules, "plugins.arteta_football_news", SimpleNamespace(DB_PATH=service.sqlite_store.db_path))
+    entered, release = threading.Event(), threading.Event()
+    threads = []
+    original = FootballNewsSQLiteStore.initialize
+
+    def paused(store):
+        threads.append(threading.get_ident())
+        entered.set()
+        assert release.wait(5)
+        original(store)
+
+    writer = sqlite3.connect(service.sqlite_store.db_path)
+    writer.execute("BEGIN IMMEDIATE")
+    writer.execute("UPDATE football_news_items SET updated_at = 0")
+    monkeypatch.setattr(FootballNewsSQLiteStore, "initialize", paused)
+
+    async def invoke():
+        task = asyncio.create_task(tool_query(make_context(), query="Arsenal"))
+        try:
+            async def wait_started():
+                while not entered.is_set():
+                    await asyncio.sleep(0.001)
+
+            await asyncio.wait_for(wait_started(), 2)
+            assert threads and threads[0] != threading.get_ident()
+            ticks = []
+            for index in range(3):
+                ticks.append(index)
+                await asyncio.sleep(0)
+            assert ticks == [0, 1, 2]
+        finally:
+            release.set()
+        result = await asyncio.wait_for(task, 1)
+        assert json.loads(result)["status"] == "miss"
+
+    try:
+        asyncio.run(invoke())
+    finally:
+        writer.rollback()
+        writer.close()

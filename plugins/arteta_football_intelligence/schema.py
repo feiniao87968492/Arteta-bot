@@ -202,6 +202,19 @@ def _create_indexes(conn: sqlite3.Connection) -> None:
 
 
 def ensure_football_intelligence_schema(conn: sqlite3.Connection) -> None:
+    migration_table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'football_schema_migrations'",
+    ).fetchone()
+    if migration_table and conn.execute(
+        "SELECT 1 FROM football_schema_migrations WHERE version = ?", (MIGRATION_VERSION,),
+    ).fetchone():
+        triggers = conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name IN "
+            "('football_news_digest_status_insert', 'football_news_digest_status_update', "
+            "'football_news_dedupe_content', 'football_news_dedupe_content_update')",
+        ).fetchone()[0]
+        if triggers == 4:
+            return
     if not conn.in_transaction:
         conn.execute("BEGIN IMMEDIATE")
     _create_base_news_table(conn)
