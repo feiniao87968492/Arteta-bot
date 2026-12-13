@@ -19,9 +19,6 @@ CURRENT_INFORMATION_TOOLS = (
 )
 DIRECT_TECHNICAL_TOOLS = {
     "solve_science_question",
-    "solve_algorithm_problem",
-    "solve_code_question",
-    "solve_math_question",
 }
 
 

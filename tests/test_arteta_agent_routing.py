@@ -105,7 +105,7 @@ def test_routing_does_not_force_math_for_broad_numeric_phrases():
 
     for text in ["今天几号", "这个多少钱", "1-0"]:
         decision = route_message([{"role": "user", "content": text}], make_context())
-        assert "solve_math_question" not in [call.name for call in decision.required_tools]
+        assert "solve_science_question" not in [call.name for call in decision.required_tools]
 
 
 def test_routing_forces_math_for_explicit_equation():
@@ -114,8 +114,10 @@ def test_routing_forces_math_for_explicit_equation():
     decision = route_message([{"role": "user", "content": "求解 x^2-1=0"}], make_context())
 
     required = {call.name: call for call in decision.required_tools}
-    assert "solve_math_question" in required
-    assert json.loads(json.dumps(required["solve_math_question"].arguments, ensure_ascii=False))["question"] == "求解 x^2-1=0"
+    assert "solve_science_question" in required
+    assert json.loads(json.dumps(required["solve_science_question"].arguments, ensure_ascii=False)) == {
+        "question": "求解 x^2-1=0", "subject": "math",
+    }
 
 
 def test_plan_builder_routes_math_questions_as_direct_required_tool():
@@ -125,8 +127,8 @@ def test_plan_builder_routes_math_questions_as_direct_required_tool():
     decision = route_message([{"role": "user", "content": "求解 x^2-1=0"}], make_context())
     plan = build_plan(decision, make_context())
 
-    assert tool_names(plan) == ["solve_math_question"]
-    assert plan.required_tools[0].arguments == {"question": "求解 x^2-1=0"}
+    assert tool_names(plan) == ["solve_science_question"]
+    assert plan.required_tools[0].arguments == {"question": "求解 x^2-1=0", "subject": "math"}
     assert plan.constraints.get("execute_single_required_tool") is True
     assert plan.constraints.get("direct_tool_response") is True
 

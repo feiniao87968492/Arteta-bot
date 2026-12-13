@@ -2367,15 +2367,16 @@ def test_agent_loop_forces_math_tool_for_obvious_math_question(monkeypatch):
     clear_registry()
     trace = new_trace("agent_registry")
 
-    async def math_handler(ctx: ToolContext, question: str = ""):
+    async def math_handler(ctx: ToolContext, question: str = "", subject: str = "general"):
+        assert subject == "math"
         return "math solved: {0}".format(question)
 
     register_tool(ToolSpec(
-        name="solve_math_question",
+        name="solve_science_question",
         description="solve math",
         parameters={
             "type": "object",
-            "properties": {"question": {"type": "string"}},
+            "properties": {"question": {"type": "string"}, "subject": {"type": "string"}},
             "required": [],
         },
         handler=math_handler,
@@ -2400,7 +2401,7 @@ def test_agent_loop_forces_math_tool_for_obvious_math_question(monkeypatch):
 
     assert result.startswith("math solved:")
     assert "x^2 - 1 = 0" in result
-    assert trace["tools"][0]["name"] == "solve_math_question"
+    assert trace["tools"][0]["name"] == "solve_science_question"
     assert trace["tools"][0]["permission"] == "safe_write"
     assert trace["tools"][0]["status"] == "ok"
     assert llm_called is False
@@ -2813,7 +2814,7 @@ def test_agent_loop_does_not_expose_math_tool_for_scoreline_chat(monkeypatch):
         return "math solved: {0}".format(question)
 
     register_tool(ToolSpec(
-        name="solve_math_question",
+        name="solve_science_question",
         description="solve math",
         parameters={
             "type": "object",
@@ -2822,13 +2823,14 @@ def test_agent_loop_does_not_expose_math_tool_for_scoreline_chat(monkeypatch):
         },
         handler=math_handler,
         permission="safe_write",
+        category="science",
     ))
     llm_called = False
 
     async def fake_call(messages, model, api_key, api_url="", allowed_permissions=None, disabled_tools=None, temperature=0.9, request_timeout=80.0):
         nonlocal llm_called
         llm_called = True
-        assert "solve_math_question" in set(disabled_tools or [])
+        assert "solve_science_question" in set(disabled_tools or [])
         return {"role": "assistant", "content": "这是普通聊天，不是数学题。"}
 
     monkeypatch.setattr(planner, "call_llm_with_tools", fake_call)
@@ -4830,8 +4832,6 @@ def test_phase3_safe_write_tools_are_registered():
     tools = {tool.name: tool for tool in list_enabled_tools()}
     for expected in [
         "solve_science_question",
-        "solve_code_question",
-        "solve_math_question",
         "generate_today_group_summary",
         "render_markdown_to_image",
         "generate_image",
@@ -4871,8 +4871,8 @@ def test_phase3_science_tools_wrap_algo_llm(monkeypatch):
     ctx = make_context(image_analysis="diagram")
 
     result = asyncio.run(science.solve_science_question(ctx, question="why", subject="physics"))
-    code = asyncio.run(science.solve_code_question(ctx, question="binary search"))
-    math = asyncio.run(science.solve_math_question(ctx, question="integral"))
+    code = asyncio.run(science.solve_science_question(ctx, question="binary search", subject="code"))
+    math = asyncio.run(science.solve_science_question(ctx, question="integral", subject="math"))
 
     assert result == "solved"
     assert code == "solved"

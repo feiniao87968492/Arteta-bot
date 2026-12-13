@@ -22,12 +22,14 @@
 
 ## 2. Agent 科学工具路由
 
-Agent 模式下的科学工具由 `plugins/arteta_agent/planner.py` 做前置路由。这里分成两层：
+Agent 模式下的科学工具由 `routing/contextual_tools.py` 统一识别学科，`routing/heuristic_router.py` 和 `planning/plan_builder.py` 构建计划。这里分成两层：
 
-1. **高置信强制调用**：只有明确出现算法、代码、物理、数学题意图，或高置信数学符号时，才直接强制调用 `solve_algorithm_problem` / `solve_code_question` / `solve_science_question` / `solve_math_question`，并把工具调用写入 trace。
-2. **本轮 schema 隐藏**：如果当前消息没有技术题上下文，planner 会把上述科学工具从本轮 LLM 可见工具 schema 中排除，避免模型把普通聊天误调成解题工具。
+1. **高置信强制调用**：明确出现理科、算法、代码、物理、数学题意图，或高置信数学符号时，统一调用 `solve_science_question(question, subject, language)`，`subject` 限定为 `general/physics/math/algorithm/code`，`language` 可选，并把工具调用写入 trace。
+2. **本轮 schema 隐藏**：如果当前消息没有技术题上下文，planner 会把该工具从本轮 LLM 可见工具 schema 中排除，避免模型把普通聊天误调成解题工具。
 
-比分式短语需要特别注意：`1-0`、`2:1`、`3比0` 这类文本在没有“求解、计算、题目、证明、方程”等技术上下文时，按普通聊天或足球比分处理，不应触发 `solve_math_question`。如果用户明确说“计算 1-0 等于多少”或“这道题 1-0 怎么算”，才允许进入数学工具。
+比分式短语需要特别注意：`1-0`、`2:1`、`3比0` 这类文本在没有“求解、计算、证明、方程”等技术上下文时，按普通聊天或足球比分处理，不应触发或暴露 `solve_science_question`。“这题/这道题/题目”本身不是解题请求，泛指题目还需“怎么解/怎么做”等明确意图；`$100 和 $200` 等多金额聊天也不应当作公式。明确说“计算 1-0 等于多少”、“计算 2^3”或“计算 x+1”仍进入数学工具，真正的 LaTeX 定界符继续支持。
+
+`/算法` 及其命令别名继续通过未注册的 `solve_algorithm_problem` 适配函数委托同一实现；该函数不出现在模型工具 schema 中。收敛范围和验证见 [任务 03 说明](simplification-03-science.md)。
 
 相关回归：
 
