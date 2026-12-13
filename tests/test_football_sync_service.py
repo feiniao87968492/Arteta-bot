@@ -8,6 +8,8 @@ import pytest
 
 from test_arteta_football_news import FakeFootballNewsCollection, load_module
 from plugins.arteta_football_intelligence.scheduler import register_scheduled_jobs
+from plugins.arteta_football_intelligence.ingestion import FootballIngestionService
+from plugins.arteta_football_intelligence.vector_index import StoredFootballNewsItem, build_item_document
 
 
 NOW = int(time.time())
@@ -76,6 +78,7 @@ def test_football_sync_help_and_user_docs_describe_admin_surface():
 def test_rejected_canonical_maintenance_command_does_not_open_stores(monkeypatch):
     module = load_module()
     monkeypatch.setattr(module, "get_default_sync_service", lambda: pytest.fail("invalid command opened stores"))
+    monkeypatch.setattr(module, "get_default_sqlite_store", lambda: pytest.fail("invalid command opened SQLite"))
     asyncio.run(module.handle_football_maintenance(None, event(module.ADMIN_QQ), args("delete all")))
     assert "用法" in module.football_maintenance_cmd.messages[0]
 
@@ -147,6 +150,7 @@ def test_maintenance_rejects_non_admin_before_any_store_access(monkeypatch, acti
 def test_maintenance_rejects_unknown_or_extra_arguments_before_store_access(monkeypatch, action):
     module = load_module()
     monkeypatch.setattr(module, "get_default_sync_service", lambda: pytest.fail("invalid action opened stores"))
+    monkeypatch.setattr(module, "get_default_sqlite_store", lambda: pytest.fail("invalid action opened SQLite"))
     with pytest.raises(ValueError, match="用法"):
         asyncio.run(module.run_football_maintenance(action, module.ADMIN_QQ))
 
@@ -342,6 +346,77 @@ def test_digest_failure_keeps_news_and_reports_partial_result(tmp_path):
     assert "总览写入失败" in module.format_sync_result(result)
 
 
+@pytest.mark.parametrize("failure_stage", ["before_vector", "after_vector", "sqlite_ack"])
+def test_pending_digest_is_reconstructed_after_restart_without_new_items(tmp_path, failure_stage):
+    module = load_module()
+    service = make_service(module, tmp_path)
+    collection = service.chroma_store.collection
+    add_digest = service.chroma_store.add_digest
+
+    def failed_digest(items, fetched_at):
+        if failure_stage == "after_vector":
+            add_digest(items, fetched_at)
+        raise RuntimeError("digest not acknowledged")
+
+    if failure_stage == "sqlite_ack":
+        service.sqlite_store.mark_digest_written = lambda ids: (_ for _ in ()).throw(RuntimeError("SQLite digest ack failed"))
+    else:
+        service.chroma_store.add_digest = failed_digest
+    first = asyncio.run(service.run_sync(now=NOW))
+    assert first.run.status == "partial" and first.digest_warning
+    pending = service.sqlite_store.list_pending_digest_items()
+    assert len(pending) == 1 and pending[0]["index_status"] == "ready"
+    original_row = pending[0]
+
+    restarted_store = module.FootballNewsSQLiteStore(service.sqlite_store.db_path)
+    restarted_store.initialize()
+    restarted_chroma = module.FootballNewsChromaStore(collection=collection)
+    restarted = module.build_sync_service([SOURCE], restarted_store, restarted_chroma, fetch_news)
+    retried = asyncio.run(restarted.run_sync(now=NOW + 60))
+    assert retried.run.status == "success" and retried.digest_written
+    assert retried.inserted_items == 0 and retried.duplicate_items == 1
+    assert restarted_store.list_pending_digest_items() == []
+    row = restarted_store.list_recent_items(90, now=NOW + 60)[0]
+    assert row["chroma_id"] == original_row["chroma_id"]
+    assert row["fetched_at"] == original_row["fetched_at"]
+    assert row["digest_status"] == "written"
+    digests = [item for item in collection.added if item["metadata"]["kind"] == "daily_digest"]
+    assert len(digests) == 1
+    assert "阿森纳继续追逐英超冠军" in digests[0]["document"]
+    assert digests[0]["metadata"]["fetched_at"] == NOW
+    assert not asyncio.run(restarted.run_sync(now=NOW + 120)).digest_written
+    assert len([item for item in collection.added if item["metadata"]["kind"] == "daily_digest"]) == 1
+
+
+def test_digest_retry_does_not_recreate_expired_content_when_cleanup_marking_fails(tmp_path):
+    module = load_module()
+    service = make_service(module, tmp_path)
+    old_time = NOW - 91 * 86400
+    old = module.NewsItem("expired digest", "https://example.com/old", "source", "other", "", old_time, old_time).with_hash()
+    service.sqlite_store.insert_item(old, "expired-id")
+    service.sqlite_store.mark_indexes_for_cleanup = lambda ids: (_ for _ in ()).throw(RuntimeError("cleanup marking failed"))
+    result = asyncio.run(service.run_sync(now=NOW))
+    assert result.cleanup_warning
+    digests = [item for item in service.chroma_store.collection.added if item["metadata"]["kind"] == "daily_digest"]
+    assert len(digests) == 1
+    assert "expired digest" not in digests[0]["document"]
+
+
+@pytest.mark.parametrize("action", ["retry", "rebuild"])
+def test_maintenance_marks_old_failed_rows_cleanup_pending_without_restoring_vectors(tmp_path, action):
+    module = load_module()
+    service = make_service(module, tmp_path)
+    old_time = NOW - 91 * 86400
+    old = module.NewsItem("legacy expired failure", "https://example.com/old", "source", "other", "", old_time, old_time).with_hash()
+    assert service.sqlite_store.insert_pending_item(old, "old-id")
+    service.sqlite_store.mark_index_status("old-id", "failed")
+    result = asyncio.run(service.maintain_index(action))
+    assert result["attempted"] == 0
+    assert service.sqlite_store.count_items_by_index_status("cleanup_pending") == 1
+    assert not service.chroma_store.contains_item("old-id")
+    assert service.sqlite_store.count_news_items() == 1
+
+
 def test_cleanup_vector_failure_keeps_expired_sqlite_for_retry(tmp_path):
     module = load_module()
     service = make_service(module, tmp_path)
@@ -422,10 +497,10 @@ def test_uninitialized_chroma_keeps_expired_sqlite_rows_for_cleanup_retry(tmp_pa
     result = asyncio.run(service.run_sync(now=NOW))
     assert result.cleanup_warning
     assert service.sqlite_store.count_news_items() == 2
-    assert service.sqlite_store.list_recent_items(365, now=NOW)[0]["index_status"] == "failed"
+    assert service.sqlite_store.count_items_by_index_status("cleanup_pending") == 1
 
 
-def test_sqlite_cleanup_failure_marks_retained_rows_repairable(tmp_path):
+def test_sqlite_cleanup_failure_keeps_expired_vector_out_of_index_retry(tmp_path):
     module = load_module()
     service = make_service(module, tmp_path)
     old_time = NOW - 91 * 86400
@@ -443,10 +518,12 @@ def test_sqlite_cleanup_failure_marks_retained_rows_repairable(tmp_path):
     service.sqlite_store.delete_older_than = fail_once
     first = asyncio.run(service.run_sync(now=NOW))
     assert first.cleanup_warning
-    assert service.sqlite_store.count_items_by_index_status("failed") == 1
+    assert service.sqlite_store.count_items_by_index_status("cleanup_pending") == 1
     assert not any(item["id"] == "expired-id" for item in collection.added)
-    assert asyncio.run(service.maintain_index("retry"))["repaired"] == 1
-    assert any(item["id"] == "expired-id" for item in collection.added)
+    assert asyncio.run(service.maintain_index("retry"))["attempted"] == 0
+    assert not any(item["id"] == "expired-id" for item in collection.added)
+    assert asyncio.run(service.maintain_index("rebuild"))["rebuilt"] == 1
+    assert not any(item["id"] == "expired-id" for item in collection.added)
     second = asyncio.run(service.run_sync(now=NOW + 60))
     assert second.cleanup_deleted == 1
     assert service.sqlite_store.count_news_items() == 1
@@ -486,8 +563,13 @@ def test_retry_reconciles_partial_vector_persistence_without_duplicate_add(tmp_p
     assert collection.add_calls == calls
     assert service.sqlite_store.list_recent_items(90, now=NOW)[0]["index_status"] == "ready"
     assert chroma.contains_item(row["chroma_id"])
+    expected = dict(collection.added[0], metadata=dict(collection.added[0]["metadata"]))
+    collection.added[0]["document"] = "stale document"
+    collection.added[0]["metadata"] = {"kind": "item", "source": "stale source", "fetched_at": 1}
     assert asyncio.run(service.maintain_index("rebuild"))["rebuilt"] == 1
     assert len(collection.added) == 1
+    assert collection.added[0] == expected
+    assert collection.added[0]["document"] == build_item_document(StoredFootballNewsItem(row))
 
 
 def test_incomplete_vector_deletion_keeps_recovery_rows(tmp_path):
@@ -503,7 +585,7 @@ def test_incomplete_vector_deletion_keeps_recovery_rows(tmp_path):
     assert result.cleanup_warning
     assert "incomplete" in result.cleanup_warning
     assert service.sqlite_store.count_news_items() == 2
-    assert service.sqlite_store.count_items_by_index_status("failed") == 1
+    assert service.sqlite_store.count_items_by_index_status("cleanup_pending") == 1
 
 
 @pytest.mark.parametrize("index_status", ["pending", "failed"])
@@ -519,6 +601,44 @@ def test_duplicate_index_status_uses_existing_row_id_not_rediscovery_time(tmp_pa
     assert duplicate.duplicate_items == 1
     assert duplicate.failed_index_items == 1
     assert service.sqlite_store.count_news_items() == 1
+    rediscovered = service.sqlite_store.list_recent_items(90, now=NOW + 60)[0]
+    assert rediscovered["chroma_id"] == row["chroma_id"]
+    assert rediscovered["fetched_at"] == row["fetched_at"]
+    assert rediscovered["url"] == row["url"]
+    assert rediscovered["content_hash"] == row["content_hash"]
+    assert rediscovered["title"] == row["title"]
+
+
+@pytest.mark.parametrize("failed_row", ["first-id", "second-id"])
+def test_url_hash_identity_conflict_does_not_hide_either_row_index_failure(tmp_path, failed_row):
+    module = load_module()
+    service = make_service(module, tmp_path)
+    first = module.NewsItem("same hash", "https://example.com/one", "source", "other", "", NOW, NOW).with_hash()
+    second = module.NewsItem("second", "https://example.com/two", "source", "other", "", NOW, NOW).with_hash()
+    assert service.sqlite_store.insert_item(first, "first-id")
+    assert service.sqlite_store.insert_item(second, "second-id")
+    service.sqlite_store.mark_index_status(failed_row, "failed")
+    before = service.sqlite_store.list_recent_items(90, now=NOW)
+    conflict = module.NewsItem("same hash", "https://example.com/two", "source", "other", "", NOW + 60, NOW + 60).with_hash()
+    ingested = FootballIngestionService(service.sqlite_store, service.chroma_store).ingest_item(conflict)
+    assert ingested.duplicate and not ingested.inserted
+    assert ingested.index_status == "conflict"
+    assert ingested.chroma_id == ""
+    assert "first-id" in ingested.error_summary and "second-id" in ingested.error_summary
+    assert service.sqlite_store.list_recent_items(90, now=NOW) == before
+
+    async def conflicting_discover(*args):
+        return [conflict]
+
+    service.discover = conflicting_discover
+    result = asyncio.run(service.run_sync(now=NOW + 60))
+    assert result.run.status == "partial"
+    assert result.failed_index_items == 1 and result.duplicate_items == 1
+    assert "distinct stored rows" in result.run.error_summary
+    after = service.sqlite_store.list_recent_items(90, now=NOW + 60)
+    assert [{key: value for key, value in row.items() if key != "digest_status"} for row in after] == [
+        {key: value for key, value in row.items() if key != "digest_status"} for row in before
+    ]
 
 
 def test_unexpected_ingestion_error_returns_audited_failed_run(tmp_path):

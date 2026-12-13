@@ -23,6 +23,7 @@ FOOTBALL_NEWS_NEW_COLUMNS = [
     ("evidence_urls_json", "TEXT DEFAULT '[]'"),
     ("updated_at", "INTEGER DEFAULT 0"),
     ("index_status", "TEXT DEFAULT 'pending'"),
+    ("digest_status", "TEXT DEFAULT 'pending'"),
 ]
 
 

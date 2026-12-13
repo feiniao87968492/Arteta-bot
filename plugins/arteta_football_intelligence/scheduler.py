@@ -23,6 +23,7 @@ def format_sync_status(sqlite_store) -> str:
         "失败来源数：%s" % int(latest.get("failed_source_count") or 0),
         "待索引：%s" % sqlite_store.count_items_by_index_status("pending"),
         "索引失败：%s" % sqlite_store.count_items_by_index_status("failed"),
+        "待过期清理：%s" % sqlite_store.count_items_by_index_status("cleanup_pending"),
         "当前数据库记录数：%s" % sqlite_store.count_news_items(),
     ]
     if latest.get("error_summary"):

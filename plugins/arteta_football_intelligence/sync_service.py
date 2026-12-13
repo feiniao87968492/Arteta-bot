@@ -8,7 +8,7 @@ from typing import Optional
 
 from .ingestion import FootballIngestionService
 from .models import FootballSyncRun
-from .vector_index import rebuild_index_from_sqlite, repair_pending_indexes
+from .vector_index import StoredFootballNewsItem, rebuild_index_from_sqlite, repair_pending_indexes
 
 
 logger = logging.getLogger(__name__)
@@ -50,6 +50,9 @@ class FootballSyncService(object):
         if self._lock.locked():
             return None
         async with self._lock:
+            if self.retention_days is not None:
+                expired = self.sqlite_store.list_expired_chroma_ids(self.retention_days)
+                self.sqlite_store.mark_indexes_for_cleanup(expired)
             if action == "retry":
                 return repair_pending_indexes(self.sqlite_store, self.chroma_store)
             return rebuild_index_from_sqlite(self.sqlite_store, self.chroma_store)
@@ -95,34 +98,30 @@ class FootballSyncService(object):
                 selected = self.select_items(items) if self.select_items else items
                 result.fetched_items = len(selected)
                 ingestion = FootballIngestionService(self.sqlite_store, self.chroma_store)
-                indexed_items = []
                 for item in selected:
                     ingested = ingestion.ingest_item(item)
                     if ingested.duplicate:
                         result.duplicate_items += 1
                         if ingested.index_status != "ready":
                             result.failed_index_items += 1
-                            self._record_error(run, "index", "duplicate item remains %s" % ingested.index_status)
+                            self._record_error(run, "index", ingested.error_summary or "duplicate item remains %s" % ingested.index_status)
                     elif ingested.inserted:
                         result.inserted_items += 1
-                        if ingested.index_status == "ready":
-                            indexed_items.append(item)
-                        else:
+                        if ingested.index_status != "ready":
                             result.failed_index_items += 1
                             self._record_error(run, "index", ingested.error_summary)
-                if self.write_digest and indexed_items:
-                    try:
-                        self.chroma_store.add_digest(indexed_items, started_at)
-                        result.digest_written = True
-                    except Exception as exc:
-                        result.digest_warning = "%s: %s" % (type(exc).__name__, exc)
-                        self._record_error(run, "digest", exc)
                 if self.retention_days is not None:
                     try:
                         result.cleanup_deleted = self._cleanup_expired(started_at)
                     except Exception as exc:
                         result.cleanup_warning = "%s: %s" % (type(exc).__name__, exc)
                         self._record_error(run, "cleanup", exc)
+                if self.write_digest:
+                    try:
+                        self._write_pending_digests(result, started_at)
+                    except Exception as exc:
+                        result.digest_warning = "%s: %s" % (type(exc).__name__, exc)
+                        self._record_error(run, "digest", exc)
                 run.status = "success" if result.sources_succeeded else "failed"
                 if result.failed_index_items or result.digest_warning or result.cleanup_warning:
                     run.status = "partial" if result.sources_succeeded else "failed"
@@ -148,11 +147,21 @@ class FootballSyncService(object):
         expired_ids = self.sqlite_store.list_expired_chroma_ids(self.retention_days, now=started_at)
         if not expired_ids:
             return 0
-        self.sqlite_store.mark_indexes_failed(expired_ids)
+        self.sqlite_store.mark_indexes_for_cleanup(expired_ids)
         self.chroma_store.delete_ids(expired_ids)
         return len(self.sqlite_store.delete_older_than(
             self.retention_days, now=started_at, chroma_ids=expired_ids,
         ))
+
+    def _write_pending_digests(self, result, started_at):
+        batches = {}
+        cutoff = started_at - int(self.retention_days) * 86400 if self.retention_days is not None else None
+        for row in self.sqlite_store.list_pending_digest_items(min_fetched_at=cutoff):
+            batches.setdefault(int(row["fetched_at"]), []).append(row)
+        for fetched_at, rows in batches.items():
+            self.chroma_store.add_digest([StoredFootballNewsItem(row) for row in rows], fetched_at)
+            self.sqlite_store.mark_digest_written([str(row["chroma_id"]) for row in rows])
+            result.digest_written = True
 
     def _record_error(self, run, stage, error):
         message = "%s: %s" % (stage, error)

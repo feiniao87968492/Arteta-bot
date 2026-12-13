@@ -37,10 +37,10 @@ class RecordingChromaStore(object):
         return "ok"
 
 
-def _candidate(title="Arsenal confirm Saka injury update"):
+def _candidate(title="Arsenal confirm Saka injury update", url="https://www.arsenal.com/news/saka-update"):
     return RawFootballCandidate(
         title=title,
-        url="https://www.arsenal.com/news/saka-update",
+        url=url,
         source_name="Arsenal",
         source_key="official",
         snippet="Bukayo Saka returned to training after injury.",
@@ -137,13 +137,18 @@ def test_orchestrator_returns_failed_run_on_processing_error(tmp_path, monkeypat
 @pytest.mark.parametrize("maximum", [1, 3, 7, 22])
 def test_global_candidate_cap_bounds_source_query_cross_product(tmp_path, monkeypatch, maximum):
     monkeypatch.setenv("ARTETA_FOOTBALL_SYNC_MAX_CANDIDATES", str(maximum))
-    sources = [StaticSource("official", [_candidate(str(index)) for index in range(50)]) for source_number in range(3)]
+    sources = [StaticSource("official", [
+        _candidate(str(index), "https://www.arsenal.com/news/%s-%s" % (source_number, index))
+        for index in range(50)
+    ]) for source_number in range(3)]
     orchestrator, store = _orchestrator(tmp_path, sources)
     result = asyncio.run(orchestrator.run_sync("deep", now=1780000000))
     assert result.status == "success"
-    assert result.fetched_count <= maximum
+    assert result.fetched_count == maximum
     requests = [request for source in sources for request in source.requests]
     assert requests
     assert all(0 < request.max_candidates <= min(20, maximum) for request in requests)
     assert sum(request.max_candidates for request in requests) <= maximum
-    assert store.count_news_items() <= maximum
+    assert store.count_news_items() == maximum
+    assert result.inserted_count == maximum
+    assert len(orchestrator.chroma_store.items) == maximum

@@ -132,7 +132,7 @@ Python 3.8 AST 检查覆盖本轮所有修改的 Python 文件及整个 football
 本机 ChromaDB 1.5.9 的实际本地实验显示：重复 ID 的 add 静默保留原文，而不是覆盖或统一抛错。恢复不能依赖某种重复写入异常。retry 先通过 get 检查确定性 ID，已存在则协调 SQLite 为 ready；rebuild 对存在 ID 使用 update，否则 add。测试同时覆盖重复 add 忽略/拒绝两种后端语义，以及部分写入后抛错。StoredFootballNewsItem 保留原 SQLite chroma_id，修复不生成新的历史 ID。
 
 - 未初始化或删除后仍有对应向量时，delete_ids 报错，不删除 SQLite 恢复行。
-- 过期行在向量删除前先持久化 failed 状态；任何删除阶段失败或中断后，常规 retry 都能重新检查/修复，不依赖额外 rebuild。最终仅删除本轮已确认向量删除的那些过期 SQLite ID。
+- 过期行在向量删除前先持久化独立的 `cleanup_pending` 状态；删除失败或中断后，下一轮同步重试清理。retry/rebuild 跳过该状态，不能复活已过期且删除成功的向量；维护前也会标记旧版遗留的过期 failed 行。最终仅删除本轮已确认向量删除的过期 SQLite ID。
 - rediscovery 去重读取原行真实 index_status，pending/failed 不再被算成全成功，返回 partial 和索引失败计数。URL/内容哈希、原文和旧 ID 不变。
 
 ### 文档与并发任务
@@ -155,3 +155,26 @@ git -c core.whitespace=cr-at-eol diff --check: passed
 ```
 
 上述检查覆盖当前修改源码；AST 不等同于完整 Python 3.8 依赖环境。未运行已知不相关的全量 memory/render stub 失败；初始独立 chat 测试的 stub 限制仍按上文单独记录，不将它们算作本轮通过。
+
+## 第二轮当前 head 复审（七项）
+
+- 清理与索引失败不再共用 `failed`。过期行是 `cleanup_pending`，保留 SQLite 作为删除重试凭据，但不进入 retry/rebuild；向量删除成功、SQLite 删除失败时也不会被维护复活。status 单独显示待过期清理数。
+- URL 与 content hash 分别命中不同历史行时，显式返回 `conflict`、不返回任一行作为结果 ID，任务计入索引问题并为 partial。两行、原 ID、原时间和既有索引状态均不改；不做未经确认的数据合并。
+- 添加 `digest_status` 列，沿用现有按缺失列执行 ALTER 的幂等迁移，不重写旧数据。新旧行默认 pending；只有 ready 且未过保留期的事实参与总览。每轮最多读取 100 条待总览事实、按原 fetched_at 分批重建，成功后标为 written；其余保留待后续同步。没有新增独立配置或 JSON 状态。
+- 总览 ID 仍由原 fetched_at 和内容哈希确定；写入前检查该 ID，避免向量已落盘但响应/SQLite 确认失败后的重复添加。重启或只有重复新闻的下一轮也会重试 pending 总览；旧记录可能有限地回补总览，但不改新闻原文/ID/时间。清理标记失败时仍按时间排除过期总览。
+- 测试现在要求限额 1/3/7/22 均实际抓取、入库并索引到限额；rebuild 前主动污染现有向量的 document/metadata，之后精确核对恢复内容；fake update 拒绝缺失 ID。非法维护测试同时拦截 SQLite 与服务 getter，rediscovery 精确核对原 chroma_id/fetched_at 等事实字段。
+
+增加总览写前、向量写后、SQLite ack 失败三条重启恢复测试、过期内容不进入总览测试、两种冲突方向和旧版过期失败行维护测试。仅使用临时 SQLite/fake collection，无运行时数据、QQ 或 ECS 变更。本轮实际结果由更新后的 result-04.json 记录；上文 88/120 是上一提交证据，不代表新 head。
+
+第二轮实际验证：
+
+```text
+python -m pytest tests/test_football_sync_service.py tests/test_arteta_football_news.py tests/test_football_intelligence_orchestrator.py tests/test_football_intelligence_storage.py tests/test_football_intelligence_ingestion.py tests/test_football_intelligence_sources.py tests/test_football_intelligence_schema.py tests/test_arteta_help.py -q
+98 passed in 12.70s
+
+python -m pytest tests -q -k "football_intelligence or football_sync_service or arteta_football_news"
+128 passed in 16.71s
+
+Python 3.8 AST + annotation check: 33 files passed
+git -c core.whitespace=cr-at-eol diff --check: passed
+```

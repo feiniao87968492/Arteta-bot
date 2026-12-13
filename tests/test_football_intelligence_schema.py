@@ -72,8 +72,14 @@ def test_schema_migrates_legacy_table_idempotently(tmp_path):
         ensure_football_intelligence_schema(conn)
         ensure_football_intelligence_schema(conn)
 
-        row = conn.execute("SELECT title, event_type, source_level, index_status FROM football_news_items").fetchone()
-        assert row == ("Old item", "other", "unknown", "pending")
+        row = conn.execute("SELECT title, event_type, source_level, index_status, digest_status, chroma_id, fetched_at FROM football_news_items").fetchone()
+        assert row == ("Old item", "other", "unknown", "pending", "pending", "old-chroma", 200)
+        conn.execute("UPDATE football_news_items SET digest_status = 'written', index_status = 'cleanup_pending'")
+        conn.commit()
+        ensure_football_intelligence_schema(conn)
+        assert conn.execute("SELECT digest_status, index_status, chroma_id, fetched_at FROM football_news_items").fetchone() == (
+            "written", "cleanup_pending", "old-chroma", 200,
+        )
         assert "idx_football_news_event_time" in _indexes(conn)
         assert "idx_football_news_source_level" in _indexes(conn)
         migration_rows = conn.execute(

@@ -8,6 +8,7 @@ from .entities import extract_entities
 from .models import FootballNewsItem
 from .normalize import normalize_published_time, normalize_url
 from .source_ranking import confidence_for_source, source_level_for_url
+from .storage import DuplicateIdentityConflict
 from .vector_index import build_item_chroma_id
 
 
@@ -76,7 +77,13 @@ class FootballIngestionService(object):
         chroma_id = build_item_chroma_id(item)
         inserted = self.sqlite_store.insert_pending_item(item, chroma_id)
         if not inserted:
-            existing = self.sqlite_store.find_existing_item(item)
+            try:
+                existing = self.sqlite_store.find_existing_item(item)
+            except DuplicateIdentityConflict as exc:
+                return IngestionResult(
+                    inserted=False, duplicate=True, index_status="conflict",
+                    error_summary=str(exc),
+                )
             return IngestionResult(
                 inserted=False, duplicate=True,
                 chroma_id=str(existing.get("chroma_id") or chroma_id) if existing else chroma_id,

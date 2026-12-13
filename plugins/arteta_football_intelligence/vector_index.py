@@ -154,6 +154,8 @@ class FootballNewsChromaStore(object):
             for item in items
         ]).encode("utf-8")).hexdigest()
         chroma_id = "football_news_digest_%s_%s" % (int(fetched_at), digest_hash[:12])
+        if self.contains_item(chroma_id):
+            return chroma_id
         self.collection.add(
             documents=[build_digest_document(items, fetched_at)],
             metadatas=[{
@@ -259,6 +261,8 @@ def rebuild_index_from_sqlite(sqlite_store, chroma_store, days: int = 3650, now:
     rebuilt = 0
     failed = 0
     for row in rows:
+        if row.get("index_status") == "cleanup_pending":
+            continue
         attempted += 1
         item = StoredFootballNewsItem(row)
         chroma_id = str(row.get("chroma_id") or build_item_chroma_id(item))

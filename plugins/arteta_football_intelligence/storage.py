@@ -11,6 +11,10 @@ from .models import FootballSyncRun
 from .schema import ensure_football_intelligence_schema
 
 
+class DuplicateIdentityConflict(ValueError):
+    pass
+
+
 def normalize_title(title: str) -> str:
     text = html.unescape(title or "")
     text = re.sub(r"<[^>]+>", "", text)
@@ -124,23 +128,51 @@ class FootballNewsSQLiteStore(object):
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         try:
-            row = conn.execute(
-                "SELECT * FROM football_news_items WHERE url = ? OR content_hash = ? ORDER BY id LIMIT 1",
+            rows = conn.execute(
+                "SELECT * FROM football_news_items WHERE url = ? OR content_hash = ? ORDER BY id",
                 (
                     str(getattr(hashed, "url", "") or getattr(hashed, "canonical_url", "") or ""),
                     str(getattr(hashed, "content_hash", "") or ""),
                 ),
-            ).fetchone()
-            return dict(row) if row is not None else None
+            ).fetchall()
+            if len(rows) > 1:
+                raise DuplicateIdentityConflict("URL/content hash match distinct stored rows: %s" % ", ".join(
+                    str(row["chroma_id"]) for row in rows
+                ))
+            return dict(rows[0]) if rows else None
         finally:
             conn.close()
 
-    def mark_indexes_failed(self, chroma_ids: List[str]) -> None:
+    def mark_indexes_for_cleanup(self, chroma_ids: List[str]) -> None:
         conn = sqlite3.connect(self.db_path)
         try:
             conn.executemany(
-                "UPDATE football_news_items SET index_status = 'failed', updated_at = ? WHERE chroma_id = ?",
+                "UPDATE football_news_items SET index_status = 'cleanup_pending', updated_at = ? WHERE chroma_id = ?",
                 [(int(time.time()), str(chroma_id)) for chroma_id in chroma_ids],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def list_pending_digest_items(self, limit: int = 100, min_fetched_at: Optional[int] = None) -> List[Dict[str, object]]:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute(
+                "SELECT * FROM football_news_items WHERE digest_status = 'pending' AND index_status = 'ready' "
+                "AND (? IS NULL OR fetched_at >= ?) ORDER BY fetched_at, id LIMIT ?",
+                (min_fetched_at, min_fetched_at, max(1, int(limit))),
+            ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+    def mark_digest_written(self, chroma_ids: List[str]) -> None:
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.executemany(
+                "UPDATE football_news_items SET digest_status = 'written' WHERE chroma_id = ?",
+                [(str(chroma_id),) for chroma_id in chroma_ids],
             )
             conn.commit()
         finally:

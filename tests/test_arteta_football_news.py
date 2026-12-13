@@ -222,9 +222,9 @@ class FakeFootballNewsCollection(object):
 
     def update(self, ids, documents, metadatas):
         for doc_id, document, metadata in zip(ids, documents, metadatas):
-            for item in self.added:
-                if item["id"] == doc_id:
-                    item.update(document=document, metadata=metadata)
+            matching = [item for item in self.added if item["id"] == doc_id]
+            assert len(matching) == 1, "update must target exactly one existing vector"
+            matching[0].update(document=document, metadata=metadata)
 
     def query(self, query_texts, n_results, where=None):
         docs = []
