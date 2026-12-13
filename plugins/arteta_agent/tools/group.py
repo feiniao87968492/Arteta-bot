@@ -9,6 +9,8 @@ def _get_arteta_chat():
 
 
 def find_recent_messages_by_alias(ctx: ToolContext, query: str = "", limit: int = 3) -> str:
+    if ctx.capabilities is not None:
+        return "[PermissionDenied] Live group messages are unavailable in simulation."
     query_text = str(query or ctx.raw_message or "").strip()
     rows = _get_arteta_chat().find_recent_messages_by_alias(ctx.group_id, query_text, limit=limit)
     if not rows:

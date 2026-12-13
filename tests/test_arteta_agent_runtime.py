@@ -651,7 +651,7 @@ def test_planner_uses_structured_agent_request_for_service_entrypoint():
 
     assert hasattr(service, "AgentRequest")
     assert hasattr(service, "run_agent_request")
-    assert "AgentRequest(" in source
+    assert "build_agent_request(" in source
     assert "return await run_agent_request(" in source
     assert "run_legacy_agent_loop(" not in source
 

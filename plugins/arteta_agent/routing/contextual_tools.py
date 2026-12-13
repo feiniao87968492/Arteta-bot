@@ -278,6 +278,13 @@ def science_subject_for_text(text: str) -> str:
     if not text:
         return ""
     lower = text.lower()
+    command = re.match(r"^/?(算法题|算法|代码|leetcode|战术演练|amath|物理|数学|计算)(?:\s|$)", lower.strip())
+    if command:
+        return {
+            "算法题": "algorithm", "算法": "algorithm", "代码": "code",
+            "leetcode": "algorithm", "战术演练": "algorithm", "amath": "math",
+            "物理": "physics", "数学": "math", "计算": "math",
+        }[command.group(1)]
     if any(marker in lower for marker in ALGORITHM_MARKERS):
         return "algorithm"
     if any(marker in lower for marker in CODE_MARKERS):

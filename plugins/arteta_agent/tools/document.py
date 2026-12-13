@@ -157,6 +157,8 @@ def _current_document(ctx: ToolContext, document_index: int = 0) -> Optional[dic
 
 
 async def read_document(ctx: ToolContext, url: str = "", document_index: int = 0, max_chars: int = MAX_DOCUMENT_CHARS) -> str:
+    if ctx.capabilities is not None and ctx.capabilities.readonly:
+        return "[PermissionDenied] Document artifact writes are unavailable in readonly simulation."
     selected = None
     safe_url = _safe_url(url)
     if safe_url:

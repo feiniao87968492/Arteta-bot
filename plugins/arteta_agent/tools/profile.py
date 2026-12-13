@@ -26,11 +26,15 @@ def _format_profile(profile: dict) -> str:
 
 
 async def get_user_profile(ctx: ToolContext, user_id: str, group_id: str = "") -> str:
+    if ctx.capabilities is not None:
+        return "[PermissionDenied] Live profiles are unavailable in simulation."
     profile = await _get_arteta_chat().get_user_profile(str(user_id), str(group_id or ctx.group_id))
     return _format_profile(profile)
 
 
 async def get_current_user_profile(ctx: ToolContext) -> str:
+    if ctx.capabilities is not None:
+        return "[PermissionDenied] Live profiles are unavailable in simulation."
     profile = await _get_arteta_chat().get_user_profile(ctx.user_id, ctx.group_id)
     return _format_profile(profile)
 

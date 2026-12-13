@@ -1,23 +1,26 @@
 from typing import List
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from dashboard.api.schemas import ok
-from dashboard.api.security import require_auth
+from dashboard.api.security import require_verified_auth
 from dashboard.api.services.audit_service import AuditService
 from dashboard.api.config import get_settings
 from dashboard.api.services.bot_chat_service import BotChatService
 
-router = APIRouter(prefix="/api/bot-chat", tags=["bot-chat"], dependencies=[Depends(require_auth)])
+router = APIRouter(prefix="/api/bot-chat", tags=["bot-chat"], dependencies=[Depends(require_verified_auth)])
 
 
 class BotChatRequest(BaseModel):
-    message: str = ""
-    group_id: str = "dashboard"
-    user_id: str = "dashboard-user"
-    nickname: str = "Dashboard 球员"
-    images: List[str] = []
+    message: str = Field("", max_length=32000)
+    group_id: str = Field("dashboard", max_length=128)
+    user_id: str = Field("dashboard-user", max_length=128)
+    nickname: str = Field("Dashboard 球员", max_length=128)
+    images: List[str] = Field(default_factory=list, max_length=4)
+
+    class Config:
+        extra = "forbid"
 
 
 @router.post("/messages")

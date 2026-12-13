@@ -167,6 +167,8 @@ async def _analyze_one(url: str, index: int, total: int) -> str:
 
 
 async def analyze_links(ctx: ToolContext, url: str = "", max_links: int = MAX_LINKS) -> str:
+    if ctx.capabilities is not None and ctx.capabilities.readonly:
+        return "[PermissionDenied] Link artifact writes are unavailable in readonly simulation."
     explicit = _clean_url(url)
     if explicit:
         if not web_access._safe_url(explicit):

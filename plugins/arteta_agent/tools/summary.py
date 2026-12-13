@@ -75,6 +75,8 @@ def _search_daily_rows(group_id: str, keyword: str = "", limit: int = 20):
 
 
 def search_daily_messages(ctx: ToolContext, keyword: str = "", limit: int = 20) -> str:
+    if ctx.capabilities is not None:
+        return "[PermissionDenied] Live report data are unavailable in simulation."
     rows = _search_daily_rows(ctx.group_id, keyword, limit)
     if not rows:
         return "No matching daily messages."
@@ -82,6 +84,8 @@ def search_daily_messages(ctx: ToolContext, keyword: str = "", limit: int = 20) 
 
 
 async def generate_today_group_summary(ctx: ToolContext, limit: int = 300) -> str:
+    if ctx.capabilities is not None:
+        return "[PermissionDenied] Live reports are unavailable in simulation."
     messages = _get_today_group_messages(ctx.group_id, limit)
     if not messages:
         return "今天本群暂无可总结的聊天记录。"
@@ -108,6 +112,8 @@ def _normalize_weekly_articles(articles) -> List[Tuple[str, str]]:
 
 
 async def generate_weekly_report(ctx: ToolContext, articles=None) -> str:
+    if ctx.capabilities is not None:
+        return "[PermissionDenied] Live reports are unavailable in simulation."
     normalized = _normalize_weekly_articles(articles)
     if not normalized:
         return "No weekly report articles provided."

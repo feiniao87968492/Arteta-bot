@@ -1,9 +1,12 @@
 from ..context import ToolContext
+from ..capabilities import simulation_write_allowed
 from ..registry import ToolSpec, ensure_tool
 from ..ui_preferences import ALLOWED_TARGETS, NAMED_COLORS, set_group_preference
 
 
 def update_ui_preference(ctx: ToolContext, target: str, color: str = "", bold=None, font_size: str = "", font_scale=None) -> str:
+    if not simulation_write_allowed(ctx, "update_ui_preference"):
+        return "[PermissionDenied] Legacy UI writes are unavailable in simulation."
     pref = set_group_preference(ctx.group_id, target, color=color, bold=bold, font_size=font_size, font_scale=font_scale)
     parts = ["{0}={1}".format(key, pref.get(key)) for key in sorted(pref.keys())]
     return "已更新本群 UI 偏好：{0} {1}".format(target, " ".join(parts))

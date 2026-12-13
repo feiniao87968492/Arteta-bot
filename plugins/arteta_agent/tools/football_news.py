@@ -1,3 +1,5 @@
+import os
+
 from ..context import ToolContext
 from ..registry import ToolSpec, ensure_tool
 
@@ -9,6 +11,11 @@ def _get_arteta_tools():
 
 
 async def search_football_news(ctx: ToolContext, query: str, category: str = "", days: int = 14) -> str:
+    if ctx.capabilities is not None:
+        return await query_current_football_knowledge(
+            ctx, query, competitions=[category] if category else [],
+            max_age_seconds=max(1, int(days)) * 86400,
+        )
     return await _get_arteta_tools()._search_football_news(query, category=category or None, days=days)
 
 
@@ -23,13 +30,21 @@ async def query_current_football_knowledge(
     min_source_level: str = "",
     max_results: int = 6,
 ) -> str:
-    from plugins.arteta_football_news import DB_PATH, FootballNewsSQLiteStore
+    if ctx.capabilities is not None:
+        from plugins.arteta_football_intelligence.storage import FootballNewsSQLiteStore
+        db_path = ctx.services.get("db_path")
+        if not db_path or not os.path.isfile(db_path):
+            return '{"status":"unavailable","requires_web_refresh":true}'
+    else:
+        from plugins.arteta_football_news import DB_PATH, FootballNewsSQLiteStore
+        db_path = DB_PATH
     from plugins.arteta_football_intelligence.models import FootballKnowledgeQuery
     from plugins.arteta_football_intelligence.query import query_current_football_knowledge as query_service
     from plugins.arteta_football_intelligence.query import result_to_json
 
-    store = FootballNewsSQLiteStore(DB_PATH)
-    store.initialize()
+    store = FootballNewsSQLiteStore(db_path)
+    if ctx.capabilities is None:
+        store.initialize()
     result = query_service(
         store,
         FootballKnowledgeQuery(

@@ -2,6 +2,7 @@ from dataclasses import dataclass, field
 from typing import List, Optional, Set
 
 from .context import ToolContext
+from .capabilities import tool_allowed
 from .planning.execution import (
     initial_tool_calls_from_plan,
     initial_tool_dependencies_from_plan,
@@ -74,7 +75,8 @@ def prepare_agent_run(
 
 
 def finish_agent_run(value: str, ctx: ToolContext, prepared: PreparedAgentRun) -> str:
-    consume_policy_turn_if_needed(ctx.group_id, prepared.consume_policy_turn)
+    if not (ctx.capabilities and ctx.capabilities.readonly):
+        consume_policy_turn_if_needed(ctx.group_id, prepared.consume_policy_turn)
     return compose_final_response(
         value,
         artifacts=prepared.artifact_markers,
@@ -103,6 +105,9 @@ async def run_agent_request(request: AgentRequest) -> str:
     ctx = request.ctx
     request.temperature = effective_temperature(ctx.group_id, request.temperature)
     disabled_tools = get_disabled_tools(ctx.group_id)
+    disabled_tools = set(disabled_tools) | {
+        tool.name for tool in list_enabled_tools() if not tool_allowed(ctx, tool)
+    }
     if (ctx.extra or {}).get("public_information_only"):
         allowed = {"safe_read"}
         disabled_tools = set(disabled_tools) | {

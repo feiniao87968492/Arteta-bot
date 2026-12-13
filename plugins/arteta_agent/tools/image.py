@@ -3,6 +3,7 @@ import os
 import time
 
 from ..context import ToolContext
+from ..capabilities import simulation_write_allowed
 from ..providers.http_client import get_shared_async_client
 from ..registry import ToolSpec, ensure_tool
 
@@ -26,8 +27,8 @@ def _get_arteta_chat():
     return arteta_chat
 
 
-async def _request_generated_image(prompt: str, size: str = "1024x1024") -> bytes:
-    arteta_image = _get_arteta_image()
+async def _request_generated_image(prompt: str, size: str = "1024x1024", config=None) -> bytes:
+    arteta_image = config or _get_arteta_image()
     client = _http_client()
     resp = await client.post(
         "{0}/v1/images/generations".format(arteta_image.IMAGE_API_URL),
@@ -60,12 +61,20 @@ def _write_image(content: bytes) -> str:
 
 
 async def generate_image(ctx: ToolContext, prompt: str, size: str = "1024x1024") -> str:
+    if not simulation_write_allowed(ctx, "generate_image"):
+        return "[PermissionDenied] Image generation is unavailable in this simulation."
     # Generation is safe_write because it creates a local artifact only; it
     # does not send the image to QQ directly.
     text = str(prompt or "").strip()
     if not text:
         return "请提供图片生成提示词。"
-    content = await _request_generated_image(text, size=size or "1024x1024")
+    config = ctx.services.get("image_config")
+    if ctx.capabilities is not None and config is None:
+        return "[ToolError] Image generation service is unavailable."
+    if config is None:
+        content = await _request_generated_image(text, size=size or "1024x1024")
+    else:
+        content = await _request_generated_image(text, size=size or "1024x1024", config=config)
     path = _write_image(content)
     return "[GeneratedImage: {0}]".format(path)
 
@@ -73,6 +82,14 @@ async def generate_image(ctx: ToolContext, prompt: str, size: str = "1024x1024")
 async def analyze_image(ctx: ToolContext, image_index: int = 0) -> str:
     # Image understanding is a registry tool so it appears in Agent Trace
     # instead of being hidden in chat pre-processing.
+    descriptions = ctx.services.get("image_descriptions")
+    if descriptions is not None:
+        index = int(image_index or 0)
+        if index < 0 or index >= len(descriptions):
+            return "图片序号超出范围。"
+        return str(descriptions[index])
+    if ctx.capabilities is not None:
+        return ctx.image_analysis or "当前消息没有可识别的图片。"
     urls = list((ctx.extra or {}).get("image_urls") or [])
     if not urls:
         if ctx.image_analysis:

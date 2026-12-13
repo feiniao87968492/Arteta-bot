@@ -9,6 +9,8 @@ def _get_arteta_chat():
 
 
 async def update_user_profile_by_llm(ctx: ToolContext, user_id: str = "", group_id: str = "", nickname: str = "") -> str:
+    if ctx.capabilities is not None:
+        return "[PermissionDenied] Simulation cannot refresh live profiles."
     target_user = str(user_id or ctx.user_id)
     target_group = str(group_id or ctx.group_id)
     target_nick = str(nickname or ctx.nickname or target_user)

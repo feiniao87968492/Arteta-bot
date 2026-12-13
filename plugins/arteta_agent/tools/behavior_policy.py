@@ -1,9 +1,12 @@
 from .. import behavior_policy
 from ..context import ToolContext
+from ..capabilities import simulation_scope_allowed, simulation_write_allowed
 from ..registry import ToolSpec, ensure_tool
 
 
 def show_behavior_policy(ctx: ToolContext) -> str:
+    if not simulation_scope_allowed(ctx):
+        return "[PermissionDenied] Simulation cannot read live group policy."
     return behavior_policy.format_group_policies(ctx.group_id)
 
 
@@ -16,6 +19,13 @@ def update_behavior_policy(
     reason: str = "",
     mode: str = "soft",
 ) -> str:
+    if not simulation_write_allowed(ctx, "update_behavior_policy"):
+        return "[PermissionDenied] Policy writes are unavailable in this simulation."
+    if ctx.capabilities is not None and (
+        str(key).startswith(("reports.", "entertainment.", "reply.autonomous_activation.", "reply.profile_refresh."))
+        or any(part in str(key).lower() for part in ("developer", "permission", "admin"))
+    ):
+        return "[PermissionDenied] Protected policy requires a live administrator context."
     parsed_value = behavior_policy.parse_policy_value(value=value, value_json=value_json)
     item = behavior_policy.set_group_policy(
         ctx.group_id,
