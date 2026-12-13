@@ -16,6 +16,7 @@ class LogsUnavailable(OSError):
 class LogsService:
     def __init__(self, logs_dir: str):
         self.logs_dir = os.path.abspath(logs_dir)
+        self.last_list_truncated = False
 
     def _resolve(self, name: str) -> str:
         if not name or name != os.path.basename(name) or any(char in name for char in ("/", "\\", ":")):
@@ -29,6 +30,7 @@ class LogsService:
 
     def list_logs(self) -> List[Dict[str, object]]:
         logs = []
+        self.last_list_truncated = False
         try:
             require_local_controlled_path(self.logs_dir)
         except (OSError, ValueError) as exc:
@@ -39,15 +41,15 @@ class LogsService:
                 with os.scandir(source) as entries:
                     names = []
                     for index, entry in enumerate(entries):
+                        if index >= MAX_LOG_SCAN_ENTRIES:
+                            self.last_list_truncated = True
+                            break
                         if entry.name.startswith(("arteta_bot", "dashboard_audit")):
                             names.append(entry.name)
-                        if len(names) >= MAX_LOG_ENTRIES:
-                            break
-                        if index + 1 >= MAX_LOG_SCAN_ENTRIES:
-                            break
         except (OSError, ValueError) as exc:
             raise LogsUnavailable("log storage unavailable") from exc
-        for name in sorted(names):
+        candidates = []
+        for name in sorted(set(names)):
             try:
                 info = controlled_file_stat(self.logs_dir, name)
             except ValueError:
@@ -56,7 +58,11 @@ class LogsService:
                 continue
             except OSError as exc:
                 raise LogsUnavailable("log storage unavailable") from exc
-            logs.append({"name": name, "size": info.st_size, "mtime": info.st_mtime})
+            candidates.append({"name": name, "size": info.st_size, "mtime": info.st_mtime})
+        candidates.sort(key=lambda item: (item["mtime"], item["name"]), reverse=True)
+        if len(candidates) > MAX_LOG_ENTRIES:
+            self.last_list_truncated = True
+        logs.extend(sorted(candidates[:MAX_LOG_ENTRIES], key=lambda item: item["name"]))
         return logs
 
     def tail(self, name: str, limit: int = 200) -> List[str]:

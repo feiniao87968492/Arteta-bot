@@ -150,7 +150,7 @@ def test_log_listing_is_bounded(tmp_path, monkeypatch):
     result = LogsService(str(logs)).list_logs()
 
     assert len(result) == logs_service.MAX_LOG_ENTRIES
-    assert len(observed) == logs_service.MAX_LOG_ENTRIES
+    assert len(observed) == logs_service.MAX_LOG_ENTRIES + 20
 
 
 def test_log_listing_bounds_unrelated_directory_entries(tmp_path, monkeypatch):
@@ -174,7 +174,27 @@ def test_log_listing_bounds_unrelated_directory_entries(tmp_path, monkeypatch):
 
     monkeypatch.setattr(logs_service.os, "scandir", lambda _source: Entries())
     assert LogsService(str(logs)).list_logs() == []
-    assert len(inspected) == logs_service.MAX_LOG_SCAN_ENTRIES
+    assert len(inspected) == logs_service.MAX_LOG_SCAN_ENTRIES + 1
+
+
+def test_log_listing_prefers_latest_and_reports_cap(tmp_path):
+    import os
+    from dashboard.api.services.logs_service import MAX_LOG_ENTRIES
+
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    for index in range(MAX_LOG_ENTRIES + 5):
+        path = logs / "arteta_bot_{0:03d}.log".format(index)
+        path.write_text("line\n", encoding="utf-8")
+        os.utime(path, (index, index))
+
+    service = LogsService(str(logs))
+    result = service.list_logs()
+
+    assert len(result) == MAX_LOG_ENTRIES
+    assert service.last_list_truncated is True
+    assert "arteta_bot_204.log" in {item["name"] for item in result}
+    assert "arteta_bot_000.log" not in {item["name"] for item in result}
 
 
 def test_per_file_io_failure_is_unavailable_not_incomplete_success(tmp_path, monkeypatch):
@@ -217,3 +237,18 @@ def test_logs_routes_map_storage_faults_to_service_unavailable(monkeypatch):
     assert tail_error.value.status_code == 503
     assert "secret path" not in list_error.value.detail
     assert "secret path" not in tail_error.value.detail
+
+
+def test_logs_route_exposes_truncation_without_leaking_paths(monkeypatch):
+    from dashboard.api.routers import logs as logs_router
+
+    class Service:
+        last_list_truncated = True
+
+        def list_logs(self):
+            return [{"name": "arteta_bot.log", "size": 1, "mtime": 1}]
+
+    monkeypatch.setattr(logs_router, "_service", lambda: Service())
+    response = logs_router.list_logs()
+    assert response["data"]["truncated"] is True
+    assert response["data"]["items"][0]["name"] == "arteta_bot.log"

@@ -12,7 +12,7 @@ import uuid
 from contextlib import ExitStack
 from typing import Dict, Generator, List, Optional
 
-from plugins.arteta_agent.developer_logs import _is_plain_file, _same_file, require_local_controlled_path
+from plugins.arteta_agent.developer_logs import _directory_fd, _is_plain_file, _same_file, require_local_controlled_path
 from .verify_runner import sync_directory, write_result
 from .verify_artifacts import _child_directory, _stat_at, admission_lock, artifact_reader, artifact_root, create_artifact_file, create_child_directory, open_artifact, read_metadata_at, remove_artifact_tree, write_cleanup_receipt
 
@@ -149,6 +149,9 @@ class VerifyService:
     def _require_local_artifacts(self):
         try:
             require_local_controlled_path(self.runs_root)
+            if os.path.lexists(self.runs_root):
+                with artifact_root(self.runs_root):
+                    pass
         except (OSError, ValueError) as exc:
             raise ArtifactStorageUnavailable("verification artifact storage unavailable") from exc
 
@@ -179,6 +182,11 @@ class VerifyService:
             os.fchmod(root_descriptor, 0o700)
         run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex
         run_dir = os.path.join(self.runs_root, run_id)
+        if self.launch_gate is not None:
+            self.launch_gate.check_cancelled()
+            self.launch_gate.claim(run_id, self.before_start)
+        elif self.before_start is not None:
+            self.before_start()
         created = None
         try:
             with create_child_directory(self.runs_root, root_descriptor, run_id) as (run_dir, run_descriptor):
@@ -201,10 +209,6 @@ class VerifyService:
         metadata = json.dumps({"run_id": run_id, "owner": RUN_OWNER, "args": args, "created_at": time.time()})
         if len(metadata) > 65536:
             raise ValueError("verification metadata exceeds limits")
-        if self.launch_gate is not None:
-            self.launch_gate.check_cancelled()
-        if self.before_start is not None:
-            self.before_start()
         with create_artifact_file(run_dir, run_descriptor, "run.json") as output:
             output.write(metadata)
             output.flush()
@@ -212,16 +216,10 @@ class VerifyService:
         if os.name != "nt":
             os.fsync(run_descriptor)
             os.fsync(root_descriptor)
-        if self.launch_gate is not None:
-            self.launch_gate.publish(run_id)
         runner = os.path.join(os.path.dirname(__file__), "verify_runner.py")
         started = False
         try:
             with create_artifact_file(run_dir, run_descriptor, "output.log", binary=True) as output:
-                if self.launch_gate is not None:
-                    self.launch_gate.claim(run_id, self.before_start)
-                elif self.before_start is not None:
-                    self.before_start()
                 try:
                     command = [sys.executable, runner, run_argument] + runner_args
                     popen_options = {
@@ -501,15 +499,24 @@ class VerifyService:
         self._require_local_artifacts()
         if type(limit) is not int or not 1 <= limit <= 50:
             raise ValueError("run list limit must be between 1 and 50")
+        if not os.path.lexists(self.runs_root):
+            return []
         try:
-            with os.scandir(self.runs_root) as source:
-                entries = []
-                for entry in source:
-                    if len(entries) >= MAX_ARTIFACT_ENTRIES:
-                        raise ValueError("verification run discovery capacity reached; inspect artifacts")
-                    entries.append(entry)
+            root_context = _directory_fd(self.runs_root)
+            with root_context as root_descriptor:
+                source_path = self.runs_root if os.name == "nt" else root_descriptor
+                with os.scandir(source_path) as source:
+                    entries = []
+                    for entry in source:
+                        if len(entries) >= MAX_ARTIFACT_ENTRIES:
+                            raise ValueError("verification run discovery capacity reached; inspect artifacts")
+                        entries.append(entry)
+                summaries = self._summarize_runs(entries, limit)
+                return summaries
         except FileNotFoundError:
             return []
+
+    def _summarize_runs(self, entries, limit):
         summaries = []
         for entry in entries:
             if not RUN_ID_RE.fullmatch(entry.name) or entry.is_symlink():
@@ -526,8 +533,8 @@ class VerifyService:
                     state = self.get_run(entry.name)
                 if state.get("owner") != RUN_OWNER or state.get("run_id") != entry.name:
                     continue
-                created_at = float(state.get("created_at") or 0)
-                if not math.isfinite(created_at):
+                created_at = self._creation_timestamp(state.get("created_at"))
+                if created_at is None:
                     continue
             except OSError:
                 raise
@@ -536,6 +543,17 @@ class VerifyService:
             summaries.append({"run_id": entry.name, "status": state.get("status", "uncompleted"), "created_at": created_at})
         summaries.sort(key=lambda item: float(item.get("created_at") or 0), reverse=True)
         return summaries[:limit]
+
+    @staticmethod
+    def _creation_timestamp(value):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        try:
+            if not math.isfinite(value) or value < 0:
+                return None
+        except (TypeError, OverflowError):
+            return None
+        return float(value)
 
     def stream_lines(self, run_id: str, max_seconds: float = 300.0) -> Generator[str, None, None]:
         self._require_local_artifacts()
@@ -673,10 +691,18 @@ class VerifyService:
             relative = os.path.relpath(path, verify_root).split(os.sep)
             try:
                 if len(relative) > 2:
-                    created_at = float(self._read_metadata(os.path.join(verify_root, relative[0], "run.json"))["created_at"])
+                    created_at = self._creation_timestamp(
+                        self._read_metadata(os.path.join(verify_root, relative[0], "run.json")).get("created_at")
+                    )
+                    if created_at is None:
+                        continue
                 else:
                     try:
-                        created_at = float(self._read_metadata(os.path.join(verify_root, relative[0], "run.json"))["created_at"])
+                        created_at = self._creation_timestamp(
+                            self._read_metadata(os.path.join(verify_root, relative[0], "run.json")).get("created_at")
+                        )
+                        if created_at is None:
+                            continue
                     except FileNotFoundError:
                         name = relative[0]
                         if re.fullmatch(r"[0-9]{13}", name):
@@ -710,7 +736,7 @@ class VerifyService:
                         continue
                     if scanned_bytes + size > MAX_REPORT_SCAN_BYTES:
                         logging.getLogger(__name__).warning("Verification report scan reached its byte limit")
-                        break
+                        continue
                     read_limit = min(MAX_REPORT_BYTES + 1, MAX_REPORT_SCAN_BYTES - scanned_bytes)
                     data = source.read(read_limit)
                     scanned_bytes += len(data)

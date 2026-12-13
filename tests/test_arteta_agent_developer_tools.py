@@ -1083,30 +1083,33 @@ def test_blocked_prune_then_cancel_or_revoke_cannot_spawn(ctx, tmp_path, monkeyp
     assert not (tmp_path / "artifacts" / "verify").exists()
 
 
-def test_final_effect_callback_rechecks_after_output_open(ctx, tmp_path, monkeypatch):
-    from contextlib import contextmanager
+def test_final_effect_callback_rechecks_before_run_directory_creation(ctx, tmp_path, monkeypatch):
     from dashboard.api.services import verify_service
 
     monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
     monkeypatch.setattr(admin, "REPO_ROOT", str(tmp_path))
     ctx.extra["repo_root"] = str(tmp_path)
-    original_create = verify_service.create_artifact_file
+    original_claim = verify_service.VerificationLaunchGate.claim
     starts = []
 
-    @contextmanager
-    def create_file(root, descriptor, name, **kwargs):
-        with original_create(root, descriptor, name, **kwargs) as output:
-            if name == "output.log":
-                monkeypatch.setenv(DEVELOPER_MODE_ENV, "false")
-            yield output
+    def revoke_at_claim(gate, run_id, authorize=None):
+        monkeypatch.setenv(DEVELOPER_MODE_ENV, "false")
+        return original_claim(gate, run_id, authorize)
 
-    monkeypatch.setattr(verify_service, "create_artifact_file", create_file)
+    monkeypatch.setattr(verify_service.VerificationLaunchGate, "claim", revoke_at_claim)
     monkeypatch.setattr(verify_service.subprocess, "Popen", lambda *args, **kwargs: starts.append(args))
-    content = admin.run_verify_suite(ctx)
-    run_id = re.search(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{32}", content).group(0)
-    assert "access_denied" in content
+    with pytest.raises(verify_service.VerificationAccessDenied):
+        admin.run_verify_suite(ctx)
     assert starts == []
-    assert verify_service.VerifyService(str(tmp_path)).get_run(run_id)["status"] == "access_denied"
+    assert list(Path(verify_service.VerifyService(str(tmp_path)).runs_root).iterdir()) == []
+
+
+def test_missing_allowlisted_agent_log_returns_missing_response(ctx, tmp_path, monkeypatch):
+    monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
+    monkeypatch.setattr(admin, "_settings", lambda: SimpleNamespace(logs_dir=str(tmp_path)))
+    ctx.extra["developer_tools_enabled"] = True
+    ctx.extra["is_admin"] = True
+    assert admin._read_logs(ctx, "arteta_bot.log", 10) == "日志为空或不存在。"
 
 
 def test_known_failed_spawn_handler_preserves_id_without_claiming_started(ctx, tmp_path, monkeypatch):

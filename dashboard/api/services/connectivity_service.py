@@ -1,6 +1,7 @@
 import base64
 import time
 import asyncio
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List
 
@@ -26,6 +27,7 @@ _ONE_PIXEL_PNG = "data:image/png;base64," + base64.b64encode(
     b"\x00\x01\xff\x89\x99=\x1d\x00\x00\x00\x00IEND\xaeB`\x82"
 ).decode("ascii")
 _ENV_READ_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="arteta-env-read")
+_ENV_READ_SLOTS = threading.BoundedSemaphore(2)
 
 
 class ConnectivityError(Exception):
@@ -56,7 +58,24 @@ class ConnectivityService:
         started = time.monotonic()
         try:
             loop = asyncio.get_running_loop()
-            values = await loop.run_in_executor(_ENV_READ_EXECUTOR, self.env_service._parse)
+            if not _ENV_READ_SLOTS.acquire(blocking=False):
+                raise ConnectivityError("配置读取繁忙，请稍后重试")
+
+            def parse_environment():
+                try:
+                    return self.env_service._parse()
+                finally:
+                    _ENV_READ_SLOTS.release()
+
+            submitted = False
+            try:
+                future = loop.run_in_executor(_ENV_READ_EXECUTOR, parse_environment)
+                submitted = True
+                values = await future
+            except BaseException:
+                if not submitted:
+                    _ENV_READ_SLOTS.release()
+                raise
             await self._probe(provider_id, values)
         except ConnectivityError:
             raise

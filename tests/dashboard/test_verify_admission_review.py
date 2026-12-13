@@ -188,7 +188,7 @@ def test_stream_in_separate_process_pins_finished_evidence(tmp_path):
     assert not run.exists()
 
 
-@pytest.mark.parametrize("created_at", [float("nan"), float("inf"), float("-inf"), "NaN", "Infinity", 10 ** 400])
+@pytest.mark.parametrize("created_at", [True, False, float("nan"), float("inf"), float("-inf"), "NaN", "Infinity", 10 ** 400])
 def test_nonfinite_creation_dates_do_not_poison_task_listing(tmp_path, created_at):
     service = VerifyService(str(tmp_path))
     valid = owned_run(service)
@@ -216,6 +216,21 @@ def test_overflowed_receipt_is_unknown_and_retained_while_valid_report_is_found(
     assert service.latest_report() == {"valid": True}
     service._prune_finished_runs()
     assert bad.exists()
+
+
+def test_symlinked_verify_root_is_reported_unavailable(tmp_path):
+    service = VerifyService(str(tmp_path))
+    outside = tmp_path / "outside-runs"
+    outside.mkdir()
+    try:
+        Path(service.runs_root).symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("host cannot create directory symlinks")
+
+    with pytest.raises(verify_service.ArtifactStorageUnavailable):
+        service.list_runs()
+    with pytest.raises(verify_service.ArtifactStorageUnavailable):
+        service.latest_report()
 
 
 def test_new_nested_report_competes_with_more_than_two_hundred_flat_reports(tmp_path):

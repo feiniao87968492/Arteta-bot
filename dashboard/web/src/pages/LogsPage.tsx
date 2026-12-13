@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { apiGet } from '../api/client';
 
 type LogFile = { name: string; size: number; mtime: number };
+type LogListResponse = { items: LogFile[]; truncated: boolean };
 type TailResponse = { name: string; lines: string[] };
 
 export function LogsPage() {
@@ -11,13 +12,16 @@ export function LogsPage() {
   const [level, setLevel] = useState('');
   const [keyword, setKeyword] = useState('');
   const [unavailable, setUnavailable] = useState(false);
+  const [truncated, setTruncated] = useState(false);
 
   useEffect(() => { void loadLogs(); }, []);
 
   async function loadLogs() {
     try {
-      const files = await apiGet<LogFile[]>('/api/logs');
+      const result = await apiGet<LogListResponse>('/api/logs');
+      const files = result.items;
       setLogs(files);
+      setTruncated(result.truncated);
       setUnavailable(false);
       if (!files.length) return;
       const nextSelected = files.find(file => file.name === selected)?.name || files[0].name;
@@ -26,6 +30,7 @@ export function LogsPage() {
     } catch (_) {
       setLogs([]);
       setLines([]);
+      setTruncated(false);
       setUnavailable(true);
     }
   }
@@ -48,6 +53,7 @@ export function LogsPage() {
   return (
     <div className="stack">
       {unavailable && <section className="panel page-panel" role="alert">Log storage is unavailable. Please retry later.</section>}
+      {truncated && <section className="panel page-panel" role="status">Log listing is capped; some older log files are omitted.</section>}
       <section className="panel page-panel toolbar">
         <select value={selected} onChange={event => { setSelected(event.target.value); void tail(event.target.value); }}>
           {logs.map(file => <option key={file.name} value={file.name}>{file.name}</option>)}

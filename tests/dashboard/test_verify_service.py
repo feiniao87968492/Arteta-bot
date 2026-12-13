@@ -596,6 +596,26 @@ def test_latest_report_read_is_bounded_with_valid_legacy_fallback(tmp_path, monk
     assert service.latest_report() == {"legacy": True}
 
 
+def test_latest_report_skips_over_budget_report_and_keeps_smaller_older_fallback(tmp_path, monkeypatch):
+    from dashboard.api.services import verify_service
+
+    service = VerifyService(str(tmp_path))
+    root = Path(service.runs_root)
+    newest = root / "20260103-000000"
+    newest.mkdir(parents=True)
+    (newest / "report.json").write_text(json.dumps({"newest": "x" * 90}), encoding="utf-8")
+    middle = root / "20260102-000000"
+    middle.mkdir()
+    (middle / "report.json").write_text("not-json-" + "x" * 35, encoding="utf-8")
+    oldest = root / "20260101-000000"
+    oldest.mkdir()
+    (oldest / "report.json").write_text('{"older":true}', encoding="utf-8")
+    monkeypatch.setattr(verify_service, "MAX_REPORT_BYTES", 100)
+    monkeypatch.setattr(verify_service, "MAX_REPORT_SCAN_BYTES", 120)
+
+    assert service.latest_report() == {"older": True}
+
+
 def test_latest_report_caps_candidate_discovery(tmp_path, monkeypatch):
     from contextlib import contextmanager
     from dashboard.api.services import verify_service

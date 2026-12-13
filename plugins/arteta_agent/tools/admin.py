@@ -106,7 +106,10 @@ def _read_logs(ctx: ToolContext, name: str, limit: int) -> str:
     require_developer_tools(ctx)
     logs_dir = _settings().logs_dir
     require_local_controlled_path(logs_dir)
-    lines = read_log_tail(logs_dir, name, limit)
+    try:
+        lines = read_log_tail(logs_dir, name, limit)
+    except FileNotFoundError:
+        lines = []
     detail = "read log {0} ({1} lines)".format(name, len(lines))
     record_tool_audit(ctx, "read_logs", "ok", detail)
     if not lines:

@@ -15,7 +15,9 @@ def _service() -> LogsService:
 @router.get("")
 def list_logs():
     try:
-        return ok(_service().list_logs())
+        service = _service()
+        items = service.list_logs()
+        return ok({"items": items, "truncated": service.last_list_truncated})
     except LogsUnavailable:
         raise HTTPException(status_code=503, detail="Log storage unavailable")
 

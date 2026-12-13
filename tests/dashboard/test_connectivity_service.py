@@ -61,6 +61,83 @@ def test_configuration_parse_runs_off_event_loop(tmp_path, monkeypatch):
     assert len(ticks) >= 3
 
 
+def test_environment_reads_reject_submissions_when_bounded_workers_are_busy(tmp_path, monkeypatch):
+    import threading
+    from dashboard.api.services import connectivity_service
+
+    entered = threading.Barrier(2)
+    release = threading.Event()
+    monkeypatch.setattr(connectivity_service, "_ENV_READ_SLOTS", threading.BoundedSemaphore(2))
+    env_file = tmp_path / ".env"
+    env_file.write_text("", encoding="utf-8")
+    service = EnvService(str(env_file), [])
+
+    def blocked_parse():
+        entered.wait(timeout=3)
+        assert release.wait(timeout=3)
+        return {}
+
+    monkeypatch.setattr(service, "_parse", blocked_parse)
+    connectivity = ConnectivityService(service)
+    monkeypatch.setattr(connectivity, "_probe", lambda *_args: asyncio.sleep(0))
+
+    async def exercise():
+        first = asyncio.create_task(connectivity.test("magpie"))
+        second = asyncio.create_task(connectivity.test("magpie"))
+        await asyncio.sleep(0.05)
+        with pytest.raises(ConnectivityError, match="繁忙"):
+            await connectivity.test("magpie")
+        release.set()
+        await asyncio.gather(first, second)
+
+    asyncio.run(exercise())
+
+
+def test_cancelled_configuration_waiter_keeps_slot_until_blocking_read_finishes(tmp_path, monkeypatch):
+    import threading
+    from dashboard.api.services import connectivity_service
+
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    monkeypatch.setattr(connectivity_service, "_ENV_READ_SLOTS", threading.BoundedSemaphore(1))
+    env_file = tmp_path / ".env"
+    env_file.write_text("", encoding="utf-8")
+    service = EnvService(str(env_file), [])
+    calls = []
+
+    def blocked_parse():
+        calls.append(True)
+        if len(calls) == 1:
+            entered.set()
+            assert release.wait(timeout=3)
+        finished.set()
+        return {}
+
+    monkeypatch.setattr(service, "_parse", blocked_parse)
+    connectivity = ConnectivityService(service)
+    monkeypatch.setattr(connectivity, "_probe", lambda *_args: asyncio.sleep(0))
+
+    async def exercise():
+        first = asyncio.create_task(connectivity.test("magpie"))
+        assert await asyncio.get_running_loop().run_in_executor(None, entered.wait, 3)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        with pytest.raises(ConnectivityError, match="繁忙"):
+            await connectivity.test("magpie")
+        release.set()
+        for _ in range(100):
+            if finished.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert finished.is_set()
+        await connectivity.test("magpie")
+
+    asyncio.run(exercise())
+    assert len(calls) == 2
+
+
 @pytest.mark.parametrize("provider", [
     "magpie", "vision", "image_generation", "football_data", "grok_search", "x_fetch",
 ])

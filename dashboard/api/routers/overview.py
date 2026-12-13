@@ -59,10 +59,13 @@ def overview():
     settings = get_settings()
     groups = SQLiteService(settings.db_path).list_groups()
     try:
-        logs = LogsService(settings.logs_dir).list_logs()
+        logs_service = LogsService(settings.logs_dir)
+        logs = logs_service.list_logs()
+        logs_truncated = logs_service.last_list_truncated
         logs_error = None
     except LogsUnavailable:
         logs = []
+        logs_truncated = False
         logs_error = "Log storage is unavailable"
     try:
         keys = EnvService(settings.env_file, ENV_WHITELIST).list_masked()
@@ -85,7 +88,7 @@ def overview():
             },
             "groups": {"count": len(groups), "items": groups[:5]},
             "chroma": ChromaService(settings.chroma_dir).health(),
-            "logs": {"count": len(logs), "items": logs[:5], "error": logs_error},
+            "logs": {"count": len(logs), "items": logs[:5], "truncated": logs_truncated, "error": logs_error},
             "config": {"keys": keys, "error": config_error},
             "latest_report": None,
             "readonly": settings.readonly,
