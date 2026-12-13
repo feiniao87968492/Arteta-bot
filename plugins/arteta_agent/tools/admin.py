@@ -12,7 +12,7 @@ from dashboard.api.services.sqlite_service import SQLiteService
 from ..audit import record_tool_audit
 from ..context import ToolContext
 from ..developer_tools import redact_operational_text, require_developer_tools
-from ..developer_logs import read_log_tail
+from ..developer_logs import read_log_tail, require_local_controlled_path
 from ..registry import ToolSpec, ensure_tool
 
 
@@ -85,7 +85,8 @@ async def delete_message(ctx: ToolContext, message_id: str) -> str:
 
 def _read_logs(ctx: ToolContext, name: str, limit: int) -> str:
     require_developer_tools(ctx)
-    logs_dir = (ctx.extra or {}).get("logs_dir") or _settings().logs_dir
+    logs_dir = _settings().logs_dir
+    require_local_controlled_path(logs_dir)
     lines = read_log_tail(logs_dir, name, limit)
     detail = "read log {0} ({1} lines)".format(name, len(lines))
     record_tool_audit(ctx, "read_logs", "ok", detail)
@@ -95,6 +96,8 @@ def _read_logs(ctx: ToolContext, name: str, limit: int) -> str:
 
 
 async def read_logs(ctx: ToolContext, name: str = "arteta_bot.log", limit: int = 100) -> str:
+    require_developer_tools(ctx)
+    require_local_controlled_path(_settings().logs_dir)
     return await _offload_operation(ctx, _read_logs, name, limit)
 
 
@@ -140,7 +143,8 @@ async def run_verify_suite_async(ctx: ToolContext, suite: str = "agent_registry"
 
 def check_config(ctx: ToolContext) -> str:
     require_developer_tools(ctx)
-    env_file = str((ctx.extra or {}).get("env_file") or _settings().env_file)
+    env_file = str(_settings().env_file)
+    require_local_controlled_path(env_file)
     items = EnvService(env_file, ENV_WHITELIST, allow_linked=False).list_masked()
     for item in items:
         item["masked"] = redact_operational_text(item["masked"], key=item["name"])
@@ -149,6 +153,8 @@ def check_config(ctx: ToolContext) -> str:
 
 
 async def check_config_async(ctx: ToolContext) -> str:
+    require_developer_tools(ctx)
+    require_local_controlled_path(_settings().env_file)
     return await _offload_operation(ctx, check_config)
 
 

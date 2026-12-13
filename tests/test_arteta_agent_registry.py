@@ -5897,6 +5897,7 @@ def test_phase5_read_logs_uses_bounded_reader(tmp_path, monkeypatch):
     logs_dir.mkdir()
     (logs_dir / "arteta_bot.log").write_text("one\n" + "x" * (developer_logs.MAX_LOG_TAIL_BYTES * 2) + "\ntwo\nthree\n", encoding="utf-8")
     monkeypatch.setenv("ARTETA_AGENT_DEVELOPER_MODE", "true")
+    monkeypatch.setattr(admin, "_settings", lambda: types.SimpleNamespace(logs_dir=str(logs_dir), env_file=str(tmp_path / ".env")))
     ctx = make_context(bot=object(), event=types.SimpleNamespace(user_id="user-1", group_id="group-1"), is_admin=True, extra={"logs_dir": str(logs_dir), "audit_db_path": str(tmp_path / "audit.db")})
 
     total_read = 0

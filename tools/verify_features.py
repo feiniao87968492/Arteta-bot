@@ -1060,6 +1060,9 @@ def agent_registry_phase5_admin_tools(ctx: RunContext) -> CaseResult:
     unique = uuid.uuid4().hex
     env_file = ctx.run_path("agent_registry", "phase5_%s.env" % unique)
     write_text(env_file, "ARTETA_MAGPIE_URL=http://127.0.0.1:3425/v1\n")
+    logs_dir = ctx.run_path("agent_registry", "phase5_logs_%s" % unique)
+    ensure_dir(logs_dir)
+    write_text(os.path.join(logs_dir, "arteta_bot.log"), "isolated developer log\n")
     audit_db = ctx.run_path("agent_registry", "agent_audit_%s.db" % unique)
     pending_db = ctx.run_path("agent_registry", "agent_pending_%s.db" % unique)
     tool_ctx = context_mod.ToolContext(
@@ -1068,12 +1071,14 @@ def agent_registry_phase5_admin_tools(ctx: RunContext) -> CaseResult:
         user_id="admin-user",
         group_id="admin-group",
         is_admin=True,
-        extra={"env_file": env_file, "audit_db_path": audit_db, "pending_action_db_path": pending_db},
+        extra={"audit_db_path": audit_db, "pending_action_db_path": pending_db},
     )
     developer = import_module("plugins.arteta_agent.developer_tools")
     executor = import_module("plugins.arteta_agent.executor")
     isolated_environment = {
         developer.DEVELOPER_MODE_ENV: "false",
+        "DASHBOARD_ENV_FILE": env_file,
+        "DASHBOARD_LOGS_DIR": logs_dir,
         "ARTETA_AGENT_BEHAVIOR_POLICY_PATH": ctx.run_path("agent_registry", "policy_%s.json" % unique),
         "ARTETA_AGENT_BEHAVIOR_POLICY_DB_PATH": ctx.run_path("agent_registry", "policy_%s.db" % unique),
         "ARTETA_AGENT_UI_PREFS_PATH": ctx.run_path("agent_registry", "ui_%s.json" % unique),
@@ -1097,10 +1102,13 @@ def agent_registry_phase5_admin_tools(ctx: RunContext) -> CaseResult:
         os.environ[developer.DEVELOPER_MODE_ENV] = "true"
         visible = {item["function"]["name"] for item in registry.build_openai_tools(tool_context=tool_ctx)}
         config_result = admin_tools.check_config(tool_ctx)
+        log_result = asyncio.run(admin_tools.read_logs(tool_ctx))
     records = audit.AuditStore(audit_db).list_records()
     gate_ok = all(denied) and not developer.DEVELOPER_TOOLS.intersection(hidden) and developer.DEVELOPER_TOOLS.issubset(visible)
     config_audited = any(record["tool_name"] == "check_config" and record["status"] == "ok" for record in records)
-    if missing or wrong_permission or "ARTETA_MAGPIE_URL" not in config_result or "update_config" in specs or not config_audited or not gate_ok:
+    log_audited = any(record["tool_name"] == "read_logs" and record["status"] == "ok" for record in records)
+    handlers_ok = "ARTETA_MAGPIE_URL" in config_result and "isolated developer log" in log_result
+    if missing or wrong_permission or not handlers_ok or "update_config" in specs or not config_audited or not log_audited or not gate_ok:
         return fail_result(
             "agent_registry",
             "phase5_admin_tools",
@@ -1111,6 +1119,7 @@ def agent_registry_phase5_admin_tools(ctx: RunContext) -> CaseResult:
                 "missing": missing,
                 "wrong_permission": wrong_permission,
                 "config_result": config_result[:200],
+                "log_result": log_result[:200],
                 "records": records,
                 "registered": sorted(specs.keys()),
                 "gate_ok": gate_ok,
@@ -1119,10 +1128,10 @@ def agent_registry_phase5_admin_tools(ctx: RunContext) -> CaseResult:
     return pass_result(
         "agent_registry",
         "phase5_admin_tools",
-        "Operational tools default off; live dev admin can read masked config with audit",
+        "Operational tools default off; live dev admin can read isolated logs and masked config with audit",
         start,
         artifacts=[relative(env_file), relative(audit_db)],
-        details={"names": expected, "gate_ok": gate_ok, "audit_tool": "check_config"},
+        details={"names": expected, "gate_ok": gate_ok, "audit_tools": ["check_config", "read_logs"]},
     )
 
 

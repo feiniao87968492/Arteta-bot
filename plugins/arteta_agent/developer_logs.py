@@ -5,6 +5,11 @@ from pathlib import Path
 
 
 MAX_LOG_TAIL_BYTES = 128 * 1024
+MAX_MOUNT_INFO_BYTES = 1024 * 1024
+REMOTE_FILESYSTEM_TYPES = frozenset({
+    "9p", "afs", "ceph", "cifs", "davfs", "glusterfs", "lustre", "ncpfs",
+    "nfs", "nfs4", "smb3", "sshfs",
+})
 
 
 def _is_plain_file(info, directory=False):
@@ -14,6 +19,54 @@ def _is_plain_file(info, directory=False):
 
 def _same_file(first, second):
     return bool(first.st_ino and second.st_ino) and (first.st_dev, first.st_ino) == (second.st_dev, second.st_ino)
+
+
+def _mount_type_for_path(path, mountinfo):
+    target = os.path.abspath(str(path))
+    best_mount = ""
+    best_type = None
+    for line in mountinfo.splitlines():
+        fields = line.split()
+        try:
+            separator = fields.index("-")
+            mount_point = fields[4].replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\")
+            filesystem_type = fields[separator + 1].lower()
+        except (IndexError, ValueError):
+            continue
+        mount_point = os.path.normpath(mount_point)
+        try:
+            within_mount = os.path.commonpath((target, mount_point)) == mount_point
+        except ValueError:
+            within_mount = False
+        if within_mount and len(mount_point) > len(best_mount):
+            best_mount = mount_point
+            best_type = filesystem_type
+    return best_type
+
+
+def require_local_controlled_path(path):
+    target = os.path.abspath(str(path))
+    if os.name == "nt":
+        import ctypes
+
+        drive, _ = os.path.splitdrive(target)
+        if not drive or drive.startswith("\\\\"):
+            raise ValueError("operational paths must use a local fixed drive")
+        drive_type = ctypes.windll.kernel32.GetDriveTypeW(drive + "\\")
+        if drive_type != 3:
+            raise ValueError("operational paths must use a local fixed drive")
+        return
+    if not os.path.exists("/proc/self/mountinfo"):
+        raise ValueError("cannot verify local operational storage")
+    with open("/proc/self/mountinfo", "rb") as mount_file:
+        raw = mount_file.read(MAX_MOUNT_INFO_BYTES + 1)
+    if len(raw) > MAX_MOUNT_INFO_BYTES:
+        raise ValueError("mount table exceeds the local-storage check limit")
+    mount_type = _mount_type_for_path(target, raw.decode("utf-8", errors="replace"))
+    if not mount_type:
+        raise ValueError("cannot verify local operational storage")
+    if mount_type in REMOTE_FILESYSTEM_TYPES or mount_type.startswith("fuse."):
+        raise ValueError("operational paths must use local controlled storage")
 
 
 @contextmanager

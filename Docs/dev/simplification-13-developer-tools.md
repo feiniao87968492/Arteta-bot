@@ -210,3 +210,8 @@ Verify 页面将收到的 4xx 拒绝与传输/5xx 的未知提交结果区分，
 `/api/config` 路由级统一依赖真实已验证身份，避免新增或未来 handler 忘记逐个绑定依赖。Verify 运行列表把文件系统错误映射成不含路径/异常内容的 503；验证 run snapshot 在完整元数据和结果读取期间持有 artifact reader 锁，避免与已完成产物回收并发删除。容量扫描和递归清理均使用 `scandir`，限制条目数与深度并在超限/遍历错误时 fail closed；清理先做完整验证遍历，超限时不删除已发现的内容。远程/阻塞挂载仍是需运维接受的可用性边界：worker lease 不会在底层调用结束前释放，也不会用新线程掩盖卡住的 syscall。
 
 本次复审增补验证：配置路由无认证拒绝；Verify 列表的 `OSError` 返回脱敏 503；清理超过条目预算前不删除文件；容量恰好达到上限时 fail closed。聚焦验证命令与实际结果写入主协调器 `result-13.json`，Python 3.8 静态解析针对本次变更文件复核。
+# Task 13 current-head follow-up: local operational reads
+
+`read_logs` and `check_config` now use only server settings; request `ctx.extra` cannot override their filesystem paths. Before either read is submitted to the single operations worker, the path is checked against local-storage policy. Linux resolves the longest matching entry in a bounded `/proc/self/mountinfo` snapshot and rejects known remote and FUSE filesystems. Windows accepts only a fixed local drive and rejects UNC or mapped remote drives. Unknown platforms fail closed. The worker repeats the check immediately before opening the data, while existing regular-file, no-link, size, and identity checks remain in force.
+
+The mount-table check prevents configured paths on identified remote mounts from monopolizing the sole worker. It is not a guarantee against a local device/kernel stall or an administrator changing mount topology after validation; paths must remain on operator-controlled local storage. Python cannot safely terminate a thread blocked inside a filesystem syscall, so the slot remains occupied until the worker actually exits. Tests cover most-specific mount selection, escaped mount points, path-boundary matching, and denial before worker submission without touching production paths.

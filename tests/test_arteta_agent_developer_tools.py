@@ -1,5 +1,6 @@
 import asyncio
 import inspect
+import io
 import json
 import os
 import re
@@ -34,14 +35,13 @@ def isolated_tools(monkeypatch, tmp_path):
 
 
 @pytest.fixture
-def ctx(tmp_path):
+def ctx(tmp_path, monkeypatch):
+    monkeypatch.setattr(admin, "_settings", lambda: SimpleNamespace(logs_dir=str(tmp_path), env_file=str(tmp_path / ".env")))
     return ToolContext(
         bot=object(), event=SimpleNamespace(user_id="admin", group_id="g1"), user_id="admin", group_id="g1", is_admin=True,
         extra={
             "audit_db_path": str(tmp_path / "audit.db"),
             "pending_action_db_path": str(tmp_path / "pending.db"),
-            "env_file": str(tmp_path / ".env"),
-            "logs_dir": str(tmp_path),
         },
     )
 
@@ -79,7 +79,7 @@ def test_config_fifo_rejection_does_not_occupy_operational_worker(ctx, monkeypat
     monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
     env_file = tmp_path / "blocked.env"
     os.mkfifo(str(env_file))
-    ctx.extra["env_file"] = str(env_file)
+    monkeypatch.setattr(admin, "_settings", lambda: SimpleNamespace(logs_dir=str(tmp_path), env_file=str(env_file)))
 
     with pytest.raises(ValueError, match="regular file"):
         asyncio.run(admin.check_config_async(ctx))
@@ -88,6 +88,91 @@ def test_config_fifo_rejection_does_not_occupy_operational_worker(ctx, monkeypat
     env_file.write_text("DEEPSEEK_MODEL=test\n", encoding="utf-8")
     result = asyncio.run(admin.check_config_async(ctx))
     assert "DEEPSEEK_MODEL" in result
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Linux mount table format")
+def test_mount_type_lookup_uses_most_specific_mount():
+    from plugins.arteta_agent.developer_logs import _mount_type_for_path
+
+    mountinfo = (
+        "20 1 0:1 / / rw - ext4 /dev/root rw\n"
+        "21 20 0:2 / /mnt/remote rw - nfs4 server:/export rw\n"
+        "22 20 0:3 / /mnt/remote\\040space rw - cifs //server/share rw\n"
+    )
+    assert _mount_type_for_path("/mnt/remote/arteta_bot/logs", mountinfo) == "nfs4"
+    assert _mount_type_for_path("/mnt/remote2/logs", mountinfo) == "ext4"
+    assert _mount_type_for_path("/mnt/remote space/config/.env", mountinfo) == "cifs"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Linux mount table policy")
+def test_remote_mount_is_rejected_by_path_policy(monkeypatch):
+    import builtins
+    from plugins.arteta_agent import developer_logs
+
+    mountinfo = b"20 1 0:1 / / rw - ext4 /dev/root rw\n21 20 0:2 / /mnt/remote rw - nfs4 server:/export rw\n"
+    original_open = builtins.open
+
+    def open_mountinfo(path, mode="r", *args, **kwargs):
+        if path == "/proc/self/mountinfo":
+            return io.BytesIO(mountinfo)
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", open_mountinfo)
+    with pytest.raises(ValueError, match="local controlled storage"):
+        developer_logs.require_local_controlled_path("/mnt/remote/logs")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows drive policy")
+def test_windows_remote_drives_and_unc_paths_are_rejected(monkeypatch):
+    import ctypes
+    from plugins.arteta_agent import developer_logs
+
+    monkeypatch.setattr(ctypes.windll.kernel32, "GetDriveTypeW", lambda root: 4)
+    with pytest.raises(ValueError, match="local fixed drive"):
+        developer_logs.require_local_controlled_path("Z:\\service\\logs")
+    with pytest.raises(ValueError, match="local fixed drive"):
+        developer_logs.require_local_controlled_path("\\\\server\\share\\logs")
+
+
+@pytest.mark.parametrize("operation", ["read_logs", "check_config"])
+def test_remote_configured_paths_rejected_before_worker_submission(ctx, monkeypatch, operation):
+    monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
+    submitted = []
+
+    def reject_remote(path):
+        raise ValueError("operational paths must use local controlled storage")
+
+    monkeypatch.setattr(admin, "require_local_controlled_path", reject_remote)
+    monkeypatch.setattr(admin._OPERATIONS, "submit", lambda *args, **kwargs: submitted.append(args))
+    handler = admin.read_logs if operation == "read_logs" else admin.check_config_async
+    with pytest.raises(ValueError, match="local controlled storage"):
+        asyncio.run(handler(ctx))
+    assert submitted == []
+    assert admin._OPERATION_SLOT.acquire(blocking=False)
+    admin._OPERATION_SLOT.release()
+
+
+@pytest.mark.parametrize("operation", ["read_logs", "check_config"])
+def test_operational_reads_ignore_request_supplied_paths(ctx, monkeypatch, tmp_path, operation):
+    monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
+    configured_logs = tmp_path / "configured-logs"
+    configured_logs.mkdir()
+    (configured_logs / "arteta_bot.log").write_text("configured log", encoding="utf-8")
+    configured_env = tmp_path / "configured.env"
+    configured_env.write_text("ARTETA_MAGPIE_URL=https://configured.test/api\n", encoding="utf-8")
+    request_path = tmp_path / "request-path"
+    request_path.mkdir()
+    (request_path / "arteta_bot.log").write_text("request log", encoding="utf-8")
+    request_env = tmp_path / "request.env"
+    request_env.write_text("ARTETA_MAGPIE_URL=https://request.test/api\n", encoding="utf-8")
+    monkeypatch.setattr(admin, "_settings", lambda: SimpleNamespace(logs_dir=str(configured_logs), env_file=str(configured_env)))
+    ctx.extra.update({"logs_dir": str(request_path), "env_file": str(request_env)})
+
+    if operation == "read_logs":
+        assert asyncio.run(admin.read_logs(ctx)) == "configured log"
+    else:
+        items = {item["name"]: item for item in json.loads(admin.check_config(ctx))}
+        assert items["ARTETA_MAGPIE_URL"]["masked"] == "https://configured.test/api"
 
 
 @pytest.mark.parametrize("boundary", ["nonadmin", "no_bot", "no_event", "dashboard", "public", "actor", "group", "missing_actor", "missing_group", "wrong_kind"])
