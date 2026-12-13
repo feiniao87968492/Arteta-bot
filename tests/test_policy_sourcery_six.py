@@ -175,6 +175,12 @@ def test_overlapping_requests_use_their_request_start_ttl_snapshot():
     assert observed == [0.7, 0.8]
     assert policy.get_group_policy("one", "emoji.enabled")["ttl_turns"] == 3
 
+    current_ctx, current_request = request(policy.snapshot_policy_state("one"))
+    assert asyncio.run(run_agent_request(current_request))
+    assert current_ctx.extra["policy_request_snapshot"]["items"]["emoji.enabled"]["ttl_turns"] == 3
+    assert observed == [0.7, 0.8, 0.9]
+    assert policy.get_group_policy("one", "emoji.enabled")["ttl_turns"] == 2
+
 
 def test_dispatch_rechecks_concurrent_tool_disable(monkeypatch):
     calls = []

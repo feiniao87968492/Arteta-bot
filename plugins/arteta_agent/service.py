@@ -37,6 +37,7 @@ from .runtime.service import run_loop_from_state, run_runtime_loop_from_state
 from .routing.contextual_tools import detect_contextual_tool_exclusions
 from .routing.heuristic_router import route_message
 from .tool_policy import get_disabled_tools
+from .tools.behavior_policy import policy_write_scope
 
 
 logger = logging.getLogger(__name__)
@@ -277,10 +278,15 @@ def required_current_information_call_ids(plan, planned_calls) -> List[str]:
 
 
 async def run_agent_request(request: AgentRequest) -> str:
+    actions = request.policy_turn.write_actions if request.policy_turn is not None else {}
+    with policy_write_scope(request.ctx, actions):
+        return await _run_agent_request(request)
+
+
+async def _run_agent_request(request: AgentRequest) -> str:
     allowed = {"safe_read", "safe_write", "confirm_write", "admin_action"}
     ctx = request.ctx
     ctx.extra = dict(ctx.extra or {})
-    ctx._policy_write_actions = request.policy_turn.write_actions if request.policy_turn is not None else {}
     empty_snapshot = {"group_id": str(ctx.group_id or "global"), "items": {}, "phrase_styles": [], "expiring": {"policies": [], "phrases": []}}
     ctx.extra["policy_request_snapshot"] = empty_snapshot
     ctx.extra["render_policy_snapshot"] = {"group_id": str(ctx.group_id), "rules": [], "body": {}}

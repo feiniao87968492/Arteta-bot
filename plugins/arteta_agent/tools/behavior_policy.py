@@ -1,6 +1,8 @@
 import asyncio
 import json
 from functools import partial
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from .. import behavior_policy
 from ..policy import store
@@ -9,6 +11,18 @@ from ..policy.write_guard import WriteGuard, guarded_write
 from ..context import ToolContext
 from ..permissions import policy_admin_allowed
 from ..registry import ToolSpec, ensure_tool
+
+
+_WRITE_SCOPE = ContextVar("behavior_policy_write_scope", default=None)
+
+
+@contextmanager
+def policy_write_scope(ctx, actions):
+    token = _WRITE_SCOPE.set((ctx, actions))
+    try:
+        yield
+    finally:
+        _WRITE_SCOPE.reset(token)
 
 
 def _require_policy_context(ctx):
@@ -81,10 +95,9 @@ async def _update_with_retry(ctx, arguments, guard):
 
 async def update_behavior_policy_with_retry(ctx: ToolContext, **arguments) -> str:
     identity = (str(ctx.request_id or ""), json.dumps(arguments, sort_keys=True, ensure_ascii=False))
-    actions = getattr(ctx, "_policy_write_actions", None)
-    if actions is None:
-        actions = {}
-        ctx._policy_write_actions = actions
+    scope = _WRITE_SCOPE.get()
+    actions = scope[1] if scope is not None and scope[0] is ctx else {}
+    ctx._policy_write_actions = actions
     if identity not in actions:
         guard = WriteGuard()
         task = asyncio.create_task(_update_with_retry(ctx, arguments, guard))

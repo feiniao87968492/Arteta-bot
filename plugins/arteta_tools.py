@@ -302,6 +302,7 @@ async def execute_tool_call(tc: dict, ctx=None) -> str:
 
 
 async def run_tool_loop(user_messages: List[dict], ctx=None, policy_snapshot=None, policy_turn=None) -> str:
+    from plugins.arteta_agent.tools.behavior_policy import policy_write_scope
     from plugins.arteta_agent.context import PublicInformationContext, is_context_free_public_read
     from plugins.arteta_agent.service import (
         PolicyTurnCompletion, load_request_policy_snapshot, prepare_agent_run, complete_agent_run,
@@ -323,7 +324,8 @@ async def run_tool_loop(user_messages: List[dict], ctx=None, policy_snapshot=Non
     ctx.extra["policy_request_snapshot"] = snapshot
     prepared = prepare_agent_run(user_messages, ctx, None, policy_snapshot=snapshot)
     prepared.policy_turn = policy_turn
-    result = await _run_legacy_tool_loop(user_messages, ctx, snapshot, policy_turn)
+    with policy_write_scope(ctx, policy_turn.write_actions):
+        result = await _run_legacy_tool_loop(user_messages, ctx, snapshot, policy_turn)
     return await complete_agent_run(result, ctx, prepared)
 
 

@@ -190,7 +190,8 @@ def test_phrase_style_has_ttl_and_is_consumed_through_runtime_boundary():
 
     tools.update_behavior_policy(context(), "render.phrase_style", value_json=json.dumps({"phrase": "focus", "color": "red"}), ttl_turns=1)
     shown = tools.show_behavior_policy(context())
-    assert "phrase_style_data" in shown and '"phrase": "focus"' in shown
+    assert '"phrase_style_data": []' in shown and '"phrase": "focus"' not in shown
+    assert '"phrase": "focus"' in policy.format_group_policies("one", include_metadata=True)
     assert ui_preferences.apply_text_preferences("focus", "one") == "[red]focus[/red]"
     assert ui_preferences.apply_text_preferences("focus", "two") == "focus"
     prepared = prepare_agent_run([], context(), None, set())

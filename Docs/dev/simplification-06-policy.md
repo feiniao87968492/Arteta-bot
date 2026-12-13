@@ -906,3 +906,45 @@ review tests passed **70 cases** before final recheck. Final policy, store,
 registry, and boundary selection passed **673 tests**; four changed Python files
 passed the Python 3.8 grammar check using the host interpreter. This does not
 claim execution under a native Python 3.8 runtime.
+
+## Current review repair: shared paths and request lifetime
+
+Explicit relative policy database and legacy-source paths now resolve against
+the application root, so Bot and Dashboard launched from different directories
+use the same store. Absolute paths retain their meaning. The compatibility
+scan for former implicit CWD `config/*.json` sources remains; this change does
+not relocate existing files or rewrite runtime data. Operators who previously
+used an explicitly relative override as a CWD-specific location should configure
+its existing absolute location when cutting over.
+
+Automatic model policy context omits renderer-only phrase text as well as target
+names. Phrase rules still reach rendering and the explicit human audit view;
+the typed context retains an empty `phrase_style_data` field for compatibility.
+Deeply nested audit metadata is rejected per record without discarding the
+source or aborting valid sibling imports.
+
+Generic SQLite phrase-row migration now copies and deletes within one writer
+transaction, re-reading after lock acquisition. It normalizes the phrase in both
+the key and serialized value. Invalid rows remain untouched, and ordinary opens
+without valid rows to migrate remain read-only after schema initialization.
+The pending-source column upgrade also rechecks columns under its writer lock,
+so concurrent initializers cannot both add `observed_hash`.
+
+Policy-write task reuse is bounded by an explicit logical request scope. The
+Agent service and legacy loop supply their `PolicyTurnCompletion.write_actions`
+when available; a retry inside that scope cannot replay a cancelled write or
+renew a policy twice. Independent direct executor calls get fresh actions even
+when they reuse a ToolContext. The existing trusted administrator recovery path
+for a disabled policy tool is preserved. Tests separately verify a soft-policy
+member denial caused by the tool block, an eligible actual request decrementing
+TTL, and stale snapshots leaving replacement revisions unchanged.
+
+Final verification for this repair: the complete policy selection plus the
+original adjacent routing, runtime, science, planning, chat, historical witness,
+Dashboard and public-tool tests passed **999 tests** (one existing Pydantic
+deprecation warning). The isolated registry/permission/forced-style verifier
+passed **3 cases**. All **49** complete-PR Python files passed Python 3.8 grammar
+and annotation checks on the host interpreter; no native Python 3.8 runtime was
+available. Earlier failed runs exposed obsolete phrase-visibility assertions and
+an incorrect new administrator-recovery assertion; the final selection includes
+their corrected expectations and all new witnesses.

@@ -292,7 +292,8 @@ def test_timed_out_actual_write_rolls_back_after_release_and_cannot_replay(monke
         replay = await executor.execute_tool_call_result(call(args), ctx)
         assert replay.status != "ok"
 
-    asyncio.run(run())
+    with tools.policy_write_scope(ctx, {}):
+        asyncio.run(run())
     after = policy.snapshot_policy_state("one")
     assert after["expiring"] == initial["expiring"]
     assert policy.get_group_policy("one", "render.reply_body")["ttl_turns"] == 2
@@ -316,4 +317,5 @@ def test_same_logical_renewal_is_not_reapplied_but_new_request_can_renew():
         assert policy.get_group_policy("one", "render.reply_body")["ttl_turns"] == 3
         assert policy.snapshot_policy_state("one")["expiring"] != renewed
 
-    asyncio.run(run())
+    with tools.policy_write_scope(ctx, {}):
+        asyncio.run(run())

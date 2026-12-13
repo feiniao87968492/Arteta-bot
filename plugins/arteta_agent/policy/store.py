@@ -25,6 +25,11 @@ def is_busy_error(error):
     return "locked" in str(error).lower() or "busy" in str(error).lower()
 
 
+def configured_path(value):
+    path = Path(value)
+    return path if path.is_absolute() else Path(__file__).resolve().parents[3] / path
+
+
 def sqlite_path() -> Path:
     configured = os.environ.get("ARTETA_AGENT_BEHAVIOR_POLICY_DB_PATH")
     if configured:
@@ -32,9 +37,9 @@ def sqlite_path() -> Path:
         if lowered == ":memory:" or (lowered.startswith("file:") and (
                 lowered.startswith("file::memory:") or "mode=memory" in lowered)):
             raise OSError("in-memory policy databases are unsupported")
-        candidate = Path(configured)
+        candidate = configured_path(configured)
     elif os.environ.get("ARTETA_AGENT_BEHAVIOR_POLICY_PATH"):
-        legacy = Path(os.environ["ARTETA_AGENT_BEHAVIOR_POLICY_PATH"])
+        legacy = configured_path(os.environ["ARTETA_AGENT_BEHAVIOR_POLICY_PATH"])
         candidate = legacy.with_suffix(".db")
         if candidate == legacy:
             candidate = legacy.with_name(legacy.name + ".sqlite3")
@@ -42,7 +47,7 @@ def sqlite_path() -> Path:
         candidate = Path(__file__).resolve().parents[3] / "config" / "agent_behavior_policy.db"
         for variable in ("ARTETA_AGENT_UI_PREFS_PATH", "ARTETA_AGENT_TOOL_POLICY_PATH"):
             if os.environ.get(variable):
-                candidate = Path(os.environ[variable]).with_name("agent_behavior_policy.db")
+                candidate = configured_path(os.environ[variable]).with_name("agent_behavior_policy.db")
                 break
     resolved = str(candidate.resolve()).casefold()
     if any(resolved == str(source.resolve()).casefold() for kind, source in legacy_paths()):
@@ -53,9 +58,9 @@ def sqlite_path() -> Path:
 def legacy_paths():
     root = Path(__file__).resolve().parents[3] / "config"
     paths = [
-        ("behavior", Path(os.environ.get("ARTETA_AGENT_BEHAVIOR_POLICY_PATH") or root / "agent_behavior_policy.json")),
-        ("ui", Path(os.environ.get("ARTETA_AGENT_UI_PREFS_PATH") or root / "agent_ui_preferences.json")),
-        ("tool", Path(os.environ.get("ARTETA_AGENT_TOOL_POLICY_PATH") or root / "agent_tool_policy.json")),
+        ("behavior", configured_path(os.environ.get("ARTETA_AGENT_BEHAVIOR_POLICY_PATH") or root / "agent_behavior_policy.json")),
+        ("ui", configured_path(os.environ.get("ARTETA_AGENT_UI_PREFS_PATH") or root / "agent_ui_preferences.json")),
+        ("tool", configured_path(os.environ.get("ARTETA_AGENT_TOOL_POLICY_PATH") or root / "agent_tool_policy.json")),
     ]
     if not any(os.environ.get(variable) for variable in (
             "ARTETA_AGENT_BEHAVIOR_POLICY_PATH", "ARTETA_AGENT_UI_PREFS_PATH", "ARTETA_AGENT_TOOL_POLICY_PATH")):
@@ -69,7 +74,7 @@ def legacy_paths():
 def legacy_primary_path():
     for variable in ("ARTETA_AGENT_BEHAVIOR_POLICY_PATH", "ARTETA_AGENT_UI_PREFS_PATH", "ARTETA_AGENT_TOOL_POLICY_PATH"):
         if os.environ.get(variable):
-            return Path(os.environ[variable])
+            return configured_path(os.environ[variable])
     return Path.cwd() / "config" / "agent_behavior_policy.json"
 
 
@@ -154,7 +159,9 @@ def connect():
             pending_columns = {row[1] for row in conn.execute("PRAGMA table_info(behavior_policy_pending_sources)")}
             if "observed_hash" not in pending_columns:
                 conn.execute("BEGIN IMMEDIATE")
-                conn.execute("ALTER TABLE behavior_policy_pending_sources ADD COLUMN observed_hash TEXT NOT NULL DEFAULT ''")
+                pending_columns = {row[1] for row in conn.execute("PRAGMA table_info(behavior_policy_pending_sources)")}
+                if "observed_hash" not in pending_columns:
+                    conn.execute("ALTER TABLE behavior_policy_pending_sources ADD COLUMN observed_hash TEXT NOT NULL DEFAULT ''")
                 conn.execute("COMMIT")
         if _schema_ready(conn):
             _migrate_legacy_phrase_rows(conn)
@@ -219,7 +226,8 @@ def connect():
         raise
 
 
-def _migrate_legacy_phrase_rows(conn):
+def _legacy_phrase_rows(conn):
+    rows = []
     for group_id, value_json, mode, reason, source, remaining, revision in conn.execute(
         "SELECT group_id,value_json,mode,reason,source,remaining_turns,revision FROM behavior_policies WHERE policy_key='render.phrase_style'"
     ).fetchall():
@@ -229,6 +237,7 @@ def _migrate_legacy_phrase_rows(conn):
             continue
         if not isinstance(value, dict) or not isinstance(value.get("phrase"), str) or not value["phrase"].strip():
             continue
+        value["phrase"] = value["phrase"].strip()
         value.setdefault("mode", mode)
         value.setdefault("reason", reason)
         value.setdefault("source", source)
@@ -236,8 +245,27 @@ def _migrate_legacy_phrase_rows(conn):
             serialized = json.dumps(value, ensure_ascii=False, allow_nan=False)
         except (TypeError, ValueError, OverflowError, RecursionError):
             continue
-        conn.execute("""INSERT OR IGNORE INTO behavior_phrase_styles
-            (group_id,phrase,value_json,remaining_turns,mode,revision) VALUES (?,?,?,?,?,?)""",
-            (group_id, value["phrase"].strip(), serialized, remaining,
-             mode, revision))
-        conn.execute("DELETE FROM behavior_policies WHERE group_id=? AND policy_key='render.phrase_style'", (group_id,))
+        rows.append((group_id, value["phrase"], serialized, remaining, mode, revision))
+    return rows
+
+
+def _migrate_legacy_phrase_rows(conn):
+    rows = _legacy_phrase_rows(conn)
+    if not rows:
+        return
+    owned = not conn.in_transaction
+    if owned:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        if owned:
+            rows = _legacy_phrase_rows(conn)
+        for row in rows:
+            conn.execute("""INSERT OR IGNORE INTO behavior_phrase_styles
+                (group_id,phrase,value_json,remaining_turns,mode,revision) VALUES (?,?,?,?,?,?)""", row)
+            conn.execute("DELETE FROM behavior_policies WHERE group_id=? AND policy_key='render.phrase_style'", (row[0],))
+        if owned:
+            conn.execute("COMMIT")
+    except BaseException:
+        if owned and conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise

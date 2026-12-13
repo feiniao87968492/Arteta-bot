@@ -51,17 +51,26 @@ def test_actual_legacy_loop_dispatches_forced_policy_updates_without_model(monke
 
 @pytest.mark.parametrize("blocked", [False, True])
 def test_legacy_forced_update_retains_hard_and_tool_permission_boundaries(monkeypatch, blocked):
-    policy.set_group_policy("one", "render.reply_body", {"bold": True}, mode="hard", allow_hard_override=True)
     if blocked:
+        policy.set_group_policy("one", "render.reply_body", {"bold": True})
         policy.set_group_policy("one", "tool.update_behavior_policy.disabled", True, ttl_turns=2)
+    else:
+        policy.set_group_policy("one", "render.reply_body", {"bold": True}, mode="hard", allow_hard_override=True)
     monkeypatch.setattr(arteta_tools, "call_deepseek_tool", lambda *args, **kwargs: pytest.fail("denied mutation reached model"))
     answer = asyncio.run(arteta_tools.run_tool_loop([{"role": "user", "content": "把回复文字放大五倍"}], ctx=context()))
     assert "已更新" not in answer
     assert policy.get_group_policy("one", "render.reply_body")["value"] == {"bold": True}
+    if blocked:
+        from plugins.arteta_agent.executor import execute_tool_call_result
+        denied = asyncio.run(execute_tool_call_result({"function": {
+            "name": "update_behavior_policy", "arguments": json.dumps({
+                "key": "render.reply_body", "value_json": '{"font_scale":5}',
+            }),
+        }}, context()))
+        assert denied.status == "disabled"
     admin_answer = asyncio.run(arteta_tools.run_tool_loop([{"role": "user", "content": "把回复文字放大五倍"}], ctx=context(admin=True)))
-    if not blocked:
-        assert "已更新" in admin_answer
-        assert policy.get_group_policy("one", "render.reply_body")["value"]["font_scale"] == 5
+    assert "已更新" in admin_answer
+    assert policy.get_group_policy("one", "render.reply_body")["value"]["font_scale"] == 5
 
 
 @pytest.mark.parametrize("package_value", [None, True])

@@ -40,7 +40,7 @@ def test_admin_model_policy_tool_observation_omits_member_audit_prose():
         observations.append(observation)
         assert attack not in observation
         assert "policy_data" in observation and "phrase_style_data" in observation
-        assert "emoji.enabled" in observation and "focus" in observation
+        assert "emoji.enabled" in observation and "focus" not in observation
         assert "不授予工具权限" in observation
         return {"role": "assistant", "content": "typed preferences read"}
 
