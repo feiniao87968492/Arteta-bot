@@ -127,3 +127,48 @@ def test_pending_digest_query_uses_bounded_ordered_index(tmp_path):
         index_rows = conn.execute("PRAGMA index_list(football_news_items)").fetchall()
         assert any(row[1] == "idx_football_news_content_hash" and row[2] == 0 for row in index_rows)
     assert store.list_pending_digest_items(limit=1)[0]["chroma_id"] == "legacy-id"
+
+
+def test_retention_queries_use_fetched_at_range_index_for_each_source(tmp_path):
+    store = FootballNewsSQLiteStore(str(tmp_path / "news.db"))
+    store.initialize()
+    now = 1_800_000_000
+    portal_cutoff = now - 90 * 86400
+    structured_cutoff = now - 120 * 86400
+    with sqlite3.connect(store.db_path) as conn:
+        conn.executemany(
+            "INSERT INTO football_news_items "
+            "(chroma_id,url,title,source,category,summary,published_at,fetched_at,content_hash,source_type) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            [
+                ("portal-expired", "https://e.test/p1", "p1", "portal", "other", "s", 1, portal_cutoff - 1, "p1", "legacy_portal"),
+                ("portal-retained", "https://e.test/p2", "p2", "portal", "other", "s", 1, portal_cutoff, "p2", "legacy_portal"),
+                ("structured-expired", "https://e.test/s1", "s1", "structured", "other", "s", 1, structured_cutoff - 1, "s1", "media"),
+                ("structured-retained", "https://e.test/s2", "s2", "structured", "other", "s", 1, structured_cutoff, "s2", "media"),
+                ("unknown-source", "https://e.test/u", "u", "legacy", "other", "s", 1, structured_cutoff - 1, "u", None),
+            ],
+        )
+        plans = [
+            conn.execute(
+                "EXPLAIN QUERY PLAN SELECT chroma_id FROM football_news_items "
+                "WHERE source_type = 'legacy_portal' AND fetched_at < ?",
+                (portal_cutoff,),
+            ).fetchall(),
+            conn.execute(
+                "EXPLAIN QUERY PLAN SELECT chroma_id FROM football_news_items "
+                "WHERE (source_type IS NULL OR source_type != 'legacy_portal') AND fetched_at < ?",
+                (structured_cutoff,),
+            ).fetchall(),
+        ]
+        assert all("idx_football_news_fetched_at" in str(plan) for plan in plans)
+
+    assert store.list_expired_chroma_ids(90, now=now, structured_days=120) == [
+        "structured-expired", "unknown-source", "portal-expired",
+    ]
+    assert store.delete_older_than(
+        90, now=now, structured_days=120,
+        chroma_ids=["portal-expired", "structured-expired", "unknown-source"],
+    ) == ["structured-expired", "unknown-source", "portal-expired"]
+    with sqlite3.connect(store.db_path) as conn:
+        remaining = {row[0] for row in conn.execute("SELECT chroma_id FROM football_news_items").fetchall()}
+    assert remaining == {"portal-retained", "structured-retained"}

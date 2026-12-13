@@ -878,3 +878,11 @@ request 保留参数名；修正后 34 项通过、3 项 fallback fixture 失败
 - 旧 SQLite migration 测试通过兼容重建 schema 模拟移除列，不依赖 SQLite 3.35 的 `DROP COLUMN`。
 
 本轮最终足球回归与相关工具/help/registry 检查结果见交接 JSON；Python 3.8 grammar/annotation 检查 56 个文件通过（宿主 Python 3.10 静态检查，非原生 3.8）。过期替换使用子进程在事务中退出验证恢复性；无生产 SQLite/Chroma、QQ 或来源网络访问。共享 `safe_write` 授权缺陷仍由协调器处理，不能以本轮测试通过替代权限修复或 bot gate。
+
+### 当前 head：清理索引与权限边界复核
+
+过期事实选择现在分别按 `source_type='legacy_portal'` 和其余来源查询，两个分支都使用参数化的常量 cutoff；既有 `idx_football_news_fetched_at` 可服务 `fetched_at` 范围扫描。删除同样按来源类别和固定 cutoff 分批执行，并在 DELETE 谓词中重新核验 cutoff/来源，保留并发更新后不误删新鲜记录的保障。NULL/未知来源仍沿用原 structured 保留期，不根据猜测缩短旧数据保留。新增测试检查两个 `EXPLAIN QUERY PLAN` 均使用该索引，并验证 portal90天、structured120天及 NULL 来源边界和删除结果。
+
+当前 Sourcery 的重复 safe_write 线程指向真实的共享 Agent executor 授权缺陷：单靠 evidence 标签、JSON 包装或提示语无法授权或隔离持久写入。该权限层由 task06 所有，本轮不并发重写其共享策略；这些线程继续保持未解决，直至协调后的 executor 边界修复在此 PR 集成并由当前 head 实质 review。三处 SQL 状态列表告警只涉及模块内固定 `INDEX_STATUSES` 常量生成的 SQL 字面量，不接受用户/数据库输入；不引入 SQLAlchemy，保留已有写入校验/触发器。
+
+本轮验证：football sync/storage/service/maintenance 选择 **286 passed in 28.26s**；Agent football search/freshness 选择 **30 passed in 0.77s**；变更 Python 文件 Python 3.8 grammar 检查 **2 files passed**；`git diff --check` 通过。验证使用临时 SQLite，不调用真实新闻源、Chroma、QQ 或运行时数据。共享 safe_write 线程仍是显式权限阻塞，不视为已解决或 bot 批准。

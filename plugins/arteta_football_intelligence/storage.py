@@ -428,33 +428,84 @@ class FootballNewsSQLiteStore(object):
 
     def list_expired_chroma_ids(self, days: int, now: Optional[int] = None, structured_days=None) -> List[str]:
         current = int(now or time.time())
-        cutoff = current - int(days) * 86400
+        portal_cutoff = current - int(days) * 86400
+        structured_cutoff = current - int(structured_days if structured_days is not None else days) * 86400
         conn = sqlite3.connect(self.db_path)
         try:
-            rows = conn.execute(
-                "SELECT chroma_id FROM football_news_items WHERE fetched_at < CASE WHEN source_type = 'legacy_portal' THEN ? ELSE ? END ORDER BY fetched_at ASC",
-                (cutoff, current - int(structured_days if structured_days is not None else days) * 86400),
+            portal_rows = conn.execute(
+                "SELECT chroma_id, fetched_at FROM football_news_items "
+                "WHERE source_type = 'legacy_portal' AND fetched_at < ?",
+                (portal_cutoff,),
             ).fetchall()
-            return [row[0] for row in rows]
+            structured_rows = conn.execute(
+                "SELECT chroma_id, fetched_at FROM football_news_items "
+                "WHERE (source_type IS NULL OR source_type != 'legacy_portal') AND fetched_at < ?",
+                (structured_cutoff,),
+            ).fetchall()
+            ordered_rows = sorted(portal_rows + structured_rows, key=lambda row: (row[1], row[0] or ""))
+            return [row[0] for row in ordered_rows]
         finally:
             conn.close()
 
     def delete_older_than(self, days: int, now: Optional[int] = None, chroma_ids: Optional[List[str]] = None, structured_days=None) -> List[str]:
         current = int(now or time.time())
-        cutoff = current - int(days) * 86400
+        portal_cutoff = current - int(days) * 86400
+        structured_cutoff = current - int(structured_days if structured_days is not None else days) * 86400
         conn = sqlite3.connect(self.db_path)
         try:
-            rows = conn.execute(
-                "SELECT chroma_id FROM football_news_items WHERE fetched_at < CASE WHEN source_type = 'legacy_portal' THEN ? ELSE ? END ORDER BY fetched_at ASC",
-                (cutoff, current - int(structured_days if structured_days is not None else days) * 86400),
+            portal_rows = conn.execute(
+                "SELECT chroma_id, fetched_at FROM football_news_items "
+                "WHERE source_type = 'legacy_portal' AND fetched_at < ?",
+                (portal_cutoff,),
             ).fetchall()
-            selected_ids = [row[0] for row in rows if chroma_ids is None or row[0] in chroma_ids]
+            structured_rows = conn.execute(
+                "SELECT chroma_id, source_type, fetched_at FROM football_news_items "
+                "WHERE (source_type IS NULL OR source_type != 'legacy_portal') AND fetched_at < ?",
+                (structured_cutoff,),
+            ).fetchall()
+            expired_rows = [
+                (row[0], "legacy_portal", row[1], portal_cutoff) for row in portal_rows
+            ] + [
+                (row[0], row[1], row[2], structured_cutoff) for row in structured_rows
+            ]
+            expired_rows.sort(key=lambda row: (row[2] if row[2] is not None else 0, row[0] or ""))
+            if chroma_ids is not None:
+                allowed_ids = set(chroma_ids)
+                expired_rows = [row for row in expired_rows if row[0] in allowed_ids]
+            portal_rows_to_delete = [
+                (identity, cutoff)
+                for identity, source_type, fetched_at, cutoff in expired_rows
+                if source_type == "legacy_portal"
+            ]
+            structured_rows_to_delete = [
+                (identity, source_type, cutoff)
+                for identity, source_type, fetched_at, cutoff in expired_rows
+                if source_type != "legacy_portal"
+            ]
             conn.executemany(
-                "DELETE FROM football_news_items WHERE chroma_id = ? AND fetched_at < CASE WHEN source_type = 'legacy_portal' THEN ? ELSE ? END",
-                [(chroma_id, cutoff, current - int(structured_days if structured_days is not None else days) * 86400) for chroma_id in selected_ids],
+                "DELETE FROM football_news_items "
+                "WHERE chroma_id = ? AND source_type = 'legacy_portal' AND fetched_at < ?",
+                portal_rows_to_delete,
+            )
+            conn.executemany(
+                "DELETE FROM football_news_items "
+                "WHERE chroma_id = ? AND source_type = ? AND fetched_at < ?",
+                [
+                    row for row in structured_rows_to_delete
+                    if row[1] is not None
+                ],
+            )
+            conn.executemany(
+                "DELETE FROM football_news_items "
+                "WHERE chroma_id = ? AND source_type IS NULL AND fetched_at < ?",
+                [
+                    (identity, cutoff)
+                    for identity, source_type, cutoff in structured_rows_to_delete
+                    if source_type is None
+                ],
             )
             conn.commit()
-            return selected_ids
+            return [row[0] for row in expired_rows]
         finally:
             conn.close()
 
