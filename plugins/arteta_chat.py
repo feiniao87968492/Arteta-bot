@@ -24,7 +24,9 @@ from loguru import logger
 from dashboard.api.services.prompt_service import get_prompt
 from plugins.arteta_mute import is_muted
 from plugins.arteta_power import is_bot_enabled
-from plugins.arteta_reply_delivery import send_reply_parts, finish_cream_reply, send_render_text_artifacts
+from plugins.arteta_reply_delivery import (
+    finish_cream_reply, send_render_text_artifacts, send_reply_parts,
+)
 from plugins.arteta_agent.response.artifacts import agent_artifact_root, extract_render_text_artifacts, strip_render_text_artifacts
 from plugins.arteta_render import (
     render_reply_bubble_fallback,
@@ -243,14 +245,20 @@ async def send_agent_answer_message(
                 image_complete = html_reply_image_is_complete(img_bytes, style_tags_to_html(answer))
             except ImportError:
                 image_complete = False
-    except Exception:
+    except Exception as exc:
+        render_error = exc
+        render_logger = globals().get("logger")
+        if render_logger is not None:
+            render_logger.warning("Cream HTML renderer failed; using bounded PIL fallback: %s", type(exc).__name__)
         try:
             img_bytes, continuation = await asyncio.get_running_loop().run_in_executor(
                 None, render_reply_bubble_fallback, answer,
             )
         except Exception as exc:
             img_bytes, continuation, render_error = None, answer, exc
-            logger.warning("Cream renderers failed; delivering bounded original text: %s", type(exc).__name__)
+            render_logger = globals().get("logger")
+            if render_logger is not None:
+                render_logger.warning("Cream renderers failed; delivering bounded original text: %s", type(exc).__name__)
 
     def image_sent():
         if (continuation is None or image_complete) and on_text_sent is not None:
@@ -2476,14 +2484,20 @@ async def handle_algo(bot: Bot, event: MessageEvent):
                     image_complete = html_reply_image_is_complete(img_bytes, html_answer)
                 except ImportError:
                     image_complete = False
-            except Exception:
+            except Exception as exc:
+                render_error = exc
+                render_logger = globals().get("logger")
+                if render_logger is not None:
+                    render_logger.warning("Cream HTML renderer failed; using bounded PIL fallback: %s", type(exc).__name__)
                 try:
                     img_bytes, continuation = await asyncio.get_running_loop().run_in_executor(
                         None, render_reply_bubble_fallback, answer,
                     )
                 except Exception as exc:
                     img_bytes, continuation, render_error = None, answer, exc
-                    logger.warning("Cream renderers failed; delivering bounded algorithm text: %s", type(exc).__name__)
+                    render_logger = globals().get("logger")
+                    if render_logger is not None:
+                        render_logger.warning("Cream renderers failed; delivering bounded algorithm text: %s", type(exc).__name__)
             can_send = lambda: is_bot_enabled() and not is_muted(str(getattr(event, "group_id", "")))
 
             async def record_memory(text):
@@ -2581,7 +2595,9 @@ async def handle_fav(bot: Bot, event: MessageEvent):
             f"信任度：{fav}\n\n"
             f"{attitude}"
         )
-        await finish_cream_reply(fav_cmd, reply, group_id=group_id,
+        from plugins.arteta_reply_delivery import command_delivery_key as _command_delivery_key
+        delivery_key = _command_delivery_key(group_id, user_id)
+        await finish_cream_reply(fav_cmd, reply, group_id=delivery_key,
                                  can_send=lambda: is_bot_enabled() and not is_muted(group_id))
 
 @rank_cmd.handle()
@@ -2707,7 +2723,9 @@ async def handle_profile(bot: Bot, event: MessageEvent):
         f"[blue]历史昵称记录[/blue]\n{nickname_history}\n\n"
         f"[blue]最近发言记录[/blue]\n{recent_messages}"
     )
-    await finish_cream_reply(profile_cmd, reply, group_id=group_id,
+    from plugins.arteta_reply_delivery import command_delivery_key as _command_delivery_key
+    delivery_key = _command_delivery_key(group_id, user_id)
+    await finish_cream_reply(profile_cmd, reply, group_id=delivery_key,
                              can_send=lambda: is_bot_enabled() and not is_muted(group_id))
 
 # bot 退出时清理 Playwright 浏览器

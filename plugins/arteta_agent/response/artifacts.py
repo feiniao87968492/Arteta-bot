@@ -22,6 +22,7 @@ MAX_USER_RENDER_CONTINUATION_STORAGE_BYTES = 2 * MAX_RENDER_CONTINUATION_BYTES
 RENDER_CONTINUATION_RETENTION_SECONDS = 86400
 _CONTINUATION_NAME = re.compile(r"(?:render_continuation_(?:[0-9a-f]{16}_)?[0-9a-f]{32}\.txt|link_snapshot_(?:[0-9a-f]{16}_)?[0-9a-f]{32}\.png\.txt)$")
 _continuation_lock = threading.Lock()
+_active_continuations = set()
 
 
 def agent_artifact_root():
@@ -66,10 +67,18 @@ def write_render_text_artifact(ctx, text, root, name=None):
             for candidate in directory.glob("*.txt"):
                 if not _CONTINUATION_NAME.fullmatch(candidate.name) or candidate.is_symlink() or not candidate.is_file():
                     continue
-                candidate.resolve().relative_to(trusted_directory)
-                stat = candidate.stat()
-                if time.time() - stat.st_mtime >= RENDER_CONTINUATION_RETENTION_SECONDS:
-                    candidate.unlink()
+                resolved_candidate = candidate.resolve()
+                resolved_candidate.relative_to(trusted_directory)
+                active = str(resolved_candidate) in _active_continuations
+                try:
+                    stat = candidate.stat()
+                except FileNotFoundError:
+                    continue
+                if time.time() - stat.st_mtime >= RENDER_CONTINUATION_RETENTION_SECONDS and not active:
+                    try:
+                        candidate.unlink()
+                    except FileNotFoundError:
+                        continue
                 else:
                     count += 1
                     total += stat.st_size
@@ -96,17 +105,30 @@ def write_render_text_artifact(ctx, text, root, name=None):
         return str(path)
 
 
+def activate_render_text_artifact(ctx, path):
+    with _continuation_lock:
+        resolved = resolve_render_text_artifact(ctx, path)
+        if resolved is not None:
+            _active_continuations.add(str(resolved))
+        return resolved
+
+
 def release_render_text_artifact(ctx, path):
-    resolved = resolve_render_text_artifact(ctx, path)
-    if resolved is None:
-        return
-    folder = ctx.extra.get("managed_render_text_artifacts", {}).get(str(resolved))
-    if folder is None or not _CONTINUATION_NAME.fullmatch(resolved.name) or resolved.is_symlink():
-        return
-    resolved.relative_to(Path(folder).resolve())
-    ctx.extra["managed_render_text_artifacts"].pop(str(resolved), None)
-    ctx.extra["render_text_artifacts"].pop(str(resolved), None)
-    resolved.unlink()
+    with _continuation_lock:
+        resolved = resolve_render_text_artifact(ctx, path)
+        if resolved is None:
+            return
+        folder = ctx.extra.get("managed_render_text_artifacts", {}).get(str(resolved))
+        if folder is None or not _CONTINUATION_NAME.fullmatch(resolved.name) or resolved.is_symlink():
+            return
+        resolved.relative_to(Path(folder).resolve())
+        ctx.extra["managed_render_text_artifacts"].pop(str(resolved), None)
+        ctx.extra["render_text_artifacts"].pop(str(resolved), None)
+        _active_continuations.discard(str(resolved))
+        try:
+            resolved.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def extract_artifact_markers(text: str) -> List[str]:

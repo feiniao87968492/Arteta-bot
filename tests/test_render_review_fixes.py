@@ -19,10 +19,16 @@ from plugins.arteta_agent.context import ToolContext
 from plugins.arteta_agent.response.artifacts import register_render_text_artifact
 from plugins.arteta_agent.tools import link_analysis
 from plugins.arteta_reply_delivery import (
-    finish_cream_reply, iter_reply_text_chunks, reply_delivery_scope,
+    command_delivery_key, finish_cream_reply, iter_reply_text_chunks, reply_delivery_scope,
     send_render_text_artifacts, send_reply_parts,
 )
 from test_historical_properties import selected_functions
+
+
+def test_command_delivery_keys_isolate_private_users_and_keep_group_scope():
+    assert command_delivery_key("private", "alice") == "private:alice"
+    assert command_delivery_key("private", "bob") == "private:bob"
+    assert command_delivery_key("group-1", "alice") == "group-1"
 
 
 def test_private_canonical_snapshot_is_rejected_before_browser_start(monkeypatch):

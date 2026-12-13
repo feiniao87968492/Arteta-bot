@@ -712,3 +712,41 @@ survive when the math input is present, in addition to HTML/style/code/table
 assertions. Focused tests force a same-clock collision window, an external mount,
 and a failure after JSON snapshot creation. These checks use temporary paths and
 do not make network or browser requests.
+
+## Follow-up to 5f12e30 renderer/delivery review
+
+Dashboard text replies remain authoritative even if the optional PIL preview
+fails its encoded-byte bound: preview errors are logged by type and the service
+returns the complete reply with no image preview. The local deployment command
+now includes the same bounded Matplotlib version range declared by the project,
+because ranking charts lazily import that optional renderer.
+
+The shared continuation quota scan and release use the existing process-local
+lock. Missing files during a concurrent scan are treated as already reclaimed.
+An artifact is protected from expiry only while its delivery consumer is active;
+idle abandoned continuations remain eligible for normal retention cleanup. The
+consumer releases and deletes its owned artifact after its attempt. Regression
+tests use temporary artifact roots and thread events to cover expiry and
+scan/release contention. No database or background cleanup service was added.
+
+Private `/fav` and `/profile` replies now use user-specific delivery lock keys;
+group commands retain their group key. Current mute/power predicates remain
+attached to the existing per-part sender. The render result carries the primary
+HTML exception even when PIL fallback succeeds, and keeps that diagnostic
+separate from actual transport success. If an image is explicitly rejected and
+text recovery also fails, both the original rejection and recovery failure are
+preserved separately.
+
+Focused review regressions: **12 passed** for Dashboard preview recovery,
+primary-render diagnostics, rejected-image/recovery failure, continuation
+expiry/concurrent release and actual private command adapters. The complete
+affected render/delivery/memory/chat/command/Dashboard selection passed **375
+tests in103.22s**. Python3.8 grammar/annotation audit passed for all **39**
+Python files in the complete PR on host Python3.10 (not native Python3.8
+execution). Offline render verifier passed its template, PIL tactical adapter,
+and quoted-image cases; HTML-to-image was explicitly skipped because Playwright
+Chromium is not installed. Report: `artifacts/verify/20261214-010716/report.json`.
+One initial full run exposed an outdated test stub patching the two-value
+compatibility renderer instead of the new diagnostic API; the stub was updated,
+and the rerun passed. No browser/network/QQ, production data, deployment or
+merge was used.

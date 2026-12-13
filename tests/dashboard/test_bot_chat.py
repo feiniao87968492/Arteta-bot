@@ -16,7 +16,8 @@ def _auth_headers(monkeypatch):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("algorithm", [False, True])
-async def test_dashboard_retains_complete_reply_when_preview_is_bounded(monkeypatch, tmp_path, algorithm):
+@pytest.mark.parametrize("preview_fails", [False, True])
+async def test_dashboard_retains_complete_reply_when_preview_is_bounded(monkeypatch, tmp_path, algorithm, preview_fails):
     from dashboard.api.services import bot_chat_service
 
     monkeypatch.setenv("ARTETA_DB_PATH", str(tmp_path / "preview.db"))
@@ -37,13 +38,19 @@ async def test_dashboard_retains_complete_reply_when_preview_is_bounded(monkeypa
     monkeypatch.setattr(bot_chat_service, "run_tool_loop", model)
     monkeypatch.setattr(bot_chat_service, "call_algo_llm", model)
     monkeypatch.setattr(bot_chat_service, "needs_html_render", lambda text: False)
-    monkeypatch.setattr(bot_chat_service, "text_to_tactical_board", lambda text: b"bounded-preview")
+    if preview_fails:
+        monkeypatch.setattr(bot_chat_service, "text_to_tactical_board", lambda text: (_ for _ in ()).throw(ValueError("preview over byte budget")))
+    else:
+        monkeypatch.setattr(bot_chat_service, "text_to_tactical_board", lambda text: b"bounded-preview")
     result = await bot_chat_service.BotChatService().reply(
         "/算法 question" if algorithm else "hello", "dashboard", "dashboard-user", "测试球员",
     )
     assert result["reply"] == answer
     assert result["reply"].endswith("RECOVERABLE_END")
-    assert result["reply_image"] == "data:image/png;base64," + base64.b64encode(b"bounded-preview").decode("ascii")
+    if preview_fails:
+        assert result["reply_image"] is None
+    else:
+        assert result["reply_image"] == "data:image/png;base64," + base64.b64encode(b"bounded-preview").decode("ascii")
 
 
 def test_dashboard_vision_config_does_not_borrow_image_generation_values(monkeypatch, tmp_path):

@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import logging
 import os
 import re
 import sqlite3
@@ -24,6 +25,9 @@ from plugins.arteta_render import html_to_image, needs_html_render, text_to_tact
 from plugins.arteta_tools import register_config, run_tool_loop
 from plugins.arteta_vision import VisionConfig, analyze_image_base64
 from plugins.arteta_model_gateway import get_model_gateway
+
+
+logger = logging.getLogger(__name__)
 
 
 def _build_vision_config_from_env() -> VisionConfig:
@@ -300,18 +304,23 @@ class BotChatService:
         return "data:image/png;base64," + base64.b64encode(img_bytes).decode("ascii")
 
     async def _render_reply_image(self, answer: str) -> str:
-        if needs_html_render(answer):
-            html_answer = answer.replace("[red]", '<span class="arsenal-red">')
-            html_answer = html_answer.replace("[/red]", "</span>")
-            html_answer = html_answer.replace("[blue]", '<span class="arsenal-blue">')
-            html_answer = html_answer.replace("[/blue]", "</span>")
-            try:
-                img_bytes = await html_to_image(html_answer)
-            except Exception:
+        try:
+            if needs_html_render(answer):
+                html_answer = answer.replace("[red]", '<span class="arsenal-red">')
+                html_answer = html_answer.replace("[/red]", "</span>")
+                html_answer = html_answer.replace("[blue]", '<span class="arsenal-blue">')
+                html_answer = html_answer.replace("[/blue]", "</span>")
+                try:
+                    img_bytes = await html_to_image(html_answer)
+                except Exception as exc:
+                    logger.warning("Dashboard HTML preview failed; using PIL fallback: %s", type(exc).__name__)
+                    img_bytes = text_to_tactical_board(answer)
+            else:
                 img_bytes = text_to_tactical_board(answer)
-        else:
-            img_bytes = text_to_tactical_board(answer)
-        return self._image_data_url(img_bytes)
+            return self._image_data_url(img_bytes)
+        except Exception as exc:
+            logger.warning("Dashboard reply preview unavailable; retaining text reply: %s", type(exc).__name__)
+            return None
 
     def _extract_command_text(self, message: str, prefixes: Tuple[str, ...]) -> Optional[str]:
         stripped = message.strip()

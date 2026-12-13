@@ -2,6 +2,7 @@ import asyncio
 import re
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -77,7 +78,11 @@ def test_command_adapter_sends_image_then_bounded_text_before_finish(monkeypatch
     async def finish():
         sent.append("finished")
 
-    monkeypatch.setattr(arteta_render, "render_cream_reply", render)
+    async def render_with_error(text):
+        image, omitted = await render(text)
+        return image, omitted, None
+
+    monkeypatch.setattr(arteta_render, "render_cream_reply_with_error", render_with_error)
     asyncio.run(finish_cream_reply(SimpleNamespace(send=send, finish=finish), "input"))
     assert sent[0].type == "image"
     assert sent[-1] == "finished"
@@ -427,12 +432,25 @@ def test_cream_double_render_failure_falls_back_before_any_send(monkeypatch):
     async def send(segment):
         sent.append(segment)
 
-    monkeypatch.setattr(arteta_render, "render_cream_reply", render)
+    monkeypatch.setattr(arteta_render, "render_cream_reply_with_error", render)
     result = asyncio.run(send_cream_reply(send, "original body"))
     assert result.complete
     assert len(sent) == 1
     assert sent[0].type == "text"
     assert sent[0].data["text"] == "original body"
+
+
+def test_successful_pil_fallback_keeps_primary_render_error(monkeypatch, caplog):
+    primary_error = RuntimeError("HTML renderer unavailable")
+    monkeypatch.setattr(arteta_render, "html_to_image", AsyncMock(side_effect=primary_error))
+    monkeypatch.setattr(arteta_render, "render_reply_bubble_fallback", lambda text: (b"png", None))
+
+    image, continuation, render_error = asyncio.run(arteta_render.render_cream_reply_with_error("short reply"))
+
+    assert image == b"png"
+    assert continuation is None
+    assert render_error is primary_error
+    assert "using bounded PIL fallback" in caplog.text
 
 
 @pytest.mark.parametrize("response", [False, {"status": "failed", "retcode": 0}, {"status": "ok", "retcode": 100}])
@@ -453,6 +471,26 @@ def test_explicit_rejection_is_never_recorded_or_retried(response):
     assert not result.any_sent
     assert attempts == ["rejected"]
     assert recorded == []
+
+
+def test_recovery_send_failure_does_not_overwrite_original_image_rejection():
+    attempts = []
+    original_rejection = ReplyRejected("image rejected")
+
+    async def send_image(_payload):
+        attempts.append("image")
+        raise original_rejection
+
+    async def send_text(_payload):
+        attempts.append("text")
+        raise OSError("recovery unavailable")
+
+    result = asyncio.run(send_reply_parts(send_image, send_text, b"preview", continuation="full text"))
+
+    assert not result.complete
+    assert result.error is original_rejection
+    assert isinstance(result.recovery_error, OSError)
+    assert attempts == ["image", "text"]
 
 
 def test_recording_failure_after_send_is_separate_from_transport_acceptance():

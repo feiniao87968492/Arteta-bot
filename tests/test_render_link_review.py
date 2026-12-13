@@ -204,7 +204,11 @@ def test_actual_command_callers_recheck_permission_during_render_and_each_part(m
             "last_seen": 0, "level": "青训生", "favorability": 1, "message_count": 1}),
         "build_help_text": lambda: "help body", command + "_cmd": matcher,
     }
-    monkeypatch.setattr(arteta_render, "render_cream_reply", render)
+    async def render_with_error(text):
+        image, continuation = await render(text)
+        return image, continuation, None
+
+    monkeypatch.setattr(arteta_render, "render_cream_reply_with_error", render_with_error)
     functions = selected_functions(source, ["handle_" + command], namespace)
     asyncio.run(functions["handle_" + command](object(), GroupEvent()))
     assert len(sent) == (4 if phase == "enabled" else 1 if phase == "between" else 0)

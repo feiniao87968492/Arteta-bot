@@ -605,14 +605,23 @@ def text_to_tactical_board(text: str) -> bytes:
     return text_to_reply_bubble(text)
 
 
-async def render_cream_reply(text: str, render_mode: str = "full"):
+async def render_cream_reply_with_error(text: str, render_mode: str = "full"):
     try:
         if len(text) > MAX_FALLBACK_INPUT_CHARS:
             raise ValueError("HTML input exceeds bounded preview")
         image = await html_to_image(style_tags_to_html(text), render_mode=render_mode)
-        return image, html_reply_continuation(text, image)
-    except Exception:
-        return await asyncio.get_running_loop().run_in_executor(None, render_reply_bubble_fallback, text)
+        return image, html_reply_continuation(text, image), None
+    except Exception as primary_error:
+        logger.warning("Cream HTML renderer failed; using bounded PIL fallback: %s", type(primary_error).__name__)
+        image, continuation = await asyncio.get_running_loop().run_in_executor(
+            None, render_reply_bubble_fallback, text,
+        )
+        return image, continuation, primary_error
+
+
+async def render_cream_reply(text: str, render_mode: str = "full"):
+    image, continuation, _render_error = await render_cream_reply_with_error(text, render_mode)
+    return image, continuation
 
 
 def html_reply_continuation(text, image):

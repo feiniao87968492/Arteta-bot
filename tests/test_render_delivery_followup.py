@@ -195,6 +195,61 @@ def test_owned_continuation_capacity_retains_current_collection_and_only_expires
     assert unrelated.read_text() == "preserve"
 
 
+def test_active_continuation_survives_expiry_scan_until_consumed(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "artifacts/agent_tools"
+    ctx = ToolContext(None, None, "user", "group", request_id="in-flight")
+    path = Path(artifacts.write_render_text_artifact(ctx, "still needed", root))
+    assert artifacts.activate_render_text_artifact(ctx, path) == path.resolve()
+    os.utime(path, (0, 0))
+
+    replacement = artifacts.write_render_text_artifact(ctx, "new result", root)
+
+    assert path.exists()
+    assert artifacts.resolve_render_text_artifact(ctx, path).read_text() == "still needed"
+    artifacts.release_render_text_artifact(ctx, path)
+    assert not path.exists()
+    assert Path(replacement).read_text() == "new result"
+
+
+def test_release_waits_for_quota_scan_and_does_not_break_concurrent_write(monkeypatch, tmp_path):
+    import threading
+
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "artifacts/agent_tools"
+    ctx = ToolContext(None, None, "user", "group", request_id="racing")
+    original_path = Path(artifacts.write_render_text_artifact(ctx, "old", root))
+    assert artifacts.activate_render_text_artifact(ctx, original_path) == original_path.resolve()
+    scan_entered = threading.Event()
+    allow_scan = threading.Event()
+    original_stat = Path.stat
+
+    def blocked_stat(candidate, *args, **kwargs):
+        if candidate == original_path and not scan_entered.is_set():
+            scan_entered.set()
+            assert allow_scan.wait(2)
+        return original_stat(candidate, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", blocked_stat)
+    outcomes = []
+
+    def write_replacement():
+        outcomes.append(artifacts.write_render_text_artifact(ctx, "new", root))
+
+    writer = threading.Thread(target=write_replacement)
+    writer.start()
+    assert scan_entered.wait(2)
+    releaser = threading.Thread(target=artifacts.release_render_text_artifact, args=(ctx, original_path))
+    releaser.start()
+    allow_scan.set()
+    writer.join(2)
+    releaser.join(2)
+
+    assert not writer.is_alive() and not releaser.is_alive()
+    assert len(outcomes) == 1 and Path(outcomes[0]).read_text() == "new"
+    assert not original_path.exists()
+
+
 def test_owned_continuation_storage_byte_cap_never_evicts_live_scope(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     root = tmp_path / "artifacts/agent_tools"

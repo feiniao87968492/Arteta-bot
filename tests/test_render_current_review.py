@@ -190,15 +190,12 @@ def test_completed_sender_then_cancel_records_only_known_accepted_reply(image_se
     assert saved == memories == ([body] if accepted else [])
 
 
-@pytest.mark.parametrize("command", ["help", "refresh"])
+@pytest.mark.parametrize("command", ["help", "refresh", "profile"])
 def test_actual_private_command_adapters_use_distinct_user_delivery_keys(command, monkeypatch):
-    from plugins.arteta_reply_delivery import finish_cream_reply
+    from plugins.arteta_reply_delivery import command_delivery_key, finish_cream_reply
 
     entered, release = {}, {}
     messages, keys = [], []
-
-    async def render_reply(text):
-        return b"png", None
 
     matcher = SimpleNamespace(finish=AsyncMock())
 
@@ -213,22 +210,43 @@ def test_actual_private_command_adapters_use_distinct_user_delivery_keys(command
 
         return await finish_cream_reply(SimpleNamespace(send=send, finish=selected.finish), text, **kwargs)
 
-    monkeypatch.setattr(arteta_render, "render_cream_reply", render_reply)
+    async def render_with_error(text):
+        return b"png", None, None
+
+    monkeypatch.setattr(arteta_render, "render_cream_reply_with_error", render_with_error)
     shared = {"Bot": object, "MessageEvent": object, "finish_cream_reply": finish,
               "is_bot_enabled": lambda: True, "is_muted": lambda group: False}
     if command == "help":
         shared.update(help_cmd=matcher, build_help_text=lambda: "help")
         namespace = selected_functions("plugins/arteta_help.py", ["handle_help"], shared)
         handler = namespace["handle_help"]
-    else:
+    elif command == "refresh":
         shared.update(refresh_cmd=matcher, tactical_cache={}, fetch_global_intel=AsyncMock(return_value="news"))
         namespace = selected_functions("plugins/arteta_chat.py", ["handle_refresh"], shared)
         handler = namespace["handle_refresh"]
+    else:
+        profile = {
+            "current_nickname": "player", "level": "academy", "favorability": 1,
+            "last_seen": 0, "message_count": 0, "nicknames": [],
+            "recent_messages": [], "personality_profile": {},
+        }
+
+        async def get_user_profile(_target_id, _group_id):
+            return profile
+
+        shared.update(
+            profile_cmd=matcher, get_user_profile=get_user_profile,
+            MessageEvent=object, GroupMessageEvent=type("GroupMessageEvent", (), {}),
+            datetime=SimpleNamespace(fromtimestamp=lambda _value: None),
+            command_delivery_key=command_delivery_key,
+        )
+        namespace = selected_functions("plugins/arteta_chat.py", ["handle_profile"], shared)
+        handler = namespace["handle_profile"]
 
     async def run():
         for name in ("one", "two"):
             entered[name], release[name] = asyncio.Event(), asyncio.Event()
-        tasks = [asyncio.create_task(handler(None, SimpleNamespace(get_user_id=lambda name=name: name)), name=name) for name in ("one", "two")]
+        tasks = [asyncio.create_task(handler(None, SimpleNamespace(get_user_id=lambda name=name: name, get_message=lambda: [])), name=name) for name in ("one", "two")]
         try:
             await asyncio.wait_for(asyncio.gather(*(event.wait() for event in entered.values())), .5)
             assert set(messages) == {"one", "two"} and set(keys) == {"private:one", "private:two"}

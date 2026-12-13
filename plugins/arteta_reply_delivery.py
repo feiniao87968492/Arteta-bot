@@ -24,6 +24,11 @@ class _ReplyLock:
         self.owner = None
 
 
+def command_delivery_key(group_id, user_id):
+    group_key = str(group_id)
+    return "private:" + str(user_id) if group_key == "private" else group_key
+
+
 @asynccontextmanager
 async def reply_delivery_scope(group_id):
     key = (asyncio.get_running_loop(), str(group_id))
@@ -95,6 +100,7 @@ class ReplyDeliveryResult:
     error: Optional[Exception] = None
     recording_failures: int = 0
     render_error: Optional[Exception] = None
+    recovery_error: Optional[Exception] = None
 
     def __bool__(self):
         return self.complete
@@ -225,17 +231,24 @@ async def send_reply_parts(
                 raise accepted_cancellation
     except Exception as exc:
         result.complete = False
-        result.error = exc
+        if result.error is None:
+            result.error = exc
+        else:
+            result.recovery_error = exc
     return result
 
 
 async def send_cream_reply(sender, text, can_send=None, group_id=None):
     from nonebot.adapters.onebot.v11 import MessageSegment
-    from plugins.arteta_render import render_cream_reply
+    from plugins.arteta_render import render_cream_reply_with_error
 
     render_error = None
     try:
-        image_bytes, continuation = await render_cream_reply(text)
+        rendered = await render_cream_reply_with_error(text)
+        if len(rendered) == 2:
+            image_bytes, continuation = rendered
+        else:
+            image_bytes, continuation, render_error = rendered
     except Exception as exc:
         image_bytes, continuation = None, text
         render_error = exc
@@ -275,12 +288,12 @@ async def finish_cream_reply(matcher, text, can_send=None, group_id=None):
 
 
 async def send_render_text_artifacts(send_text, paths, ctx, send_allowed=None, on_text_sent=None, notify_incomplete=True):
-    from plugins.arteta_agent.response.artifacts import resolve_render_text_artifact, release_render_text_artifact
+    from plugins.arteta_agent.response.artifacts import activate_render_text_artifact, release_render_text_artifact
 
     result = ReplyDeliveryResult()
     try:
         for path in paths:
-            resolved = resolve_render_text_artifact(ctx, path)
+            resolved = activate_render_text_artifact(ctx, path)
             if resolved is None:
                 result.complete = False
                 result.error = FileNotFoundError("expected scoped text continuation is unavailable")
