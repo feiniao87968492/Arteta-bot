@@ -11,6 +11,21 @@ from .arteta_reply_delivery import (
 logger = logging.getLogger(__name__)
 
 
+def _retire_continuations(ctx, paths, result):
+    from plugins.arteta_agent.response.artifacts import (
+        release_render_text_artifact, revoke_render_text_artifact,
+    )
+
+    for path in paths:
+        try:
+            release_render_text_artifact(ctx, path)
+        except (OSError, ValueError) as error:
+            result.recording_failures += 1
+            logger.warning("Render continuation cleanup failed: %s", type(error).__name__)
+        finally:
+            revoke_render_text_artifact(ctx, path)
+
+
 def conversation_delivery_key(ctx):
     if str(ctx.group_id) == "private":
         return "private:" + str(ctx.user_id)
@@ -61,17 +76,17 @@ class AcceptedReplyReceipt:
             self.record_text(accepted)
 
     async def flush(self):
-        history_saved = False
+        memory_recording_allowed = self.record_history is None
         if self.parts:
             try:
                 persisted = await self.record_history("".join(self.parts), self.timestamp)
-                history_saved = persisted is not None and persisted is not False
+                memory_recording_allowed = persisted is not None and persisted is not False
             except Exception as error:
                 self.result.recording_failures += 1
                 self.log("[RecentContext] accepted reply history write failed group={0}: {1}".format(self.group_id, type(error).__name__))
             finally:
                 self.parts.clear()
-        if history_saved and self.main_chars:
+        if memory_recording_allowed and self.main_chars:
             try:
                 await self.record_memory(self.memory_answer[:self.main_chars])
             except Exception as error:
@@ -85,6 +100,7 @@ async def deliver_chat_reply(
     visible_answer=None,
 ):
     async with reply_delivery_scope(conversation_delivery_key(ctx)):
+        request_text_artifacts = list(dict.fromkeys(text_artifacts))
         receipt = AcceptedReplyReceipt(ctx, context_answer if visible_answer is None else visible_answer,
                                        record_memory, record_history, log, memory_answer=context_answer)
         try:
@@ -128,10 +144,6 @@ async def deliver_chat_reply(
                     receipt.result.error = error
                     break
             if recovered_continuation_paths:
-                from plugins.arteta_agent.response.artifacts import release_render_text_artifact
-
-                for path in recovered_continuation_paths:
-                    release_render_text_artifact(ctx, path)
                 text_artifacts = [path for path in text_artifacts if path not in recovered_continuation_paths]
             if ambiguous_continuation_paths:
                 text_artifacts = [path for path in text_artifacts if path not in ambiguous_continuation_paths]
@@ -148,6 +160,7 @@ async def deliver_chat_reply(
             receipt.result.complete = False
             raise
         finally:
+            _retire_continuations(ctx, request_text_artifacts, receipt.result)
             await receipt.flush()
 
 

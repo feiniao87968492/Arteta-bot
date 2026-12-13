@@ -21,7 +21,7 @@ from plugins.arteta_agent.response.favorability import (
 )
 from plugins.arteta_agent.prompts import ARTETA_DEFAULT_PROMPT
 from plugins.arteta_memory import memory_store
-from plugins.arteta_render import html_to_image, needs_html_render, text_to_tactical_board
+from plugins.arteta_render import html_to_image, needs_html_render, render_reply_bubble_fallback
 from plugins.arteta_tools import register_config, run_tool_loop
 from plugins.arteta_vision import VisionConfig, analyze_image_base64
 from plugins.arteta_model_gateway import get_model_gateway
@@ -303,7 +303,8 @@ class BotChatService:
     def _image_data_url(self, img_bytes: bytes) -> str:
         return "data:image/png;base64," + base64.b64encode(img_bytes).decode("ascii")
 
-    async def _render_reply_image(self, answer: str) -> Optional[str]:
+    async def _render_reply_image(self, answer: str) -> Tuple[Optional[str], Optional[str]]:
+        continuation = None
         try:
             if needs_html_render(answer):
                 html_answer = answer.replace("[red]", '<span class="arsenal-red">')
@@ -314,13 +315,13 @@ class BotChatService:
                     img_bytes = await html_to_image(html_answer)
                 except Exception as exc:
                     logger.warning("Dashboard HTML preview failed; using PIL fallback: %s", type(exc).__name__)
-                    img_bytes = text_to_tactical_board(answer)
+                    img_bytes, continuation = render_reply_bubble_fallback(answer)
             else:
-                img_bytes = text_to_tactical_board(answer)
-            return self._image_data_url(img_bytes)
+                img_bytes, continuation = render_reply_bubble_fallback(answer)
+            return self._image_data_url(img_bytes), continuation
         except Exception as exc:
             logger.warning("Dashboard reply preview unavailable; retaining text reply: %s", type(exc).__name__)
-            return None
+            return None, None
 
     def _extract_command_text(self, message: str, prefixes: Tuple[str, ...]) -> Optional[str]:
         stripped = message.strip()
@@ -360,11 +361,12 @@ class BotChatService:
                 )
             except Exception:
                 pass
-        reply_image = await self._render_reply_image(answer)
+        reply_image, reply_continuation = await self._render_reply_image(answer)
         return {
             "reply": answer,
             "reply_format": "image" if reply_image else "text",
             "reply_image": reply_image,
+            "reply_continuation": reply_continuation,
             "group_id": clean_group_id,
             "user_id": clean_user_id,
             "nickname": clean_nickname,
@@ -400,11 +402,12 @@ class BotChatService:
         favor_notice = format_favorability_notice(favor_delta, old_level, level, favor)
         if favor_notice:
             rendered_answer += "\n\n" + favor_notice
-        reply_image = await self._render_reply_image(rendered_answer)
+        reply_image, reply_continuation = await self._render_reply_image(rendered_answer)
         return {
             "reply": answer,
             "reply_format": "image" if reply_image else "text",
             "reply_image": reply_image,
+            "reply_continuation": reply_continuation,
             "group_id": clean_group_id,
             "user_id": clean_user_id,
             "nickname": clean_nickname,

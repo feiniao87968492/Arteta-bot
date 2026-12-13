@@ -27,7 +27,7 @@ from plugins.arteta_render import (
     text_to_tactical_board,
 )
 from plugins.arteta_agent.response.transport import ReplyTransportDecision, choose_reply_transport
-from plugins.arteta_reply_delivery import MAX_REPLY_TEXT_BYTES, send_reply_parts
+from plugins.arteta_reply_delivery import MAX_REPLY_TEXT_BYTES, ReplyRejected, send_reply_parts
 
 
 def test_parse_inline_style_chunks_supports_rich_trace_style():
@@ -1034,3 +1034,121 @@ def test_failed_browser_shutdown_stays_unavailable_until_confirmed(monkeypatch):
         await arteta_render.close_browser()
 
     asyncio.run(asyncio.wait_for(exercise(), timeout=5))
+
+
+def test_failed_startup_shutdown_retains_playwright_until_retry_succeeds(monkeypatch):
+    import sys
+    import types
+
+    async def exercise():
+        fail_stop = True
+        starts = []
+
+        class Browser:
+            def is_connected(self):
+                return True
+
+            async def close(self):
+                pass
+
+        class Playwright:
+            def __init__(self, fail_launch=False):
+                self.fail_launch = fail_launch
+                self.browser = Browser()
+                self.chromium = types.SimpleNamespace(launch=self.launch)
+                self.stop_calls = 0
+
+            async def launch(self, **kwargs):
+                if self.fail_launch:
+                    raise RuntimeError("launch failed")
+                return self.browser
+
+            async def stop(self):
+                self.stop_calls += 1
+                if fail_stop:
+                    raise RuntimeError("stop failed")
+
+        failed = Playwright(fail_launch=True)
+        replacement = Playwright()
+
+        async def start():
+            starts.append(True)
+            return failed if len(starts) == 1 else replacement
+
+        monkeypatch.setattr(arteta_render, "_playwright", None)
+        monkeypatch.setattr(arteta_render, "_playwright_browser", None)
+        monkeypatch.setattr(arteta_render, "_browser_lock", None)
+        monkeypatch.setattr(arteta_render, "_browser_cleanup_task", None)
+        monkeypatch.setattr(arteta_render, "_browser_cleanup_failed", False)
+        monkeypatch.setattr(arteta_render, "_browser_start_pending", False)
+        monkeypatch.setitem(sys.modules, "playwright", types.ModuleType("playwright"))
+        api = types.ModuleType("playwright.async_api")
+        api.async_playwright = lambda: types.SimpleNamespace(start=start)
+        monkeypatch.setitem(sys.modules, "playwright.async_api", api)
+
+        with pytest.raises(RuntimeError, match="shutdown was not confirmed"):
+            await arteta_render._get_browser()
+        assert arteta_render._playwright is failed
+        assert arteta_render._browser_cleanup_failed
+        assert starts == [True]
+
+        with pytest.raises(RuntimeError, match="shutdown was not confirmed"):
+            await arteta_render._get_browser()
+        assert starts == [True]
+        assert arteta_render._playwright is failed
+
+        fail_stop = False
+        browser = await arteta_render._get_browser()
+        assert browser is replacement.browser
+        assert starts == [True, True]
+        assert failed.stop_calls == 3
+        assert arteta_render._playwright is replacement
+        await arteta_render.close_browser()
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=5))
+
+
+def test_complete_html_reply_does_not_add_redundant_long_text_continuation():
+    text = "answer " * 400
+    rendered_source = "<p>{0}</p>".format(text)
+    output = io.BytesIO()
+    Image.new("RGBA", (4, 4), (30, 41, 59, 255)).save(output, format="PNG")
+    image = arteta_render._mark_complete_reply_png(output.getvalue(), rendered_source)
+
+    assert arteta_render.html_reply_continuation(text, image, rendered_source) is None
+    assert arteta_render.html_reply_continuation(text, image, "different source") == text
+
+
+def test_complete_html_image_sends_once_and_retains_rejection_recovery():
+    text = "answer " * 400
+    rendered_source = "<p>{0}</p>".format(text)
+    output = io.BytesIO()
+    Image.new("RGBA", (4, 4), (30, 41, 59, 255)).save(output, format="PNG")
+    image = arteta_render._mark_complete_reply_png(output.getvalue(), rendered_source)
+    continuation = arteta_render.html_reply_continuation(text, image, rendered_source)
+
+    async def run(reject=False):
+        sent = []
+
+        async def send_image(payload):
+            sent.append(("image", payload))
+            if reject:
+                raise ReplyRejected("explicit rejection")
+
+        async def send_text(payload):
+            sent.append(("text", payload))
+
+        result = await send_reply_parts(
+            send_image, send_text, image, continuation,
+            image_recovery_text=text,
+        )
+        return result, sent
+
+    accepted, accepted_sends = asyncio.run(run())
+    assert accepted.complete and accepted_sends == [("image", image)]
+
+    rejected, rejected_sends = asyncio.run(run(reject=True))
+    assert not rejected.complete and rejected.images_sent == 0
+    assert isinstance(rejected.error, ReplyRejected)
+    assert rejected_sends[0] == ("image", image)
+    assert "".join(payload for kind, payload in rejected_sends[1:] if kind == "text") == text

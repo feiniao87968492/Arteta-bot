@@ -18,7 +18,8 @@ from plugins.arteta_agent.context import ToolContext
 from plugins.arteta_agent.response import artifacts
 from plugins.arteta_agent.tools import link_analysis, render
 from plugins.arteta_reply_delivery import (
-    ReplyDeliveryResult, ReplyRateLimited, send_cream_reply, send_render_text_artifacts, send_reply_parts,
+    ReplyDeliveryResult, ReplyRateLimited, ReplyRejected, send_cream_reply,
+    send_render_text_artifacts, send_reply_parts,
 )
 from test_historical_properties import selected_functions
 
@@ -596,7 +597,79 @@ def test_ambiguous_image_transport_does_not_replay_registered_full_text_sidecar(
     assert attempted == ["image"]
     assert text_payloads
     assert all(continuation not in text for text in text_payloads)
-    assert artifacts.resolve_render_text_artifact(ctx, text_path) is not None
+    assert artifacts.resolve_render_text_artifact(ctx, text_path) is None
+    assert not Path(text_path).exists()
+
+
+def test_recovery_cleanup_failure_is_recorded_without_raising_after_acceptance(monkeypatch, tmp_path):
+    from plugins.arteta_chat_delivery import deliver_chat_reply
+
+    ctx = ToolContext(None, None, "user", "group", request_id="cleanup-failure")
+    image_path = tmp_path / "preview.png"
+    image_path.write_bytes(b"png")
+    body = "recovered source text"
+    sidecar = artifacts.write_render_text_artifact(ctx, "omitted tail", tmp_path)
+    artifacts.register_image_artifact(ctx, image_path, tmp_path, recovery_text=body, recovery_artifact=sidecar)
+    assert artifacts.resolve_image_recovery(ctx, image_path) == (body, sidecar)
+    sent = []
+
+    async def send_main(_record_text, _delivery_started):
+        return SimpleNamespace(delivery=ReplyDeliveryResult())
+
+    async def reject_image(_payload):
+        raise ReplyRejected("definite rejection")
+
+    async def send_text(text):
+        sent.append(text)
+
+    async def record_history(_text, _timestamp):
+        return 1
+
+    async def record_memory(_text):
+        pass
+
+    monkeypatch.setattr(artifacts, "release_render_text_artifact", lambda *_: (_ for _ in ()).throw(OSError("cleanup failed")))
+    result = asyncio.run(deliver_chat_reply(
+        ctx, body, [str(image_path)], [sidecar], send_main, reject_image, send_text,
+        lambda path: artifacts.resolve_image_artifact(ctx, path), lambda: True,
+        record_history, record_memory,
+    ))
+
+    assert not result.complete and result.images_sent == 0
+    assert result.recording_failures == 1
+    assert sent[0] == body and "未能送达" in sent[-1]
+    assert artifacts.resolve_render_text_artifact(ctx, sidecar) is None
+
+
+def test_partial_continuation_delivery_retires_unconsumed_request_artifacts(tmp_path):
+    from plugins.arteta_chat_delivery import deliver_chat_reply
+
+    ctx = ToolContext(None, None, "user", "group", request_id="retire-all")
+    paths = [artifacts.write_render_text_artifact(ctx, text, tmp_path) for text in ("first", "second", "third")]
+    attempts = []
+
+    async def send_main(_record_text, _delivery_started):
+        return SimpleNamespace(delivery=ReplyDeliveryResult())
+
+    async def send_text(text):
+        attempts.append(text)
+        return len(attempts) == 1
+
+    async def record_history(_text, _timestamp):
+        return 1
+
+    async def record_memory(_text):
+        pass
+
+    result = asyncio.run(deliver_chat_reply(
+        ctx, "main", [], paths, send_main, send_text, send_text, lambda unused: None,
+        lambda: True, record_history, record_memory,
+    ))
+
+    assert not result.complete and attempts[:2] == ["first", "second"]
+    assert "未能送达" in attempts[-1]
+    assert all(artifacts.resolve_render_text_artifact(ctx, path) is None for path in paths)
+    assert all(not Path(path).exists() for path in paths)
 
 
 def test_algorithm_delivery_records_memory_only_after_history_receipt():
@@ -634,6 +707,33 @@ def test_algorithm_delivery_records_memory_only_after_history_receipt():
     persisted, _, history, memories = asyncio.run(run(1))
     assert history and memories == ["answer"]
     assert persisted.recording_failures == 0
+
+
+def test_private_chat_delivery_records_accepted_memory_without_group_history():
+    from plugins.arteta_chat_delivery import deliver_chat_reply
+
+    ctx = ToolContext(None, None, "private-user", "private", request_id="private-memory")
+    sent, memories = [], []
+
+    async def send_main(on_text_sent, on_delivery_started):
+        result = await send_reply_parts(None, send_text, continuation="accepted private answer",
+                                        on_text_sent=on_text_sent,
+                                        on_delivery_start=on_delivery_started)
+        return SimpleNamespace(delivery=result)
+
+    async def send_text(text):
+        sent.append(text)
+
+    async def record_memory(text):
+        memories.append(text)
+
+    result = asyncio.run(deliver_chat_reply(
+        ctx, "accepted private answer", [], [], send_main, send_text, send_text,
+        lambda unused: None, lambda: True, None, record_memory,
+    ))
+
+    assert result.complete and sent == ["accepted private answer"]
+    assert memories == ["accepted private answer"]
 
 
 def test_chat_receipt_preserves_separate_recovery_failure():

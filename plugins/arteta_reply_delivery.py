@@ -302,6 +302,7 @@ async def send_render_text_artifacts(
 ):
     from plugins.arteta_agent.response.artifacts import (
         activate_render_text_artifact, refresh_render_text_artifact_lease,
+        revoke_render_text_artifact,
         release_render_text_artifact,
     )
 
@@ -340,7 +341,7 @@ async def send_render_text_artifacts(
                     result.recording_failures += 1
                     logger.warning("Render continuation cleanup failed: %s", type(error).__name__)
                 finally:
-                    ctx.extra.get("render_text_artifacts", {}).pop(str(resolved), None)
+                    revoke_render_text_artifact(ctx, resolved)
             if not result.complete:
                 break
     except Exception as exc:

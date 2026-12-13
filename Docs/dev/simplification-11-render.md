@@ -894,3 +894,34 @@ instance until shutdown succeeds. A regression test covers both close/stop
 failure, fail-closed acquisition, and recovery. The bounded public-DNS test also
 waits for the worker future's capacity-release callback after observing worker
 completion, avoiding a race between its event and semaphore callback.
+
+## Review follow-up: trusted snapshots and complete-image recovery
+
+The `analyze_links` legacy adapter no longer promotes `TextArtifact` markers
+found by scanning the complete human-readable result. Link snapshot images stay
+explicitly registered and scoped; text snapshot continuations are registered
+by the producer and attached to their own image recovery record. Tests cover a
+page-supplied marker that names an existing artifact, legitimate explicit
+snapshot delivery, and the linked text sidecar. Untrusted page text cannot
+register an artifact by mentioning its marker.
+
+Complete full-mode HTML images carry a source digest. The continuation helper
+uses that metadata to distinguish a complete image from a bounded preview: a
+complete accepted image is sent once, while the original text remains available
+only as definite-rejection recovery. PIL/Dashboard previews return omitted text
+explicitly, and the Dashboard transcript displays both the preview and its
+continuation. An unconfirmed browser shutdown after failed launch retains its
+Playwright handle and blocks another start until cleanup is confirmed. Request-
+local continuation registrations are revoked on incomplete/cancelled delivery;
+cleanup failures are reported without turning accepted content into a transport
+failure. Private conversations have no `daily_messages` group row; chat and
+`/算法` therefore write accepted main-answer text to user-scoped long-term
+memory without treating the expected group-history skip as a failed write.
+
+Validation for this follow-up: focused renderer, artifact, delivery, web-security,
+registry, chat-command, history and Dashboard backend selection passed **539
+tests**, with **2 skipped**. The Python 3.8 grammar/annotation audit covered all
+42 PR Python files. `py_compile` and `git diff --check` passed. The Dashboard
+frontend build could not run in this checkout because `dashboard/web/node_modules`
+does not provide the Vite executable; no dependency installation or lockfile
+change was made.

@@ -245,10 +245,8 @@ def release_render_text_artifact(ctx, path):
         if folder is None or not _CONTINUATION_NAME.fullmatch(resolved.name) or resolved.is_symlink():
             return
         resolved.relative_to(Path(folder).resolve())
+        _revoke_render_text_artifact(ctx, resolved)
         with _continuation_storage_lock(_continuation_storage_base(folder)):
-            ctx.extra.get("managed_render_text_artifacts", {}).pop(str(resolved), None)
-            ctx.extra.get("render_text_artifacts", {}).pop(str(resolved), None)
-            _active_continuations.discard(str(resolved))
             try:
                 resolved.unlink()
             except FileNotFoundError:
@@ -257,6 +255,20 @@ def release_render_text_artifact(ctx, path):
                 _continuation_lease_path(resolved).unlink()
             except FileNotFoundError:
                 pass
+
+
+def _revoke_render_text_artifact(ctx, path):
+    resolved = str(Path(path).resolve())
+    ctx.extra.get("managed_render_text_artifacts", {}).pop(resolved, None)
+    ctx.extra.get("render_text_artifacts", {}).pop(resolved, None)
+    _active_continuations.discard(resolved)
+
+
+def revoke_render_text_artifact(ctx, path):
+    if ctx is None:
+        return
+    with _continuation_lock:
+        _revoke_render_text_artifact(ctx, path)
 
 
 def extract_artifact_markers(text: str) -> List[str]:
@@ -283,9 +295,6 @@ def legacy_artifacts_for_tool(tool_name: str, content: str, ctx=None) -> List[st
             match = re.fullmatch(r"\[LinkSnapshotImage:\s*([^\]]+)\]", marker)
             if match and marker in content and resolve_image_artifact(ctx, match.group(1).strip()) is not None:
                 produced.append(marker)
-        for path in extract_render_text_artifacts(content):
-            if resolve_render_text_artifact(ctx, path) is not None:
-                produced.append("[TextArtifact: {0}]".format(path))
         return list(dict.fromkeys(produced))
     if tool_name not in LEGACY_ARTIFACT_TOOL_NAMES:
         return []

@@ -136,7 +136,7 @@ def install_chat_import_stubs(memory_module, config_values=None):
         return text
 
     render_mod.html_to_image = fake_html_to_image
-    render_mod.html_reply_continuation = lambda text, image: text if len(text) > 2000 else None
+    render_mod.html_reply_continuation = lambda text, image, *unused: text if len(text) > 2000 else None
     async def fake_render_cream_reply(text, **kwargs):
         return b"image", None
     render_mod.render_cream_reply = fake_render_cream_reply

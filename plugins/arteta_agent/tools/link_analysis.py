@@ -166,12 +166,18 @@ async def _write_text_snapshot_image(page: dict, source_url: str, ctx=None) -> s
     path = folder / "link_snapshot_{0}_{1}.png".format(continuation_owner_key(ctx), uuid.uuid4().hex)
     with create_private_artifact_file(path) as fh:
         fh.write(image_bytes)
+    continuation_path = None
     if continuation is not None:
         try:
-            write_render_text_artifact(ctx, continuation, str(folder), name=Path(path).name + ".txt")
+            continuation_path = write_render_text_artifact(ctx, continuation, str(folder), name=Path(path).name + ".txt")
         except (OSError, ValueError):
             os.remove(str(path))
             raise
+    if ctx is not None:
+        register_image_artifact(
+            ctx, path, SNAPSHOT_DIR, recovery_text=body,
+            recovery_artifact=continuation_path,
+        )
     return str(path)
 
 

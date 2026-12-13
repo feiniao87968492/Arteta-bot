@@ -238,12 +238,13 @@ async def send_agent_answer_message(
     render_error = None
     image_complete = False
     try:
-        img_bytes = await html_to_image(style_tags_to_html(answer), render_mode=render_mode)
-        continuation = html_reply_continuation(answer, img_bytes)
+        rendered_source = style_tags_to_html(answer)
+        img_bytes = await html_to_image(rendered_source, render_mode=render_mode)
+        continuation = html_reply_continuation(answer, img_bytes, rendered_source)
         if render_mode == "full":
             try:
                 from plugins.arteta_render import html_reply_image_is_complete
-                image_complete = html_reply_image_is_complete(img_bytes, style_tags_to_html(answer))
+                image_complete = html_reply_image_is_complete(img_bytes, rendered_source)
             except ImportError:
                 image_complete = False
     except Exception as exc:
@@ -2270,6 +2271,8 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                         text, row_id=0, timestamp=timestamp,
                     )
 
+                history_recorder = None if group_id == "private" else record_history
+
                 async def record_memory(text):
                     known_aliases = await get_known_aliases(user_id, group_id, nickname)
                     memory_store.add_memory(group_id, user_id, user_message, text, nickname=nickname, aliases=known_aliases)
@@ -2278,7 +2281,7 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                     tool_context, context_answer, agent_image_artifacts, agent_text_artifacts,
                     send_main, lambda image: bot.send(event, MessageSegment.image(image)),
                     lambda text: bot.send(event, MessageSegment.text(text)),
-                    lambda path: _resolve_agent_image_artifact(path, tool_context), can_send, record_history, record_memory, log=print,
+                    lambda path: _resolve_agent_image_artifact(path, tool_context), can_send, history_recorder, record_memory, log=print,
                     visible_answer=answer,
                 )
                 if not delivered:
@@ -2488,7 +2491,7 @@ async def handle_algo(bot: Bot, event: MessageEvent):
             image_complete = False
             try:
                 img_bytes = await html_to_image(html_answer)
-                continuation = html_reply_continuation(answer, img_bytes)
+                continuation = html_reply_continuation(answer, img_bytes, html_answer)
                 try:
                     from plugins.arteta_render import html_reply_image_is_complete
                     image_complete = html_reply_image_is_complete(img_bytes, html_answer)
@@ -2517,18 +2520,23 @@ async def handle_algo(bot: Bot, event: MessageEvent):
                 )
 
             async def record_history(text, timestamp):
+                history_group_id = getattr(event, "group_id", None)
+                if history_group_id is None:
+                    return None
                 return await save_bot_reply_to_daily_messages(
                     str(getattr(bot, "self_id", "arteta_bot")),
-                    str(getattr(event, "group_id", "")), "Arteta", text,
+                    str(history_group_id), "Arteta", text,
                     row_id=0, timestamp=timestamp,
                 )
+
+            history_recorder = None if tool_context.group_id == "private" else record_history
 
             await deliver_algorithm_reply(
                 tool_context, answer, img_bytes, continuation,
                 lambda image: bot.send(event, MessageSegment.image(image)),
                 lambda text: bot.send(event, MessageSegment.text(text)), can_send,
                 record_memory, render_error=render_error, image_complete=image_complete,
-                record_history=record_history,
+                record_history=history_recorder,
             )
             await algo_cmd.finish()
         except FinishedException:

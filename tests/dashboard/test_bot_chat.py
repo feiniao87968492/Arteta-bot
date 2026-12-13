@@ -39,9 +39,9 @@ async def test_dashboard_retains_complete_reply_when_preview_is_bounded(monkeypa
     monkeypatch.setattr(bot_chat_service, "call_algo_llm", model)
     monkeypatch.setattr(bot_chat_service, "needs_html_render", lambda text: False)
     if preview_fails:
-        monkeypatch.setattr(bot_chat_service, "text_to_tactical_board", lambda text: (_ for _ in ()).throw(ValueError("preview over byte budget")))
+        monkeypatch.setattr(bot_chat_service, "render_reply_bubble_fallback", lambda text: (_ for _ in ()).throw(ValueError("preview over byte budget")))
     else:
-        monkeypatch.setattr(bot_chat_service, "text_to_tactical_board", lambda text: b"bounded-preview")
+        monkeypatch.setattr(bot_chat_service, "render_reply_bubble_fallback", lambda text: (b"bounded-preview", text))
     result = await bot_chat_service.BotChatService().reply(
         "/算法 question" if algorithm else "hello", "dashboard", "dashboard-user", "测试球员",
     )
@@ -50,9 +50,11 @@ async def test_dashboard_retains_complete_reply_when_preview_is_bounded(monkeypa
     if preview_fails:
         assert result["reply_format"] == "text"
         assert result["reply_image"] is None
+        assert result["reply_continuation"] is None
     else:
         assert result["reply_format"] == "image"
         assert result["reply_image"] == "data:image/png;base64," + base64.b64encode(b"bounded-preview").decode("ascii")
+        assert result["reply_continuation"] == answer
 
 
 def test_dashboard_vision_config_does_not_borrow_image_generation_values(monkeypatch, tmp_path):
@@ -349,16 +351,16 @@ async def test_bot_chat_service_strips_legacy_favor_marker_without_random_delta(
     def fake_needs_html_render(text):
         return False
 
-    def fake_text_to_tactical_board(text):
+    def fake_text_to_reply_bubble(text):
         assert "信任过程是每天训练出来的。" in text
         assert "【好感度+】" not in text
         assert "信任度无变化" not in text
         assert "[red]" not in text
-        return b"normal-chat-png"
+        return b"normal-chat-png", None
 
     monkeypatch.setattr("dashboard.api.services.bot_chat_service.run_tool_loop", fake_tool_loop)
     monkeypatch.setattr("dashboard.api.services.bot_chat_service.needs_html_render", fake_needs_html_render)
-    monkeypatch.setattr("dashboard.api.services.bot_chat_service.text_to_tactical_board", fake_text_to_tactical_board)
+    monkeypatch.setattr("dashboard.api.services.bot_chat_service.render_reply_bubble_fallback", fake_text_to_reply_bubble)
     monkeypatch.setattr("dashboard.api.services.bot_chat_service.memory_store", FakeMemoryStore())
 
     from dashboard.api.services.bot_chat_service import BotChatService
@@ -368,6 +370,7 @@ async def test_bot_chat_service_strips_legacy_favor_marker_without_random_delta(
     assert result["reply"] == "信任过程是每天训练出来的。"
     assert result["reply_format"] == "image"
     assert result["reply_image"] == "data:image/png;base64," + base64.b64encode(b"normal-chat-png").decode("ascii")
+    assert result["reply_continuation"] is None
     assert result["favor_delta"] == 0
     assert result["verify_hints"] == ["chat", "memory", "render"]
 
@@ -441,12 +444,12 @@ async def test_bot_chat_service_describes_uploaded_images(monkeypatch, tmp_path)
     def fake_needs_html_render(text):
         return False
 
-    def fake_text_to_tactical_board(text):
-        return b"img-chat-png"
+    def fake_text_to_reply_bubble(text):
+        return b"img-chat-png", None
 
     monkeypatch.setattr("dashboard.api.services.bot_chat_service.run_tool_loop", fake_tool_loop)
     monkeypatch.setattr("dashboard.api.services.bot_chat_service.needs_html_render", fake_needs_html_render)
-    monkeypatch.setattr("dashboard.api.services.bot_chat_service.text_to_tactical_board", fake_text_to_tactical_board)
+    monkeypatch.setattr("dashboard.api.services.bot_chat_service.render_reply_bubble_fallback", fake_text_to_reply_bubble)
     monkeypatch.setattr("dashboard.api.services.bot_chat_service.memory_store", FakeMemoryStore())
     monkeypatch.setattr("dashboard.api.services.bot_chat_service._analyze_image_base64", fake_describe)
 

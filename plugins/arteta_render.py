@@ -124,20 +124,26 @@ def _schedule_late_browser_cleanup(task, cleanup):
     deadline_task.add_done_callback(_consume_async_task)
 
 
-async def _bounded_browser_cleanup(awaitable):
-    global _browser_start_pending
+async def _bounded_browser_cleanup(awaitable, playwright=None):
+    global _browser_start_pending, _browser_cleanup_failed, _playwright
     task = asyncio.ensure_future(awaitable)
 
     def allow_restart_after_cleanup(done):
-        global _browser_start_pending
+        global _browser_start_pending, _browser_cleanup_failed, _playwright
         if done.cancelled():
+            _browser_cleanup_failed = True
             _browser_start_pending = False
             return
         try:
             done.result()
         except Exception:
             logger.exception("Timed-out browser cleanup did not finish successfully")
+            _browser_cleanup_failed = True
+            _browser_start_pending = False
             return
+        if playwright is not None and _playwright is playwright and _playwright_browser is None:
+            _playwright = None
+        _browser_cleanup_failed = False
         _browser_start_pending = False
 
     try:
@@ -146,15 +152,22 @@ async def _bounded_browser_cleanup(awaitable):
             _browser_start_pending = True
             task.cancel()
             task.add_done_callback(allow_restart_after_cleanup)
+            return
         else:
             task.result()
+            if playwright is not None and _playwright is playwright and _playwright_browser is None:
+                _playwright = None
+            _browser_cleanup_failed = False
+            _browser_start_pending = False
     except asyncio.CancelledError:
         _browser_start_pending = True
         task.cancel()
         task.add_done_callback(allow_restart_after_cleanup)
         raise
-    except Exception:
-        logger.exception("浏览器启动失败后的清理异常")
+    except Exception as exc:
+        _browser_cleanup_failed = True
+        _browser_start_pending = False
+        raise RuntimeError("browser shutdown was not confirmed; renderer unavailable") from exc
 
 
 async def _get_browser():
@@ -173,6 +186,7 @@ async def _get_browser():
             "Playwright startup",
             lambda value: value.stop(),
         )
+        _playwright = playwright
         browser = None
         try:
             browser = await _bounded_browser_start(
@@ -181,7 +195,7 @@ async def _get_browser():
                 lambda value: value.close(),
             )
         except BaseException:
-            await _bounded_browser_cleanup(playwright.stop())
+            await _bounded_browser_cleanup(playwright.stop(), playwright=playwright)
             raise
         _playwright = playwright
         _playwright_browser = browser
@@ -761,8 +775,9 @@ async def render_cream_reply_with_error(text: str, render_mode: str = "full"):
     try:
         if len(text) > MAX_FALLBACK_INPUT_CHARS:
             raise ValueError("HTML input exceeds bounded preview")
-        image = await html_to_image(style_tags_to_html(text), render_mode=render_mode)
-        return image, html_reply_continuation(text, image), None
+        rendered_source = style_tags_to_html(text)
+        image = await html_to_image(rendered_source, render_mode=render_mode)
+        return image, html_reply_continuation(text, image, rendered_source), None
     except Exception as primary_error:
         logger.warning("Cream HTML renderer failed; using bounded PIL fallback: %s", type(primary_error).__name__)
         image, continuation = await asyncio.get_running_loop().run_in_executor(
@@ -776,9 +791,11 @@ async def render_cream_reply(text: str, render_mode: str = "full"):
     return image, continuation
 
 
-def html_reply_continuation(text, image):
+def html_reply_continuation(text, image, rendered_source=None):
     if len(image) > MAX_REPLY_IMAGE_BYTES:
         raise ValueError("HTML image exceeds delivery byte budget")
+    if html_reply_image_is_complete(image, rendered_source if rendered_source is not None else text):
+        return None
     return text if len(text) > HTML_RECOVERY_INPUT_CHARS else None
 
 

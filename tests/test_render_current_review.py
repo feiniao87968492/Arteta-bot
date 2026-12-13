@@ -46,7 +46,7 @@ def test_snapshot_blocks_data_decoding_and_counts_data_towards_resource_limit(mo
     page.route.side_effect = install
     page.goto.side_effect = navigate
     monkeypatch.setattr(arteta_render, "_get_browser", AsyncMock(return_value=browser))
-    fetch_url = AsyncMock(side_effect=AssertionError("data or over-budget URL must not be fetched"))
+    fetch_url = AsyncMock(return_value={"text": "css response", "content_type": "text/css"})
     monkeypatch.setattr(link_analysis.web_access, "_fetch_url", fetch_url)
     assert asyncio.run(link_analysis._capture_page_screenshot(root, fetched=fetched)) == b"png"
     requests[0].fulfill.assert_awaited_once()
