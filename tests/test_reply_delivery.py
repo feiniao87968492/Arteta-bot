@@ -1,0 +1,300 @@
+import asyncio
+import re
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from plugins import arteta_render
+from plugins.arteta_agent.tools import render as render_tools
+from plugins.arteta_agent.context import ToolContext
+from plugins.arteta_reply_delivery import (
+    MAX_REPLY_TEXT_BYTES, finish_cream_reply, iter_reply_text_chunks, send_cream_reply, send_reply_parts,
+)
+
+
+def test_unicode_continuation_chunks_are_transport_bounded_and_lossless():
+    text = "中文🚀&[CQ:image,foo]\\\n" * 1700 + "RECOVERABLE_END"
+    chunks = list(iter_reply_text_chunks(text))
+    assert len(chunks) > 2
+    assert all(0 < len(chunk.encode("utf-8")) <= MAX_REPLY_TEXT_BYTES for chunk in chunks)
+    assert all(
+        len(chunk.replace("&", "&amp;").replace("[", "&#91;").replace("]", "&#93;").encode("utf-8")) <= MAX_REPLY_TEXT_BYTES
+        for chunk in chunks
+    )
+    assert "".join(chunks) == text
+    with pytest.raises(ValueError):
+        list(iter_reply_text_chunks(text, max_bytes=1))
+    with pytest.raises(ValueError):
+        list(iter_reply_text_chunks("&", max_bytes=4))
+    assert list(iter_reply_text_chunks("&[🚀", max_bytes=5)) == ["&", "[", "🚀"]
+
+
+@pytest.mark.parametrize("stop_after", [0, 1, 2, 100])
+@pytest.mark.parametrize("async_gate", [False, True])
+def test_send_gate_is_rechecked_before_image_and_each_continuation(stop_after, async_gate):
+    sent = []
+    text = "中文🚀" * 1000
+
+    async def image(payload):
+        sent.append(("image", payload))
+
+    async def chunk(payload):
+        assert len(payload.encode("utf-8")) <= MAX_REPLY_TEXT_BYTES
+        sent.append(("text", payload))
+
+    def gate():
+        return len(sent) < stop_after
+
+    async def awaitable_gate():
+        return gate()
+
+    result = asyncio.run(send_reply_parts(image, chunk, b"png", text, awaitable_gate if async_gate else gate))
+    expected_total = 1 + len(list(iter_reply_text_chunks(text)))
+    assert len(sent) == min(stop_after, expected_total)
+    assert result == (stop_after >= expected_total)
+    if sent:
+        assert sent[0] == ("image", b"png")
+    if result:
+        assert "".join(payload for kind, payload in sent[1:]) == text
+
+
+@pytest.mark.parametrize("continuation", [None, "中文🚀" * 2000], ids=["complete-image", "chunked-continuation"])
+def test_command_adapter_sends_image_then_bounded_text_before_finish(monkeypatch, continuation):
+    sent = []
+
+    async def render(text):
+        assert text == "input"
+        return b"png", continuation
+
+    async def send(message):
+        if message.type == "text":
+            assert len(message.data["text"].encode("utf-8")) <= MAX_REPLY_TEXT_BYTES
+        sent.append(message)
+
+    async def finish():
+        sent.append("finished")
+
+    monkeypatch.setattr(arteta_render, "render_cream_reply", render)
+    asyncio.run(finish_cream_reply(SimpleNamespace(send=send, finish=finish), "input"))
+    assert sent[0].type == "image"
+    assert sent[-1] == "finished"
+    assert "".join(message.data["text"] for message in sent[1:-1]) == (continuation or "")
+    if continuation is None:
+        assert len(sent) == 2
+
+
+def test_cream_primary_failure_uses_real_bounded_pil_and_no_browser(monkeypatch):
+    async def unavailable(*args, **kwargs):
+        raise RuntimeError("Playwright not installed")
+
+    monkeypatch.setattr(arteta_render, "html_to_image", unavailable)
+    monkeypatch.setattr(arteta_render, "_get_browser", lambda: pytest.fail("PIL must not acquire a browser"))
+    image, continuation = asyncio.run(arteta_render.render_cream_reply("short reply"))
+    assert image.startswith(b"\x89PNG")
+    assert continuation is None
+
+
+@pytest.mark.parametrize("tool", ["markdown", "tactical"])
+def test_render_artifacts_preserve_full_omitted_text_as_utf8_sidecar(monkeypatch, tmp_path, tool):
+    text = "完整文本🚀" * 3000 + "RECOVERABLE_END"
+    async def render(body):
+        assert body == text
+        return b"png", body
+
+    renderer = SimpleNamespace(render_cream_reply=render, render_reply_bubble_fallback=lambda body: (b"png", body))
+    monkeypatch.setattr(render_tools, "_get_arteta_render", lambda: renderer)
+    monkeypatch.setattr(render_tools, "ARTIFACT_DIR", str(tmp_path))
+    if tool == "markdown":
+        result = asyncio.run(render_tools.render_markdown_to_image(ToolContext(None, None, "user", "group"), text))
+    else:
+        result = render_tools.render_text_to_tactical_board(ToolContext(None, None, "user", "group"), text)
+    image_path = re.search(r"\[RenderedImage: (.+?)\]", result).group(1)
+    text_path = re.search(r"\[TextArtifact: (.+?)\]", result).group(1)
+    assert Path(image_path).read_bytes() == b"png"
+    assert Path(text_path).read_text(encoding="utf-8") == text
+
+
+def test_live_qq_senders_do_not_use_preview_only_compatibility_api():
+    import ast
+
+    for filename in ("arteta_chat.py", "arteta_help.py", "arteta_daily.py", "arteta_weekly.py"):
+        tree = ast.parse((Path("plugins") / filename).read_text(encoding="utf-8"))
+        calls = [node.func.id for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)]
+        assert not {"text_to_tactical_board", "text_to_reply_bubble"}.intersection(calls), filename
+        assert {"send_reply_parts", "send_cream_reply", "finish_cream_reply"}.intersection(calls), filename
+
+
+def test_weekly_report_delivers_complete_long_continuation_in_separate_messages():
+    import logging
+    from datetime import date
+    from test_historical_properties import selected_functions
+
+    text = "报告🚀" * 3000 + "REPORT_END"
+    sent = []
+
+    async def render(body):
+        return b"png", text
+
+    async def call_api(name, **kwargs):
+        assert name == "send_group_msg"
+        assert kwargs["group_id"] == 123
+        message = kwargs["message"]
+        if message[0] == "text":
+            assert len(message[1].encode("utf-8")) <= MAX_REPLY_TEXT_BYTES
+        sent.append(message)
+
+    namespace = selected_functions("plugins/arteta_weekly.py", ["publish_to_groups"], {
+        "nonebot": SimpleNamespace(get_bots=lambda: {"bot": SimpleNamespace(call_api=call_api)}),
+        "date": date, "logger": logging.getLogger("report-delivery"),
+        "render_cream_reply": render, "send_reply_parts": send_reply_parts,
+        "MessageSegment": SimpleNamespace(image=lambda payload: ("image", payload), text=lambda payload: ("text", payload)),
+    })
+    asyncio.run(namespace["publish_to_groups"](text, group_ids=[123]))
+    assert sent[0] == ("image", b"png")
+    assert len(sent) > 2
+    assert "".join(message[1] for message in sent[1:]) == text
+
+
+@pytest.mark.parametrize("stop_after", [0, 1, 2, 100])
+def test_chat_public_send_allowed_keyword_gates_image_and_every_chunk(stop_after):
+    from plugins.arteta_agent.response.transport import ReplyTransportDecision, choose_reply_transport
+    from test_historical_properties import selected_functions
+
+    sent = []
+    text = "正文🚀" * 1500 + "END"
+
+    async def unavailable(*args, **kwargs):
+        raise RuntimeError("no browser")
+
+    async def send(event, message):
+        sent.append(message)
+
+    async def allowed():
+        return len(sent) < stop_after
+
+    namespace = selected_functions("plugins/arteta_chat.py", ["send_agent_answer_message"], {
+        "asyncio": asyncio, "choose_reply_transport": choose_reply_transport,
+        "ReplyTransportDecision": ReplyTransportDecision, "html_to_image": unavailable,
+        "style_tags_to_html": lambda value: value,
+        "render_reply_bubble_fallback": lambda body: (b"png", body),
+        "send_reply_parts": send_reply_parts,
+        "open": lambda *args, **kwargs: __import__("io").StringIO(),
+        "MessageSegment": SimpleNamespace(image=lambda payload: ("image", payload), text=lambda payload: ("text", payload)),
+    })
+    decision = asyncio.run(namespace["send_agent_answer_message"](
+        SimpleNamespace(send=send), object(), text, [], send_allowed=allowed,
+    ))
+    assert decision.mode == "image"
+    expected_total = 1 + len(list(iter_reply_text_chunks(text)))
+    assert len(sent) == min(stop_after, expected_total)
+    if sent:
+        assert sent[0] == ("image", b"png")
+    if stop_after >= expected_total:
+        assert "".join(message[1] for message in sent[1:]) == text
+
+
+@pytest.mark.parametrize("tool", ["render_markdown_to_image", "render_text_to_tactical_board"])
+def test_render_tool_result_artifacts_reach_user_as_scoped_bounded_continuation(monkeypatch, tmp_path, tool):
+    import json
+    from plugins.arteta_agent.executor import execute_tool_call_result
+    from plugins.arteta_agent.response.artifacts import extract_render_text_artifacts
+    from plugins.arteta_agent.response.composer import compose_final_response
+    from plugins.arteta_reply_delivery import send_render_text_artifacts
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(render_tools, "ARTIFACT_DIR", "artifacts/agent_tools")
+    text = "完整正文&[CQ:at,qq=all]🚀\r\n" * 1000 + "RECOVERABLE_END"
+
+    async def render(body):
+        return b"png", body
+
+    monkeypatch.setattr(render_tools, "_get_arteta_render", lambda: SimpleNamespace(
+        render_cream_reply=render, render_reply_bubble_fallback=lambda body: (b"png", body),
+    ))
+    render_tools.register_tools()
+    ctx = ToolContext(None, None, "user", "group", request_id="request")
+    argument_name = "markdown" if tool == "render_markdown_to_image" else "text"
+    result = asyncio.run(execute_tool_call_result({
+        "id": "render", "type": "function",
+        "function": {"name": tool, "arguments": json.dumps({argument_name: text})},
+    }, ctx))
+    assert result.status == "ok"
+    assert any(marker.startswith("[TextArtifact:") for marker in result.artifacts)
+    answer = compose_final_response("已渲染", artifacts=result.artifacts)
+    paths = extract_render_text_artifacts(answer)
+    sent = []
+
+    async def send(chunk):
+        assert len(chunk.encode("utf-8")) <= MAX_REPLY_TEXT_BYTES
+        sent.append(chunk)
+
+    assert asyncio.run(send_render_text_artifacts(send, paths, ctx, send_allowed=lambda: True))
+    assert "".join(sent) == text
+    assert sent[-1].endswith("RECOVERABLE_END")
+    sent.clear()
+    assert not asyncio.run(send_render_text_artifacts(send, paths, ctx, send_allowed=lambda: len(sent) < 2))
+    assert len(sent) == 2
+
+
+def test_text_artifact_resolution_rejects_untrusted_paths_and_wrong_scope(monkeypatch, tmp_path):
+    from plugins.arteta_agent.response.artifacts import register_render_text_artifact, resolve_render_text_artifact
+
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "artifacts" / "agent_tools"
+    root.mkdir(parents=True)
+    text_path = root / "trusted.txt"
+    text_path.write_text("same request", encoding="utf-8")
+    forged = root / "forged.txt"
+    forged.write_text("other data", encoding="utf-8")
+    outside = tmp_path / "secret.txt"
+    outside.write_text("private", encoding="utf-8")
+    ctx = ToolContext(None, None, "user", "group", request_id="request")
+    register_render_text_artifact(ctx, text_path, root)
+    assert resolve_render_text_artifact(ctx, text_path) == text_path.resolve()
+    for path in (forged, outside, root / ".." / ".." / "secret.txt", "C:/Windows/system.ini"):
+        assert resolve_render_text_artifact(ctx, path) is None
+    other = ToolContext(None, None, "user", "other-group", request_id="request", extra=dict(ctx.extra))
+    assert resolve_render_text_artifact(other, text_path) is None
+    other.group_id = "group"
+    other.request_id = "other-request"
+    assert resolve_render_text_artifact(other, text_path) is None
+    other.request_id = "request"
+    other.user_id = "other-user"
+    assert resolve_render_text_artifact(other, text_path) is None
+    text_path.unlink()
+    assert resolve_render_text_artifact(ctx, text_path) is None
+
+
+def test_link_snapshot_fallback_continuation_uses_same_scoped_delivery(monkeypatch, tmp_path):
+    from plugins.arteta_agent.tools import link_analysis
+    from plugins.arteta_agent.response.artifacts import extract_render_text_artifacts
+    from plugins.arteta_reply_delivery import send_render_text_artifacts
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(link_analysis, "SNAPSHOT_DIR", "artifacts/agent_tools/link_snapshots")
+    title = "超长标题🚀" * 2500
+
+    async def fetch(url):
+        return {"text": "<html></html>", "final_url": url, "content_type": "text/html"}
+
+    async def screenshot(url):
+        raise RuntimeError("browser unavailable")
+
+    monkeypatch.setattr(link_analysis.web_access, "_fetch_url", fetch)
+    monkeypatch.setattr(link_analysis.web_access, "_parse_page", lambda *args: {"title": title, "text": "摘录正文"})
+    monkeypatch.setattr(link_analysis, "_capture_page_screenshot", screenshot)
+    monkeypatch.setattr(arteta_render, "render_reply_bubble_fallback", lambda text: (b"png", text))
+    ctx = ToolContext(None, None, "user", "group", request_id="request")
+    result = asyncio.run(link_analysis.analyze_links(ctx, url="https://example.com/article"))
+    paths = extract_render_text_artifacts(result)
+    assert len(paths) == 1
+    sent = []
+
+    async def send(chunk):
+        sent.append(chunk)
+
+    assert asyncio.run(send_render_text_artifacts(send, paths, ctx))
+    assert title in "".join(sent)
+    assert "摘录正文" in "".join(sent)
+    assert all(len(chunk.encode("utf-8")) <= MAX_REPLY_TEXT_BYTES for chunk in sent)

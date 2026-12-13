@@ -71,18 +71,37 @@ async def _get_browser():
 async def _close_browser_locked():
     global _playwright, _playwright_browser
     browser, playwright = _playwright_browser, _playwright
-    _playwright_browser = None
-    _playwright = None
-    if browser is not None:
+    if browser is None and playwright is None:
+        return
+
+    async def cleanup():
         try:
-            await browser.close()
-        except Exception:
-            logger.exception("关闭渲染浏览器失败")
-    if playwright is not None:
-        try:
-            await playwright.stop()
-        except Exception:
-            logger.exception("停止 Playwright 失败")
+            if browser is not None:
+                try:
+                    await browser.close()
+                except Exception:
+                    logger.exception("关闭渲染浏览器失败")
+        finally:
+            if playwright is not None:
+                try:
+                    await playwright.stop()
+                except Exception:
+                    logger.exception("停止 Playwright 失败")
+
+    task = asyncio.create_task(cleanup())
+    cancellation = None
+    try:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as exc:
+                cancellation = exc
+        task.result()
+    finally:
+        _playwright_browser = None
+        _playwright = None
+    if cancellation is not None:
+        raise cancellation
 
 
 STYLE_TAG_RE = re.compile(r'\[(/?)(blue|red|bold|large|color|scale)(?:=([^\]]+))?\]')
@@ -485,7 +504,7 @@ def _compress_reply_png(screenshot: bytes) -> bytes:
 
 
 def text_to_reply_bubble(text: str) -> bytes:
-    """Render a Cream bubble when browser rendering is unavailable."""
+    """Return a bounded preview; senders must use render_cream_reply for continuation."""
     return render_reply_bubble_fallback(text)[0]
 
 
@@ -535,7 +554,15 @@ def render_reply_bubble_fallback(text: str):
 
 
 def text_to_tactical_board(text: str) -> bytes:
+    """Compatibility preview; active senders use the continuation-aware Cream API."""
     return text_to_reply_bubble(text)
+
+
+async def render_cream_reply(text: str, render_mode: str = "full"):
+    try:
+        return await html_to_image(style_tags_to_html(text), render_mode=render_mode), None
+    except Exception:
+        return await asyncio.get_running_loop().run_in_executor(None, render_reply_bubble_fallback, text)
 
 
 async def html_to_image(markdown_text: str, render_mode: str = "full") -> bytes:

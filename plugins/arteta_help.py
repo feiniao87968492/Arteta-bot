@@ -2,7 +2,7 @@
 import nonebot
 from nonebot import on_command
 from nonebot.adapters.onebot.v11 import Bot, MessageEvent, MessageSegment
-from plugins.arteta_render import text_to_tactical_board, html_to_image, needs_html_render
+from plugins.arteta_reply_delivery import finish_cream_reply
 
 help_cmd = on_command("帮助", aliases={"help", "menu", "指令", "命令"}, priority=1, block=True)
 
@@ -37,9 +37,4 @@ def build_help_text() -> str:
 async def handle_help(bot: Bot, event: MessageEvent):
     help_text = build_help_text()
 
-    if needs_html_render(help_text):
-        img_bytes = await html_to_image(help_text)
-    else:
-        img_bytes = text_to_tactical_board(help_text)
-
-    await help_cmd.finish(MessageSegment.image(img_bytes))
+    await finish_cream_reply(help_cmd, help_text)

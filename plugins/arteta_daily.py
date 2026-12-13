@@ -19,7 +19,7 @@ import asyncio
 import logging
 from datetime import datetime, date
 from dashboard.api.services.prompt_service import get_prompt
-from plugins.arteta_render import text_to_tactical_board
+from plugins.arteta_reply_delivery import send_cream_reply, send_reply_parts
 from plugins.arteta_power import is_bot_enabled
 from plugins.arteta_model_gateway import get_model_gateway
 
@@ -239,16 +239,16 @@ async def daily_summary_job():
                 )
 
                 try:
-                    img_bytes = text_to_tactical_board(final_text)
-                    await bot.send_group_msg(
-                        group_id=int(group_id),
-                        message=MessageSegment.image(img_bytes),
+                    await send_cream_reply(
+                        lambda message: bot.send_group_msg(group_id=int(group_id), message=message),
+                        final_text,
                     )
                     logger.info(f"[DailySummary] ✅ 已发送群 {group_id} 的每日总结")
                 except Exception as e:
                     logger.warning(f"[DailySummary] 图片渲染失败，尝试文字发送: {e}")
-                    await bot.send_group_msg(
-                        group_id=int(group_id), message=final_text
+                    await send_reply_parts(
+                        None, lambda chunk: bot.send_group_msg(group_id=int(group_id), message=MessageSegment.text(chunk)),
+                        continuation=final_text,
                     )
 
             except Exception as e:
@@ -312,9 +312,13 @@ async def handle_manual_summary(bot: Bot, event: GroupMessageEvent):
     )
 
     try:
-        img_bytes = text_to_tactical_board(final_text)
-        await bot.call_api("send_group_msg", group_id=int(group_id), message=MessageSegment.image(img_bytes))
+        await send_cream_reply(
+            lambda message: bot.call_api("send_group_msg", group_id=int(group_id), message=message), final_text,
+        )
     except Exception:
-        await bot.call_api("send_group_msg", group_id=int(group_id), message=final_text)
+        await send_reply_parts(
+            None, lambda chunk: bot.call_api("send_group_msg", group_id=int(group_id), message=MessageSegment.text(chunk)),
+            continuation=final_text,
+        )
 
     await manual_cmd.finish()

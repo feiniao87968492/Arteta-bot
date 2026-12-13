@@ -10,6 +10,8 @@ import pytest
 from hypothesis import given, strategies as st
 
 from plugins.arteta_agent.context import ToolContext
+from plugins.arteta_reply_delivery import send_reply_parts
+from plugins.arteta_agent.response.artifacts import extract_render_text_artifacts, strip_render_text_artifacts
 from plugins.arteta_agent.response.favorability import evaluate_favorability, strip_legacy_favor_markers
 from test_historical_properties import selected_functions
 
@@ -88,6 +90,8 @@ def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_
         "memory_store": SimpleNamespace(add_memory=lambda *args, **kwargs: None),
         "format_favorability_notice": notice, "apply_text_preferences": lambda text, group: text,
         "extract_agent_image_artifacts": lambda text: [], "send_agent_answer_message": send_answer,
+        "extract_render_text_artifacts": extract_render_text_artifacts, "strip_render_text_artifacts": strip_render_text_artifacts,
+        "send_render_text_artifacts": no_op,
         "save_bot_reply_to_daily_messages": no_op, "send_pending_mood_emojis": no_op,
     }
     for name in (
@@ -114,9 +118,10 @@ def test_algorithm_finished_exception_is_never_replied_to_again(html, fallback, 
         pass
 
     calls = []
+    sent = []
     finished = Finished()
 
-    async def finish(message):
+    async def finish(message=None):
         calls.append(message)
         raise finished
 
@@ -125,9 +130,15 @@ def test_algorithm_finished_exception_is_never_replied_to_again(html, fallback, 
             raise RuntimeError("render unavailable")
         return b"image"
 
+    async def send(event, message):
+        sent.append(message)
+
     tree = ast.parse(CHAT_PATH.read_text(encoding="utf-8"))
+    algorithm_handler = next(
+        node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "handle_algo"
+    )
     protected = next(
-        node for node in ast.walk(tree)
+        node for node in ast.walk(algorithm_handler)
         if isinstance(node, ast.Try) and any(
             isinstance(handler.type, ast.Name) and handler.type.id == "FinishedException"
             for handler in node.handlers
@@ -144,6 +155,8 @@ def test_algorithm_finished_exception_is_never_replied_to_again(html, fallback, 
         "asyncio": asyncio, "answer": answer, "needs_html_render": lambda text: html,
         "style_tags_to_html": lambda text: text, "html_to_image": render,
         "render_reply_bubble_fallback": lambda text: (b"image", text if omitted else None),
+        "send_reply_parts": send_reply_parts, "bot": SimpleNamespace(send=send), "event": None,
+        "is_bot_enabled": lambda: True, "is_muted": lambda group: False,
         "text_to_tactical_board": lambda text: b"image",
         "algo_cmd": SimpleNamespace(finish=finish), "Message": Message,
         "MessageSegment": SimpleNamespace(
@@ -156,12 +169,9 @@ def test_algorithm_finished_exception_is_never_replied_to_again(html, fallback, 
     with pytest.raises(Finished) as raised:
         asyncio.run(namespace["render_and_finish"]())
     assert raised.value is finished
-    if fallback and omitted:
-        assert len(calls) == 1
-        assert calls[0][0] == ("image", b"image")
-        assert calls[0][1] == ("text", "\n\n图片未显示完整内容，以下为完整回复：\n" + answer)
-    else:
-        assert calls == [("image", b"image")]
+    assert calls == [None]
+    assert sent[0] == ("image", b"image")
+    assert "".join(segment[1] for segment in sent[1:]) == (answer if fallback and omitted else "")
 
 
 @given(text=st.text(), whitespace=st.sampled_from(["", " ", "\n", "\t"]))
@@ -225,14 +235,18 @@ def test_algorithm_reply_preserves_quoted_context_and_long_term_memory(quoted, g
         rendered.append(text)
         return b"cream-html"
 
-    async def finish(message):
+    async def finish(message=None):
         raise Finished()
+
+    async def send(event, message):
+        return None
 
     namespace = selected_functions("plugins/arteta_chat.py", ["handle_algo"], {
         "asyncio": asyncio, "Bot": object, "MessageEvent": Event, "GroupMessageEvent": Event, "ToolContext": ToolContext,
-        "is_bot_enabled": lambda: True, "fetch_quoted_chain": quote_chain, "ADMIN_QQ": "admin",
+        "is_bot_enabled": lambda: True, "is_muted": lambda group: False, "fetch_quoted_chain": quote_chain, "ADMIN_QQ": "admin",
         "algo_cmd": SimpleNamespace(finish=finish), "Message": str,
         "style_tags_to_html": lambda text: "cream:" + text, "html_to_image": render,
+        "send_reply_parts": send_reply_parts,
         "text_to_reply_bubble": lambda text: b"cream-pil", "text_to_tactical_board": lambda text: b"legacy",
         "MessageSegment": SimpleNamespace(image=lambda data: ("image", data)),
         "FinishedException": Finished,
@@ -241,7 +255,7 @@ def test_algorithm_reply_preserves_quoted_context_and_long_term_memory(quoted, g
     with patch.dict(sys.modules, {
         "plugins.arteta_agent.tools.science": SimpleNamespace(solve_algorithm_problem=solve),
     }), pytest.raises(Finished):
-        asyncio.run(namespace["handle_algo"](None, Event()))
+        asyncio.run(namespace["handle_algo"](SimpleNamespace(send=send), Event()))
     assert len(questions) == 1
     ctx, question = questions[0]
     assert question.endswith(quoted)

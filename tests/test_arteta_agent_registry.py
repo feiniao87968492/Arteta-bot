@@ -3714,7 +3714,7 @@ def test_analyze_links_extracts_context_url_and_writes_snapshot(tmp_path, monkey
     async def fake_fetch(url, timeout_seconds=10.0, max_bytes=500000):
         return {"url": url, "final_url": url, "content_type": "text/html", "text": html}
 
-    async def fake_write_snapshot_image(page, source_url):
+    async def fake_write_snapshot_image(page, source_url, ctx=None):
         return str(tmp_path / "snapshot.png")
 
     monkeypatch.setattr(link_analysis, "SNAPSHOT_DIR", str(tmp_path))
@@ -3747,7 +3747,7 @@ def test_analyze_links_accepts_explicit_url(monkeypatch, tmp_path):
             "text": "<html><head><title>Explicit</title></head><body>Explicit url body.</body></html>",
         }
 
-    async def fake_write_snapshot_image(page, source_url):
+    async def fake_write_snapshot_image(page, source_url, ctx=None):
         return str(tmp_path / "snapshot.png")
 
     monkeypatch.setattr(link_analysis, "SNAPSHOT_DIR", str(tmp_path))
@@ -5147,9 +5147,9 @@ def test_phase3_render_tool_writes_image_artifact(monkeypatch, tmp_path):
     from plugins.arteta_agent.tools import render
 
     async def fake_html_to_image(markdown):
-        return b"\x89PNG\r\nfake"
+        return b"\x89PNG\r\nfake", None
 
-    monkeypatch.setattr(render, "_get_arteta_render", lambda: types.SimpleNamespace(html_to_image=fake_html_to_image))
+    monkeypatch.setattr(render, "_get_arteta_render", lambda: types.SimpleNamespace(render_cream_reply=fake_html_to_image))
     monkeypatch.setattr(render, "ARTIFACT_DIR", str(tmp_path))
 
     result = asyncio.run(render.render_markdown_to_image(make_context(), markdown="# Report"))

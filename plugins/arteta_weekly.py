@@ -12,7 +12,8 @@ import re
 from typing import Optional
 from datetime import datetime, date
 from dashboard.api.services.prompt_service import get_prompt
-from plugins.arteta_render import text_to_tactical_board
+from plugins.arteta_render import render_cream_reply
+from plugins.arteta_reply_delivery import send_reply_parts
 from plugins.arteta_power import is_bot_enabled
 from plugins.arteta_knowledge import clear_cache
 from plugins.arteta_model_gateway import get_model_gateway
@@ -369,15 +370,15 @@ async def publish_to_groups(report: str, group_ids: list = None):
                 logger.error(f"[WeeklyNews] bot 获取群列表异常: {e}")
 
     try:
-        img_bytes = text_to_tactical_board(final_text)
+        img_bytes, continuation = await render_cream_reply(final_text)
         for bot in bots.values():
             for group in targets:
                 gid = group["group_id"]
                 try:
-                    await bot.call_api(
-                        "send_group_msg",
-                        group_id=gid,
-                        message=MessageSegment.image(img_bytes),
+                    await send_reply_parts(
+                        lambda image: bot.call_api("send_group_msg", group_id=gid, message=MessageSegment.image(image)),
+                        lambda chunk: bot.call_api("send_group_msg", group_id=gid, message=MessageSegment.text(chunk)),
+                        img_bytes, continuation,
                     )
                     logger.info(f"[WeeklyNews] 已发送群 {gid}")
                 except Exception as e:
@@ -390,10 +391,9 @@ async def publish_to_groups(report: str, group_ids: list = None):
         for bot in bots.values():
             for group in targets:
                 try:
-                    await bot.call_api(
-                        "send_group_msg",
-                        group_id=group["group_id"],
-                        message=plain_text[:2000],
+                    await send_reply_parts(
+                        None, lambda chunk: bot.call_api("send_group_msg", group_id=group["group_id"], message=MessageSegment.text(chunk)),
+                        continuation=plain_text,
                     )
                 except Exception as e2:
                     logger.warning(f"[WeeklyNews] 群文本发送也失败: {e2}")

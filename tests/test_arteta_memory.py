@@ -185,6 +185,9 @@ def install_chat_import_stubs(memory_module):
     async def html_to_image(*args, **kwargs):
         return b"stub-image"
     render_mod.html_to_image = html_to_image
+    async def render_cream_reply(*args, **kwargs):
+        return b"stub-image", None
+    render_mod.render_cream_reply = render_cream_reply
     render_mod.needs_html_render = lambda *args, **kwargs: False
     render_mod.style_tags_to_html = lambda text: text
     render_mod.favorability_bar_chart = lambda *args, **kwargs: b"stub-chart"

@@ -7,7 +7,7 @@
 
 - 记录所有群聊消息到本地数据库，每天 22:30 自动生成一份"阿尔特塔风格"的群聊日报。
 - 通过 `SUMMARY_ENABLED` 配置开关（默认开启）控制是否启用自动总结。
-- 使用 DeepSeek API 生成总结文本，再通过 `text_to_tactical_board()` 渲染为战术板风格图片发送到各群。
+- 使用 DeepSeek API 生成总结文本，通过 Cream HTML 主路径及 Cream PIL 回退渲染；图片先独立发送，回退图片未容纳的完整文本按有界消息续发。发送适配器共用 `arteta_reply_delivery`，不再直接使用旧战术板 bytes 预览接口。
 
 ## 2. 数据库
 

@@ -27,6 +27,7 @@ from plugins.arteta_render import (
     text_to_tactical_board,
 )
 from plugins.arteta_agent.response.transport import ReplyTransportDecision, choose_reply_transport
+from plugins.arteta_reply_delivery import MAX_REPLY_TEXT_BYTES, send_reply_parts
 
 
 def test_parse_inline_style_chunks_supports_rich_trace_style():
@@ -201,7 +202,7 @@ def test_tactical_render_tool_metadata_describes_cream_output(monkeypatch):
 def test_agent_render_markdown_converts_style_tags_before_html(monkeypatch, tmp_path):
     captured = {}
 
-    async def fake_html_to_image(markdown):
+    async def fake_html_to_image(markdown, **kwargs):
         captured["markdown"] = markdown
         return b"\x89PNG\r\n\x1a\n"
 
@@ -406,6 +407,92 @@ def test_browser_startup_and_close_are_serialized(monkeypatch):
     assert arteta_render._playwright_browser is None
 
 
+@pytest.mark.parametrize("cancel_close", [False, True])
+def test_browser_close_overlaps_acquire_and_preserves_cleanup_on_cancellation(monkeypatch, cancel_close):
+    import sys
+    import types
+
+    async def exercise():
+        launch_started = asyncio.Event()
+        allow_launch = asyncio.Event()
+        close_started = asyncio.Event()
+        allow_close = asyncio.Event()
+        instances = []
+
+        class Browser:
+            close_count = 0
+
+            def is_connected(self):
+                return self.close_count == 0
+
+            async def close(self):
+                close_started.set()
+                await allow_close.wait()
+                self.close_count += 1
+
+        class Playwright:
+            stop_count = 0
+
+            def __init__(self):
+                self.browser = Browser()
+                self.chromium = types.SimpleNamespace(launch=self.launch)
+
+            async def launch(self, **kwargs):
+                launch_started.set()
+                await allow_launch.wait()
+                return self.browser
+
+            async def stop(self):
+                self.stop_count += 1
+
+        async def start():
+            instance = Playwright()
+            instances.append(instance)
+            return instance
+
+        monkeypatch.setattr(arteta_render, "_playwright", None)
+        monkeypatch.setattr(arteta_render, "_playwright_browser", None)
+        monkeypatch.setattr(arteta_render, "_browser_lock", None)
+        api = types.ModuleType("playwright.async_api")
+        api.async_playwright = lambda: types.SimpleNamespace(start=start)
+        monkeypatch.setitem(sys.modules, "playwright", types.ModuleType("playwright"))
+        monkeypatch.setitem(sys.modules, "playwright.async_api", api)
+        initial = asyncio.create_task(arteta_render._get_browser())
+        await launch_started.wait()
+        closing = asyncio.create_task(arteta_render.close_browser())
+        await asyncio.sleep(0)
+        assert not closing.done()
+        allow_launch.set()
+        original = await initial
+        await close_started.wait()
+        if cancel_close:
+            closing.cancel()
+            await asyncio.sleep(0)
+            assert not closing.done()
+        acquiring = asyncio.create_task(arteta_render._get_browser())
+        await asyncio.sleep(0)
+        assert not acquiring.done()
+        assert arteta_render._playwright_browser is original
+        assert instances[0].stop_count == 0
+        allow_close.set()
+        if cancel_close:
+            with pytest.raises(asyncio.CancelledError):
+                await closing
+        else:
+            await closing
+        replacement = await acquiring
+        assert len(instances) == 2
+        assert original.close_count == instances[0].stop_count == 1
+        assert replacement is instances[1].browser
+        assert arteta_render._playwright_browser is replacement
+        assert arteta_render._playwright is instances[1]
+        await arteta_render.close_browser()
+        assert replacement.close_count == instances[1].stop_count == 1
+        assert arteta_render._playwright is arteta_render._playwright_browser is None
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=5))
+
+
 @pytest.mark.parametrize("answer", ["short reply", "内容" * 13000 + "RECOVERABLE_END"], ids=["short", "omitted-content"])
 def test_chat_forced_html_failure_uses_cream_pil_without_playwright(monkeypatch, answer):
     source = Path("plugins/arteta_chat.py").read_text(encoding="utf-8")
@@ -420,6 +507,8 @@ def test_chat_forced_html_failure_uses_cream_pil_without_playwright(monkeypatch,
         raise RuntimeError("forced browser failure")
 
     async def send(event, message):
+        if message[0] == "text":
+            assert len(message[1].encode("utf-8")) <= MAX_REPLY_TEXT_BYTES
         sent.append(message)
 
     class Message(list):
@@ -435,6 +524,7 @@ def test_chat_forced_html_failure_uses_cream_pil_without_playwright(monkeypatch,
         "html_to_image": failed_html,
         "style_tags_to_html": style_tags_to_html,
         "render_reply_bubble_fallback": arteta_render.render_reply_bubble_fallback,
+        "send_reply_parts": send_reply_parts,
         "text_to_tactical_board": lambda text: (_ for _ in ()).throw(AssertionError("Legacy tactical board must not run")),
         "open": lambda *args, **kwargs: io.StringIO(),
         "MessageSegment": type("Segments", (), {
@@ -451,13 +541,13 @@ def test_chat_forced_html_failure_uses_cream_pil_without_playwright(monkeypatch,
         [],
     ))
     assert result.mode == "image"
-    assert len(sent) == 1
+    image_segment = sent[0]
     if len(answer) > arteta_render.MAX_FALLBACK_INPUT_CHARS:
-        image_segment = sent[0][0]
-        assert sent[0][1] == ("text", "\n\n图片未显示完整内容，以下为完整回复：\n" + answer)
-        assert sent[0][1][1].endswith("RECOVERABLE_END")
+        assert len(sent) > 2
+        assert "".join(message[1] for message in sent[1:]) == answer
+        assert sent[-1][1].endswith("RECOVERABLE_END")
     else:
-        image_segment = sent[0]
+        assert len(sent) == 1
     assert image_segment[0] == "image"
     with Image.open(io.BytesIO(image_segment[1])) as image:
         assert image.width == 640
@@ -597,3 +687,21 @@ def test_legacy_cmath_adapter_is_pure_and_delegates_to_canonical_renderer(monkey
     monkeypatch.setattr(arteta_render, "text_to_tactical_board", render)
     assert arteta_cmath.generate_math_board("$x^2$") == b"cream-png"
     assert calls == ["$x^2$"]
+
+
+def test_legacy_cmath_import_has_no_driver_browser_or_matplotlib_dependencies():
+    import subprocess
+    import sys
+
+    program = """
+import sys
+forbidden = {'nonebot', 'matplotlib', 'playwright'}
+class RejectImports:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split('.')[0] in forbidden:
+            raise AssertionError('unexpected import: ' + fullname)
+sys.meta_path.insert(0, RejectImports())
+import plugins.arteta_cmath
+assert not any(name.split('.')[0] in forbidden for name in sys.modules)
+"""
+    subprocess.run([sys.executable, "-c", program], check=True, capture_output=True, text=True)

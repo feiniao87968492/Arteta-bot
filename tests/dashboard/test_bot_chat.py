@@ -14,6 +14,38 @@ def _auth_headers(monkeypatch):
     return {"Authorization": "Bearer " + token}
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("algorithm", [False, True])
+async def test_dashboard_retains_complete_reply_when_preview_is_bounded(monkeypatch, tmp_path, algorithm):
+    from dashboard.api.services import bot_chat_service
+
+    monkeypatch.setenv("ARTETA_DB_PATH", str(tmp_path / "preview.db"))
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "unit-test-only")
+    answer = "完整回复🚀" * 5000 + "RECOVERABLE_END"
+
+    async def model(*args, **kwargs):
+        return answer
+
+    class Memory:
+        def query_memories(self, *args, **kwargs):
+            return []
+
+        def add_memory(self, *args, **kwargs):
+            pass
+
+    monkeypatch.setattr(bot_chat_service, "memory_store", Memory())
+    monkeypatch.setattr(bot_chat_service, "run_tool_loop", model)
+    monkeypatch.setattr(bot_chat_service, "call_algo_llm", model)
+    monkeypatch.setattr(bot_chat_service, "needs_html_render", lambda text: False)
+    monkeypatch.setattr(bot_chat_service, "text_to_tactical_board", lambda text: b"bounded-preview")
+    result = await bot_chat_service.BotChatService().reply(
+        "/算法 question" if algorithm else "hello", "dashboard", "dashboard-user", "测试球员",
+    )
+    assert result["reply"] == answer
+    assert result["reply"].endswith("RECOVERABLE_END")
+    assert result["reply_image"] == "data:image/png;base64," + base64.b64encode(b"bounded-preview").decode("ascii")
+
+
 def test_dashboard_vision_config_does_not_borrow_image_generation_values(monkeypatch, tmp_path):
     env_file = tmp_path / ".env"
     env_file.write_text(

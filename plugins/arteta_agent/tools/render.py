@@ -1,8 +1,9 @@
 import os
-import time
+import uuid
 
 from ..context import ToolContext
 from ..registry import ToolSpec, ensure_tool
+from ..response.artifacts import register_render_text_artifact
 
 
 ARTIFACT_DIR = os.path.join("artifacts", "agent_tools")
@@ -14,9 +15,9 @@ def _get_arteta_render():
     return arteta_render
 
 
-def _write_artifact(prefix: str, content: bytes) -> str:
+def _write_artifact(prefix: str, content: bytes, extension: str = "png") -> str:
     os.makedirs(ARTIFACT_DIR, exist_ok=True)
-    filename = "{0}_{1}.png".format(prefix, int(time.time() * 1000))
+    filename = "{0}_{1}.{2}".format(prefix, uuid.uuid4().hex, extension)
     path = os.path.join(ARTIFACT_DIR, filename)
     with open(path, "wb") as fh:
         fh.write(content)
@@ -28,19 +29,27 @@ async def render_markdown_to_image(ctx: ToolContext, markdown: str) -> str:
     if not text:
         return "请提供要渲染的 Markdown 文本。"
     renderer = _get_arteta_render()
-    style_tags_to_html = getattr(renderer, "style_tags_to_html", lambda value: value)
-    image_bytes = await renderer.html_to_image(style_tags_to_html(text))
+    image_bytes, continuation = await renderer.render_cream_reply(text)
     path = _write_artifact("render_markdown", image_bytes)
-    return "[RenderedImage: {0}]".format(path)
+    return _artifact_result(ctx, path, continuation)
+
+
+def _artifact_result(ctx, image_path, continuation):
+    result = "[RenderedImage: {0}]".format(image_path)
+    if continuation is not None:
+        text_path = _write_artifact("render_continuation", continuation.encode("utf-8"), extension="txt")
+        register_render_text_artifact(ctx, text_path, ARTIFACT_DIR)
+        result += "\n完整文本续篇：[TextArtifact: {0}]".format(text_path)
+    return result
 
 
 def render_text_to_tactical_board(ctx: ToolContext, text: str) -> str:
     body = str(text or "").strip()
     if not body:
         return "请提供要渲染的文本。"
-    image_bytes = _get_arteta_render().text_to_tactical_board(body)
+    image_bytes, continuation = _get_arteta_render().render_reply_bubble_fallback(body)
     path = _write_artifact("tactical_board", image_bytes)
-    return "[RenderedImage: {0}]".format(path)
+    return _artifact_result(ctx, path, continuation)
 
 
 def register_tools() -> None:

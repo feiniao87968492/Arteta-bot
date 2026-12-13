@@ -24,8 +24,9 @@ from loguru import logger
 from dashboard.api.services.prompt_service import get_prompt
 from plugins.arteta_mute import is_muted
 from plugins.arteta_power import is_bot_enabled
+from plugins.arteta_reply_delivery import send_reply_parts, finish_cream_reply, send_render_text_artifacts
+from plugins.arteta_agent.response.artifacts import extract_render_text_artifacts, strip_render_text_artifacts
 from plugins.arteta_render import (
-    text_to_tactical_board,
     render_reply_bubble_fallback,
     html_to_image,
     style_tags_to_html,
@@ -216,6 +217,7 @@ async def send_agent_answer_message(
     answer: str,
     agent_image_artifacts,
     user_requested_image: bool = False,
+    send_allowed=None,
 ):
     decision = choose_reply_transport(
         answer,
@@ -237,11 +239,11 @@ async def send_agent_answer_message(
         )
     else:
         continuation = None
-    message = MessageSegment.image(img_bytes)
-    if continuation is not None:
-        message = Message([message])
-        message += MessageSegment.text("\n\n图片未显示完整内容，以下为完整回复：\n" + continuation)
-    await bot.send(event, message)
+    await send_reply_parts(
+        lambda image: bot.send(event, MessageSegment.image(image)),
+        lambda chunk: bot.send(event, MessageSegment.text(chunk)),
+        img_bytes, continuation, can_send=send_allowed,
+    )
     return decision
 
 
@@ -2164,6 +2166,8 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
 
                 answer = apply_text_preferences(answer, group_id)
                 agent_image_artifacts = extract_agent_image_artifacts(answer)
+                agent_text_artifacts = extract_render_text_artifacts(answer)
+                answer = strip_render_text_artifacts(answer)
                 if agent_image_artifacts:
                     answer = strip_agent_image_artifact_markers(answer)
                 context_answer = answer
@@ -2179,6 +2183,7 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                     event,
                     answer,
                     agent_image_artifacts,
+                    send_allowed=lambda: is_bot_enabled() and not is_muted(group_id),
                 )
                 print(
                     "[delayed_response] 发送回复成功 "
@@ -2191,10 +2196,20 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                         print(f"[AgentArtifact] skip unsafe/missing image artifact: {artifact_path}")
                         continue
                     try:
-                        await bot.send(event, MessageSegment.image(resolved_artifact.read_bytes()))
+                        if not await send_reply_parts(
+                            lambda image: bot.send(event, MessageSegment.image(image)),
+                            None, resolved_artifact.read_bytes(),
+                            can_send=lambda: is_bot_enabled() and not is_muted(group_id),
+                        ):
+                            break
                         print(f"[AgentArtifact] sent image artifact={resolved_artifact}")
                     except Exception as artifact_exc:
                         print(f"[AgentArtifact] send failed artifact={artifact_path}: {artifact_exc}")
+                await send_render_text_artifacts(
+                    lambda chunk: bot.send(event, MessageSegment.text(chunk)),
+                    agent_text_artifacts, tool_context,
+                    send_allowed=lambda: is_bot_enabled() and not is_muted(group_id),
+                )
                 try:
                     await save_bot_reply_to_daily_messages(
                         str(getattr(bot, "self_id", "arteta_bot")),
@@ -2247,8 +2262,7 @@ async def handle_refresh(bot: Bot, event: MessageEvent):
         f"最新截获数据：\n{intel}\n\n"
         f"[red]各位，保持专注，准备下一场硬仗！[/red]"
     )
-    img_bytes = text_to_tactical_board(reply)
-    await refresh_cmd.finish(MessageSegment.image(img_bytes))
+    await finish_cream_reply(refresh_cmd, reply)
 
 @box_cmd.handle()
 async def handle_box(bot: Bot, event: GroupMessageEvent):
@@ -2286,10 +2300,11 @@ async def handle_box(bot: Bot, event: GroupMessageEvent):
                 f"上次报到：{time_str}\n\n"
                 f"这名球员投入的能量惊人，[red]当前信任度评估：{fav}[/red]"
             )
-            img_bytes = text_to_tactical_board(reply)
-            await box_cmd.finish(MessageSegment.image(img_bytes))
+            await finish_cream_reply(box_cmd, reply)
         else:
             await box_cmd.finish(f"查无此人，让他立刻投入训练！")
+    except FinishedException:
+        raise
     except Exception as e:
         await box_cmd.finish(f"读取异常：{str(e)}")
 
@@ -2413,11 +2428,13 @@ async def handle_algo(bot: Bot, event: MessageEvent):
                 img_bytes, continuation = await asyncio.get_running_loop().run_in_executor(
                     None, render_reply_bubble_fallback, answer,
                 )
-            message = MessageSegment.image(img_bytes)
-            if continuation is not None:
-                message = Message([message])
-                message += MessageSegment.text("\n\n图片未显示完整内容，以下为完整回复：\n" + continuation)
-            await algo_cmd.finish(message)
+            await send_reply_parts(
+                lambda image: bot.send(event, MessageSegment.image(image)),
+                lambda chunk: bot.send(event, MessageSegment.text(chunk)),
+                img_bytes, continuation,
+                can_send=lambda: is_bot_enabled() and not is_muted(str(getattr(event, "group_id", ""))),
+            )
+            await algo_cmd.finish()
         except FinishedException:
             raise
         except Exception as e:
@@ -2500,8 +2517,7 @@ async def handle_fav(bot: Bot, event: MessageEvent):
             f"信任度：{fav}\n\n"
             f"{attitude}"
         )
-        img_bytes = text_to_tactical_board(reply)
-        await fav_cmd.finish(MessageSegment.image(img_bytes))
+        await finish_cream_reply(fav_cmd, reply)
 
 @rank_cmd.handle()
 async def handle_ranking(bot: Bot, event: GroupMessageEvent):
@@ -2626,8 +2642,7 @@ async def handle_profile(bot: Bot, event: MessageEvent):
         f"[blue]历史昵称记录[/blue]\n{nickname_history}\n\n"
         f"[blue]最近发言记录[/blue]\n{recent_messages}"
     )
-    img_bytes = text_to_tactical_board(reply)
-    await profile_cmd.finish(MessageSegment.image(img_bytes))
+    await finish_cream_reply(profile_cmd, reply)
 
 # bot 退出时清理 Playwright 浏览器
 @driver.on_shutdown
