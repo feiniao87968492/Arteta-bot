@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 
 from ..context import ToolContext
 from ..registry import ToolSpec, ensure_tool
+from ..result import ToolResult, TOOL_STATUS_OK, TOOL_STATUS_ERROR, TOOL_STATUS_TIMEOUT
 from ..response.artifacts import agent_artifact_root, write_render_text_artifact
 from . import web_access
 
@@ -188,19 +189,19 @@ def _format_link_result(index: int, total: int, page: dict, source_url: str, sna
     return "\n".join(lines)
 
 
-async def _analyze_one(url: str, index: int, total: int, ctx=None) -> str:
+async def _analyze_one(url: str, index: int, total: int, ctx=None):
     doc_type = _document_type(url)
     if doc_type:
-        return "链接 {0}/{1}\n链接：{2}\n这是 PDF/DOCX 文档链接（{3}），请调用 read_document 读取文档内容，不要按网页链接分析。".format(index, total, url, doc_type)
+        return TOOL_STATUS_OK, "链接 {0}/{1}\n链接：{2}\n这是 PDF/DOCX 文档链接（{3}），请调用 read_document 读取文档内容，不要按网页链接分析。".format(index, total, url, doc_type)
     try:
         fetched = await asyncio.wait_for(web_access._fetch_url(url), timeout=12.0)
     except asyncio.TimeoutError:
-        return "链接 {0}/{1}\n链接：{2}\n[LinkAnalyzeTimeout] 抓取超时。".format(index, total, url)
+        return TOOL_STATUS_TIMEOUT, "链接 {0}/{1}\n链接：{2}\n[LinkAnalyzeTimeout] 抓取超时。".format(index, total, url)
     except Exception as exc:
-        return "链接 {0}/{1}\n链接：{2}\n[LinkAnalyzeError] 抓取失败：{3}: {4}".format(index, total, url, exc.__class__.__name__, exc)
+        return TOOL_STATUS_ERROR, "链接 {0}/{1}\n链接：{2}\n[LinkAnalyzeError] 抓取失败：{3}".format(index, total, url, exc.__class__.__name__)
     doc_type = _document_type(fetched.get("final_url") or url, fetched.get("content_type") or "")
     if doc_type:
-        return "链接 {0}/{1}\n链接：{2}\n这是 PDF/DOCX 文档链接（{3}），请调用 read_document 读取文档内容，不要按网页链接分析。".format(index, total, fetched.get("final_url") or url, doc_type)
+        return TOOL_STATUS_OK, "链接 {0}/{1}\n链接：{2}\n这是 PDF/DOCX 文档链接（{3}），请调用 read_document 读取文档内容，不要按网页链接分析。".format(index, total, fetched.get("final_url") or url, doc_type)
     page = web_access._parse_page(fetched.get("final_url") or url, fetched.get("text") or "")
     snapshot_path = _write_snapshot(page, url)
     snapshot_image_path = await _write_snapshot_image(page, url, ctx=ctx, fetched=fetched)
@@ -219,40 +220,40 @@ async def _analyze_one(url: str, index: int, total: int, ctx=None) -> str:
         marker = "[TextArtifact: {0}]".format(text_path)
         ctx.extra["link_snapshot_artifacts"].append(marker)
         result += "\n" + marker
-    return result
+    return TOOL_STATUS_OK, result
 
 
 async def analyze_links(ctx: ToolContext, url: str = "", max_links: int = MAX_LINKS) -> str:
+    return (await _analyze_links_result(ctx, url=url, max_links=max_links)).content
+
+
+async def _analyze_links_result(ctx: ToolContext, url: str = "", max_links: int = MAX_LINKS):
+    existing = len(ctx.extra.get("link_snapshot_artifacts", []))
     explicit = _clean_url(url)
     if explicit:
         if not web_access._safe_url(explicit):
-            return "URL 不安全：只支持 http/https 链接。"
+            return ToolResult("analyze_links", "safe_read", TOOL_STATUS_ERROR, "URL 不安全：只支持 http/https 链接。")
         urls = [explicit]
     else:
         urls = _context_urls(ctx)
     if not urls:
-        return "当前消息或引用里没有检测到 http/https 链接。"
+        return ToolResult("analyze_links", "safe_read", TOOL_STATUS_ERROR, "当前消息或引用里没有检测到 http/https 链接。")
     try:
         limit = max(1, min(int(max_links or MAX_LINKS), MAX_LINKS))
     except (TypeError, ValueError):
         limit = MAX_LINKS
     urls = urls[:limit]
     results = []
+    statuses = []
     for index, item in enumerate(urls, start=1):
-        results.append(await _analyze_one(item, index, len(urls), ctx=ctx))
-    return "\n\n".join(results)
-
-
-async def _analyze_links_result(ctx: ToolContext, **kwargs):
-    from ..result import ToolResult, TOOL_STATUS_OK
-    from ..result import TOOL_STATUS_ERROR
-
-    existing = len(ctx.extra.get("link_snapshot_artifacts", []))
-    content = await analyze_links(ctx, **kwargs)
+        status, content = await _analyze_one(item, index, len(urls), ctx=ctx)
+        statuses.append(status)
+        results.append(content)
     artifacts = ctx.extra.get("link_snapshot_artifacts", [])[existing:]
-    if content.startswith(("URL 不安全", "当前消息或引用里没有")):
-        return ToolResult("analyze_links", "safe_read", TOOL_STATUS_ERROR, content)
-    return ToolResult("analyze_links", "safe_read", TOOL_STATUS_OK, content,
+    status = TOOL_STATUS_ERROR if TOOL_STATUS_ERROR in statuses else (
+        TOOL_STATUS_TIMEOUT if TOOL_STATUS_TIMEOUT in statuses else TOOL_STATUS_OK
+    )
+    return ToolResult("analyze_links", "safe_read", status, "\n\n".join(results),
                       artifacts=artifacts)
 
 

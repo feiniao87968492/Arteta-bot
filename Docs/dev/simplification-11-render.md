@@ -276,9 +276,12 @@ intended artifact root and its link-snapshot subdirectory; arbitrary text files,
 other runtime data and symlinks are not cleanup targets. The producer lock covers
 only local quota/write work. Expired owned files are reclaimed on the next write;
 current unexpired/in-flight/Dashboard collection files are retained, and capacity
-is rejected rather than evicting them. Fully consumed QQ continuations release
-their scoped managed file; denied/partial/ambiguous delivery retains it until
-expiry for explicit recovery. Cleanup failure counts as a recording failure and
+is rejected rather than evicting them. An attempted QQ continuation releases
+its scoped managed file even after denied/partial/ambiguous delivery. Its
+authorization is request-local, so retaining a partial file would not provide
+cross-request recovery and could replay accepted prefixes. A failed attempt
+requires a new user request; there is no automatic replay or resume promise.
+Cleanup failure revokes registration, counts as a recording failure and
 never turns accepted text into retryable rejection. This is a bounded transient
 text-artifact lifecycle, not general image/document storage cleanup or a job
 service. The quota lock is process-local: independent processes can admit their
@@ -409,3 +412,40 @@ dependencies, all corrected before the full passing run. Both offline render
 verifier cases passed; 28 complete-PR Python files passed the Python 3.8 grammar,
 annotation and asyncio-API audit on Python 3.10. No live QQ, external requests,
 Playwright browser or production operation was used.
+
+## Review repair on 951d679
+
+Public DNS retains the existing global 16-worker bound and adds a limit of two
+outstanding resolutions per server-bound user. The actual Agent executor binds
+that identity across awaited tools; unbound compatibility callers share a
+separate two-slot allowance. Timeout and cancellation still reserve capacity
+until the underlying resolver really finishes. This prevents one caller from
+occupying the entire pool without pretending that cancelling an await can kill
+`getaddrinfo`. The new executor dependency is a pure security module; task07
+must retain this identity binding when integrating its executor changes.
+
+A partial main reply no longer suppresses independently registered tool
+artifacts. Each image/text send keeps its existing current-permission check,
+and the combined outcome produces one bounded incomplete notice. Accepted
+artifact text joins history while vector memory remains limited to the accepted
+main answer. Link analysis aggregates explicit per-link success/error/timeout
+statuses, including a failed link after a successful document referral; fetched
+display content is never used to infer status or artifact authority.
+
+QQ continuation authorization is single-attempt. Completion, failure, revocation
+and cancellation all retire an attempted managed continuation; cleanup failure
+revokes its registration before reporting a recording failure. This avoids
+replaying an accepted prefix or advertising request-local files as recoverable
+from a later request. The guarded notice asks for a new complete answer request.
+Unattempted Dashboard collection and its existing request scope are unchanged.
+The AGENTS.md/CLAUDE.md delivery-before-memory flow was already corrected on
+951d679; the new review cites the obsolete base version, so no second flow
+change or undelivered-memory write is appropriate.
+
+Final affected regression selection: **459 passed in 118.84s**, including ten
+new cases and the updated actual delayed-chat artifact witness. Offline render
+verifier: **2 passed, 0 failed, 0 skipped**, report
+`artifacts/verify/20261213-215516/report.json`. Python 3.8 grammar, annotation and
+asyncio API audit: **30 complete-PR Python files passed** on Python 3.10; this
+does not claim execution on a Python 3.8 interpreter. No real network requests,
+browser, QQ sends, runtime data changes or deployment were used.

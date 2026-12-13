@@ -273,28 +273,32 @@ async def send_render_text_artifacts(send_text, paths, ctx, send_allowed=None, o
                 result.complete = False
                 result.error = FileNotFoundError("expected scoped text continuation is unavailable")
                 break
-            with resolved.open("r", encoding="utf-8", newline="") as source:
-                while True:
-                    block = source.read(1600)
-                    if not block:
-                        break
-                    delivered = await send_reply_parts(
-                        None, send_text, continuation=block, can_send=send_allowed,
-                        on_text_sent=on_text_sent,
-                    )
-                    result.text_chars += delivered.text_chars
-                    result.recording_failures += delivered.recording_failures
-                    if not delivered:
-                        result.complete = False
-                        result.error = delivered.error
-                        break
+            try:
+                with resolved.open("r", encoding="utf-8", newline="") as source:
+                    while True:
+                        block = source.read(1600)
+                        if not block:
+                            break
+                        delivered = await send_reply_parts(
+                            None, send_text, continuation=block, can_send=send_allowed,
+                            on_text_sent=on_text_sent,
+                        )
+                        result.text_chars += delivered.text_chars
+                        result.recording_failures += delivered.recording_failures
+                        if not delivered:
+                            result.complete = False
+                            result.error = delivered.error
+                            break
+            finally:
+                try:
+                    release_render_text_artifact(ctx, path)
+                except (OSError, ValueError) as error:
+                    result.recording_failures += 1
+                    logger.warning("Render continuation cleanup failed: %s", type(error).__name__)
+                finally:
+                    ctx.extra.get("render_text_artifacts", {}).pop(str(resolved), None)
             if not result.complete:
                 break
-            try:
-                release_render_text_artifact(ctx, path)
-            except (OSError, ValueError) as error:
-                result.recording_failures += 1
-                logger.warning("Render continuation cleanup failed: %s", type(error).__name__)
     except Exception as exc:
         result.complete = False
         result.error = exc

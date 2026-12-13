@@ -205,7 +205,7 @@ def test_owned_continuation_storage_byte_cap_never_evicts_live_scope(monkeypatch
     assert len(list(root.glob("*.txt"))) == 1
 
 
-def test_owned_continuation_is_released_only_after_full_consumption_with_scope(monkeypatch, tmp_path):
+def test_owned_continuation_is_retired_after_partial_attempt_without_replay(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     ctx = ToolContext(None, None, "user", "group", request_id="request")
     path = Path(artifacts.write_render_text_artifact(ctx, "original" * 500, "artifacts/agent_tools"))
@@ -217,11 +217,12 @@ def test_owned_continuation_is_released_only_after_full_consumption_with_scope(m
     artifacts.release_render_text_artifact(ToolContext(None, None, "user", "other", request_id="request"), path)
     assert path.exists()
     partial = asyncio.run(send_render_text_artifacts(send, [str(path)], ctx, send_allowed=lambda: len(sent) < 1))
-    assert not partial.complete and path.exists()
+    assert not partial.complete and not path.exists()
+    accepted = list(sent)
     sent.clear()
-    complete = asyncio.run(send_render_text_artifacts(send, [str(path)], ctx))
-    assert complete.complete and "".join(sent) == "original" * 500
-    assert not path.exists()
+    repeated = asyncio.run(send_render_text_artifacts(send, [str(path)], ctx, notify_incomplete=False))
+    assert not repeated.complete and sent == []
+    assert accepted == [("original" * 500)[:1600]]
 
 
 def test_cleanup_failure_is_recording_failure_without_replaying_accepted_text(monkeypatch, tmp_path, caplog):
@@ -259,7 +260,7 @@ def test_partial_text_artifact_attempts_one_bounded_notice_without_body_replay(m
     assert not result.complete
     assert result.text_chars == len(sent[0]) and sent[0] == "body" * 400
     assert len(attempts) == 3 and "未能送达" in sent[-1]
-    assert Path(path).exists()
+    assert not Path(path).exists()
 
 
 def test_actual_chat_flush_retains_delivery_start_timestamp_before_interleaved_user(monkeypatch, tmp_path):
@@ -397,15 +398,16 @@ def test_actual_main_partial_delivery_reports_once_without_replay_or_notice_in_m
     from test_chat_historical_properties import run_delayed_chat_case
 
     case = run_delayed_chat_case(tmp_path, monkeypatch, transport_failure=True, stop_after=2,
-                                 fail_once=True, main_body="main" * 1000, artifact_body="never sent")
+                                 fail_once=True, main_body="main" * 1000, artifact_body="tool result")
     result = case["ctx"].extra["reply_delivery_result"]
-    assert not result.complete and result.text_chars == 1600
+    assert not result.complete and result.text_chars == 1600 + len(case["artifact_body"])
     assert case["attempts"].count(("image", b"preview")) == 1
-    assert len(case["attempts"]) == 4
+    assert len(case["attempts"]) == 5
     assert case["sent"][1] == ("text", case["main_body"][:1600])
     assert "未能送达" in case["sent"][-1][1]
-    assert case["saved"] == case["memories"] == [case["main_body"][:1600]]
-    assert case["artifact_body"] not in case["actual_text"]
+    assert case["saved"] == [case["main_body"][:1600] + case["artifact_body"]]
+    assert case["memories"] == [case["main_body"][:1600]]
+    assert case["sent"][-2] == ("text", case["artifact_body"])
 
 
 def test_chat_receipt_helper_import_is_pure_in_fresh_process():

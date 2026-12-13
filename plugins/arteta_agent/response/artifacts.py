@@ -82,9 +82,9 @@ def release_render_text_artifact(ctx, path):
     if folder is None or not _CONTINUATION_NAME.fullmatch(resolved.name) or resolved.is_symlink():
         return
     resolved.relative_to(Path(folder).resolve())
-    resolved.unlink()
     ctx.extra["managed_render_text_artifacts"].pop(str(resolved), None)
     ctx.extra["render_text_artifacts"].pop(str(resolved), None)
+    resolved.unlink()
 
 
 def extract_artifact_markers(text: str) -> List[str]:

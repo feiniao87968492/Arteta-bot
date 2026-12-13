@@ -86,9 +86,6 @@ async def deliver_chat_reply(
         try:
             decision = await send_main(receipt.record_main)
             receipt.include(decision.delivery)
-            if not decision.delivery:
-                await report_incomplete_delivery(send_text, receipt.result, can_send)
-                return receipt.result
             for artifact in image_artifacts:
                 resolved = resolve_image(artifact)
                 if resolved is None:

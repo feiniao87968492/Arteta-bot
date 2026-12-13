@@ -21,6 +21,7 @@ from .result import (
 )
 from .tool_policy import get_disabled_tools
 from .trace import record_tool
+from .tools.web.security import public_dns_caller
 
 
 def _audit_args_from_raw(raw_arguments) -> dict:
@@ -182,10 +183,11 @@ async def _run_tool_handler(spec, args: dict, ctx: ToolContext, trace, name: str
         return max(0, int((time.monotonic() - started) * 1000))
 
     async def _run():
-        result = spec.handler(ctx=ctx, **args)
-        if inspect.isawaitable(result):
-            result = await result
-        return result
+        with public_dns_caller(ctx.user_id):
+            result = spec.handler(ctx=ctx, **args)
+            if inspect.isawaitable(result):
+                result = await result
+            return result
 
     try:
         raw_result = await asyncio.wait_for(_run(), timeout=spec.timeout_seconds)
