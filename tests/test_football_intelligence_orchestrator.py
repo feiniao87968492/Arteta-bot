@@ -70,10 +70,11 @@ def test_orchestrator_records_sync_run_and_continues_after_single_source_failure
 
     result = asyncio.run(orchestrator.run_sync("manual", [request], now=1780000000))
 
-    assert result.status == "success"
+    assert result.status == "partial"
     assert result.failed_source_count == 1
     assert result.inserted_count == 1
-    assert store.latest_sync_run()["status"] == "success"
+    assert store.latest_sync_run()["status"] == "partial"
+    assert store.latest_successful_sync_run() == {}
     assert "最后成功时间" in format_sync_status(store)
     assert "新增/更新：1" in format_sync_status(store)
 

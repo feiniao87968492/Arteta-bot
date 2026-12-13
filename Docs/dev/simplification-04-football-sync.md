@@ -178,3 +178,12 @@ python -m pytest tests -q -k "football_intelligence or football_sync_service or 
 Python 3.8 AST + annotation check: 33 files passed
 git -c core.whitespace=cr-at-eol diff --check: passed
 ```
+
+## 第三轮当前 head 复审（四项）
+
+- `cleanup_pending` 是过期清理恢复凭据，不再进入知识查询候选；若删除失败，SQLite 行仍保留供下次清理重试，但不会作为当前事实回答。
+- 混合来源成功与失败的运行标记为 `partial`，因此不会推进最近成功时间；全部来源失败仍为 `failed`。这保留了合法结构化空结果的成功语义。
+- SQLite 分别以唯一 URL 约束和唯一 `content_hash` 索引执行原子去重。跨 URL 同内容的并发插入只能有一条成功，冲突方读取既有身份，不额外写入 Chroma；并发回归覆盖此路径。
+- 新增 `(digest_status, index_status, fetched_at, id)` 索引，支持待总览查询的筛选、排序和 limit。测试使用 `EXPLAIN QUERY PLAN` 确认实际使用该索引且无需临时排序。
+
+第三轮验证覆盖上述查询过滤、partial 状态、并发重复内容和查询计划；本轮最终测试、兼容性检查与 review 状态记录在 ignored `result-04.json`。

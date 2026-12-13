@@ -18,7 +18,7 @@ def query_current_football_knowledge(
     current = int(now or time.time())
     max_age = int(query.max_age_seconds or _default_query_max_age(query))
     rows = sqlite_store.list_recent_items(days=3650, now=current)
-    candidates = [_row_to_item(row) for row in rows]
+    candidates = [_row_to_item(row) for row in rows if row.get("index_status") != "cleanup_pending"]
     candidates = [_item for _item in candidates if _matches_query(_item, query)]
     if not candidates:
         return FootballKnowledgeResult(

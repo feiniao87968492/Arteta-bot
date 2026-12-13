@@ -123,7 +123,7 @@ class FootballSyncService(object):
                         result.digest_warning = "%s: %s" % (type(exc).__name__, exc)
                         self._record_error(run, "digest", exc)
                 run.status = "success" if result.sources_succeeded else "failed"
-                if result.failed_index_items or result.digest_warning or result.cleanup_warning:
+                if run.failed_source_count or result.failed_index_items or result.digest_warning or result.cleanup_warning:
                     run.status = "partial" if result.sources_succeeded else "failed"
             except asyncio.CancelledError:
                 run.status = "failed"

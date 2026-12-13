@@ -140,6 +140,10 @@ def _add_missing_columns(conn: sqlite3.Connection, columns: Iterable[Tuple[str, 
 def _create_indexes(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_football_news_fetched_at ON football_news_items(fetched_at)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_football_news_category ON football_news_items(category)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_football_news_pending_digest "
+        "ON football_news_items(digest_status, index_status, fetched_at, id)"
+    )
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_football_news_content_hash ON football_news_items(content_hash)")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_football_news_event_time "

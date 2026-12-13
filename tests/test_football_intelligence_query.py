@@ -82,6 +82,21 @@ def test_query_returns_miss_when_no_matching_item(tmp_path):
     assert "no_local_match" in result.reason_codes
 
 
+def test_query_excludes_cleanup_pending_facts_but_preserves_recovery_row(tmp_path):
+    store = _store_with_item(tmp_path, fetched_at=1780000000 - 91 * 86400)
+    row = store.list_recent_items(3650, now=1780000000)[0]
+    store.mark_indexes_for_cleanup([row["chroma_id"]])
+    result = query_current_football_knowledge(
+        store,
+        FootballKnowledgeQuery(query="Saka injury", event_types=["injury"]),
+        now=1780000000,
+    )
+    assert result.status == "miss" and result.requires_web_refresh
+    assert result.items == []
+    assert store.count_news_items() == 1
+    assert store.list_items_by_index_status("cleanup_pending")[0]["chroma_id"] == row["chroma_id"]
+
+
 def test_agent_tool_registers_current_football_knowledge_with_strict_schema():
     from plugins.arteta_agent.registry import clear_registry, get_tool
     from plugins.arteta_agent.tools.football_news import register_tools

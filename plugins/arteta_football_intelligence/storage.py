@@ -11,6 +11,12 @@ from .models import FootballSyncRun
 from .schema import ensure_football_intelligence_schema
 
 
+PENDING_DIGEST_SQL = (
+    "SELECT * FROM football_news_items WHERE digest_status = 'pending' AND index_status = 'ready' "
+    "AND fetched_at >= ? ORDER BY fetched_at, id LIMIT ?"
+)
+
+
 class DuplicateIdentityConflict(ValueError):
     pass
 
@@ -159,9 +165,8 @@ class FootballNewsSQLiteStore(object):
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(
-                "SELECT * FROM football_news_items WHERE digest_status = 'pending' AND index_status = 'ready' "
-                "AND (? IS NULL OR fetched_at >= ?) ORDER BY fetched_at, id LIMIT ?",
-                (min_fetched_at, min_fetched_at, max(1, int(limit))),
+                PENDING_DIGEST_SQL,
+                (int(min_fetched_at) if min_fetched_at is not None else -9223372036854775808, max(1, int(limit))),
             ).fetchall()
             return [dict(row) for row in rows]
         finally:

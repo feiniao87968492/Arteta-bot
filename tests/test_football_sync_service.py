@@ -478,11 +478,16 @@ def test_mixed_empty_and_valid_portals_succeeds_with_failed_source_audit(tmp_pat
         return await fetch_news(source)
 
     service = make_service(module, tmp_path, fetcher=mixed_fetch)
+    successful = asyncio.run(service.run_sync(now=NOW - 60))
+    assert successful.run.status == "success"
+    previous_success = service.sqlite_store.latest_successful_sync_run()
     service.sources = [SOURCE, dict(SOURCE, name="empty", max_items=5)]
     result = asyncio.run(service.run_sync(now=NOW))
     assert result.sources_succeeded == 1
     assert result.run.failed_source_count == 1
-    assert result.run.status == "success"
+    assert result.run.status == "partial"
+    assert service.sqlite_store.latest_sync_run()["status"] == "partial"
+    assert service.sqlite_store.latest_successful_sync_run() == previous_success
     assert service.sqlite_store.count_news_items() == 1
 
 
