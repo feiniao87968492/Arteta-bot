@@ -11,6 +11,7 @@ from .evidence import wrap_evidence
 COLLECTION_NAME = "football_news"
 SEARCH_DEFAULT_DAYS = 14
 SEARCH_MAX_DAYS = FOOTBALL_NEWS_RETENTION_DAYS
+SEARCH_COMPATIBILITY_CANDIDATES = 100
 DIGEST_BATCH_SIZE = 32
 DIGEST_MAX_PAGES = 8
 DIGEST_MAX_WORK_ROWS = DIGEST_BATCH_SIZE * DIGEST_MAX_PAGES
@@ -295,17 +296,24 @@ class FootballNewsChromaStore(object):
                 where=where,
             )
             legacy_results = self.collection.query(
-                query_texts=[query], n_results=n_results, where=legacy_where,
+                query_texts=[query], n_results=max(n_results, SEARCH_COMPATIBILITY_CANDIDATES), where=legacy_where,
             )
         except Exception:
             return "足球新闻检索失败。"
-        candidates = list(zip(results.get("documents", [[]])[0], results.get("metadatas", [[]])[0]))
-        candidates.extend((doc, meta) for doc, meta in zip(
-            legacy_results.get("documents", [[]])[0], legacy_results.get("metadatas", [[]])[0],
-        ) if not meta.get("source_type"))
+        candidates = []
+        for query_results, legacy_only in ((results, False), (legacy_results, True)):
+            distances = query_results.get("distances", [[]])[0]
+            for position, (doc, meta) in enumerate(zip(
+                query_results.get("documents", [[]])[0], query_results.get("metadatas", [[]])[0],
+            )):
+                if legacy_only and meta.get("source_type"):
+                    continue
+                distance = distances[position] if position < len(distances) else None
+                candidates.append((doc, meta, float(distance) if distance is not None else float("inf")))
+        candidates.sort(key=lambda candidate: candidate[2])
         lines = []
         seen = set()
-        for doc, meta in candidates:
+        for doc, meta, distance in candidates:
             fetched_at = int(meta.get("fetched_at", 0) or 0)
             identity = (doc, str(meta.get("url") or ""), fetched_at)
             if fetched_at < cutoff or self.digest_is_expired(meta, current - FOOTBALL_NEWS_RETENTION_DAYS * 86400,

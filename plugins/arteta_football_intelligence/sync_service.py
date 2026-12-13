@@ -87,6 +87,10 @@ class FootballSyncService(object):
         if self._lock is None:
             self._lock = asyncio.Lock()
 
+    def _request_candidate_limit(self, request):
+        requested = getattr(request, "max_candidates", None)
+        return int(self.max_candidates if requested is None else requested)
+
     async def maintain_index(self, action):
         if action not in ("retry", "rebuild"):
             raise ValueError("unknown index maintenance action")
@@ -159,7 +163,7 @@ class FootballSyncService(object):
                 run = result.run
                 source_requests = list(requests) if requests is not None else [None]
                 source_requests = [request for request in source_requests
-                                   if request is None or int(getattr(request, "max_candidates", self.max_candidates)) > 0]
+                                   if self._request_candidate_limit(request) > 0]
                 if not source_requests or self.max_candidates == 0:
                     run.status = "success"
                     return result
@@ -179,14 +183,14 @@ class FootballSyncService(object):
                             if request is not None and hasattr(request, "max_candidates"):
                                 bounded_request = copy.copy(request)
                                 bounded_request.max_candidates = min(
-                                    int(request.max_candidates), remaining,
+                                    self._request_candidate_limit(request), remaining,
                                 )
                             timeout = source.get("timeout_seconds", self.discovery_timeout_seconds) if isinstance(source, dict) else getattr(source, "timeout_seconds", self.discovery_timeout_seconds)
                             timeout = float(timeout)
                             if not math.isfinite(timeout) or timeout <= 0:
                                 raise ValueError("source discovery deadline must be positive and finite")
                             discovered = await asyncio.wait_for(self.discover(source, bounded_request, started_at), timeout=timeout)
-                            request_limit = int(getattr(bounded_request, "max_candidates", remaining))
+                            request_limit = self._request_candidate_limit(bounded_request)
                             items.extend(list(discovered or [])[:min(remaining, request_limit)])
                             result.sources_succeeded += 1
                         except Exception as exc:

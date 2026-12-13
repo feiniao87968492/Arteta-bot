@@ -100,6 +100,80 @@ class MissingMetadataStrictCollection(FakeFootballNewsCollection):
         return super().query(query_texts, n_results, where)
 
 
+class DistanceRankedStrictCollection(MissingMetadataStrictCollection):
+    def __init__(self):
+        super().__init__()
+        self.distances = {}
+        self.request_limits = []
+
+    def query(self, query_texts, n_results, where=None):
+        self.queries.append(where)
+        self.request_limits.append(n_results)
+        eligible = sorted(
+            (item for item in self.added if self.matches(item["metadata"], where)),
+            key=lambda item: self.distances[item["id"]],
+        )[:n_results]
+        return {
+            "documents": [[item["document"] for item in eligible]],
+            "metadatas": [[item["metadata"] for item in eligible]],
+            "ids": [[item["id"] for item in eligible]],
+            "distances": [[self.distances[item["id"]] for item in eligible]],
+        }
+
+
+@pytest.mark.parametrize("category", [None, "premier_league"])
+@pytest.mark.parametrize("expired_source", ["legacy_portal", "mixed"])
+def test_legacy_search_overfetches_before_discarding_known_expired_vectors(category, expired_source):
+    module = load_module()
+    collection = DistanceRankedStrictCollection()
+    chroma = module.FootballNewsChromaStore(collection=collection)
+    chroma.structured_retention_days = 120
+    for index in range(12):
+        identity = "expired-%s" % index
+        collection.add(["Title: " + identity], [{
+            "fetched_at": NOW - 100 * 86400, "source_type": expired_source,
+            "category": "premier_league",
+        }], [identity])
+        collection.distances[identity] = index / 100
+    collection.add(["Title: eligible archive"], [{
+        "fetched_at": NOW - 100 * 86400, "category": "premier_league",
+    }], ["archive"])
+    collection.distances["archive"] = 0.5
+    before = list(collection.added)
+    result = chroma.search("news", category=category, days=120, now=NOW, n_results=1)
+    assert "eligible archive" in result and "expired-" not in result
+    assert "unverified" in result and "需要联网核实" in result
+    assert collection.request_limits == [1, 100]
+    assert collection.added == before and collection.deleted_ids == []
+
+
+@pytest.mark.parametrize("category", [None, "premier_league"])
+def test_legacy_and_modern_vectors_compete_by_distance_before_final_limit(category):
+    module = load_module()
+    collection = DistanceRankedStrictCollection()
+    chroma = module.FootballNewsChromaStore(collection=collection)
+    for identity, distance, extra in (
+        ("modern", 0.8, {"source_type": "media"}),
+        ("best-archive", 0.1, {}),
+        ("worse-archive", 0.9, {}),
+        ("different-category", 0.01, {"category": "other"}),
+    ):
+        metadata = {"fetched_at": NOW, "category": "premier_league"}
+        metadata.update(extra)
+        collection.add(["Title: " + identity], [metadata], [identity])
+        collection.distances[identity] = distance
+    before = list(collection.added)
+    result = chroma.search("news", category=category, days=14, now=NOW, n_results=2)
+    expected = ["best-archive", "modern"] if category else ["different-category", "best-archive"]
+    assert result.count("• [") == 2
+    assert result.index(expected[0]) < result.index(expected[1])
+    assert "worse-archive" not in result
+    if category:
+        assert "different-category" not in result
+    assert collection.request_limits == [2, 100]
+    assert collection.added == before and collection.deleted_ids == []
+
+
 @pytest.mark.parametrize("category", [None, "premier_league"])
 @pytest.mark.parametrize("age", [10, 100])
 def test_fallback_search_reads_legacy_vectors_without_source_metadata_with_strict_backend(category, age):

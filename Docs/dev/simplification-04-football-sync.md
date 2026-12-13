@@ -686,3 +686,29 @@ tools/help/registry 为 `209 passed in 4.44s`；新用例、schema 和维护取�
 静态检查。所有本轮测试首跑通过。使用临时 SQLite、fake Chroma 和本机线程，
 不包含真实来源请求、QQ 发送、生产数据、ECS、真实 Python 3.8 或真实 Chroma
 运行验证。当前 head 的实质 bot review 与中央批准仍是独立门禁。
+
+### 0923a34 四条复审修复
+
+旧/custom request 显式传入 `max_candidates=None` 与缺少此字段采用相同的 service
+候选限额；数值零仍为零，不用 truthy fallback 改写零值。实际编排回归覆盖缺少字段
+和显式 null，两者都保留发现项、受全局限额约束且不记录来源失败。
+
+缺少 `source_type` 的兼容向量查询在相同时间/分类过滤下扩大候选窗口至
+`max(100, n_results)`，再排除已知来源候选和过期记录。两次查询结果按同一 collection
+返回的 distance 合并排序、去重后再限制最终输出数，旧向量可以与现代记录竞争，
+不再只有现代查询缺少结果时才能补位。缺少 distance 的兼容测试后端保留稳定输入顺序。
+这仍是有界近邻检索，不是全 collection 扫描或穷举历史向量：兼容窗口之外的候选
+不保证覆盖。输出保持 unverified/需要联网核实，不改变来源保留期或 SQLite 事实。
+
+新增严格缺失字段匹配、按 distance 排序的 fake backend 回归，覆盖在十二条已过期
+portal/mixed 候选之后找回保留的旧向量、现代结果已满时旧向量按相关性进入结果、
+分类隔离、最终结果上限、查询候选上限及无数据写入。开发文档 `chat-llm.md` 与
+`overview.md` 同步移除“刷新情报清空缓存”的旧说明，明确其管理员同步别名语义。
+
+最终完整足球选择 `282 passed in 26.90s`（原 274 加新增 8 项），相关
+tools/help/registry/零限额选择 `209 passed in 4.02s`；54 个 Python 文件通过
+Python 3.8 grammar/annotation 静态检查。首次聚焦 `59 passed / 1 failed` 揭示
+service 在进入 orchestrator 前也转换了 null，已在实际服务边界统一修复；下一次
+`60 passed / 1 failed` 是旧测试仍要求来源接收同一个 null request，已改验真实
+限额副本及原 request 未被改写。最终完整选择全部通过。没有执行真实 Chroma、
+来源网络、QQ、Python 3.8 runtime 或部署验证。
