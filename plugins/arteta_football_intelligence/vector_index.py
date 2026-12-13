@@ -317,7 +317,6 @@ class FootballNewsChromaStore(object):
             return "瓒崇悆鏂伴椈妫€绱㈠け璐ャ€?"
         if available_count == 0:
             return "足球新闻库暂无可用内容。"
-            return "娌℃湁鎵惧埌绗﹀悎鏃堕棿鑼冨洿鐨勮冻鐞冩柊闂汇€?"
         where = {"$and": [{"fetched_at": {"$gte": cutoff}}, {"$or": [
             {"$and": [{"source_type": "legacy_portal"}, {"fetched_at": {"$gte": current - FOOTBALL_NEWS_RETENTION_DAYS * 86400}}]},
             {"$and": [{"source_type": "mixed"}, {"fetched_at": {"$gte": current - min(FOOTBALL_NEWS_RETENTION_DAYS, self.structured_retention_days) * 86400}}]},
