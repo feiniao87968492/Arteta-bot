@@ -256,14 +256,15 @@ remain intact. Partial text-artifact delivery now reaches the bounded notice pat
 instead of returning early. Actual-chat tests retain exact accepted prefixes and
 show the notice is never included in answer memory or used to replay the body.
 
-The receipt captures the existing integer-second ordering timestamp after the
-group delivery lock is acquired and before the first send. The final history
-insert receives that timestamp through an optional compatibility parameter.
-Messages arriving in later seconds during continuation therefore follow the
-reply in recent context, without exposing an in-progress row. Same-second ties
-retain existing ID ordering; this is not a stronger sequencing guarantee or a new
-sequencing database. A real SQLite/actual delayed-chat regression inserts a user
-message between sends and verifies the final recent-context order and full text.
+The receipt captures the QQ request's existing integer-second event timestamp
+when `process_chat` or `/算法` begins and stores it in the request context. The
+accepted reply row reuses that timestamp through the existing optional SQLite
+writer parameter; no schema migration, queue or sequencing table is added.
+Recent context orders by the existing `(timestamp, id)` fields. A real SQLite
+regression delivers two responses in reversed generation-completion order and
+verifies the accepted reply rows still follow their request timestamps and remain
+paired with the corresponding requests. Same-second ties use existing row IDs;
+the implementation does not claim ordering stronger than that schema permits.
 
 New producer-owned continuation writes are limited to **1 MiB UTF-8 per file**,
 **8 MiB total** and **64 unexpired files**, with **24-hour retention**. Oversize
@@ -357,11 +358,11 @@ cleanup is bounded and retains one pending cleanup task; timed-out cleanup makes
 the renderer fail-fast rather than launching unbounded replacement browsers.
 
 The final rerun of the selected render/chat/memory/Agent/Dashboard regression
-set passes **440 tests**. The previously observed delayed-chat failure was a
+set passes **444 tests**. The previously observed delayed-chat failure was a
 stale test sender that unconditionally awaited the now-synchronous accepted-text
 receipt; the test adapter now supports either synchronous or awaitable callbacks
 and the actual history/delivery assertions remain unchanged. Targeted current
-security/review regressions pass **54 tests**, including direct-client ownership,
+security/review regressions pass **58 tests**, including direct-client ownership,
 offline httpcore TLS/IP pinning, hostile marker rejection and the single
 delayed-chat witness. The offline render verifier passes **2/2**, and the
 Python-3.8 AST/annotation plus asyncio-API audit passes for **28 changed Python

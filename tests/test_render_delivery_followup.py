@@ -288,6 +288,56 @@ def test_actual_chat_flush_retains_delivery_start_timestamp_before_interleaved_u
     assert len(case["saved"]) == 1 and case["ctx"].extra["reply_delivery_result"].complete
 
 
+def test_reversed_generation_completion_keeps_history_in_request_arrival_order(tmp_path):
+    from plugins.arteta_chat_delivery import deliver_chat_reply
+    from plugins.arteta_reply_delivery import ReplyDeliveryResult
+
+    path = tmp_path / "arrival-order.db"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE daily_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT, group_id TEXT, nickname TEXT, message TEXT, timestamp INTEGER)")
+        db.executemany(
+            "INSERT INTO daily_messages(user_id,group_id,nickname,message,timestamp) VALUES(?,?,?,?,?)",
+            [("u1", "g", "one", "question one", 101), ("u2", "g", "two", "question two", 102)],
+        )
+
+    async def record_history(text, timestamp):
+        with sqlite3.connect(path) as db:
+            db.execute(
+                "INSERT INTO daily_messages(user_id,group_id,nickname,message,timestamp) VALUES(?,?,?,?,?)",
+                ("bot", "g", "Arteta", text, timestamp),
+            )
+
+    async def record_memory(text):
+        return None
+
+    async def send_text(text):
+        return None
+
+    async def deliver_answer(user_id, timestamp, answer):
+        context = ToolContext(None, None, user_id, "g", extra={"request_timestamp": timestamp})
+
+        async def send_main(on_text_sent):
+            on_text_sent(answer)
+            return SimpleNamespace(delivery=ReplyDeliveryResult(text_chars=len(answer)))
+
+        return await deliver_chat_reply(
+            context, answer, [], [], send_main, send_text, send_text, lambda _: None,
+            lambda: True, record_history, record_memory,
+        )
+
+    async def run():
+        await deliver_answer("u2", 102, "answer two")
+        await deliver_answer("u1", 101, "answer one")
+
+    asyncio.run(run())
+    with sqlite3.connect(path) as db:
+        rows = db.execute("SELECT user_id,message,timestamp FROM daily_messages ORDER BY timestamp,id").fetchall()
+    assert rows == [
+        ("u1", "question one", 101), ("bot", "answer one", 101),
+        ("u2", "question two", 102), ("bot", "answer two", 102),
+    ]
+
+
 def test_actual_main_partial_delivery_reports_once_without_replay_or_notice_in_memory(monkeypatch, tmp_path):
     from test_chat_historical_properties import run_delayed_chat_case
 

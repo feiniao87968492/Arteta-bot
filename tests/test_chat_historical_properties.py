@@ -401,6 +401,7 @@ def test_algorithm_reply_preserves_quoted_context_and_long_term_memory(quoted, g
     namespace = selected_functions("plugins/arteta_chat.py", ["handle_algo"], {
         "asyncio": asyncio, "Bot": object, "MessageEvent": Event, "GroupMessageEvent": Event, "ToolContext": ToolContext,
         "is_bot_enabled": lambda: True, "is_muted": lambda group: False, "fetch_quoted_chain": quote_chain, "ADMIN_QQ": "admin",
+        "_capture_request_timestamp": lambda event: 100,
         "algo_cmd": SimpleNamespace(finish=finish), "Message": str,
         "style_tags_to_html": lambda text: "cream:" + text, "html_to_image": render,
         "send_reply_parts": send_reply_parts,
@@ -421,3 +422,13 @@ def test_algorithm_reply_preserves_quoted_context_and_long_term_memory(quoted, g
     assert rendered == ["cream:assistant-answer"]
     assert len(memories) == 1
     assert memories[0][0][:4] == (str(group), "user", question, "assistant-answer")
+
+
+def test_reply_order_timestamp_uses_incoming_event_time_with_safe_fallback():
+    namespace = selected_functions("plugins/arteta_chat.py", ["_capture_request_timestamp"], {
+        "time": SimpleNamespace(time=lambda: 999.8),
+    })
+    capture = namespace["_capture_request_timestamp"]
+    assert capture(SimpleNamespace(time=123)) == 123
+    assert capture(SimpleNamespace(time=None)) == 999
+    assert capture(SimpleNamespace(time="invalid")) == 999

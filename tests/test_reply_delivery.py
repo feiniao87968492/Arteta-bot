@@ -582,6 +582,16 @@ def test_daily_report_partial_send_never_replays_body(tmp_path, monkeypatch, man
     assert len(accepted) == failure_after
     assert len(attempts) == failure_after + 1 + int(manual)
     assert sum(segment.type == "image" for segment in attempts) == 1
+    if manual:
+        notice = attempts[-1]
+        assert notice.type == "text"
+        assert "未能送达" in notice.data["text"]
+        assert "report" not in notice.data["text"]
+        if failure_after == 1:
+            failed_report_chunk = attempts[1]
+            assert failed_report_chunk.type == "text"
+            assert attempts.count(failed_report_chunk) == 1
+            assert attempts[2] is notice
 
 
 def test_primary_image_records_raw_source_after_acceptance_not_html_preview():

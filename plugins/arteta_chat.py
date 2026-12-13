@@ -1828,8 +1828,16 @@ async def fetch_quoted_chain(
 
 
 # --- 7. 核心引擎与路由 ---
+def _capture_request_timestamp(event):
+    try:
+        return int(getattr(event, "time", None) or time.time())
+    except (TypeError, ValueError):
+        return int(time.time())
+
+
 async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None, allow_no_reply: bool = False):
     import json
+    request_timestamp = _capture_request_timestamp(event)
     with open("/tmp/debug.log", "a") as df:
         df.write(f"process_chat called, custom_prompt={custom_prompt}\n")
         msg = event.get_message()
@@ -2081,6 +2089,7 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
             "image_urls": img_urls,
             "document_urls": document_urls,
             "detected_urls": detected_urls,
+            "request_timestamp": request_timestamp,
         },
     )
 
@@ -2359,6 +2368,7 @@ async def call_algo_llm(system_prompt: str, user_text: str) -> str:
 
 @algo_cmd.handle()
 async def handle_algo(bot: Bot, event: MessageEvent):
+    request_timestamp = _capture_request_timestamp(event)
     if not is_bot_enabled():
         return
     raw_text = event.get_message().extract_plain_text().strip()
@@ -2416,7 +2426,7 @@ async def handle_algo(bot: Bot, event: MessageEvent):
         image_analysis=img_analysis,
         is_group=isinstance(event, GroupMessageEvent),
         is_admin=str(event.get_user_id()) == ADMIN_QQ,
-        extra={"image_urls": img_urls},
+        extra={"image_urls": img_urls, "request_timestamp": request_timestamp},
     )
     answer = await solve_algorithm_problem(tool_context, question=user_text)
 
