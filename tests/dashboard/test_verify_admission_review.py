@@ -1,4 +1,5 @@
 import json
+import io
 import os
 import threading
 import subprocess
@@ -11,6 +12,71 @@ import pytest
 from dashboard.api.services import verify_artifacts, verify_service
 from dashboard.api.services.verify_service import VerifyService
 from test_verify_artifacts import owned_run
+
+
+def test_run_pruned_before_reader_pin_uses_existing_missing_run_contract(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    service = VerifyService(str(tmp_path))
+    run = owned_run(service)
+    original = verify_service.artifact_reader
+
+    @contextmanager
+    def prune_before_pin(root, path):
+        service._prune_finished_runs()
+        with original(root, path):
+            yield
+
+    monkeypatch.setattr(verify_service, "artifact_reader", prune_before_pin)
+    with pytest.raises(KeyError, match="unknown verification run"):
+        list(service.stream_lines(run.name))
+    assert not run.exists()
+
+
+def test_runner_forwards_held_descriptor_to_verifier_child(tmp_path, monkeypatch):
+    from dashboard.api.services import verify_runner
+    from types import SimpleNamespace
+
+    captured = {}
+
+    def start(command, **options):
+        captured.update(options)
+        captured["command"] = command
+        return SimpleNamespace(stdout=io.BytesIO(b""), wait=lambda: 0)
+
+    monkeypatch.setattr(verify_runner, "_run_directory_fd", lambda path: 42)
+    monkeypatch.setattr(verify_runner.sys, "argv", ["runner", str(tmp_path), "fixed-verifier", "--output-dir", "/dev/fd/42/reports"])
+    monkeypatch.setattr(verify_runner.subprocess, "Popen", start)
+    monkeypatch.setattr(verify_runner, "record_result", lambda *args: None)
+    verify_runner.main()
+    assert captured["pass_fds"] == (42,)
+    assert captured["command"][-1] == "/dev/fd/42/reports"
+    assert captured["shell"] is False
+
+
+@pytest.mark.skipif(os.name == "nt", reason="native POSIX permissions witness")
+def test_posix_verifier_reports_are_private_even_with_permissive_umask(tmp_path):
+    service = VerifyService(str(tmp_path))
+    script = tmp_path / "private_verifier.py"
+    script.write_text(
+        "import pathlib,sys\n"
+        "report=pathlib.Path(sys.argv[sys.argv.index('--output-dir')+1])/'fixture'\n"
+        "report.mkdir(parents=True)\n"
+        "(report/'report.json').write_text('{}')\n",
+        encoding="utf-8",
+    )
+    service.script_path = str(script)
+    Path(service.runs_root).mkdir(parents=True, mode=0o755)
+    original = os.umask(0o022)
+    try:
+        run_id = service.start_run(["core"], [], False, False)
+        assert list(service.stream_lines(run_id, max_seconds=10))[-1].endswith("code 0")
+    finally:
+        os.umask(original)
+    for directory, children, files in os.walk(service.runs_root):
+        assert os.stat(directory).st_mode & 0o077 == 0
+        for filename in files:
+            assert os.stat(os.path.join(directory, filename)).st_mode & 0o077 == 0
 
 
 def test_concurrent_instances_admit_only_one_run_at_capacity(tmp_path, monkeypatch):

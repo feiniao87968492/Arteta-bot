@@ -58,7 +58,12 @@ def overview():
     settings = get_settings()
     groups = SQLiteService(settings.db_path).list_groups()
     logs = LogsService(settings.logs_dir).list_logs()
-    keys = EnvService(settings.env_file, ENV_WHITELIST).list_masked()
+    try:
+        keys = EnvService(settings.env_file, ENV_WHITELIST).list_masked()
+        config_error = None
+    except ValueError:
+        keys = []
+        config_error = "Configuration file is unavailable or exceeds the read limit"
 
     return ok(
         {
@@ -71,7 +76,7 @@ def overview():
             "groups": {"count": len(groups), "items": groups[:5]},
             "chroma": ChromaService(settings.chroma_dir).health(),
             "logs": {"count": len(logs), "items": logs[:5]},
-            "config": {"keys": keys},
+            "config": {"keys": keys, "error": config_error},
             "latest_report": None,
             "readonly": settings.readonly,
             "sync": _sync_status(settings.sync_status_path),

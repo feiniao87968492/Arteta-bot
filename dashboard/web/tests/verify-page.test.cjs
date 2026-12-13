@@ -35,6 +35,7 @@ function harness(streamFailure = false, postFailure = false, listFailure = false
       },
       apiPost: async () => {
         starts++;
+        if (postFailure === 'rejected') throw Object.assign(new Error('readonly'), { status: 403 });
         if (postFailure === true || (postFailure === 'second' && starts === 2)) throw new Error('response lost');
         return { run_id: 'retained-run', audit_status: 'failed', warning: 'audit persistence failed' };
       },
@@ -121,5 +122,16 @@ test('unknown POST and unavailable list keep no reconnect ID and no replay', asy
   assert.equal(page.buttonAt(1).disabled, true);
   assert.match(page.output(), /任务状态未知/);
   assert.match(page.output(), /任务列表暂时不可用/);
+  assert.deepEqual(page.streams, []);
+});
+
+test('a received rejection is definitive and never discovers or replays a run', async () => {
+  const page = harness(false, 'rejected');
+  await page.buttonAt(0).onClick();
+  assert.equal(page.starts(), 1);
+  assert.equal(page.listCalls(), 0);
+  assert.equal(page.buttonAt(1).disabled, true);
+  assert.match(page.output(), /提交被拒绝 \(403\)/);
+  assert.doesNotMatch(page.output(), /状态未知/);
   assert.deepEqual(page.streams, []);
 });

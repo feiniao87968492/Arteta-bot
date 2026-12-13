@@ -50,9 +50,9 @@ class ConnectivityService:
     async def test(self, provider_id: str) -> Dict[str, object]:
         if provider_id not in {item[0] for item in PROBES}:
             raise ConnectivityError("未知连通性测试")
-        values = self.env_service._parse()
         started = time.monotonic()
         try:
+            values = self.env_service._parse()
             await self._probe(provider_id, values)
         except ConnectivityError:
             raise

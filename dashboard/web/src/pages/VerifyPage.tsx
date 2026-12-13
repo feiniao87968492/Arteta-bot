@@ -60,9 +60,14 @@ export function VerifyPage() {
       if (data.warning) setLines([data.warning]);
       await streamRun(data.run_id);
       await loadReport();
-    } catch {
+    } catch (error) {
       if (acceptedRunId) {
         setLines(current => [...current, '输出连接中断；任务 ID 已保留，可重新连接。不要重放。']);
+        return;
+      }
+      const status = typeof error === 'object' && error !== null && 'status' in error ? Number(error.status) : 0;
+      if (status >= 400 && status < 500) {
+        setLines(['验证提交被拒绝 (' + status + ')：' + (error instanceof Error ? error.message : '请求未获准')]);
         return;
       }
       setLines(['提交响应丢失；任务状态未知。列表中的任务不一定属于本次请求，请人工核对后选择，不要自动重放。']);

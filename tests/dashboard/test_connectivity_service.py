@@ -7,6 +7,17 @@ from dashboard.api.services.connectivity_service import ConnectivityService, Con
 from dashboard.api.services.env_service import EnvService
 
 
+def test_oversized_configuration_returns_sanitized_connectivity_failure(tmp_path, monkeypatch):
+    from dashboard.api.services import env_service
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("PRIVATE=value", encoding="utf-8")
+    monkeypatch.setattr(env_service, "MAX_ENV_FILE_BYTES", 4)
+    with pytest.raises(ConnectivityError, match="连接失败") as error:
+        asyncio.run(ConnectivityService(EnvService(str(env_file), [])).test("magpie"))
+    assert "PRIVATE" not in str(error.value)
+
+
 @pytest.mark.parametrize("provider", [
     "magpie", "vision", "image_generation", "football_data", "grok_search", "x_fetch",
 ])

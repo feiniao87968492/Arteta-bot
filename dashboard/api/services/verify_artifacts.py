@@ -24,9 +24,9 @@ def artifact_root(root, create=False):
             for name in reversed(missing):
                 try:
                     if os.name == "nt":
-                        os.mkdir(os.path.join(path, name))
+                        os.mkdir(os.path.join(path, name), 0o700)
                     else:
-                        os.mkdir(name, dir_fd=descriptor)
+                        os.mkdir(name, 0o700, dir_fd=descriptor)
                 except FileExistsError:
                     pass
                 child = stack.enter_context(_child_directory(path, descriptor, name))
@@ -44,7 +44,7 @@ def create_child_directory(root, parent_descriptor, name):
     if os.name == "nt":
         os.mkdir(target)
     else:
-        os.mkdir(name, dir_fd=parent_descriptor)
+        os.mkdir(name, 0o700, dir_fd=parent_descriptor)
     with _child_directory(root, parent_descriptor, name) as descriptor:
         yield target, descriptor
 
@@ -84,6 +84,8 @@ def artifact_reader(root, path):
             import fcntl
 
             fcntl.flock(descriptor, fcntl.LOCK_SH)
+        if not _same_file(os.fstat(descriptor), os.lstat(path)):
+            raise FileNotFoundError(path)
         yield
 
 

@@ -100,6 +100,9 @@ def test_env_reader_rejects_oversized_files(tmp_path, monkeypatch):
     monkeypatch.setattr(env_service, "MAX_ENV_FILE_BYTES", 4)
     with pytest.raises(ValueError, match="size limit"):
         EnvService(str(env_file), ["KEY"]).list_masked()
+    with pytest.raises(ValueError, match="size limit"):
+        EnvService(str(env_file), ["KEY"]).update("KEY", "replacement")
+    assert env_file.read_text(encoding="utf-8") == "KEY=value"
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFO is unavailable")

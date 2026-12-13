@@ -5891,18 +5891,30 @@ def test_phase5_update_favor_tool_rejects_invalid_args():
 
 def test_phase5_read_logs_uses_bounded_reader(tmp_path, monkeypatch):
     from plugins.arteta_agent.tools import admin
+    from plugins.arteta_agent import developer_logs
 
     logs_dir = tmp_path / "logs"
     logs_dir.mkdir()
-    (logs_dir / "arteta_bot.log").write_text("one\ntwo\nthree\n", encoding="utf-8")
+    (logs_dir / "arteta_bot.log").write_text("one\n" + "x" * (developer_logs.MAX_LOG_TAIL_BYTES * 2) + "\ntwo\nthree\n", encoding="utf-8")
     monkeypatch.setenv("ARTETA_AGENT_DEVELOPER_MODE", "true")
     ctx = make_context(bot=object(), event=types.SimpleNamespace(user_id="user-1", group_id="group-1"), is_admin=True, extra={"logs_dir": str(logs_dir), "audit_db_path": str(tmp_path / "audit.db")})
 
+    total_read = 0
+    original_read = developer_logs.os.read
+
+    def bounded_read(descriptor, size):
+        nonlocal total_read
+        result = original_read(descriptor, size)
+        total_read += len(result)
+        return result
+
+    monkeypatch.setattr(developer_logs.os, "read", bounded_read)
     result = asyncio.run(admin.read_logs(ctx, name="arteta_bot.log", limit=2))
 
     assert "two" in result
     assert "three" in result
     assert "one" not in result
+    assert total_read <= developer_logs.MAX_LOG_TAIL_BYTES + 1
 
 
 def test_web_fetch_rejects_private_network_urls():

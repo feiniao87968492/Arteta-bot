@@ -86,6 +86,8 @@ def _run_directory_fd(run_dir):
 
 def main():
     run_dir = sys.argv[1]
+    if os.name != "nt":
+        os.umask(0o077)
     try:
         options = {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "shell": False}
         run_fd = _run_directory_fd(run_dir)

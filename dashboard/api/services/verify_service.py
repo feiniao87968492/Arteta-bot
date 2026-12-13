@@ -161,6 +161,8 @@ class VerifyService:
             self.before_start()
 
     def _start_in_root(self, options, root_descriptor):
+        if os.name != "nt":
+            os.fchmod(root_descriptor, 0o700)
         run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex
         run_dir = os.path.join(self.runs_root, run_id)
         created = None
@@ -445,9 +447,15 @@ class VerifyService:
         return summaries[:limit]
 
     def stream_lines(self, run_id: str, max_seconds: float = 300.0) -> Generator[str, None, None]:
-        run_dir = self._run_dir(run_id)
-        with artifact_reader(self.runs_root, run_dir):
-            yield from self._stream_lines(run_id, max_seconds)
+        if not re.fullmatch(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{32}", run_id):
+            raise KeyError("unknown verification run: " + run_id)
+        run_dir = os.path.join(self.runs_root, run_id)
+        try:
+            with artifact_reader(self.runs_root, run_dir):
+                self._run_dir(run_id)
+                yield from self._stream_lines(run_id, max_seconds)
+        except FileNotFoundError:
+            raise KeyError("unknown verification run: " + run_id)
 
     def _stream_lines(self, run_id, max_seconds):
         run_dir = self._run_dir(run_id)

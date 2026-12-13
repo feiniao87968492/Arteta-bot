@@ -458,7 +458,7 @@ def test_latest_report_caps_candidate_discovery(tmp_path, monkeypatch):
         run = Path(service.runs_root) / run_id
         run.mkdir(parents=True)
         (run / "run.json").write_text(json.dumps({"owner": "arteta-verify-v1", "run_id": run_id, "created_at": index + 1}), encoding="utf-8")
-        (run / "report.json").write_text("invalid" if index == 1 else json.dumps({"number": index}), encoding="utf-8")
+        (run / "report.json").write_text("invalid" if index >= 1 else json.dumps({"number": index}), encoding="utf-8")
         paths.append(str(run / "report.json"))
     monkeypatch.setattr(verify_service, "MAX_REPORT_CANDIDATES", 2)
     monkeypatch.setattr(verify_service, "iglob", lambda pattern: iter(paths if pattern.endswith("report.json") and "reports" not in pattern else []))
@@ -473,8 +473,8 @@ def test_latest_report_caps_candidate_discovery(tmp_path, monkeypatch):
             yield source
 
     monkeypatch.setattr(verify_service, "open_artifact", tracked_open)
-    assert service.latest_report() == {"number": 2}
-    assert len(opened) == 1
+    assert service.latest_report() is None
+    assert len(opened) == 2
 
 
 def test_latest_report_caps_total_bytes_read(tmp_path, monkeypatch):
