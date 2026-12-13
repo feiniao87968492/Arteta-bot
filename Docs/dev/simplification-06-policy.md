@@ -948,3 +948,39 @@ and annotation checks on the host interpreter; no native Python 3.8 runtime was
 available. Earlier failed runs exposed obsolete phrase-visibility assertions and
 an incorrect new administrator-recovery assertion; the final selection includes
 their corrected expectations and all new witnesses.
+
+## Compatibility boundary review
+
+The unregistered `update_ui_preference` adapter now checks the same canonical
+disabled-tool set as executor dispatch before calling the policy handler.
+Either the retired UI-tool block or the canonical policy-tool block denies
+ordinary callers. Trusted administrator recovery remains available under the
+existing `policy_tool_recovery_allowed` contract. A failed policy read stops
+the write; finite expiry and other groups retain their existing behavior.
+Read-only public and Dashboard simulation contexts are rejected before any
+policy-storage access, preserving the existing direct-handler boundary.
+
+The old phrase-table mode upgrade rejects deeply recursive JSON per row,
+preserving its original bytes and assigning conservative hard protection.
+Other valid phrase rows and ordinary policy reads remain usable. The style
+repair path also handles recursive JSON, keeping hard-row authorization intact
+and permitting an explicitly authorized repair. Database/source
+collision detection and former-default path comparison now use the platform's
+`os.path.normcase` after resolving paths: Windows comparisons ignore case,
+while POSIX comparisons preserve case. Existing exact-path collision rejection
+and stable application-root resolution remain unchanged.
+
+The finite-block report finding does not match the current call chain:
+`get_group_tool_blocks` iterates `behavior_policy.get_disabled_tools`, which
+returns stored rows only. Alias expansion happens separately in
+`tool_policy.get_disabled_tools` for enforcement. The report therefore retains
+the legacy row's actual reason and TTL and does not invent a canonical permanent
+row. A regression checks this separation, group isolation, countdown and expiry.
+
+Final verification: the original complete policy/adjacent selection plus nine
+new cases passed **1008 tests**. The focused compatibility and read-only-handler
+selection passed **49 tests**; isolated registry/permission/forced-style checks
+passed **3 cases**. All **50** complete-PR Python files passed the host parser's
+Python 3.8 grammar/annotation audit; no native Python 3.8 runtime was available.
+The first full run found the pre-denial IO ordering and recursive repair gaps;
+the final full selection includes both fixes and all previous tests.

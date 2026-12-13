@@ -790,7 +790,7 @@ def get_render_preference(group_id: str, target: str) -> Dict[str, Any]:
 def _repair_stored_style(value_json, allow_metadata=False):
     try:
         current = json.loads(value_json)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return {}
     if not isinstance(current, dict):
         return {}

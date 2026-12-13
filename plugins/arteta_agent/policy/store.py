@@ -49,8 +49,8 @@ def sqlite_path() -> Path:
             if os.environ.get(variable):
                 candidate = configured_path(os.environ[variable]).with_name("agent_behavior_policy.db")
                 break
-    resolved = str(candidate.resolve()).casefold()
-    if any(resolved == str(source.resolve()).casefold() for kind, source in legacy_paths()):
+    resolved = os.path.normcase(str(candidate.resolve()))
+    if any(resolved == os.path.normcase(str(source.resolve())) for kind, source in legacy_paths()):
         raise OSError("policy database path conflicts with a legacy JSON source")
     return candidate
 
@@ -66,7 +66,7 @@ def legacy_paths():
             "ARTETA_AGENT_BEHAVIOR_POLICY_PATH", "ARTETA_AGENT_UI_PREFS_PATH", "ARTETA_AGENT_TOOL_POLICY_PATH")):
         for kind, primary in list(paths):
             former_default = Path.cwd() / "config" / primary.name
-            if str(former_default.resolve()).casefold() != str(primary.resolve()).casefold():
+            if os.path.normcase(str(former_default.resolve())) != os.path.normcase(str(primary.resolve())):
                 paths.append((kind, former_default))
     return paths
 
@@ -201,7 +201,7 @@ def connect():
                     value = json.loads(value_json)
                     mode = value.get("mode", "soft") if isinstance(value, dict) else "hard"
                     mode = "soft" if mode == "soft" else "hard"
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, RecursionError):
                     mode = "hard"
                 conn.execute("UPDATE behavior_phrase_styles SET mode=? WHERE group_id=? AND phrase=?", (mode, group_id, phrase))
         _migrate_legacy_phrase_rows(conn)
