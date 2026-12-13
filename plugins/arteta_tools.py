@@ -277,6 +277,12 @@ async def execute_tool_call(tc: dict, ctx=None) -> str:
             return "不能读取其他群的数据。"
         args["group_id"] = str(ctx.group_id)
 
+    try:
+        if name in await _legacy_disabled_tools(ctx):
+            return "该工具已被本群行为策略禁用。"
+    except (store.sqlite3.Error, OSError, asyncio.TimeoutError):
+        return "行为策略暂时不可用，此次未执行工具。"
+
     if name == "get_arsenal_result":
         return await _get_arsenal_result()
     elif name == "get_pl_table":

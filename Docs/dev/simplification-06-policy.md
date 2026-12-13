@@ -874,3 +874,35 @@ Follow-up verification: all policy suites with the behavior-policy store and
 runtime selection passed (**485 passed**); Agent registry and public-tool tests
 passed (**204 passed**). Python 3.8 grammar parsing passed for all five changed
 Python files; this uses the host parser's 3.8 grammar, not a Python 3.8 runtime.
+
+## Review repair: legacy dispatch, names, and migration rows
+
+The rollback legacy tool dispatcher re-reads the group's disabled-tool set
+after argument and group-scope validation, immediately before any backend call.
+If a concurrent policy update blocks the tool, or the policy read fails, no
+backend runs. The earlier read remains the fast rejection; the second read is
+the effect-boundary check, not a claim that an already-entered backend can be
+cancelled.
+
+`render.reply_body.target_names` accepts only text or a list of text entries,
+with at most 20 names and 64 characters per name; control characters are
+rejected. Automatic model policy context omits both the standalone target-name
+key and embedded `name_highlight.target_names`. The full values remain in the
+policy store and the explicit human audit formatter, while the rendering
+adapter continues to use them as display-match phrases.
+
+Legacy generic phrase-style rows containing non-finite JSON values are left
+unchanged for repair instead of aborting every policy-store open. Serialization
+is validated per row before insertion/deletion, so valid migrations and other
+policy reads remain available. Legacy phrase-style records also retain their
+bounded audit `reason` in the phrase row and human audit output; it remains
+excluded from model-visible policy context.
+
+The overlapping-TTL witness now runs two real `AgentRequest` service executions
+with snapshots captured before a policy update. It verifies each request uses
+its own captured emoji policy and temperature, while consumption of an older
+revision does not decrement or replace the newer stored policy. Focused policy
+review tests passed **70 cases** before final recheck. Final policy, store,
+registry, and boundary selection passed **673 tests**; four changed Python files
+passed the Python 3.8 grammar check using the host interpreter. This does not
+claim execution under a native Python 3.8 runtime.

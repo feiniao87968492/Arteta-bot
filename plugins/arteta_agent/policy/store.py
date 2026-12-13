@@ -232,8 +232,12 @@ def _migrate_legacy_phrase_rows(conn):
         value.setdefault("mode", mode)
         value.setdefault("reason", reason)
         value.setdefault("source", source)
+        try:
+            serialized = json.dumps(value, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError, OverflowError, RecursionError):
+            continue
         conn.execute("""INSERT OR IGNORE INTO behavior_phrase_styles
             (group_id,phrase,value_json,remaining_turns,mode,revision) VALUES (?,?,?,?,?,?)""",
-            (group_id, value["phrase"].strip(), json.dumps(value, ensure_ascii=False, allow_nan=False), remaining,
+            (group_id, value["phrase"].strip(), serialized, remaining,
              mode, revision))
         conn.execute("DELETE FROM behavior_policies WHERE group_id=? AND policy_key='render.phrase_style'", (group_id,))
