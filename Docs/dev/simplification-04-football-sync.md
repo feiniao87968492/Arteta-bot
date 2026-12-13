@@ -1,5 +1,30 @@
 # 任务 04：统一足球情报同步与维护入口
 
+## 7ebd958 后续复审
+
+结构化 `FootballSyncOrchestrator` 在该 head 已同时传入配置的 `retention_days` 和
+`structured_retention_days`。新增实际 retry/rebuild 回归，以 150 天配置验证：预存于
+SQLite 和向量库的 151 天事实被清理且不会重建，140 天事实保留原 ID/时间并修复为 ready。
+不重复修改已正确传入的参数，也不把门户的 90 天期限用于结构化事实。
+
+Python 集成的维护 API 有明确的不兼容变更：原先同步、无参数的
+`retry_football_news_index()` / `rebuild_football_news_index()` 现在是异步函数，必须
+await 并提供服务端验证的管理员身份；无参调用不能继续执行无认证维护。集成请迁移至
+`await run_authenticated_football_maintenance("retry", authenticated_user_id)` 或
+`"rebuild"` / `"status"`；该身份必须来自可信调用边界，不能取自模型参数或未验证请求。
+`run_football_maintenance` 保留为同一函数的旧名称适配，旧 retry/rebuild helper 仍委托它，
+没有新增执行链或权限旁路。QQ 管理员命令不变。调用方不得在运行中的事件循环嵌套 asyncio.run。
+
+schema v4 在串行迁移边界新增只覆盖 pending/failed 的部分索引，按
+`updated_at, fetched_at, id` 排序，与实际有界修复查询相同；v3 库会升级，已完成 v4 的读
+初始化仍无写 reservation。回归检查旧事实逐列不变、真实查询结果顺序和 LIMIT，并用
+EXPLAIN QUERY PLAN 确认使用该索引且无临时排序。未执行生产迁移或真实来源/QQ请求。
+
+本轮验证：聚焦新增/迁移/API 选择 15 passed；足球选择（不含 latest_review）265 passed
+in 27.59s，latest_review 加 tools/registry/help/零候选限额 230 passed in 4.44s，合计
+覆盖原 282 项足球用例与新增 4 项以及相关工具用例；54 个 Python 文件通过 Python3.8
+grammar/annotation 静态检查。以上均首次运行通过；没有原生 Python3.8 或真实 Chroma 验证。
+
 ## 发散检查与收敛范围
 
 原有“刷新情报”直接清空聊天战术缓存、请求战术报告并渲染战术板，没有管理员校验；

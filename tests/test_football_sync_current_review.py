@@ -20,6 +20,61 @@ from plugins.arteta_football_intelligence.vector_index import DIGEST_BATCH_SIZE,
 
 
 @pytest.mark.parametrize("action", ["retry", "rebuild"])
+def test_structured_orchestrator_maintenance_preserves_only_retained_vectors(tmp_path, monkeypatch, action):
+    from plugins.arteta_football_intelligence.config import load_settings, load_source_config
+    from plugins.arteta_football_intelligence.entities import load_entity_catalog
+    from plugins.arteta_football_intelligence.orchestrator import FootballSyncOrchestrator
+    from plugins.arteta_football_intelligence.storage import FootballNewsSQLiteStore
+    from plugins.arteta_football_intelligence.vector_index import StoredFootballNewsItem
+
+    module = load_module()
+    monkeypatch.setenv("ARTETA_FOOTBALL_SYNC_RETENTION_DAYS", "150")
+    store = FootballNewsSQLiteStore(str(tmp_path / "structured.db"))
+    store.initialize()
+    chroma = module.FootballNewsChromaStore(collection=FakeFootballNewsCollection())
+    orchestrator = FootballSyncOrchestrator(
+        store, chroma, [], load_source_config(""), load_entity_catalog(""), settings=load_settings(),
+    )
+    for identity, age in (("expired", 151), ("retained", 140)):
+        item = copy.copy(news_item(module, identity, NOW - age * 86400))
+        item.source_type = "media"
+        assert store.insert_pending_item(item, identity)
+    for row in store.list_recent_items(3650, now=NOW):
+        chroma.add_item(StoredFootballNewsItem(row))
+    assert chroma.contains_item("expired") and chroma.contains_item("retained")
+    assert orchestrator.service.retention_days == 150
+    result = asyncio.run(orchestrator.service.maintain_index(action))
+    assert result["failed"] == 0
+    assert not chroma.contains_item("expired")
+    assert any(record["document"].find("retained") >= 0 for record in chroma.collection.added)
+    rows = store.list_recent_items(3650, now=NOW)
+    assert len(rows) == 1 and rows[0]["chroma_id"] == "retained"
+    assert rows[0]["index_status"] == "ready" and rows[0]["fetched_at"] == NOW - 140 * 86400
+    assert chroma.contains_item("retained")
+
+
+def test_authenticated_async_maintenance_api_validates_before_storage_and_delegates(tmp_path, monkeypatch):
+    module = load_module()
+    assert module.run_football_maintenance is module.run_authenticated_football_maintenance
+    monkeypatch.setattr(module, "get_default_sync_service", lambda: pytest.fail("unauthorized storage access"))
+    with pytest.raises(module.MaintenancePermissionError):
+        asyncio.run(module.run_authenticated_football_maintenance("retry", "ordinary"))
+    with pytest.raises(module.MaintenanceActionError):
+        asyncio.run(module.run_authenticated_football_maintenance("delete", module.ADMIN_QQ))
+    service = make_service(module, tmp_path)
+    calls = []
+
+    async def maintain(action):
+        calls.append(action)
+        return {"attempted": 1, "repaired": 1, "failed": 0}
+
+    monkeypatch.setattr(service, "maintain_index", maintain)
+    monkeypatch.setattr(module, "get_default_sync_service", lambda: service)
+    reply = asyncio.run(module.run_authenticated_football_maintenance("retry", module.ADMIN_QQ))
+    assert calls == ["retry"] and "修复 1" in reply
+
+
+@pytest.mark.parametrize("action", ["retry", "rebuild"])
 @pytest.mark.parametrize("interruption", ["cancel", "timeout"])
 def test_actual_maintenance_offloads_work_and_lease_outlives_cancelled_waiter(tmp_path, monkeypatch, action, interruption):
     module = load_module()

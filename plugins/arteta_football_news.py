@@ -428,7 +428,7 @@ class MaintenanceActionError(ValueError):
     pass
 
 
-async def run_football_maintenance(action: str, user_id: str) -> str:
+async def run_authenticated_football_maintenance(action: str, user_id: str) -> str:
     if str(user_id) != ADMIN_QQ:
         raise MaintenancePermissionError("只有教练组可以维护足球情报。")
     validated_action = MAINTENANCE_ACTIONS.get(str(action).strip().lower())
@@ -445,6 +445,9 @@ async def run_football_maintenance(action: str, user_id: str) -> str:
     if validated_action == "retry":
         return "足球新闻索引重试完成：尝试 {attempted}，修复 {repaired}，失败 {failed}".format(**result) + detail
     return "足球新闻索引重建完成：尝试 {attempted}，重建 {rebuilt}，失败 {failed}".format(**result) + detail
+
+
+run_football_maintenance = run_authenticated_football_maintenance
 
 
 async def retry_football_news_index(user_id: str = "") -> str:

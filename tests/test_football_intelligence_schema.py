@@ -71,6 +71,40 @@ def test_repeated_initialization_does_not_normalize_entire_fact_table(tmp_path):
         assert not any("BEGIN IMMEDIATE" in statement.upper() for statement in statements)
 
 
+def test_v3_upgrade_adds_ordered_partial_repair_index_without_changing_facts(tmp_path):
+    from plugins.arteta_football_intelligence.storage import FootballNewsSQLiteStore
+
+    path = str(tmp_path / "repair-index.db")
+    store = FootballNewsSQLiteStore(path)
+    store.initialize()
+    with sqlite3.connect(path) as conn:
+        conn.execute("DROP INDEX idx_football_news_index_repair")
+        conn.execute("UPDATE football_schema_migrations SET version='football_intelligence_v3'")
+        for identity, status, updated in (("ready", "ready", 0), ("failed", "failed", 30), ("pending", "pending", 10), ("cleanup", "cleanup_pending", 1)):
+            conn.execute(
+                "INSERT INTO football_news_items "
+                "(chroma_id,url,title,source,category,published_at,fetched_at,content_hash,index_status,updated_at) "
+                "VALUES (?,?,?,'source','other',100,200,?,?,?)",
+                (identity, "https://example.test/" + identity, identity, identity, status, updated),
+            )
+        conn.commit()
+        before = conn.execute("SELECT * FROM football_news_items ORDER BY id").fetchall()
+        ensure_football_intelligence_schema(conn)
+        assert conn.execute("SELECT * FROM football_news_items ORDER BY id").fetchall() == before
+        plan = conn.execute(
+            "EXPLAIN QUERY PLAN SELECT * FROM football_news_items WHERE index_status IN ('pending', 'failed') "
+            "ORDER BY updated_at, fetched_at, id LIMIT ?", (2,),
+        ).fetchall()
+        assert "idx_football_news_index_repair" in str(plan)
+        assert "TEMP B-TREE" not in str(plan).upper()
+        statements = []
+        conn.set_trace_callback(statements.append)
+        ensure_football_intelligence_schema(conn)
+        assert not any("BEGIN IMMEDIATE" in statement.upper() for statement in statements)
+    assert [row["chroma_id"] for row in store.list_index_repair_items(1)] == ["pending"]
+    assert [row["chroma_id"] for row in store.list_index_repair_items(2)] == ["pending", "failed"]
+
+
 def test_schema_migrates_legacy_table_idempotently(tmp_path):
     db_path = tmp_path / "legacy.db"
     conn = sqlite3.connect(str(db_path))

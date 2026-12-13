@@ -3,7 +3,7 @@ import time
 from typing import Iterable, Set, Tuple
 
 
-MIGRATION_VERSION = "football_intelligence_v3"
+MIGRATION_VERSION = "football_intelligence_v4"
 
 FOOTBALL_NEWS_NEW_COLUMNS = [
     ("canonical_url", "TEXT DEFAULT ''"),
@@ -159,6 +159,11 @@ def _ensure_digest_status(conn: sqlite3.Connection, normalize_existing: bool) ->
 
 
 def _create_indexes(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_football_news_index_repair "
+        "ON football_news_items(updated_at, fetched_at, id) "
+        "WHERE index_status IN ('pending', 'failed')"
+    )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_football_news_fetched_at ON football_news_items(fetched_at)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_football_news_chroma_identity ON football_news_items(chroma_id, id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_football_news_category ON football_news_items(category)")
