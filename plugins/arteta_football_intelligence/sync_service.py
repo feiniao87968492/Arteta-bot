@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import logging
+import math
 import time
 import uuid
 from dataclasses import dataclass
@@ -8,6 +9,7 @@ from functools import partial
 from typing import Optional
 
 from .ingestion import FootballIngestionService
+from .config import DEFAULT_DISCOVERY_TIMEOUT_SECONDS, FOOTBALL_NEWS_RETENTION_DAYS, load_settings
 from .models import FootballSyncRun
 from .run_lease import SyncRunLease
 from .vector_index import rebuild_index_from_sqlite, repair_pending_indexes, write_pending_digests
@@ -52,6 +54,8 @@ class FootballSyncService(object):
     def __init__(
         self, sqlite_store, chroma_store, sources, discover,
         select_items=None, retention_days=None, write_digest=False, max_candidates=1000,
+        discovery_timeout_seconds=DEFAULT_DISCOVERY_TIMEOUT_SECONDS,
+        structured_retention_days=None,
     ):
         self.sqlite_store = sqlite_store
         self.chroma_store = chroma_store
@@ -59,11 +63,17 @@ class FootballSyncService(object):
         self.discover = discover
         self.select_items = select_items
         self.retention_days = retention_days
+        self.structured_retention_days = int(structured_retention_days if structured_retention_days is not None else load_settings().retention_days)
+        self.sqlite_store.structured_retention_days = self.structured_retention_days
+        self.chroma_store.structured_retention_days = self.structured_retention_days
         if retention_days is not None:
             self.sqlite_store.retention_days = int(retention_days)
             self.chroma_store.retention_days = int(retention_days)
         self.write_digest = write_digest
         self.max_candidates = max(0, int(max_candidates))
+        self.discovery_timeout_seconds = float(discovery_timeout_seconds)
+        if not math.isfinite(self.discovery_timeout_seconds) or self.discovery_timeout_seconds <= 0:
+            raise ValueError("source discovery deadline must be positive and finite")
         self._lock = asyncio.Lock()
 
     async def maintain_index(self, action):
@@ -90,13 +100,15 @@ class FootballSyncService(object):
                 self._cleanup_expired(int(time.time()))
             if action == "retry":
                 result = repair_pending_indexes(self.sqlite_store, self.chroma_store)
-                cutoff = int(time.time()) - int(self.retention_days) * 86400 if self.retention_days is not None else None
-                digests = write_pending_digests(self.sqlite_store, self.chroma_store, min_fetched_at=cutoff)
+                digests = self._pending_digests(int(time.time()))
                 result["failed"] += digests["failed"]
+                if digests["errors"]:
+                    result["digest_errors"] = digests["errors"]
                 return result
             return rebuild_index_from_sqlite(
                 self.sqlite_store, self.chroma_store,
-                days=self.retention_days if self.retention_days is not None else 3650,
+                days=max(FOOTBALL_NEWS_RETENTION_DAYS, self.structured_retention_days) if self.retention_days is not None else 3650,
+                retention_cutoffs=self._retention_cutoffs(int(time.time())) if self.retention_days is not None else None,
             )
         finally:
             lease.release()
@@ -149,13 +161,17 @@ class FootballSyncService(object):
                                 bounded_request.max_candidates = min(
                                     int(request.max_candidates), remaining,
                                 )
-                            discovered = await self.discover(source, bounded_request, started_at)
+                            timeout = source.get("timeout_seconds", self.discovery_timeout_seconds) if isinstance(source, dict) else getattr(source, "timeout_seconds", self.discovery_timeout_seconds)
+                            timeout = float(timeout)
+                            if not math.isfinite(timeout) or timeout <= 0:
+                                raise ValueError("source discovery deadline must be positive and finite")
+                            discovered = await asyncio.wait_for(self.discover(source, bounded_request, started_at), timeout=timeout)
                             request_limit = int(getattr(bounded_request, "max_candidates", remaining))
                             items.extend(list(discovered or [])[:min(remaining, request_limit)])
                             result.sources_succeeded += 1
                         except Exception as exc:
                             run.failed_source_count += 1
-                            self._record_error(run, "source", exc)
+                            self._record_error(run, "source", type(exc).__name__)
                 run.fetched_count = len(items)
                 selected = await _run_sync_storage(self.select_items, items) if self.select_items else items
                 result.fetched_items = len(selected)
@@ -228,25 +244,32 @@ class FootballSyncService(object):
                     self._record_error(result.run, "index", ingested.error_summary)
 
     def _cleanup_expired(self, started_at):
-        expired_ids = self.sqlite_store.list_expired_chroma_ids(self.retention_days, now=started_at)
+        expired_ids = self.sqlite_store.list_expired_chroma_ids(FOOTBALL_NEWS_RETENTION_DAYS, now=started_at, structured_days=self.structured_retention_days)
         if expired_ids:
             self.sqlite_store.mark_indexes_for_cleanup(expired_ids)
         list_digests = getattr(self.chroma_store, "list_expired_digest_ids", None)
-        digest_ids = list_digests(started_at - int(self.retention_days) * 86400) if callable(list_digests) else []
+        digest_ids = list_digests(*self._retention_cutoffs(started_at)) if callable(list_digests) else []
         if expired_ids or digest_ids:
             self.chroma_store.delete_ids(expired_ids + digest_ids)
         if not expired_ids:
             return 0
         return len(self.sqlite_store.delete_older_than(
-            self.retention_days, now=started_at, chroma_ids=expired_ids,
+            FOOTBALL_NEWS_RETENTION_DAYS, now=started_at, chroma_ids=expired_ids, structured_days=self.structured_retention_days,
         ))
 
     def _write_pending_digests(self, result, started_at):
-        cutoff = started_at - int(self.retention_days) * 86400 if self.retention_days is not None else None
-        digests = write_pending_digests(self.sqlite_store, self.chroma_store, min_fetched_at=cutoff)
+        digests = self._pending_digests(started_at)
         result.digest_written = bool(digests["written"])
         if digests["errors"]:
             raise RuntimeError("; ".join(digests["errors"])[:300])
+
+    def _retention_cutoffs(self, now):
+        return (now - FOOTBALL_NEWS_RETENTION_DAYS * 86400, now - self.structured_retention_days * 86400)
+
+    def _pending_digests(self, now):
+        cutoffs = self._retention_cutoffs(now) if self.retention_days is not None else None
+        return write_pending_digests(self.sqlite_store, self.chroma_store,
+                                    min_fetched_at=min(cutoffs) if cutoffs else None, retention_cutoffs=cutoffs)
 
     def _initialize_index(self):
         initialize = getattr(self.chroma_store, "initialize", None)

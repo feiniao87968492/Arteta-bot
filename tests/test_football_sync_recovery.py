@@ -23,7 +23,7 @@ def news_item(module, title, fetched_at):
 def test_retention_deletes_orphan_digest_even_after_sqlite_facts_are_gone(tmp_path):
     module = load_module()
     service = make_service(module, tmp_path)
-    old_time = NOW - 91 * 86400
+    old_time = NOW - (service.retention_days + 1) * 86400
     old = news_item(module, "expired-digest", old_time)
     digest_id = service.chroma_store.add_digest([old], old_time)
     assert service.sqlite_store.count_news_items() == 0
@@ -43,7 +43,7 @@ def test_retention_deletes_orphan_digest_even_after_sqlite_facts_are_gone(tmp_pa
 def test_expired_digest_and_facts_remain_recoverable_until_vector_deletion_confirmed(tmp_path, failure_mode):
     module = load_module()
     service = make_service(module, tmp_path)
-    old_time = NOW - 91 * 86400
+    old_time = NOW - (service.retention_days + 1) * 86400
     assert asyncio.run(service.run_sync(now=old_time)).inserted_items == 1
     old_vectors = {item["id"] for item in service.chroma_store.collection.added}
     assert len(old_vectors) == 2
@@ -93,7 +93,10 @@ def test_failed_rebuild_digest_is_retried_by_later_sync(tmp_path):
     service.chroma_store.add_digest = lambda *unused: (_ for _ in ()).throw(RuntimeError("digest offline"))
     rebuilt = asyncio.run(service.maintain_index("rebuild"))
     assert rebuilt["rebuilt"] == 1 and rebuilt["failed"] == 1
-    assert rebuilt["digest_errors"] == ["RuntimeError: digest offline"]
+    assert len(rebuilt["digest_errors"]) == 1
+    assert "digest row=1 vector=" in rebuilt["digest_errors"][0]
+    assert "cause=RuntimeError" in rebuilt["digest_errors"][0]
+    assert "digest offline" not in str(rebuilt["digest_errors"])
     assert len(service.sqlite_store.list_pending_digest_items()) == 1
     service.chroma_store.add_digest = add_digest
     result = asyncio.run(service.run_sync(now=NOW + 60))
@@ -166,7 +169,8 @@ def test_retry_rotates_past_persistent_failures_and_pending_rows_with_frozen_clo
     first = repair_pending_indexes(service.sqlite_store, service.chroma_store, limit=2)
     second = repair_pending_indexes(service.sqlite_store, service.chroma_store, limit=2)
     third = repair_pending_indexes(service.sqlite_store, service.chroma_store, limit=2)
-    assert first == {"attempted": 2, "repaired": 0, "failed": 2}
+    assert {key: first[key] for key in ("attempted", "repaired", "failed")} == {"attempted": 2, "repaired": 0, "failed": 2}
+    assert len(first["errors"]) == 2 and all("cause=RuntimeError" in error for error in first["errors"])
     assert second == {"attempted": 2, "repaired": 2, "failed": 0}
     assert third["repaired"] == 1
     assert set(attempted[:5]) == {"id-" + str(index) for index in range(5)}
@@ -182,6 +186,7 @@ def test_structured_maintenance_honors_configured_retention(tmp_path, action):
     portal_service = make_service(module, tmp_path)
     for title, fetched_at in (("expired", NOW - 4 * 86400), ("fresh", NOW)):
         item = news_item(module, title, fetched_at)
+        item.source_type = "media"
         chroma_id = portal_service.chroma_store.add_item(item)
         assert portal_service.sqlite_store.insert_item(item, chroma_id)
         if title == "expired":

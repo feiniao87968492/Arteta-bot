@@ -230,10 +230,14 @@ class FakeFootballNewsCollection(object):
             return True
         if "$and" in where:
             return all(FakeFootballNewsCollection.matches(metadata, part) for part in where["$and"])
+        if "$or" in where:
+            return any(FakeFootballNewsCollection.matches(metadata, part) for part in where["$or"])
         for key, expected in where.items():
             actual = metadata.get(key)
             if isinstance(expected, dict):
                 if "$gte" in expected and (actual is None or actual < expected["$gte"]):
+                    return False
+                if "$ne" in expected and actual == expected["$ne"]:
                     return False
             elif actual != expected:
                 return False

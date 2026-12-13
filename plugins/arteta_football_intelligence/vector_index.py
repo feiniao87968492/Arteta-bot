@@ -1,10 +1,12 @@
 import hashlib
 import re
+import logging
 from datetime import datetime
 from typing import List, Optional
 
 from .config import FOOTBALL_NEWS_RETENTION_DAYS, load_settings
 from .sqlite_compat import ensure_sqlite_compat
+from .evidence import wrap_evidence
 
 COLLECTION_NAME = "football_news"
 SEARCH_DEFAULT_DAYS = 14
@@ -13,6 +15,23 @@ DIGEST_BATCH_SIZE = 32
 DIGEST_MAX_PAGES = 8
 DIGEST_MAX_WORK_ROWS = DIGEST_BATCH_SIZE * DIGEST_MAX_PAGES
 MAX_DIGEST_DOCUMENT_CHARS = 24000
+MAX_FAILURE_SUMMARIES = 5
+LOGGER = logging.getLogger(__name__)
+
+
+def _failure_summary(stage, row, error):
+    identity = hashlib.sha256(str(row.get("chroma_id") or "").encode("utf-8")).hexdigest()[:12]
+    cause = re.sub(r"[^A-Za-z0-9_]", "", type(error).__name__)[:64]
+    return "%s row=%s vector=%s cause=%s" % (stage, int(row.get("id") or 0), identity, cause)
+
+
+def _report_failures(errors, failed):
+    if errors:
+        LOGGER.warning("football_index_failures count=%s summaries=%s", failed, "; ".join(errors))
+
+
+def _retained(row, cutoffs):
+    return cutoffs is None or int(row.get("fetched_at") or 0) >= cutoffs[0 if row.get("source_type") == "legacy_portal" else 1]
 
 
 class StoredFootballNewsItem(object):
@@ -27,6 +46,7 @@ class StoredFootballNewsItem(object):
         self.content_hash = str(row.get("content_hash") or "")
         self.stored_chroma_id = str(row.get("chroma_id") or "")
         self.stored_row_id = int(row.get("id") or 0)
+        self.source_type = str(row.get("source_type") or "media")
 
     def with_hash(self):
         return self
@@ -93,6 +113,7 @@ class FootballNewsChromaStore(object):
         self.client = None
         self._ready = collection is not None
         self.retention_days = int(retention_days if retention_days is not None else load_settings().retention_days)
+        self.structured_retention_days = self.retention_days
 
     def initialize(self) -> None:
         if self.collection is not None:
@@ -121,6 +142,7 @@ class FootballNewsChromaStore(object):
             documents=[build_item_document(hashed)],
             metadatas=[{
                 "kind": "item",
+                "source_type": getattr(hashed, "source_type", "legacy_portal"),
                 "category": getattr(hashed, "category", "") or getattr(hashed, "event_type", ""),
                 "source": getattr(hashed, "source", "") or getattr(hashed, "source_name", ""),
                 "url": getattr(hashed, "url", "") or getattr(hashed, "canonical_url", ""),
@@ -147,6 +169,7 @@ class FootballNewsChromaStore(object):
             documents=[build_item_document(hashed)],
             metadatas=[{
                 "kind": "item",
+                "source_type": getattr(hashed, "source_type", "legacy_portal"),
                 "category": getattr(hashed, "category", "") or getattr(hashed, "event_type", ""),
                 "source": getattr(hashed, "source", "") or getattr(hashed, "source_name", ""),
                 "url": getattr(hashed, "url", "") or getattr(hashed, "canonical_url", ""),
@@ -170,10 +193,12 @@ class FootballNewsChromaStore(object):
                 raise ValueError("digest must use one persisted row bucket")
             chroma_id = "football_news_digest_%s_bucket_%s" % (int(fetched_at), next(iter(buckets)))
         writer = self.collection.update if self.contains_item(chroma_id) else self.collection.add
+        source_types = {getattr(item, "source_type", "legacy_portal") for item in items}
         writer(
             documents=[build_digest_document(items, fetched_at)],
             metadatas=[{
                 "kind": "daily_digest",
+                "source_type": next(iter(source_types)) if len(source_types) == 1 else "mixed",
                 "category": "all",
                 "source": "football_news_sync",
                 "url": "",
@@ -193,14 +218,18 @@ class FootballNewsChromaStore(object):
         if self.collection.get(ids=chroma_ids, include=[]).get("ids"):
             raise RuntimeError("football_news vector deletion was incomplete")
 
-    def list_expired_digest_ids(self, cutoff: int) -> List[str]:
+    def list_expired_digest_ids(self, cutoff: int, structured_cutoff=None) -> List[str]:
         if not self._ready or self.collection is None:
             raise RuntimeError("football_news collection is not ready")
         result = self.collection.get(where={"kind": "daily_digest"}, include=["metadatas"])
+        structured_cutoff = cutoff if structured_cutoff is None else structured_cutoff
         return [
             str(chroma_id)
             for chroma_id, metadata in zip(result.get("ids", []), result.get("metadatas", []))
-            if int((metadata or {}).get("fetched_at", 0) or 0) < cutoff
+            if int((metadata or {}).get("fetched_at", 0) or 0) < (
+                cutoff if (metadata or {}).get("source_type") == "legacy_portal" else
+                max(cutoff, structured_cutoff) if (metadata or {}).get("source_type") == "mixed" else
+                structured_cutoff if (metadata or {}).get("source_type") else min(cutoff, structured_cutoff))
         ]
 
     def search(
@@ -217,12 +246,16 @@ class FootballNewsChromaStore(object):
             return "足球新闻向量库尚未初始化。"
         if not query:
             return "请提供要查询的足球新闻关键词。"
-        safe_days = max(1, min(int(days or SEARCH_DEFAULT_DAYS), self.retention_days))
+        safe_days = max(1, min(int(days or SEARCH_DEFAULT_DAYS), max(self.retention_days, self.structured_retention_days)))
         current = int(now or time.time())
         cutoff = current - safe_days * 86400
-        where = {"fetched_at": {"$gte": cutoff}}
+        where = {"$and": [{"fetched_at": {"$gte": cutoff}}, {"$or": [
+            {"$and": [{"source_type": "legacy_portal"}, {"fetched_at": {"$gte": current - FOOTBALL_NEWS_RETENTION_DAYS * 86400}}]},
+            {"$and": [{"source_type": "mixed"}, {"fetched_at": {"$gte": current - min(FOOTBALL_NEWS_RETENTION_DAYS, self.structured_retention_days) * 86400}}]},
+            {"$and": [{"source_type": {"$ne": "legacy_portal"}}, {"source_type": {"$ne": "mixed"}}, {"fetched_at": {"$gte": current - self.structured_retention_days * 86400}}]},
+        ]}]}
         if category:
-            where = {"$and": [where, {"category": category}]}
+            where["$and"].append({"category": category})
         try:
             results = self.collection.query(
                 query_texts=[query],
@@ -251,13 +284,14 @@ class FootballNewsChromaStore(object):
             if url and kind == "item":
                 line += "｜%s" % url
             lines.append(line)
-        return "\n".join(lines) if lines else "没有找到符合时间范围的足球新闻。"
+        return wrap_evidence("[足球情报状态：unverified；向量检索未经 SQLite 新鲜度/冲突核验，需要联网核实。]\n" + "\n".join(lines)) if lines else "没有找到符合时间范围的足球新闻。"
 
 
 def repair_pending_indexes(sqlite_store, chroma_store, limit: int = 100) -> dict:
     attempted = 0
     repaired = 0
     failed = 0
+    errors = []
     per_status_limit = max(1, int(limit))
     sqlite_store.ensure_repair_identities()
     rows = sqlite_store.list_index_repair_items(limit=per_status_limit)
@@ -274,22 +308,30 @@ def repair_pending_indexes(sqlite_store, chroma_store, limit: int = 100) -> dict
                 chroma_store.add_item(item)
             sqlite_store.mark_index_status(chroma_id, "ready", retry_attempt=True)
             repaired += 1
-        except Exception:
+        except Exception as exc:
             sqlite_store.mark_index_status(chroma_id, "failed", retry_attempt=True)
             failed += 1
-    return {"attempted": attempted, "repaired": repaired, "failed": failed}
+            if len(errors) < MAX_FAILURE_SUMMARIES:
+                errors.append(_failure_summary("retry", row, exc))
+    _report_failures(errors, failed)
+    result = {"attempted": attempted, "repaired": repaired, "failed": failed}
+    if errors:
+        result["errors"] = errors
+    return result
 
 
-def rebuild_index_from_sqlite(sqlite_store, chroma_store, days: int = 3650, now: Optional[int] = None) -> dict:
+def rebuild_index_from_sqlite(sqlite_store, chroma_store, days: int = 3650, now: Optional[int] = None, retention_cutoffs=None) -> dict:
     import time
 
     current = int(now or time.time())
     sqlite_store.ensure_repair_identities()
     rows = sqlite_store.list_recent_items(days=days, now=current)
+    rows = [row for row in rows if _retained(row, retention_cutoffs)]
     sqlite_store.mark_indexes_for_rebuild([str(row["chroma_id"]) for row in rows if row.get("index_status") != "cleanup_pending"])
     attempted = 0
     rebuilt = 0
     failed = 0
+    errors = []
     for row in rows:
         if row.get("index_status") == "cleanup_pending":
             continue
@@ -304,20 +346,25 @@ def rebuild_index_from_sqlite(sqlite_store, chroma_store, days: int = 3650, now:
                 chroma_store.add_item(item)
             sqlite_store.mark_index_status(chroma_id, "ready")
             rebuilt += 1
-        except Exception:
+        except Exception as exc:
             sqlite_store.mark_index_status(chroma_id, "failed")
             failed += 1
-    digests = write_pending_digests(sqlite_store, chroma_store, min_fetched_at=current - int(days) * 86400)
+            if len(errors) < MAX_FAILURE_SUMMARIES:
+                errors.append(_failure_summary("rebuild", row, exc))
+    _report_failures(errors, failed)
+    digests = write_pending_digests(sqlite_store, chroma_store, min_fetched_at=current - int(days) * 86400, retention_cutoffs=retention_cutoffs)
     return {
         "attempted": attempted, "rebuilt": rebuilt, "failed": failed + digests["failed"],
         "digests_written": digests["written"], "digest_errors": digests["errors"],
+        "errors": errors,
     }
 
 
-def write_pending_digests(sqlite_store, chroma_store, min_fetched_at=None) -> dict:
+def write_pending_digests(sqlite_store, chroma_store, min_fetched_at=None, retention_cutoffs=None) -> dict:
     watermark = sqlite_store.digest_retry_watermark()
     written = 0
     errors = []
+    failed = 0
     remaining = DIGEST_MAX_WORK_ROWS
     while remaining >= DIGEST_BATCH_SIZE + 1:
         pending = sqlite_store.list_pending_digest_items(limit=1, min_fetched_at=min_fetched_at, max_attempted_at=watermark)
@@ -332,9 +379,15 @@ def write_pending_digests(sqlite_store, chroma_store, min_fetched_at=None) -> di
             break
         try:
             sqlite_store.mark_digest_attempted([int(row["id"]) for row in rows])
-            chroma_store.add_digest([StoredFootballNewsItem(row) for row in rows], fetched_at)
-            sqlite_store.mark_digest_written([str(row["chroma_id"]) for row in rows])
+            retained = [row for row in rows if _retained(row, retention_cutoffs)]
+            if not retained:
+                continue
+            chroma_store.add_digest([StoredFootballNewsItem(row) for row in retained], fetched_at)
+            sqlite_store.mark_digest_written([str(row["chroma_id"]) for row in retained])
             written += 1
         except Exception as exc:
-            errors.append(("%s: %s" % (type(exc).__name__, exc))[:300])
-    return {"written": written, "failed": len(errors), "errors": errors}
+            failed += 1
+            if len(errors) < MAX_FAILURE_SUMMARIES:
+                errors.append(_failure_summary("digest", representative, exc))
+    _report_failures(errors, failed)
+    return {"written": written, "failed": failed, "errors": errors}

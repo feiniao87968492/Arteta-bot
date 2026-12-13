@@ -7,7 +7,7 @@ from urllib.parse import urlparse
 
 from plugins.arteta_agent.result import TOOL_STATUS_OK
 
-from .config import load_settings, load_source_config
+from .config import FOOTBALL_NEWS_RETENTION_DAYS, load_settings, load_source_config, storage_paths
 from .entities import load_entity_catalog
 from .ingestion import FootballIngestionService, candidate_to_item
 from .normalize import normalize_url
@@ -166,8 +166,6 @@ async def ingest_tool_observation(
         return result
 
     current = int(now or time.time())
-    if sqlite_store is None or chroma_store is None:
-        sqlite_store, chroma_store = _default_stores()
     if source_config is None:
         settings = load_settings()
         source_config = load_source_config(settings.source_config_path)
@@ -191,11 +189,14 @@ async def ingest_tool_observation(
 
 
 def _ingest_under_lease(sqlite_store, chroma_store, items, current):
-    lease = SyncRunLease(sqlite_store.db_path)
+    use_defaults = sqlite_store is None or chroma_store is None
+    lease = SyncRunLease(storage_paths()[0] if use_defaults else sqlite_store.db_path)
     if not lease.acquire():
         return None
     result = WriteThroughResult()
     try:
+        if use_defaults:
+            sqlite_store, chroma_store = _default_stores()
         if sqlite_store.has_unknown_running_sync_runs():
             result.rejected = len(items)
             _add_reason(result, "legacy_sync_running")
@@ -208,13 +209,13 @@ def _ingest_under_lease(sqlite_store, chroma_store, items, current):
 
 def _ingest_locked_items(sqlite_store, chroma_store, items, current, result):
     ingestion = FootballIngestionService(sqlite_store, chroma_store)
-    days = int(sqlite_store.retention_days)
-    cutoff = current - days * 86400
     for item in items:
         try:
             existing = sqlite_store.find_existing_item(item)
         except DuplicateIdentityConflict:
             existing = None
+        days = FOOTBALL_NEWS_RETENTION_DAYS if existing and existing.get("source_type") == "legacy_portal" else int(sqlite_store.structured_retention_days)
+        cutoff = current - days * 86400
         if existing and int(existing["fetched_at"]) < cutoff:
             try:
                 old_id = str(existing["chroma_id"])
@@ -353,15 +354,23 @@ def _domain_from_url(url: str) -> str:
     return domain[4:] if domain.startswith("www.") else domain
 
 
+_DEFAULT_STORES = None
+
+
 def _default_stores():
-    from plugins.arteta_football_news import DB_PATH, CHROMA_DB_DIR
+    global _DEFAULT_STORES
     from .storage import FootballNewsSQLiteStore
     from .vector_index import FootballNewsChromaStore
 
-    sqlite_store = FootballNewsSQLiteStore(DB_PATH)
+    db_path, chroma_dir = storage_paths()
+    key = (db_path, chroma_dir, load_settings().retention_days)
+    if _DEFAULT_STORES is not None and _DEFAULT_STORES[0] == key:
+        return _DEFAULT_STORES[1:]
+    sqlite_store = FootballNewsSQLiteStore(db_path)
     sqlite_store.initialize()
-    chroma_store = FootballNewsChromaStore(CHROMA_DB_DIR)
+    chroma_store = FootballNewsChromaStore(chroma_dir)
     chroma_store.initialize()
+    _DEFAULT_STORES = (key, sqlite_store, chroma_store)
     return sqlite_store, chroma_store
 
 

@@ -396,7 +396,7 @@ def test_digest_retry_does_not_recreate_expired_content_when_cleanup_marking_fai
 
     module = load_module()
     service = make_service(module, tmp_path)
-    old_time = NOW - 91 * 86400
+    old_time = NOW - (service.retention_days + 1) * 86400
     old = module.NewsItem("expired digest", "https://example.com/old", "source", "other", "", old_time, old_time).with_hash()
     old_id = service.chroma_store.add_item(old)
     service.sqlite_store.insert_item(old, old_id)
@@ -426,7 +426,7 @@ def test_digest_retry_does_not_recreate_expired_content_when_cleanup_marking_fai
 def test_maintenance_cleans_old_failed_rows_without_restoring_vectors(tmp_path, action):
     module = load_module()
     service = make_service(module, tmp_path)
-    old_time = NOW - 91 * 86400
+    old_time = NOW - (service.retention_days + 1) * 86400
     old = module.NewsItem("legacy expired failure", "https://example.com/old", "source", "other", "", old_time, old_time).with_hash()
     assert service.sqlite_store.insert_pending_item(old, "old-id")
     service.sqlite_store.mark_index_status("old-id", "failed")
@@ -440,7 +440,7 @@ def test_maintenance_cleans_old_failed_rows_without_restoring_vectors(tmp_path, 
 def test_cleanup_vector_failure_keeps_expired_sqlite_for_retry(tmp_path):
     module = load_module()
     service = make_service(module, tmp_path)
-    old_time = NOW - 91 * 86400
+    old_time = NOW - (service.retention_days + 1) * 86400
     old = module.NewsItem(
         "阿森纳旧新闻保留", "https://example.com/old", "新浪体育",
         "premier_league", "历史数据", old_time, old_time,
@@ -514,7 +514,7 @@ def test_mixed_empty_and_valid_portals_succeeds_with_failed_source_audit(tmp_pat
 def test_uninitialized_chroma_keeps_expired_sqlite_rows_for_cleanup_retry(tmp_path, monkeypatch):
     module = load_module()
     service = make_service(module, tmp_path)
-    old_time = NOW - 91 * 86400
+    old_time = NOW - (service.retention_days + 1) * 86400
     old = module.NewsItem("preserved expired record", "https://example.com/expired", "source", "other", "", old_time, old_time).with_hash()
     service.sqlite_store.insert_item(old, "expired-id")
     unavailable = module.FootballNewsChromaStore(chroma_dir=str(tmp_path / "missing"))
@@ -530,7 +530,7 @@ def test_uninitialized_chroma_keeps_expired_sqlite_rows_for_cleanup_retry(tmp_pa
 def test_sqlite_cleanup_failure_keeps_expired_vector_out_of_index_retry(tmp_path):
     module = load_module()
     service = make_service(module, tmp_path)
-    old_time = NOW - 91 * 86400
+    old_time = NOW - (service.retention_days + 1) * 86400
     old = module.NewsItem("preserved expired record", "https://example.com/expired", "source", "other", "", old_time, old_time).with_hash()
     service.sqlite_store.insert_item(old, "expired-id")
     collection = service.chroma_store.collection
@@ -603,7 +603,7 @@ def test_retry_reconciles_partial_vector_persistence_without_duplicate_add(tmp_p
 def test_incomplete_vector_deletion_keeps_recovery_rows(tmp_path):
     module = load_module()
     service = make_service(module, tmp_path)
-    old_time = NOW - 91 * 86400
+    old_time = NOW - (service.retention_days + 1) * 86400
     old = module.NewsItem("preserved expired record", "https://example.com/expired", "source", "other", "", old_time, old_time).with_hash()
     service.sqlite_store.insert_item(old, "expired-id")
     collection = service.chroma_store.collection
@@ -717,7 +717,7 @@ def test_configured_scheduler_reuses_one_service_for_both_jobs():
 def test_maintenance_retries_failed_expired_vector_cleanup(tmp_path, action):
     module = load_module()
     service = make_service(module, tmp_path)
-    old_time = NOW - 91 * 86400
+    old_time = NOW - (service.retention_days + 1) * 86400
     old = module.NewsItem("expired", "https://example.test/old", "source", "other", "", old_time, old_time).with_hash()
     assert service.sqlite_store.insert_item(old, "expired-id")
     collection = service.chroma_store.collection
@@ -742,7 +742,7 @@ def test_maintenance_retries_failed_expired_vector_cleanup(tmp_path, action):
 def test_rediscovery_replaces_expired_duplicate_only_after_confirmed_cleanup(tmp_path, changed_url):
     module = load_module()
     service = make_service(module, tmp_path)
-    assert asyncio.run(service.run_sync(now=NOW - 91 * 86400)).inserted_items == 1
+    assert asyncio.run(service.run_sync(now=NOW - (service.retention_days + 1) * 86400)).inserted_items == 1
     old = service.sqlite_store.list_recent_items(3650, now=NOW)[0]
     assert service.chroma_store.contains_item(old["chroma_id"])
     if changed_url:

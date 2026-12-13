@@ -55,6 +55,7 @@ class FootballNewsSQLiteStore(object):
     def __init__(self, db_path: str, retention_days: Optional[int] = None):
         self.db_path = db_path
         self.retention_days = int(retention_days if retention_days is not None else load_settings().retention_days)
+        self.structured_retention_days = self.retention_days
 
     def initialize(self) -> None:
         parent = os.path.dirname(self.db_path)
@@ -98,7 +99,7 @@ class FootballNewsSQLiteStore(object):
                         str(getattr(hashed, "content_hash", "") or ""),
                         str(getattr(hashed, "canonical_url", "") or getattr(hashed, "url", "") or ""),
                         str(getattr(hashed, "source_domain", "") or ""),
-                        str(getattr(hashed, "source_type", "") or "media"),
+                        str(getattr(hashed, "source_type", "") or "legacy_portal"),
                         str(getattr(hashed, "source_level", "") or "unknown"),
                         str(getattr(hashed, "event_type", "") or "other"),
                         str(getattr(hashed, "competition", "") or ""),
@@ -316,32 +317,32 @@ class FootballNewsSQLiteStore(object):
         finally:
             conn.close()
 
-    def list_expired_chroma_ids(self, days: int, now: Optional[int] = None) -> List[str]:
+    def list_expired_chroma_ids(self, days: int, now: Optional[int] = None, structured_days=None) -> List[str]:
         current = int(now or time.time())
         cutoff = current - int(days) * 86400
         conn = sqlite3.connect(self.db_path)
         try:
             rows = conn.execute(
-                "SELECT chroma_id FROM football_news_items WHERE fetched_at < ? ORDER BY fetched_at ASC",
-                (cutoff,),
+                "SELECT chroma_id FROM football_news_items WHERE fetched_at < CASE WHEN source_type = 'legacy_portal' THEN ? ELSE ? END ORDER BY fetched_at ASC",
+                (cutoff, current - int(structured_days if structured_days is not None else days) * 86400),
             ).fetchall()
             return [row[0] for row in rows]
         finally:
             conn.close()
 
-    def delete_older_than(self, days: int, now: Optional[int] = None, chroma_ids: Optional[List[str]] = None) -> List[str]:
+    def delete_older_than(self, days: int, now: Optional[int] = None, chroma_ids: Optional[List[str]] = None, structured_days=None) -> List[str]:
         current = int(now or time.time())
         cutoff = current - int(days) * 86400
         conn = sqlite3.connect(self.db_path)
         try:
             rows = conn.execute(
-                "SELECT chroma_id FROM football_news_items WHERE fetched_at < ? ORDER BY fetched_at ASC",
-                (cutoff,),
+                "SELECT chroma_id FROM football_news_items WHERE fetched_at < CASE WHEN source_type = 'legacy_portal' THEN ? ELSE ? END ORDER BY fetched_at ASC",
+                (cutoff, current - int(structured_days if structured_days is not None else days) * 86400),
             ).fetchall()
             selected_ids = [row[0] for row in rows if chroma_ids is None or row[0] in chroma_ids]
             conn.executemany(
-                "DELETE FROM football_news_items WHERE chroma_id = ? AND fetched_at < ?",
-                [(chroma_id, cutoff) for chroma_id in selected_ids],
+                "DELETE FROM football_news_items WHERE chroma_id = ? AND fetched_at < CASE WHEN source_type = 'legacy_portal' THEN ? ELSE ? END",
+                [(chroma_id, cutoff, current - int(structured_days if structured_days is not None else days) * 86400) for chroma_id in selected_ids],
             )
             conn.commit()
             return selected_ids

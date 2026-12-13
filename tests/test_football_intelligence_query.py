@@ -9,8 +9,8 @@ from plugins.arteta_football_intelligence.storage import FootballNewsSQLiteStore
 from plugins.arteta_football_intelligence.vector_index import build_item_chroma_id
 
 
-def _store_with_item(tmp_path, fetched_at=1780000000, event_type="injury", source_level="official"):
-    store = FootballNewsSQLiteStore(str(Path(tmp_path) / "news.db"))
+def _store_with_item(tmp_path, fetched_at=1780000000, event_type="injury", source_level="official", source_type="official_site", retention_days=None):
+    store = FootballNewsSQLiteStore(str(Path(tmp_path) / "news.db"), retention_days=retention_days)
     store.initialize()
     item = FootballNewsItem(
         news_id="news-1",
@@ -19,7 +19,7 @@ def _store_with_item(tmp_path, fetched_at=1780000000, event_type="injury", sourc
         canonical_url="https://www.arsenal.com/news/saka-update",
         source_name="Arsenal",
         source_domain="arsenal.com",
-        source_type="official_site",
+        source_type=source_type,
         source_level=source_level,
         event_type=event_type,
         competition="Premier League",
@@ -100,15 +100,12 @@ def test_query_excludes_cleanup_pending_facts_but_preserves_recovery_row(tmp_pat
     assert store.list_items_by_index_status("cleanup_pending")[0]["chroma_id"] == row["chroma_id"]
 
 
-@pytest.mark.parametrize("age_seconds, expected", [
-    (FOOTBALL_NEWS_RETENTION_DAYS * 86400, "fresh"),
-    (FOOTBALL_NEWS_RETENTION_DAYS * 86400 + 1, "miss"),
-])
-def test_query_enforces_retention_even_for_ready_rows_and_wide_requested_window(tmp_path, age_seconds, expected):
+@pytest.mark.parametrize("source_type, retention_days", [("legacy_portal", FOOTBALL_NEWS_RETENTION_DAYS), ("official_site", 120)])
+@pytest.mark.parametrize("beyond_boundary, expected", [(0, "fresh"), (1, "miss")])
+def test_query_enforces_retention_even_for_ready_rows_and_wide_requested_window(tmp_path, source_type, retention_days, beyond_boundary, expected):
     now = 1780000000
-    fetched_at = now - age_seconds
-    store = _store_with_item(tmp_path, fetched_at=fetched_at)
-    store.retention_days = FOOTBALL_NEWS_RETENTION_DAYS
+    fetched_at = now - retention_days * 86400 - beyond_boundary
+    store = _store_with_item(tmp_path, fetched_at=fetched_at, source_type=source_type, retention_days=120)
     before = store.list_recent_items(3650, now=now)
     result = query_current_football_knowledge(
         store,

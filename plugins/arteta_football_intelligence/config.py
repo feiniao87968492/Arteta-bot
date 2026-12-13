@@ -6,6 +6,13 @@ from typing import Dict, List, Mapping, Optional
 
 
 FOOTBALL_NEWS_RETENTION_DAYS = 90
+DEFAULT_DISCOVERY_TIMEOUT_SECONDS = 60.0
+
+
+def storage_paths():
+    root = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+    return (os.environ.get("ARTETA_DB_PATH", os.path.join(root, "arsenal_data.db")),
+            os.environ.get("ARTETA_CHROMA_DIR", os.path.join(root, "chroma_db")))
 
 
 DEFAULT_SOURCE_CONFIG = {

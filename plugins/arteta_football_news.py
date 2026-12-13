@@ -15,7 +15,7 @@ from nonebot_plugin_apscheduler import scheduler
 
 from plugins.arteta_football_intelligence.storage import FootballNewsSQLiteStore as BaseFootballNewsSQLiteStore
 from plugins.arteta_football_intelligence.storage import build_content_hash, normalize_title
-from plugins.arteta_football_intelligence.config import FOOTBALL_NEWS_RETENTION_DAYS
+from plugins.arteta_football_intelligence.config import FOOTBALL_NEWS_RETENTION_DAYS, storage_paths
 from plugins.arteta_football_intelligence.vector_index import (
     FootballNewsChromaStore as BaseFootballNewsChromaStore,
 )
@@ -25,8 +25,7 @@ from plugins.arteta_football_intelligence.sync_service import FootballSyncServic
 logger = logging.getLogger(__name__)
 
 REPO_ROOT = os.path.dirname(os.path.dirname(__file__))
-DB_PATH = os.environ.get("ARTETA_DB_PATH", os.path.join(REPO_ROOT, "arsenal_data.db"))
-CHROMA_DB_DIR = os.environ.get("ARTETA_CHROMA_DIR", os.path.join(REPO_ROOT, "chroma_db"))
+DB_PATH, CHROMA_DB_DIR = storage_paths()
 COLLECTION_NAME = "football_news"
 RETENTION_DAYS = FOOTBALL_NEWS_RETENTION_DAYS
 SEARCH_DEFAULT_DAYS = 14
@@ -426,9 +425,11 @@ async def run_football_maintenance(action: str, user_id: str) -> str:
     result = await service.maintain_index(validated_action)
     if result is None:
         return "足球情报同步或维护正在运行，请稍后重试。"
+    errors = list(result.get("errors", [])) + list(result.get("digest_errors", []))
+    detail = "\n诊断：" + "; ".join(errors[:5]) if errors else ""
     if validated_action == "retry":
-        return "足球新闻索引重试完成：尝试 {attempted}，修复 {repaired}，失败 {failed}".format(**result)
-    return "足球新闻索引重建完成：尝试 {attempted}，重建 {rebuilt}，失败 {failed}".format(**result)
+        return "足球新闻索引重试完成：尝试 {attempted}，修复 {repaired}，失败 {failed}".format(**result) + detail
+    return "足球新闻索引重建完成：尝试 {attempted}，重建 {rebuilt}，失败 {failed}".format(**result) + detail
 
 
 async def retry_football_news_index(user_id: str = "") -> str:

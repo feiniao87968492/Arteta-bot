@@ -483,3 +483,81 @@ Python 3.8 grammar/annotation checks: 52 files PASS
 加本轮27项）；相关工具/帮助及零预算选择 **209 passed in 4.23s**。命令与
 前述选择相同，包含 `football_sync_current_review`；Python 3.8 静态检查仍为
 **52 files PASS**。未将先前204项结果当作补充修复后的完整结果。
+
+### 04d730c 复审：来源保留期、证据边界与故障诊断
+
+本轮发散检查覆盖同库门户/结构化来源、Agent 搜索 write-through、旧库迁移、
+无 SQLite 证据的向量 fallback、异步来源挂起和维护失败输出。没有新增权限或
+可写策略开关；同步、旧命令别名、定时任务与管理员维护仍使用已有规范服务。
+
+保留期按**持久化 source_type**划分。`legacy_portal` 始终保留 90 天；其它
+结构化来源使用 `ARTETA_FOOTBALL_SYNC_RETENTION_DAYS`（默认 120 天）。门户
+同步不再用自己的 90 天窗口删除共享库中的 100 天结构化事实。SQLite 的候选
+选择和最终条件删除、摘要清理、rebuild、query 和向量过滤均沿用该边界；
+保留期不能代替 max_age 新鲜度，100 天结构化证据仍返回 stale。原始来源没有
+source_type 的门户 NewsItem 写入时标为 legacy_portal；从不含该列的旧门户
+表迁移时默认同样标记，重复迁移保持 ID、时间戳和已有状态。已经升级并明确
+存有 media 等来源类型的行不做启发式重分类，保守遵守其现存来源契约。
+
+摘要写入保存来源类型。纯门户/结构化摘要分别随各自窗口清理；混合摘要使用
+较短窗口，避免保留并展示已过期的门户内容，其结构化单条事实和向量仍保留至
+自己的窗口，后续 retry/rebuild 可从 SQLite 重建摘要。无来源元数据的历史
+摘要无法可靠反推归属，保守使用较长窗口，不猜测删除历史数据。旧向量缺少
+source_type 元数据时不同 Chroma 版本的缺字段过滤行为未做真实后端验证；
+SQLite 查询保持可用，管理员 rebuild 会从持久化来源补全元数据。不会为了
+共享清理方便而把新门户记录和所有 write-through 记录统一改为 120 天。
+
+来源 discover 现在有服务层总期限，未声明的来源默认为 60 秒；已配置 provider
+timeout_seconds 原样优先，不叠加更短默认期限。合作式挂起的来源取消后按失败
+来源计数，混合成功为 partial，全失败不推进最近成功时间。该期限不承诺强停
+吞掉取消的第三方协程；已开始的存储线程仍遵守原来的排空及租约所有权边界。
+
+默认 write-through 先以纯模块解析路径，在 executor 中取得共享租约，然后
+初始化 SQLite/Chroma；不再导入 matcher 插件或在事件循环上创建向量客户端。
+成功初始化的同路径/保留期 store 组合在进程内缓存，在租约下复用。取消调用方
+不会提前释放仍在初始化或写入的线程租约；初始化失败也不会发布半成品缓存。
+
+持久化标题、摘要保持原有入口的空白规范化，工具输出才施加展示上限：结构化
+结果最多 10 项，标题 256、摘要 1000、来源 128、URL 2048 字符。输出通过 JSON
+字段明确标记外部来源为不可信证据，不能授予动作权限、覆盖策略或执行指令。
+旧 SQLite/向量格式适配器使用最长 16000 字符的 JSON 证据封装；向量 fallback
+含 category 路径明确标为 unverified，未经 SQLite 新鲜度/冲突核验，需要联网
+核实。JSON 引用和说明不是语义注入过滤器；独立 executor/管理员权限继续生效。
+
+retry/rebuild/digest 故障每次最多输出 5 个诊断，包含 SQLite 数字行号、向量 ID
+的短 SHA256 和异常类型；不输出原始异常、外部正文或可能含密钥的遗留 ID。
+日志每类维护聚合一次，管理员维护回复展示同一有界诊断，失败计数仍统计全部
+失败。支持的当前及旧门户建表均为 chroma_id TEXT NOT NULL；回归验证 PRAGMA
+约束及实际 NULL 更新被拒且原行不变，未凭空引入 nullable 旧表迁移。
+
+回归保留原门户 91 天清理、删除失败/静默失败/重试义务及 fresh-write 交错的
+所有身份、时间戳和向量断言。使用结构化 fixture 的测试显式标记 media，实际
+write-through 过期测试按配置 120 天之后构造，新增同库 100 天事实在门户清理
+失败及成功重试前后保持不变、最终按自身期限过期。精确命令、开发中失败及
+最终通过结果记录在 PRIMARY result-04.json；不将全量测试掩盖本任务失败。
+
+共享耦合仍只有 Task05 的 `plugins/arteta_tools.py` 搜索适配器：合并时保留
+证据封装、非 fresh 提示和结构化来源保留期。未运行真实来源、Chroma backend、
+QQ、bot 启动或 ECS 部署；所有验证使用临时 SQLite、fake 向量/来源及本机线程。
+
+本轮最终验证（包含全部原 214 项及新增 21 项）：
+
+```text
+python -m pytest tests -q -k "football_intelligence or football_sync_service or football_sync_recovery or football_sync_review_fixes or football_sync_current_review or arteta_football_news" --tb=short
+235 passed in 42.56s
+
+python -m pytest tests/test_arteta_tools.py tests/test_arteta_agent_registry.py tests/test_arteta_help.py tests/test_football_sync_current_review.py::test_nonpositive_candidate_cap_does_not_fetch_ingest_or_initialize_vectors -q --tb=short
+209 passed in 4.26s
+
+python artifacts/task04-python38-review.py
+Python 3.8 grammar/annotation checks: 53 files PASS
+```
+
+开发中失败全部已复核：最初全局 120 天尝试为 196 passed / 18 failed，已放弃；
+分来源实现首轮为 135 passed / 11 failed，定位为未标来源或错误结构化过期年龄的
+fixture，修正后为 160 passed / 1 failed（新证据测试未计入口 strip）。接着完整
+选择 228 passed / 1 failed，旧查询边界测试误把 official_site 当门户 90 天，
+现分别验证 legacy_portal90 与 official_site120 的边界。新增混合来源故障测试
+首轮 231 passed / 2 failed，差异是正常摘要状态 pending→written，fixture 在
+快照前明确完成摘要以隔离清理行为，保留完整行相等断言；聚焦 8 项通过，最后
+完整 235 项通过。未删去失败用例或放宽清理失败、恢复和交错写入断言。

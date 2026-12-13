@@ -2,10 +2,11 @@ import json
 import time
 from typing import List
 
-from .config import load_settings
+from .config import FOOTBALL_NEWS_RETENTION_DAYS, load_settings
 from .freshness_policy import max_age_for_event_type
 from .models import FootballKnowledgeQuery, FootballKnowledgeResult, FootballNewsItem
 from .source_ranking import compare_source_level
+from .evidence import EVIDENCE_NOTICE
 
 
 QUERY_STATUSES = {"fresh", "stale", "miss", "conflict", "unavailable"}
@@ -21,7 +22,10 @@ def query_current_football_knowledge(
     retention_days = getattr(sqlite_store, "retention_days", None)
     if retention_days is None:
         retention_days = load_settings().retention_days
-    rows = sqlite_store.list_recent_items(days=int(retention_days), now=current)
+    structured_days = getattr(sqlite_store, "structured_retention_days", retention_days)
+    rows = sqlite_store.list_recent_items(days=max(FOOTBALL_NEWS_RETENTION_DAYS, int(structured_days)), now=current)
+    rows = [row for row in rows if int(row.get("fetched_at") or 0) >= current - (
+        FOOTBALL_NEWS_RETENTION_DAYS if row.get("source_type") == "legacy_portal" else int(structured_days)) * 86400]
     candidates = [_row_to_item(row) for row in rows if row.get("index_status") != "cleanup_pending"]
     candidates = [_item for _item in candidates if _matches_query(_item, query)]
     if not candidates:
@@ -86,13 +90,14 @@ def query_current_football_knowledge(
 
 def result_to_json(result: FootballKnowledgeResult) -> str:
     return json.dumps({
+        "evidence_contract": {"trust": "untrusted_external_data", "notice": EVIDENCE_NOTICE},
         "status": result.status,
         "last_synced_at": result.last_synced_at,
         "newest_item_at": result.newest_item_at,
         "requires_web_refresh": result.requires_web_refresh,
         "reason_codes": list(result.reason_codes or []),
         "conflicts": list(result.conflicts or []),
-        "items": [_item_to_dict(item) for item in result.items],
+        "items": [_item_to_dict(item) for item in result.items[:10]],
     }, ensure_ascii=False)
 
 
@@ -176,12 +181,12 @@ def _json_list(value) -> List[str]:
 
 def _item_to_dict(item: FootballNewsItem) -> dict:
     return {
-        "title": item.title,
-        "summary": item.summary,
-        "source_name": item.source_name,
+        "title": item.title[:256],
+        "summary": item.summary[:1000],
+        "source_name": item.source_name[:128],
         "source_level": item.source_level,
         "published_at": item.published_at,
         "last_verified_at": item.last_verified_at,
         "status": item.status,
-        "url": item.canonical_url,
+        "url": item.canonical_url[:2048],
     }

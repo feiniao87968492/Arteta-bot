@@ -455,6 +455,7 @@ async def _search_football_news(query: str, category=None, days: int = 14) -> st
         from plugins.arteta_football_intelligence.vector_index import FootballNewsChromaStore
         from plugins.arteta_football_intelligence.models import FootballKnowledgeQuery
         from plugins.arteta_football_intelligence.query import query_current_football_knowledge
+        from plugins.arteta_football_intelligence.evidence import wrap_evidence
         try:
             safe_days = int(days)
         except (TypeError, ValueError):
@@ -482,7 +483,7 @@ async def _search_football_news(query: str, category=None, days: int = 14) -> st
                     item.summary[:180],
                     item.canonical_url,
                 ))
-            return "\n".join(lines)
+            return wrap_evidence("\n".join(lines), verification=result.status)
         store = FootballNewsChromaStore(CHROMA_DB_DIR)
         store.initialize()
         return store.search(query=query, category=category_value, days=safe_days)

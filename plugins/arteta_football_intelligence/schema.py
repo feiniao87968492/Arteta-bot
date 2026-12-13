@@ -8,7 +8,7 @@ MIGRATION_VERSION = "football_intelligence_v1"
 FOOTBALL_NEWS_NEW_COLUMNS = [
     ("canonical_url", "TEXT DEFAULT ''"),
     ("source_domain", "TEXT DEFAULT ''"),
-    ("source_type", "TEXT DEFAULT 'media'"),
+    ("source_type", "TEXT DEFAULT 'legacy_portal'"),
     ("source_level", "TEXT DEFAULT 'unknown'"),
     ("event_type", "TEXT DEFAULT 'other'"),
     ("competition", "TEXT DEFAULT ''"),

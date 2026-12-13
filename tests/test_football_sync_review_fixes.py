@@ -222,6 +222,7 @@ def test_structured_retention_matches_sqlite_and_chroma_without_changing_freshne
     chroma = FootballNewsChromaStore("unused", collection=FakeFootballNewsCollection(), retention_days=days)
     timestamp = NOW - (days - 1) * 86400
     item = news_item(module, "Arsenal retained story", timestamp)
+    item.source_type = "media"
     assert store.insert_item(item, chroma.add_item(item))
     query = FootballKnowledgeQuery(query="Arsenal retained story", max_age_seconds=3600)
     before = store.list_recent_items(3650, now=NOW)
@@ -251,6 +252,7 @@ def test_actual_agent_knowledge_tool_uses_structured_retention_and_stale_status(
     store = FootballNewsSQLiteStore(str(tmp_path / "agent.db"))
     store.initialize()
     item = news_item(module, "Arsenal retained story", NOW - 100 * 86400)
+    item.source_type = "media"
     assert store.insert_item(item, "retained-item")
     monkeypatch.setitem(sys.modules, "plugins.arteta_football_news", SimpleNamespace(DB_PATH=store.db_path))
     ctx = ToolContext(bot=None, event=None, user_id="reader", group_id="group")
@@ -271,6 +273,7 @@ def test_actual_legacy_search_adapter_reads_retained_structured_facts(tmp_path, 
     store = FootballNewsSQLiteStore(str(tmp_path / "search.db"))
     store.initialize()
     item = news_item(module, "Arsenal retained story", NOW - 100 * 86400)
+    item.source_type = "media"
     chroma = FootballNewsChromaStore("unused", collection=FakeFootballNewsCollection())
     chroma.add_item(item)
     if backend == "sqlite":
@@ -293,7 +296,7 @@ def test_write_through_waits_for_actual_cleanup_interleaving_then_stores_fresh_o
     observation = source_result()
     context = {"is_football": True, "is_group": True, "query": "Saka injury"}
     candidate = _candidate_from_source("web_search", observation.metadata["sources"][0], context)
-    old = candidate_to_item(candidate, load_source_config(""), load_entity_catalog(""), NOW - 91 * 86400)
+    old = candidate_to_item(candidate, load_source_config(""), load_entity_catalog(""), NOW - (service.structured_retention_days + 1) * 86400)
     old_id = chroma.add_item(old)
     assert store.insert_item(old, old_id)
     marked, resume = threading.Event(), threading.Event()
@@ -333,7 +336,7 @@ def test_write_through_before_sync_replaces_only_confirmed_expired_duplicate(tmp
     observation = source_result()
     context = {"is_football": True, "is_group": True, "query": "Saka injury"}
     options = dict(sqlite_store=service.sqlite_store, chroma_store=service.chroma_store)
-    assert asyncio.run(ingest_tool_observation("web_search", observation, context, now=NOW - 91 * 86400, **options)).accepted == 1
+    assert asyncio.run(ingest_tool_observation("web_search", observation, context, now=NOW - (service.structured_retention_days + 1) * 86400, **options)).accepted == 1
     old_id = service.sqlite_store.list_recent_items(3650, now=NOW)[0]["chroma_id"]
     result = asyncio.run(ingest_tool_observation("web_search", observation, context, now=NOW, **options))
     assert result.accepted == 1 and result.rejected == 0
@@ -348,7 +351,7 @@ def test_write_through_failed_expired_cleanup_keeps_recovery_row_and_reports_rej
     observation = source_result()
     context = {"is_football": True, "is_group": True}
     options = dict(sqlite_store=service.sqlite_store, chroma_store=service.chroma_store)
-    assert asyncio.run(ingest_tool_observation("web_search", observation, context, now=NOW - 91 * 86400, **options)).accepted == 1
+    assert asyncio.run(ingest_tool_observation("web_search", observation, context, now=NOW - (service.structured_retention_days + 1) * 86400, **options)).accepted == 1
     before = service.sqlite_store.list_recent_items(3650, now=NOW)[0]
 
     def cannot_delete(ids):
