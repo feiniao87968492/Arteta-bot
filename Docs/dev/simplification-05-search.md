@@ -93,3 +93,95 @@ tests are updated to assert the canonical adapter and current tool names.
 All tests use fakes or temporary databases; no production deployment or live
 QQ action is involved. Python 3.8 compatibility is checked through `ast.parse`
 with `feature_version=(3, 8)`.
+
+## Review fixes (2026-12-13)
+
+The review divergence check covered the legacy dispatcher, QQ rollback caller,
+Dashboard caller, direct handlers, disabled/unavailable required plans, strict
+provider preferences, IDN result matching and negative-test observability.
+
+Legacy `execute_tool_call` now normalizes retired search names into canonical
+calls and uses the shared executor, including shared schema validation and the
+expanded group tool policy. `run_tool_loop(messages, ctx=None)` accepts the real
+request context and propagates it to dispatch. QQ passes its existing context;
+Dashboard passes its actual cleaned group/user scope with no Bot/event,
+`is_admin=False`, and `public_information_only=True`. Contextless integrations
+remain public-only. Required-current-fact delegation keeps that public-only
+boundary while preserving actual scope and other capability flags. No new
+privileged context, policy rows, credentials or backend is introduced.
+The importable `_search_news` and football `search_news` adapters share that
+guarded dispatch path and keep their optional/explicit context compatibility.
+
+The direct `web_search` handler also validates the complete shared argument
+schema before backend dispatch. This protects callers outside the registry from
+oversized raw queries, invalid source/freshness, bad result limits and invalid
+types. Nonempty domains that normalize to empty (dots or whitespace) are rejected.
+Result hostnames use the same IDNA/public-host normalization as requested domains
+before exact/subdomain comparison; valid Unicode and punycode results match while
+lookalike suffixes and private hosts remain rejected. Result URLs and source
+metadata retain the original evidence links.
+
+The pure `routing/search_sources.py` helper is shared by handler auto selection
+and required planning. It recognizes English requests such as “search X” or
+“on X”, bare X/Twitter links, Chinese social-source requests and legitimate
+subdomains without interpreting an arbitrary letter x as Twitter. Explicit X
+constraints take precedence over transfer/injury/breaking-news defaults.
+`source=x/grok` and domain-constrained plans cannot be rewritten into the generic
+`verify_recent_claim` pipeline by a preferred-tool policy. Non-strict current
+facts still honor the verifier preference. Explicit X plans do not let a generic
+local knowledge hit satisfy the social-source request.
+
+Unavailable planning no longer fabricates a disabled `web_search` call. When
+required verification cannot be planned or no required verification call remains
+available, the service returns the existing current-information-unavailable
+response before a model/backend call. Registered-but-disabled tool specs also
+count as unavailable during planning. Existing TTL consumption and the shared
+runtime guard for failed verification remain intact.
+
+Sourcery's request to restore DuckDuckGo specifically for `search_news(q)` does
+not apply to the authorized adapter consolidation: that would recreate the
+duplicate backend the task explicitly removes. AGENTS.md and CLAUDE.md factual
+tool inventories now describe canonical search and unregistered adapters;
+workflow, Python compatibility, permissions and deployment instructions are
+preserved. The compatibility adapter delegates to source=football, while the
+Grok adapter explicitly delegates to source=grok.
+
+New `tests/test_arteta_search_review.py` verifies real group/user dispatch,
+retired-name blocks across all legacy search names until original expiry,
+argument rejection before backend access, scope-preserving public delegation,
+effectful override denial even with an admin flag, IDN evidence links, strict
+X/subdomain routing, arbitrary-x negatives, source constraints under verifier
+preferences, and no-model/no-backend required-verification failures. Existing
+negative tests now record and assert forbidden calls instead of raising an
+AssertionError that the handler could swallow. Adapter and route-fallback tests
+assert the exact source. Historical properties now permit an explicit fail-closed
+plan when only a generic verifier exists for a strict route, and verify adapter
+delegation with unchanged context and observation content.
+
+Validation on final runtime/test source:
+
+```text
+Original 370-test selection plus search_review additions and strengthened cases:
+430 passed in 12.17s
+
+search_review + Dashboard bot chat + reply optimization + chat commands:
+169 passed in 7.49s
+
+Search-surface and focused historical-property selection:
+53 passed in 8.39s
+
+Offline agent_registry registry_has_tools / phase2_read_tools / web_access_offline:
+3 passed, 0 failed/skipped/manual_required
+artifacts/task05-review-verifier/20261213-145037/report.json
+```
+
+All tests use isolated data and fake backends. No production deployment, live
+search/QQ actions or runtime-data migration is performed. The only Dashboard
+change passes scope/public-only context; renderer behavior is untouched. Task07
+must preserve this scope and its stricter capability flags when replacing the
+Dashboard/chat path. Task09 must preserve the QQ rollback caller's context along
+with its activation/send guards. Task06 must still preserve disabled-name
+expansion and original policy TTLs. The small shared `service.py` change is the
+required-plan fail-closed guard and enabled/permission availability check.
+Final SHA, exact commands, AST validation and pending review state are recorded
+in the ignored coordinator `result-05.json` artifact.

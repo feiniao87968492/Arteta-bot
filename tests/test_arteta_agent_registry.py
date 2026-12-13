@@ -3038,7 +3038,7 @@ def test_agent_loop_routes_recent_news_to_available_verifier(monkeypatch):
     monkeypatch.setattr(planner, "call_llm_with_tools", fake_call)
 
     result = asyncio.run(planner.run_agent_loop(
-        [{"role": "user", "content": "查一下 2026 年阿森纳最新转会新闻"}],
+        [{"role": "user", "content": "塔子你了解西班牙和比利时最近的一场比赛吗"}],
         make_context(extra={"agent_trace": trace}),
         "model",
         "key",
@@ -3190,7 +3190,7 @@ def test_agent_loop_uses_behavior_policy_route_for_public_current_questions(tmp_
     monkeypatch.setattr(planner, "call_llm_with_tools", fake_call)
 
     result = asyncio.run(planner.run_agent_loop(
-        [{"role": "user", "content": "塔子阿森纳最近转会情况怎么样"}],
+        [{"role": "user", "content": "塔子你了解西班牙和比利时最近的一场比赛吗"}],
         make_context(group_id="group-1", extra={"agent_trace": trace}),
         "model",
         "key",
@@ -3216,8 +3216,10 @@ def test_agent_loop_falls_back_to_grok_when_route_policy_tool_is_unavailable(tmp
     )
     clear_registry()
     trace = new_trace("agent_registry")
+    sources = []
 
     async def grok_handler(ctx: ToolContext, query: str, freshness: str = "recent", max_results: int = 5, source: str = "auto"):
+        sources.append(source)
         return "[grok]\nFallback Grok route: {0}".format(query)
 
     register_tool(ToolSpec(
@@ -3245,6 +3247,7 @@ def test_agent_loop_falls_back_to_grok_when_route_policy_tool_is_unavailable(tmp
 
     assert result.startswith("[grok]")
     assert trace["tools"][0]["name"] == "web_search"
+    assert sources == ["grok"]
 
 
 def test_agent_loop_does_not_force_web_for_group_local_recent_context(monkeypatch):
@@ -3336,7 +3339,7 @@ def test_agent_loop_does_not_force_web_for_casual_future_or_current_words():
         assert all(call.name not in ("grok_search", "verify_recent_claim", "web_search") for call in plan.required_tools)
 
 
-def test_agent_loop_continues_answering_when_forced_web_verification_is_unavailable(monkeypatch):
+def test_agent_loop_fails_closed_when_only_generic_verifier_exists_for_strict_search(monkeypatch):
     from plugins.arteta_agent import planner
     from plugins.arteta_agent.trace import new_trace
 
@@ -3377,10 +3380,9 @@ def test_agent_loop_continues_answering_when_forced_web_verification_is_unavaila
         max_rounds=2,
     ))
 
-    assert result.startswith("我没核到可靠来源")
-    assert len(calls) == 1
-    assert trace["tools"][0]["name"] == "verify_recent_claim"
-    assert trace["tools"][0]["status"] == "ok"
+    assert result == "这次实时数据没取到，比分和近况先不乱报。"
+    assert calls == []
+    assert trace.get("tools", []) == []
 
 
 def test_planner_no_longer_defines_unavailable_web_fallback_helper():

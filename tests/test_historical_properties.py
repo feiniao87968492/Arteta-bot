@@ -85,13 +85,17 @@ def test_bing_redirect_cannot_introduce_private_result(address):
     question=st.sampled_from(["萨卡怎么没上", "阿森纳下一场踢谁", "阿森纳想买谁", "阿森纳最近一场比分"]),
     available=st.sets(st.sampled_from(["web_search", "verify_recent_claim"]), min_size=1),
 )
-def test_current_football_fact_always_has_available_verification(question, available):
+def test_current_football_fact_has_available_verification_or_fails_closed(question, available):
     ctx = ToolContext(bot=None, event=None, user_id="u", group_id="g", raw_message=question)
     route = route_message([{"role": "user", "content": question}], ctx)
     plan = build_plan(route, ctx, is_tool_available=lambda name: name in available)
     assert plan.constraints.get("current_information_required") is True
-    assert plan.required_tools
-    assert all(tool.name in available for tool in plan.required_tools)
+    if plan.required_tools:
+        assert all(tool.name in available for tool in plan.required_tools)
+    else:
+        assert plan.constraints["required_current_information_unavailable"] is True
+        assert "web_search" not in available
+        assert any(call.arguments.get("source") in {"grok", "x"} for call in route.required_tools)
 
 
 @given(home=st.integers(0, 20), away=st.integers(0, 20))
@@ -522,20 +526,21 @@ def test_weekly_color_markers_are_balanced_on_each_line(parts):
 
 @given(text=st.text(), timeout=st.booleans(), enabled=st.booleans())
 def test_legacy_news_search_enforces_timeout_and_handles_unavailable_sources(text, timeout, enabled):
-    from plugins.arteta_agent.result import ToolResult
-
     calls = []
-    status = "timeout" if timeout else "ok"
     content = "[搜索超时]" if timeout else "• title：body https://public.example/news"
+    ctx = ToolContext(bot=None, event=None, user_id="actual-user", group_id="actual-group")
 
-    async def canonical(ctx, query, source):
-        calls.append((query, source))
-        return ToolResult(name="web_search", permission="safe_read", status=status, content=content)
+    async def guarded_dispatch(call, ctx=None):
+        arguments = json.loads(call["function"]["arguments"])
+        calls.append((call["function"]["name"], arguments, ctx))
+        return content
 
-    namespace = selected_functions("plugins/arteta_tools.py", ["_search_news"], {"HAS_WEB_SEARCH": enabled})
-    with patch.dict(sys.modules, {"plugins.arteta_agent.tools.web.handlers": SimpleNamespace(web_search=canonical)}):
-        result = asyncio.run(namespace["_search_news"](text))
-    assert calls == [(text, "football")]
+    namespace = selected_functions("plugins/arteta_tools.py", ["_search_news"], {
+        "HAS_WEB_SEARCH": enabled, "json": json, "execute_tool_call": guarded_dispatch,
+    })
+    result = asyncio.run(namespace["_search_news"](text, ctx=ctx))
+    assert result == content
+    assert calls == [("search_news", {"q": text}, ctx)]
     assert result == content
 
 

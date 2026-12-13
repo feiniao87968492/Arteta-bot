@@ -3,6 +3,7 @@ from .. import behavior_policy
 from plugins.arteta_football_intelligence.config import load_settings
 from ..routing.models import PlannedToolCall
 from ..routing.models import RouteDecision
+from ..routing.search_sources import requests_x_source
 from ..tool_policy import expand_disabled_tools
 from .models import AgentPlan
 
@@ -77,10 +78,14 @@ def build_public_current_fact_planned_call(
         reason="verify current public football fact",
         forced=True,
     )
+    if requests_x_source(seed.arguments.get("query") or seed.arguments.get("claim"), seed.arguments.get("domain")):
+        seed.arguments["source"] = "x"
     group_id = str(getattr(ctx, "group_id", "") or "")
     legacy_preference = behavior_policy.get_group_policy(group_id, "route.public_current_fact.preferred_tool")
     if legacy_preference.get("value") == "grok_search" and seed.arguments.get("source") != "x":
         seed.arguments["source"] = "grok"
+    if seed.arguments.get("source") in {"grok", "x"} or seed.arguments.get("domain"):
+        candidates = ["web_search"]
     for tool_name in candidates:
         if tool_name in disabled or not available(tool_name):
             continue
@@ -181,9 +186,11 @@ def _rewrite_public_current_fact_tools(
                 disabled_tools=disabled_tools,
                 is_tool_available=is_tool_available,
             )
-            if use_knowledge_first:
+            if fallback is None:
+                continue
+            if use_knowledge_first and fallback.arguments.get("source") != "x":
                 rewritten.append(_local_football_knowledge_call(decision, planned.arguments))
-            rewritten.append(fallback or PlannedToolCall("web_search", planned_args, planned.reason, planned.forced))
+            rewritten.append(fallback)
         else:
             rewritten.append(planned)
     return rewritten
@@ -236,6 +243,15 @@ def build_plan(
         is_tool_available=is_tool_available,
     )
     if constraints.get("current_information_required"):
+        requested_public_search = any(
+            planned.name in set(PUBLIC_CURRENT_FACT_TOOLS) | LEGACY_SEARCH_TOOLS
+            for planned in decision.required_tools or []
+        )
+        constraints["required_current_information_unavailable"] = bool(
+            requested_public_search and not any(
+                planned.name in PUBLIC_CURRENT_FACT_TOOLS for planned in required_tools
+            )
+        )
         constraints["required_current_information_tool_names"] = [
             planned.name for planned in required_tools if planned.name in CURRENT_INFORMATION_TOOLS
         ]

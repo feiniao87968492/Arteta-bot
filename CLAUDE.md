@@ -13,7 +13,7 @@ arteta_bot/
 │
 ├── plugins/               # 所有功能插件（核心代码）
 │   ├── arteta_chat.py     # AI 对话核心 + 好感度 + 渲染路由
-│   ├── arteta_tools.py    # Function Calling 工具 (8个)
+│   ├── arteta_tools.py    # Function Calling 工具兼容入口
 │   ├── arteta_memory.py   # ChromaDB 向量记忆
 │   ├── arteta_vision.py   # 纯 vision API 调用层（不依赖 NoneBot，dashboard 共用）
 │   ├── arteta_mute.py     # 塔闭嘴/塔说话 群静音开关
@@ -73,10 +73,14 @@ arteta_bot/
 | get_arsenal_result | 比赛结果/比分 | football-data.org |
 | get_pl_table | 积分榜/排名 | football-data.org |
 | get_arsenal_injuries | 伤病名单 | football-data.org |
-| search_news(q) | 新闻/转会 | DuckDuckGo |
+| web_search(query, source, domain) | 统一网页/足球/X 搜索 | 现有内部搜索后端；source=x/grok 严格限定来源 |
 | get_football_knowledge(topic) | 战术/知识 | knowledge_base/ |
 | get_group_members(group_id) | 群成员列表 | SQLite |
 | get_member_relations(group_id, user_id) | 成员关系 | SQLite |
+
+`search_news(q)` 与 `grok_search` 仅保留未注册兼容适配，分别委托统一搜索的 football/grok 来源；
+`search_football_news` 是未注册的本地 category/days 兼容入口。旧工具禁用策略仍约束替代入口，
+不再向 Agent 或旧 Function Calling 广告这些重复搜索工具。
 
 ### 数据库
 

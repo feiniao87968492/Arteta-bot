@@ -6,12 +6,14 @@ import json
 import sqlite3
 import time
 from datetime import datetime
+from dataclasses import replace
 
 from typing import List
 from plugins.arteta_knowledge import query_knowledge
 from plugins.arteta_model_gateway import get_model_gateway
 from plugins.arteta_agent.response.contract import append_reply_contract, chat_temperature, effective_temperature
 from plugins.arteta_agent.tools.web.schema import SEARCH_PARAMETERS
+from plugins.arteta_agent.context import ToolContext
 
 DB_PATH = __import__("os").environ.get("ARTETA_DB_PATH", "arsenal_data.db")
 
@@ -226,9 +228,40 @@ async def call_deepseek_tool(messages: List[dict]) -> List[dict]:
         return result_messages
 
 
-async def execute_tool_call(tc: dict) -> str:
+def _legacy_context(ctx=None):
+    if ctx is not None:
+        return ctx
+    return ToolContext(
+        bot=None, event=None, user_id="", group_id="", is_group=False,
+        extra={"public_information_only": True},
+    )
+
+
+async def execute_tool_call(tc: dict, ctx=None) -> str:
     """执行单个 tool call，返回结果字符串"""
     name = tc["function"]["name"]
+    if name in {"web_search", "search_news", "grok_search"}:
+        from plugins.arteta_agent.executor import execute_tool_call_result
+        from plugins.arteta_agent.tools.web.registration import register_tools
+
+        register_tools()
+        canonical = dict(tc)
+        function = dict(tc["function"])
+        if name != "web_search":
+            try:
+                arguments = json.loads(function["arguments"])
+                if not isinstance(arguments, dict):
+                    raise ValueError("arguments must be an object")
+            except (TypeError, ValueError):
+                return "[InvalidArguments] Search arguments must be a JSON object."
+            if name == "search_news":
+                arguments["query"] = arguments.pop("q", arguments.get("query", ""))
+            arguments["source"] = "football" if name == "search_news" else "grok"
+            function["arguments"] = json.dumps(arguments, ensure_ascii=False)
+        function["name"] = "web_search"
+        canonical["function"] = function
+        result = await execute_tool_call_result(canonical, _legacy_context(ctx))
+        return result.content
     try:
         args = json.loads(tc["function"]["arguments"])
     except json.JSONDecodeError:
@@ -240,14 +273,6 @@ async def execute_tool_call(tc: dict) -> str:
         return await _get_pl_table()
     elif name == "get_arsenal_injuries":
         return await _get_arsenal_injuries()
-    elif name == "search_news":
-        return await _search_news(args.get("q", ""))
-    elif name == "web_search":
-        from plugins.arteta_agent.tools.web.handlers import web_search
-        from plugins.arteta_agent.context import ToolContext
-
-        result = await web_search(ToolContext(bot=None, event=None, user_id="", group_id="", is_group=False), **args)
-        return result.content
     elif name == "get_football_knowledge":
         return query_knowledge(args.get("topic", ""), max_chars=3000)
     elif name == "get_group_members":
@@ -258,25 +283,25 @@ async def execute_tool_call(tc: dict) -> str:
         return f"未知工具: {name}"
 
 
-async def run_tool_loop(user_messages: List[dict]) -> str:
+async def run_tool_loop(user_messages: List[dict], ctx=None) -> str:
     """完整的 function calling 循环：
     1. 发送消息 + tools
     2. 如果返回 tool_calls，执行工具
     3. 把结果送回给 LLM
     4. 重复直到 LLM 返回自然语言回复
     """
-    from plugins.arteta_agent.context import ToolContext
     from plugins.arteta_agent.routing.heuristic_router import route_message
 
-    ctx = ToolContext(bot=None, event=None, user_id="", group_id="", is_group=False, extra={"public_information_only": True})
+    ctx = _legacy_context(ctx)
     decision = route_message(user_messages, ctx)
     if decision.constraints.get("current_information_required"):
         from plugins.arteta_agent.planner import run_agent_loop
         from plugins.arteta_agent.tools import register_all_tools
 
         register_all_tools()
+        public_ctx = replace(ctx, extra=dict(ctx.extra or {}, public_information_only=True))
         return await run_agent_loop(
-            user_messages, ctx, DEEPSEEK_MODEL, DEEPSEEK_API_KEY,
+            user_messages, public_ctx, DEEPSEEK_MODEL, DEEPSEEK_API_KEY,
             api_url=DEEPSEEK_API_URL,
             temperature=effective_temperature(ctx.group_id, DEEPSEEK_TEMPERATURE),
         )
@@ -308,7 +333,7 @@ async def run_tool_loop(user_messages: List[dict]) -> str:
 
         # 执行所有 tool call
         for tc in last["tool_calls"]:
-            result = await execute_tool_call(tc)
+            result = await execute_tool_call(tc, ctx=ctx)
             print(f"[Tool] {tc['function']['name']} -> {result[:100]}...")
             messages.append({
                 "role": "tool",
@@ -413,12 +438,11 @@ async def _get_arsenal_injuries() -> str:
         return f"[搜索失败]"
 
 
-async def _search_news(q: str) -> str:
+async def _search_news(q: str, ctx=None) -> str:
     """Unadvertised adapter for callers using the old football search name."""
-    from plugins.arteta_agent.tools.web.handlers import web_search
-    from plugins.arteta_agent.context import ToolContext
-
-    return (await web_search(ToolContext(bot=None, event=None, user_id="", group_id="", is_group=False), query=q, source="football")).content
+    return await execute_tool_call({
+        "function": {"name": "search_news", "arguments": json.dumps({"q": q})},
+    }, ctx=ctx)
 
 
 async def _search_football_news(query: str, category=None, days: int = 14) -> str:

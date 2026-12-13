@@ -1769,7 +1769,7 @@ def agent_loop_allows_llm_to_choose_web_verification_tool(ctx: RunContext) -> Ca
     try:
         planner.call_llm_with_tools = fake_call
         result = asyncio.run(planner.run_agent_loop(
-            [{"role": "user", "content": "查一下 2026 年阿森纳最新转会新闻"}],
+            [{"role": "user", "content": "请用网页工具核验我接下来提供的公开说法"}],
             tool_ctx,
             "model",
             "key",

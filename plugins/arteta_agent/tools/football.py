@@ -21,9 +21,7 @@ async def get_arsenal_injuries(ctx: ToolContext) -> str:
 
 
 async def search_news(ctx: ToolContext, q: str) -> str:
-    from .web.handlers import web_search
-
-    return (await web_search(ctx, query=q, source="football")).content
+    return await arteta_tools._search_news(q, ctx=ctx)
 
 
 def get_football_knowledge(ctx: ToolContext, topic: str) -> str:

@@ -24,6 +24,9 @@ from typing import Optional
 from urllib.parse import quote, urlparse
 
 from ...context import ToolContext
+from ...registry import ToolArgumentError, ToolSpec, parse_and_validate_arguments
+from ...routing.search_sources import is_x_domain, requests_x_source
+from .schema import SEARCH_PARAMETERS
 from ...providers.http_client import get_shared_async_client
 from ...result import TOOL_STATUS_ERROR, TOOL_STATUS_OK, TOOL_STATUS_TIMEOUT, TOOL_STATUS_UNAVAILABLE, ToolResult
 from .fetch import (
@@ -807,9 +810,12 @@ def _search_backends_for_request(freshness: str = "recent", timelimit=None, grok
 # ===================================================================
 
 def _search_domain(domain: str) -> str:
-    value = str(domain or "").strip().lower().rstrip(".")
-    if not value:
+    raw_value = str(domain or "")
+    if not raw_value:
         return ""
+    value = raw_value.strip().lower().rstrip(".")
+    if not value:
+        raise ValueError("InvalidDomain")
     value = value.encode("idna").decode("ascii")
     if len(value) > 253 or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+", value):
         raise ValueError("InvalidDomain")
@@ -823,7 +829,7 @@ def _search_source(query: str, source: str, domain: str, ctx: ToolContext) -> st
     if selected not in {"auto", "generic", "football", "x", "grok"}:
         raise ValueError("InvalidSource")
     if selected == "auto":
-        if any(_domain_matches(domain, host) for host in ("x.com", "twitter.com")) or re.search(r"(?:site:|https?://)(?:www\.)?(?:x|twitter)\.com\b|\btwitter\b|推特|推文|X上", query, re.I):
+        if requests_x_source(query, domain):
             return "x"
         from ...routing.freshness import detect_football_freshness
 
@@ -840,6 +846,13 @@ async def web_search(ctx: ToolContext, query: str, freshness: str = "recent", ma
     用于发现真实来源线索，适合最新新闻、2024 年以后事实、陌生实体、
     需要联网核实时调用。搜索结果不是最终证据，回答前应继续抓取来源核实。
     """
+    try:
+        parse_and_validate_arguments(
+            ToolSpec("web_search", "Unified search", SEARCH_PARAMETERS, web_search),
+            {"query": query, "freshness": freshness, "max_results": max_results, "source": source, "domain": domain},
+        )
+    except ToolArgumentError:
+        return _web_tool_result("web_search", TOOL_STATUS_ERROR, "搜索参数无效。", "InvalidArguments")
     text = _clean_text(query)
     if not text:
         return _web_tool_result("web_search", TOOL_STATUS_ERROR, "请提供要搜索的关键词。", "EmptyQuery")
@@ -847,7 +860,7 @@ async def web_search(ctx: ToolContext, query: str, freshness: str = "recent", ma
     try:
         scoped_domain = _search_domain(domain)
         selected = _search_source(text, source, scoped_domain, ctx)
-        if selected == "x" and scoped_domain and not any(_domain_matches(scoped_domain, host) for host in ("x.com", "twitter.com")):
+        if selected == "x" and scoped_domain and not is_x_domain(scoped_domain):
             raise ValueError("InvalidXDomain")
     except (ValueError, UnicodeError) as exc:
         return _web_tool_result("web_search", TOOL_STATUS_ERROR, "搜索来源或域名无效。", type(exc).__name__)
@@ -889,10 +902,13 @@ async def web_search(ctx: ToolContext, query: str, freshness: str = "recent", ma
         url = _safe_url(_search_result_url(item))
         if not url:
             continue
-        host = str(urlparse(url).hostname or "").lower().rstrip(".")
+        try:
+            host = _search_domain(urlparse(url).hostname or "")
+        except (ValueError, UnicodeError):
+            continue
         if scoped_domain and not _domain_matches(host, scoped_domain):
             continue
-        if selected == "x" and not any(_domain_matches(host, host_domain) for host_domain in ("x.com", "twitter.com")):
+        if selected == "x" and not is_x_domain(host):
             continue
         visible_results.append(item)
     visible_results = visible_results[:limit]

@@ -90,16 +90,21 @@ def test_domain_filters_results_and_never_fetches_search_hits(monkeypatch):
     assert result.metadata["domain"] == "arsenal.com"
 
 
-@pytest.mark.parametrize("domain", ["127.0.0.1", "localhost", "test.local", "https://arsenal.com", "arsenal.com/path", "evil.com site:other.com", "user@arsenal.com", "arsenal.com:22"])
+@pytest.mark.parametrize("domain", [".", "...", " . ", "   ", "127.0.0.1", "localhost", "test.local", "https://arsenal.com", "arsenal.com/path", "evil.com site:other.com", "user@arsenal.com", "arsenal.com:22"])
 def test_invalid_domains_fail_before_backend(monkeypatch, domain):
     from plugins.arteta_agent.tools import web_access
 
+    calls = []
+
     async def forbidden(*args, **kwargs):
-        raise AssertionError("Invalid domain must not invoke search")
+        calls.append((args, kwargs))
+        return []
 
     monkeypatch.setattr(web_access, "_search_web", forbidden)
+    monkeypatch.setattr(web_access, "_groksearch_search", forbidden)
     result = asyncio.run(web_access.web_search(context(), "news", domain=domain))
     assert result.status == "error"
+    assert calls == []
 
 
 @pytest.mark.parametrize("source", ["x", "grok"])
@@ -114,8 +119,11 @@ def test_strict_sources_fail_closed_without_generic_fallback(monkeypatch, source
             raise RuntimeError("sensitive backend credential")
         return []
 
+    forbidden_calls = []
+
     async def forbidden(*args, **kwargs):
-        raise AssertionError("Strict source cannot fall back")
+        forbidden_calls.append((args, kwargs))
+        return []
 
     monkeypatch.setattr(web_access, "_groksearch_enabled", lambda: failure != "unconfigured")
     monkeypatch.setattr(web_access, "_groksearch_search", backend)
@@ -124,6 +132,7 @@ def test_strict_sources_fail_closed_without_generic_fallback(monkeypatch, source
     assert result.status == {"unconfigured": "unavailable", "timeout": "timeout", "empty": "unavailable", "error": "error"}[failure]
     assert not result.metadata.get("sources")
     assert "sensitive backend credential" not in result.content
+    assert forbidden_calls == []
 
 
 @pytest.mark.parametrize("source,query", [("x", "Arsenal latest"), ("auto", "latest site:x.com")])
@@ -152,6 +161,8 @@ def test_x_search_filters_to_real_x_domains(monkeypatch, source, query):
 def test_legacy_adapters_delegate_without_duplicate_search(monkeypatch):
     from plugins import arteta_tools
     from plugins.arteta_agent.tools import football, web_access
+    from plugins.arteta_agent.registry import clear_registry
+    clear_registry()
     calls = []
 
     async def canonical(ctx, query, **kwargs):
@@ -165,7 +176,7 @@ def test_legacy_adapters_delegate_without_duplicate_search(monkeypatch):
     assert result.name == "grok_search"
     assert calls[0] == ("Arsenal", {"source": "football"})
     assert calls[1] == ("Saka", {"source": "football"})
-    assert calls[2][0] == "X latest"
+    assert calls[2] == ("X latest", {"freshness": "recent", "max_results": 5, "source": "grok"})
 
 
 @pytest.mark.parametrize("retired", ["search_news", "grok_search", "search_football_news"])
