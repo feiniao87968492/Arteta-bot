@@ -597,9 +597,16 @@ def test_daily_report_partial_send_never_replays_body(tmp_path, monkeypatch, man
     import aiosqlite
     import logging
     import sqlite3
-    import time
     from datetime import date, datetime
     from test_historical_properties import selected_functions
+
+    fixed_day = date(2025, 1, 2)
+    fixed_timestamp = int(datetime.combine(fixed_day, datetime.min.time()).timestamp()) + 3600
+
+    class FixedDate(date):
+        @classmethod
+        def today(cls):
+            return fixed_day
 
     attempts = []
     accepted = []
@@ -630,7 +637,8 @@ def test_daily_report_partial_send_never_replays_body(tmp_path, monkeypatch, man
     db_path = str(tmp_path / "daily.db")
     bot = SimpleNamespace(send_group_msg=send, call_api=call_api)
     namespace = selected_functions("plugins/arteta_daily.py", ["init_db", "_fetch_human_summary_messages", "daily_summary_job", "handle_manual_summary"], {
-        "aiosqlite": aiosqlite, "sqlite3": sqlite3, "time": time, "date": date, "datetime": datetime,
+        "aiosqlite": aiosqlite, "sqlite3": sqlite3,
+        "time": SimpleNamespace(time=lambda: fixed_timestamp), "date": FixedDate, "datetime": datetime,
         "DB_PATH": db_path, "ADMIN_QQ": "admin", "SUMMARY_ENABLED": True,
         "is_bot_enabled": lambda: True,
         "is_muted": lambda group: False,
@@ -645,7 +653,7 @@ def test_daily_report_partial_send_never_replays_body(tmp_path, monkeypatch, man
     with sqlite3.connect(db_path) as db:
         db.execute(
             "INSERT INTO daily_messages(user_id,group_id,nickname,message,timestamp) VALUES ('user','123','player','hello',?)",
-            (int(time.time()),),
+            (fixed_timestamp,),
         )
     if manual:
         with pytest.raises(Finished):
