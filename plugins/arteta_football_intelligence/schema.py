@@ -137,6 +137,20 @@ def _add_missing_columns(conn: sqlite3.Connection, columns: Iterable[Tuple[str, 
         existing.add(name)
 
 
+def _ensure_digest_status(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "UPDATE football_news_items SET digest_status = 'pending' "
+        "WHERE digest_status IS NULL OR digest_status NOT IN ('pending', 'written')"
+    )
+    for operation in ("INSERT", "UPDATE OF digest_status"):
+        trigger_name = "football_news_digest_status_" + operation.split()[0].lower()
+        conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS %s BEFORE %s ON football_news_items "
+            "WHEN NEW.digest_status IS NULL OR NEW.digest_status NOT IN ('pending', 'written') "
+            "BEGIN SELECT RAISE(ABORT, 'invalid football digest status'); END" % (trigger_name, operation)
+        )
+
+
 def _create_indexes(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_football_news_fetched_at ON football_news_items(fetched_at)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_football_news_category ON football_news_items(category)")
@@ -172,6 +186,7 @@ def ensure_football_intelligence_schema(conn: sqlite3.Connection) -> None:
     _create_base_news_table(conn)
     _create_migration_table(conn)
     _add_missing_columns(conn, FOOTBALL_NEWS_NEW_COLUMNS)
+    _ensure_digest_status(conn)
     _create_story_table(conn)
     _create_sync_tables(conn)
     _create_indexes(conn)

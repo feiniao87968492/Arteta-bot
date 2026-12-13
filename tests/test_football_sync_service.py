@@ -391,17 +391,35 @@ def test_pending_digest_is_reconstructed_after_restart_without_new_items(tmp_pat
 
 
 def test_digest_retry_does_not_recreate_expired_content_when_cleanup_marking_fails(tmp_path):
+    from plugins.arteta_football_intelligence.models import FootballKnowledgeQuery
+    from plugins.arteta_football_intelligence.query import query_current_football_knowledge
+
     module = load_module()
     service = make_service(module, tmp_path)
     old_time = NOW - 91 * 86400
     old = module.NewsItem("expired digest", "https://example.com/old", "source", "other", "", old_time, old_time).with_hash()
-    service.sqlite_store.insert_item(old, "expired-id")
+    old_id = service.chroma_store.add_item(old)
+    service.sqlite_store.insert_item(old, old_id)
+    original_mark = service.sqlite_store.mark_indexes_for_cleanup
     service.sqlite_store.mark_indexes_for_cleanup = lambda ids: (_ for _ in ()).throw(RuntimeError("cleanup marking failed"))
     result = asyncio.run(service.run_sync(now=NOW))
     assert result.cleanup_warning
     digests = [item for item in service.chroma_store.collection.added if item["metadata"]["kind"] == "daily_digest"]
     assert len(digests) == 1
     assert "expired digest" not in digests[0]["document"]
+    query = query_current_football_knowledge(
+        service.sqlite_store, FootballKnowledgeQuery(query="expired digest", max_age_seconds=3650 * 86400), now=NOW,
+    )
+    assert query.status == "miss" and query.items == []
+    assert "expired digest" not in service.chroma_store.search("expired digest", days=3650, now=NOW)
+    rows = service.sqlite_store.list_recent_items(3650, now=NOW)
+    retained = next(row for row in rows if row["chroma_id"] == old_id)
+    assert retained["fetched_at"] == old_time and retained["index_status"] == "ready"
+    assert service.chroma_store.contains_item(old_id)
+    service.sqlite_store.mark_indexes_for_cleanup = original_mark
+    recovered = asyncio.run(service.run_sync(now=NOW + 60))
+    assert recovered.cleanup_deleted == 1
+    assert not service.chroma_store.contains_item(old_id)
 
 
 @pytest.mark.parametrize("action", ["retry", "rebuild"])

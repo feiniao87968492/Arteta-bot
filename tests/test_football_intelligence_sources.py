@@ -19,9 +19,14 @@ class FakeResponse(object):
         return self._data
 
 
-def test_empty_legacy_portal_raises_instead_of_reporting_success():
+@pytest.mark.parametrize("html_text", [
+    "<html>Access denied</html>",
+    '<html><body><ul class="news"></ul></body></html>',
+    '<html><a href="/login">登录</a></html>',
+])
+def test_empty_legacy_portal_raises_instead_of_reporting_success(html_text):
     async def denied(source):
-        return "<html>Access denied</html>"
+        return html_text
 
     source = LegacyPortalFootballSource({"name": "legacy", "url": "https://example.com"}, denied)
     with pytest.raises(RuntimeError, match="no parseable"):

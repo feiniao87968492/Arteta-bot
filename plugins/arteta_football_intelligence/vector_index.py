@@ -6,10 +6,11 @@ from typing import List, Optional
 import chromadb
 from chromadb.config import Settings
 
+from .config import FOOTBALL_NEWS_RETENTION_DAYS
 
 COLLECTION_NAME = "football_news"
 SEARCH_DEFAULT_DAYS = 14
-SEARCH_MAX_DAYS = 90
+SEARCH_MAX_DAYS = FOOTBALL_NEWS_RETENTION_DAYS
 
 
 class StoredFootballNewsItem(object):
@@ -210,7 +211,7 @@ class FootballNewsChromaStore(object):
         lines = []
         for doc, meta in zip(documents, metadatas):
             fetched_at = int(meta.get("fetched_at", 0) or 0)
-            if fetched_at and fetched_at < cutoff:
+            if fetched_at < cutoff:
                 continue
             date_text = datetime.fromtimestamp(fetched_at).strftime("%Y-%m-%d") if fetched_at else "未知日期"
             source = meta.get("source", "未知来源")

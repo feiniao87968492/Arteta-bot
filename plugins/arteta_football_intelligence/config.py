@@ -5,6 +5,9 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Mapping, Optional
 
 
+FOOTBALL_NEWS_RETENTION_DAYS = 90
+
+
 DEFAULT_SOURCE_CONFIG = {
     "source_groups": {
         "official_primary": {

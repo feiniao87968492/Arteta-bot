@@ -279,6 +279,23 @@ class FootballNewsChromaTests(unittest.TestCase):
         store.delete_ids(["a", "b"])
         self.assertEqual(["a", "b"], collection.deleted_ids)
 
+    def test_chroma_search_enforces_retention_for_items_digests_and_missing_timestamps(self):
+        module = load_module()
+        now = 1716400000
+        collection = FakeFootballNewsCollection()
+        store = module.FootballNewsChromaStore(collection=collection)
+        cutoff = now - module.RETENTION_DAYS * 86400
+        for title, fetched_at in (("过期新闻", cutoff - 1), ("保留边界新闻", cutoff), ("无时间新闻", 0)):
+            item = module.NewsItem(title, "https://example.com/" + str(fetched_at), "新浪体育", "premier_league", "摘要", fetched_at, fetched_at).with_hash()
+            store.add_item(item)
+            store.add_digest([item], fetched_at)
+        before = list(collection.added)
+        result = store.search("新闻", days=3650, now=now)
+        self.assertIn("保留边界新闻", result)
+        self.assertNotIn("过期新闻", result)
+        self.assertNotIn("无时间新闻", result)
+        self.assertEqual(before, collection.added)
+
 
 class FootballNewsParserTests(unittest.TestCase):
     def test_parse_links_extracts_absolute_and_relative_urls(self):

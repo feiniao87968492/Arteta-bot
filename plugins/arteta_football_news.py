@@ -39,6 +39,7 @@ from nonebot_plugin_apscheduler import scheduler
 
 from plugins.arteta_football_intelligence.storage import FootballNewsSQLiteStore as BaseFootballNewsSQLiteStore
 from plugins.arteta_football_intelligence.storage import build_content_hash, normalize_title
+from plugins.arteta_football_intelligence.config import FOOTBALL_NEWS_RETENTION_DAYS
 from plugins.arteta_football_intelligence.vector_index import (
     FootballNewsChromaStore as BaseFootballNewsChromaStore,
 )
@@ -51,9 +52,9 @@ REPO_ROOT = os.path.dirname(os.path.dirname(__file__))
 DB_PATH = os.environ.get("ARTETA_DB_PATH", os.path.join(REPO_ROOT, "arsenal_data.db"))
 CHROMA_DB_DIR = os.environ.get("ARTETA_CHROMA_DIR", os.path.join(REPO_ROOT, "chroma_db"))
 COLLECTION_NAME = "football_news"
-RETENTION_DAYS = 90
+RETENTION_DAYS = FOOTBALL_NEWS_RETENTION_DAYS
 SEARCH_DEFAULT_DAYS = 14
-SEARCH_MAX_DAYS = 90
+SEARCH_MAX_DAYS = FOOTBALL_NEWS_RETENTION_DAYS
 ADMIN_QQ = "2648955710"
 
 try:

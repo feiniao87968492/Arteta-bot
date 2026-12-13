@@ -212,3 +212,40 @@ git -c core.whitespace=cr-at-eol diff --check: passed
 ```
 
 已重新读取协调器 fix-04、完整 live-pr-3 快照和全部实时未解决线程。五项与当前代码对应，修复后逐条回复；新 head 的 Sourcery 复审需要单独请求，check 绿灯不等于代码审批。任务 01 的文档整合仍由协调器保留最新准确内容；本轮只改足球实现、聚焦测试和本说明。
+
+## 第五轮当前 head 复审（三项）
+
+- 读取防线独立于清理状态：规范门户同步、SQLite knowledge-first 和旧 Chroma 检索
+  共享纯配置模块中的既有 90 天保留期常量。SQLite 直接按 fetched_at 限制候选，
+  不因调用方请求更长 freshness 窗口而读取过期事实；Chroma 保留时间窗口上限，
+  同时排除缺失/零 fetched_at 的向量。边界上的新闻仍可查，原 ID、时间和恢复行不改。
+  实际清理标记失败测试同时验证 ready 事实和向量仍保留，但两个读取入口均不返回
+  过期内容；恢复清理后实际删除向量。
+- digest_status 仅支持 pending/written。幂等初始化先将历史 NULL、空串或未知状态
+  归一到 pending，保留事实内容、时间、ID 和索引状态；数据库 INSERT/UPDATE trigger
+  拒绝后续非法值，既有 written 状态不回退。不重建表、不删除事实，不新增配置文件。
+- 门户空结果意见不适用于当前适配契约：NEWS_SOURCES 是新浪体育的英超/欧冠等 HTML
+  栏目页（例如 https://sports.sina.com.cn/global/england/）及网易体育栏目页
+  （例如 https://sports.163.com/yc/）。fetch_source_html 只提供 HTTP 200 的原始 HTML；
+  没有结构化 total=0、空 feed 状态或其他受信空结果字段，不能从空链接列表判定来源健康。
+  保留 no-parseable-news 的失败语义，避免登录、挑战或 DOM 漂移推进最后成功时间。
+  测试覆盖拒绝页、空 news 容器和仅有短登录链接；结构化 discovery 的合法 [] 仍成功，
+  不改变通用服务对空列表的支持。
+
+本轮发散检查包括清理标记失败、旧工具 fallback、过期 digest、未知时间向量、保留期边界、
+数据库直接写入及旧状态迁移；权限、同步别名和维护调度保持原契约。结构化来源配置的
+retention_days 及候选/抓取限额未修改，本轮常量是原门户/搜索已有的 90 天上限。
+最终测试命令和结果记录在 result-04.json；不运行线上服务，不改用户 runtime 数据。
+
+第五轮本地验证：
+
+```text
+python -m pytest tests/test_football_sync_service.py tests/test_arteta_football_news.py tests/test_football_intelligence_orchestrator.py tests/test_football_intelligence_storage.py tests/test_football_intelligence_ingestion.py tests/test_football_intelligence_sources.py tests/test_football_intelligence_schema.py tests/test_football_intelligence_query.py tests/test_arteta_help.py -q --tb=short
+122 passed in 14.65s
+
+python -m pytest tests -q -k "football_intelligence or football_sync_service or arteta_football_news" --tb=short
+148 passed in 17.02s
+
+Python 3.8 AST: 44 files passed
+git -c core.whitespace=cr-at-eol diff --check: passed
+```

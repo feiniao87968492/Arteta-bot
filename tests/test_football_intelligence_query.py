@@ -1,5 +1,8 @@
 from pathlib import Path
 
+import pytest
+
+from plugins.arteta_football_intelligence.config import FOOTBALL_NEWS_RETENTION_DAYS
 from plugins.arteta_football_intelligence.models import FootballKnowledgeQuery, FootballNewsItem
 from plugins.arteta_football_intelligence.query import query_current_football_knowledge
 from plugins.arteta_football_intelligence.storage import FootballNewsSQLiteStore
@@ -95,6 +98,27 @@ def test_query_excludes_cleanup_pending_facts_but_preserves_recovery_row(tmp_pat
     assert result.items == []
     assert store.count_news_items() == 1
     assert store.list_items_by_index_status("cleanup_pending")[0]["chroma_id"] == row["chroma_id"]
+
+
+@pytest.mark.parametrize("age_seconds, expected", [
+    (FOOTBALL_NEWS_RETENTION_DAYS * 86400, "fresh"),
+    (FOOTBALL_NEWS_RETENTION_DAYS * 86400 + 1, "miss"),
+])
+def test_query_enforces_retention_even_for_ready_rows_and_wide_requested_window(tmp_path, age_seconds, expected):
+    now = 1780000000
+    fetched_at = now - age_seconds
+    store = _store_with_item(tmp_path, fetched_at=fetched_at)
+    before = store.list_recent_items(3650, now=now)
+    result = query_current_football_knowledge(
+        store,
+        FootballKnowledgeQuery(query="Saka injury", event_types=["injury"], max_age_seconds=3650 * 86400),
+        now=now,
+    )
+    assert result.status == expected
+    assert bool(result.items) == (expected == "fresh")
+    assert store.list_recent_items(3650, now=now) == before
+    assert before[0]["index_status"] == "ready"
+    assert before[0]["fetched_at"] == fetched_at
 
 
 def test_agent_tool_registers_current_football_knowledge_with_strict_schema():

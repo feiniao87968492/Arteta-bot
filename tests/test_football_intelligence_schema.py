@@ -1,5 +1,7 @@
 import sqlite3
 
+import pytest
+
 from plugins.arteta_football_intelligence.schema import (
     FOOTBALL_NEWS_NEW_COLUMNS,
     MIGRATION_VERSION,
@@ -119,5 +121,49 @@ def test_schema_preserves_legacy_duplicate_hashes_and_blocks_new_duplicates(tmp_
         else:
             raise AssertionError("new duplicate hash was accepted")
         assert conn.execute("SELECT * FROM football_news_items ORDER BY id").fetchall() == before
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("invalid_status", [None, "", "failed", "WRITTEN"])
+def test_digest_status_migration_recovers_unknown_states_and_validates_future_writes(tmp_path, invalid_status):
+    conn = sqlite3.connect(str(tmp_path / "digest-states.db"))
+    try:
+        ensure_football_intelligence_schema(conn)
+        conn.execute("DROP TRIGGER football_news_digest_status_insert")
+        conn.execute("DROP TRIGGER football_news_digest_status_update")
+        for suffix, status in (("invalid", invalid_status), ("done", "written"), ("todo", "pending")):
+            conn.execute(
+                "INSERT INTO football_news_items "
+                "(chroma_id,url,title,source,category,summary,published_at,fetched_at,content_hash,index_status,digest_status) "
+                "VALUES (?,?,'legacy title','source','other','preserved summary',100,200,?,'ready',?)",
+                (suffix, "https://example.test/" + suffix, suffix, status),
+            )
+        conn.commit()
+        before = conn.execute(
+            "SELECT chroma_id,url,title,summary,published_at,fetched_at,content_hash,index_status FROM football_news_items ORDER BY id"
+        ).fetchall()
+        ensure_football_intelligence_schema(conn)
+        ensure_football_intelligence_schema(conn)
+        assert conn.execute(
+            "SELECT chroma_id,url,title,summary,published_at,fetched_at,content_hash,index_status FROM football_news_items ORDER BY id"
+        ).fetchall() == before
+        assert conn.execute("SELECT digest_status FROM football_news_items ORDER BY id").fetchall() == [
+            ("pending",), ("written",), ("pending",),
+        ]
+        with pytest.raises(sqlite3.IntegrityError, match="invalid football digest status"):
+            conn.execute("UPDATE football_news_items SET digest_status = ? WHERE chroma_id = 'invalid'", (invalid_status,))
+        conn.rollback()
+        with pytest.raises(sqlite3.IntegrityError, match="invalid football digest status"):
+            conn.execute(
+                "INSERT INTO football_news_items "
+                "(chroma_id,url,title,source,category,published_at,fetched_at,content_hash,digest_status) "
+                "VALUES ('new','https://example.test/new','new title','source','other',100,200,'new',?)",
+                (invalid_status,),
+            )
+        conn.rollback()
+        conn.execute("UPDATE football_news_items SET digest_status = 'written' WHERE chroma_id = 'invalid'")
+        conn.commit()
+        assert conn.execute("SELECT digest_status FROM football_news_items WHERE chroma_id = 'invalid'").fetchone() == ("written",)
     finally:
         conn.close()
