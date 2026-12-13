@@ -153,6 +153,12 @@ def health() -> Dict[str, str]:
     return {"status": "healthy"}
 
 
+@app.get("/probe")
+def probe(authorization: str = Header("")) -> Dict[str, str]:
+    _check_auth(authorization)
+    return {"status": "healthy"}
+
+
 @app.post("/fetch")
 async def fetch(request: XFetchRequest, authorization: str = Header("")) -> Dict[str, Any]:
     _check_auth(authorization)

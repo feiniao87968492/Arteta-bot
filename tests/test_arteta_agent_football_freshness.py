@@ -61,7 +61,7 @@ def test_implicit_current_football_questions_require_web_plan():
         assert any(name in WEB_TOOLS for name in _tool_names(plan))
         assert plan.constraints.get("current_information_required") is True
         assert plan.required_tools[0].forced is True
-        assert plan.required_tools[0].arguments.get("query") or plan.required_tools[0].arguments.get("claim")
+        assert any(plan.required_tools[0].arguments.get(key) for key in ("query", "claim", "player"))
 
 
 def test_current_football_questions_prefer_local_knowledge_when_flag_enabled(monkeypatch):
@@ -276,7 +276,7 @@ def test_required_current_information_tool_timeout_blocks_model_fallback():
     ))
 
     assert result.stop_reason == "required_current_information_unavailable"
-    assert "无法核实" in result.content
+    assert "实时数据没取到" in result.content
     assert state.required_web_failure_code == "TimeoutError"
 
 
@@ -318,7 +318,7 @@ def test_required_current_information_tool_unavailable_blocks_model_fallback():
     ))
 
     assert result.stop_reason == "required_current_information_unavailable"
-    assert "无法核实" in result.content
+    assert "实时数据没取到" in result.content
     assert state.required_web_failure_code == "NoReliableSource"
 
 
@@ -359,7 +359,7 @@ def test_required_current_information_empty_observation_blocks_model_fallback():
     ))
 
     assert result.stop_reason == "required_current_information_unavailable"
-    assert "无法核实" in result.content
+    assert "实时数据没取到" in result.content
     assert state.required_web_failure_code == "EmptyObservation"
 
 

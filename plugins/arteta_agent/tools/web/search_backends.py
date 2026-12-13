@@ -4,6 +4,7 @@ import asyncio
 import logging
 import time
 import warnings
+import re
 from typing import Awaitable, Callable, Iterable, List, Optional, Protocol
 
 from .models import SearchHit
@@ -175,5 +176,13 @@ async def run_search_backends(
                 raise
             continue
         if hits:
+            from ...routing.freshness import PLAYER_ALIASES, TEAM_ALIASES
+
+            names = set(PLAYER_ALIASES.values()) | set(TEAM_ALIASES.values())
+            anchors = [word for name in names if name.lower() in query.lower() for word in re.findall(r"[a-zA-Z]{4,}", name.lower())]
+            if anchors:
+                hits = [hit for hit in hits if any(word in (hit.title + " " + hit.snippet + " " + hit.url).lower() for word in anchors)]
+            if not hits:
+                continue
             return hits[:max_results]
     return []

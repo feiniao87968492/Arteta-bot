@@ -137,7 +137,7 @@ class OpenAICompatibleProvider:
         model: str,
         api_key: str,
         tools: Optional[List[dict]] = None,
-        temperature: float = 0.9,
+        temperature: float = 1.15,
         timeout: float = 80.0,
         extra_payload: Optional[dict] = None,
     ) -> dict:

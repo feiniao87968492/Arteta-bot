@@ -13,7 +13,7 @@ def test_vision_config_never_uses_image_generation_credentials():
     assert not hasattr(config, "image_api_url")
 
 
-def test_analyze_image_uses_configured_vision_service_before_siliconflow(monkeypatch):
+def test_analyze_image_uses_configured_gateway_with_timeout(monkeypatch):
     calls = []
 
     async def fake_call(api_url, api_key, model, data_url, timeout=30.0):
@@ -30,8 +30,6 @@ def test_analyze_image_uses_configured_vision_service_before_siliconflow(monkeyp
                 vision_api_key="sk-configured",
                 vision_api_url="https://configured.example.com/v1",
                 vision_model="qwen3.7-plus",
-                siliconflow_api_key="sk-silicon",
-                siliconflow_model="Qwen/Qwen3-VL-32B-Instruct",
                 vision_timeout=75.0,
             ),
         )
@@ -41,7 +39,7 @@ def test_analyze_image_uses_configured_vision_service_before_siliconflow(monkeyp
     assert calls == [("https://configured.example.com/v1", "sk-configured", "qwen3.7-plus", 75.0)]
 
 
-def test_analyze_image_falls_back_to_siliconflow_after_configured_service_fails(monkeypatch):
+def test_analyze_image_does_not_bypass_magpie_after_service_failure(monkeypatch):
     calls = []
 
     async def fake_call(api_url, api_key, model, data_url, timeout=30.0):
@@ -60,17 +58,14 @@ def test_analyze_image_falls_back_to_siliconflow_after_configured_service_fails(
                 vision_api_key="sk-configured",
                 vision_api_url="https://configured.example.com/v1",
                 vision_model="qwen3.7-plus",
-                siliconflow_api_key="sk-silicon",
-                siliconflow_model="Qwen/Qwen3-VL-32B-Instruct",
                 vision_timeout=60.0,
             ),
         )
     )
 
-    assert result == "silicon result"
+    assert result.startswith("[图片识别失败")
     assert calls == [
         ("https://configured.example.com/v1", "sk-configured", "qwen3.7-plus", 60.0),
-        ("https://api.siliconflow.cn", "sk-silicon", "Qwen/Qwen3-VL-32B-Instruct", 60.0),
     ]
 
 

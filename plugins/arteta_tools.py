@@ -9,35 +9,35 @@ from datetime import datetime
 
 from typing import List
 from plugins.arteta_knowledge import query_knowledge
+from plugins.arteta_model_gateway import get_model_gateway
+from plugins.arteta_agent.response.contract import append_reply_contract, chat_temperature, effective_temperature
 
 DB_PATH = __import__("os").environ.get("ARTETA_DB_PATH", "arsenal_data.db")
 
 # --- 配置（在运行时由 register_config() 注入）---
 FOOTBALL_API_TOKEN = ""
-DEEPSEEK_API_KEY = ""
-DEEPSEEK_API_URL = "https://api.deepseek.com/chat/completions"
-DEEPSEEK_MODEL = "deepseek-v4-pro"
-DEEPSEEK_TEMPERATURE = 0.9
+MODEL_GATEWAY = get_model_gateway()
+DEEPSEEK_API_KEY = MODEL_GATEWAY.api_key
+DEEPSEEK_API_URL = MODEL_GATEWAY.chat_url
+DEEPSEEK_MODEL = MODEL_GATEWAY.model
+DEEPSEEK_TEMPERATURE = 1.15
 ARSENAL_ID = 57
 HAS_WEB_SEARCH = False
 
 
-def _coerce_temperature(value, default=0.9):
-    try:
-        temperature = float(value)
-    except (TypeError, ValueError):
-        return default
-    return max(0.0, min(2.0, temperature))
+def _coerce_temperature(value, default=1.15):
+    return chat_temperature(value, default)
 
 
 def register_config(**kwargs):
     """在 bot 启动时注入全局配置"""
     global FOOTBALL_API_TOKEN, DEEPSEEK_API_KEY, DEEPSEEK_API_URL, DEEPSEEK_MODEL, DEEPSEEK_TEMPERATURE, ARSENAL_ID, HAS_WEB_SEARCH
     FOOTBALL_API_TOKEN = kwargs.get("football_api_token", "")
-    DEEPSEEK_API_KEY = kwargs.get("deepseek_api_key", "")
-    DEEPSEEK_API_URL = kwargs.get("deepseek_api_url", "https://api.deepseek.com/chat/completions")
-    DEEPSEEK_MODEL = kwargs.get("deepseek_model", "deepseek-v4-pro")
-    DEEPSEEK_TEMPERATURE = _coerce_temperature(kwargs.get("deepseek_temperature", 0.9))
+    gateway = kwargs.get("model_gateway") or get_model_gateway()
+    DEEPSEEK_API_KEY = gateway.api_key
+    DEEPSEEK_API_URL = gateway.chat_url
+    DEEPSEEK_MODEL = gateway.model
+    DEEPSEEK_TEMPERATURE = _coerce_temperature(kwargs.get("deepseek_temperature", 1.15))
     ARSENAL_ID = kwargs.get("arsenal_id", 57)
     HAS_WEB_SEARCH = kwargs.get("has_web_search", False)
 
@@ -267,9 +267,29 @@ async def run_tool_loop(user_messages: List[dict]) -> str:
     3. 把结果送回给 LLM
     4. 重复直到 LLM 返回自然语言回复
     """
-    messages = list(user_messages)
+    from plugins.arteta_agent.context import ToolContext
+    from plugins.arteta_agent.routing.heuristic_router import route_message
 
-    for _ in range(5):  # 最多 5 轮 tool call
+    ctx = ToolContext(bot=None, event=None, user_id="", group_id="", is_group=False, extra={"public_information_only": True})
+    decision = route_message(user_messages, ctx)
+    if decision.constraints.get("current_information_required"):
+        from plugins.arteta_agent.planner import run_agent_loop
+        from plugins.arteta_agent.tools import register_all_tools
+
+        register_all_tools()
+        return await run_agent_loop(
+            user_messages, ctx, DEEPSEEK_MODEL, DEEPSEEK_API_KEY,
+            api_url=DEEPSEEK_API_URL,
+            temperature=effective_temperature(ctx.group_id, DEEPSEEK_TEMPERATURE),
+        )
+    messages = append_reply_contract(user_messages)
+    style_repair_attempted = False
+    style_repair_pending = False
+
+    for round_index in range(6):
+        if round_index >= 5 and not style_repair_pending:
+            break
+        style_repair_pending = False
         resp_msgs = await call_deepseek_tool(messages)
         messages.extend(resp_msgs)
 
@@ -277,6 +297,13 @@ async def run_tool_loop(user_messages: List[dict]) -> str:
         if "tool_calls" not in last or not last["tool_calls"]:
             content = (last.get("content") or "").strip()
             if content:
+                from plugins.arteta_agent.response.quality import needs_style_repair, STYLE_REPAIR_INSTRUCTION
+
+                if needs_style_repair(content) and not style_repair_attempted:
+                    style_repair_attempted = True
+                    style_repair_pending = True
+                    messages.append({"role": "user", "content": STYLE_REPAIR_INSTRUCTION})
+                    continue
                 return content
             messages.append({"role": "user", "content": "请直接给出最终回复，不要返回空内容。"})
             continue

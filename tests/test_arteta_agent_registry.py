@@ -5796,7 +5796,6 @@ def test_phase5_admin_tools_are_registered():
         "read_logs",
         "run_verify_suite",
         "check_config",
-        "update_config",
         "update_favor",
         "delete_message",
     ]:
@@ -5836,11 +5835,12 @@ def test_phase5_config_tool_rejects_provider_group_fields(monkeypatch, tmp_path)
     ctx = make_context(extra={"env_file": str(env_file), "audit_db_path": str(tmp_path / "audit.db")})
 
     checked = admin.check_config(ctx)
-    updated = admin.update_config(ctx, name="DEEPSEEK_MODEL", value="new-model")
-
-    assert "DEEPSEEK_MODEL" in checked
+    clear_registry()
+    admin.register_tools()
+    assert get_tool("update_config") is None
+    assert not hasattr(admin, "update_config")
+    assert "ARTETA_MAGPIE_URL" in checked
     assert env_file.read_text(encoding="utf-8") == "DEEPSEEK_MODEL=old\n"
-    assert "provider group" in updated
 
 
 def test_phase5_update_favor_tool_uses_sqlite_service(monkeypatch, tmp_path):

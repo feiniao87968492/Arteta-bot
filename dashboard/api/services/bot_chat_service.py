@@ -23,6 +23,7 @@ from plugins.arteta_memory import memory_store
 from plugins.arteta_render import html_to_image, needs_html_render, text_to_tactical_board
 from plugins.arteta_tools import register_config, run_tool_loop
 from plugins.arteta_vision import VisionConfig, analyze_image_base64
+from plugins.arteta_model_gateway import get_model_gateway
 
 
 def _build_vision_config_from_env() -> VisionConfig:
@@ -32,10 +33,11 @@ def _build_vision_config_from_env() -> VisionConfig:
     def _val(name: str, default: str = "") -> str:
         return env_values.get(name, env_values.get(name.lower(), os.environ.get(name, os.environ.get(name.lower(), default))))
 
+    gateway = get_model_gateway(env_values)
     return VisionConfig(
-        vision_api_key=_val("VISION_API_KEY"),
-        vision_api_url=_val("VISION_API_URL"),
-        vision_model=_val("VISION_MODEL", "gpt-4o-mini"),
+        vision_api_key=gateway.api_key,
+        vision_api_url=gateway.base_url,
+        vision_model=gateway.model,
         vision_timeout=float(_val("VISION_TIMEOUT", "60.0")),
     )
 
@@ -129,18 +131,14 @@ async def call_algo_llm(system_prompt: str, user_text: str) -> str:
     ).format(str(system_prompt or "").strip(), str(user_text or "").strip())
     settings = get_settings()
     env_values = EnvService(settings.env_file, [])._parse()
-    api_key = env_values.get("ALGO_API_KEY", os.environ.get("ALGO_API_KEY", ""))
-    api_url = env_values.get("ALGO_API_URL", os.environ.get("ALGO_API_URL", "https://www.boxying.com/v1/chat/completions"))
-    model = env_values.get("ALGO_MODEL", os.environ.get("ALGO_MODEL", "gpt-5.5"))
-    if not api_key:
-        return "算法教练暂时没有拿到战术板密钥。"
+    gateway = get_model_gateway(env_values)
     try:
         async with httpx.AsyncClient(timeout=90.0) as client:
             resp = await client.post(
-                api_url,
-                headers={"Authorization": "Bearer {}".format(api_key)},
+                gateway.chat_url,
+                headers={"Authorization": "Bearer {}".format(gateway.api_key)},
                 json={
-                    "model": model,
+                    "model": gateway.model,
                     "messages": [
                         {"role": "system", "content": STATIC_DASHBOARD_ALGO_SYSTEM_PROMPT},
                         {"role": "user", "content": data_message},
@@ -174,15 +172,14 @@ class BotChatService:
 
     def _configure_tools(self) -> None:
         env_values = EnvService(self.settings.env_file, [])._parse()
-        deepseek_api_key = self._setting_value(env_values, "DEEPSEEK_API_KEY")
-        if not deepseek_api_key:
-            raise HTTPException(status_code=500, detail="DEEPSEEK_API_KEY is required for Dashboard bot chat")
+        gateway = get_model_gateway(env_values)
         register_config(
             football_api_token=self._setting_value(env_values, "FOOTBALL_API_TOKEN"),
-            deepseek_api_key=deepseek_api_key,
-            deepseek_api_url=self._setting_value(env_values, "DEEPSEEK_API_URL") or "https://api.deepseek.com/chat/completions",
-            deepseek_model=self._setting_value(env_values, "DEEPSEEK_MODEL") or "deepseek-v4-pro",
-            deepseek_temperature=self._setting_value(env_values, "DEEPSEEK_TEMPERATURE") or "0.9",
+            model_gateway=gateway,
+            deepseek_api_key=gateway.api_key,
+            deepseek_api_url=gateway.chat_url,
+            deepseek_model=gateway.model,
+            deepseek_temperature=self._setting_value(env_values, "DEEPSEEK_TEMPERATURE") or "1.15",
             arsenal_id=57,
             has_web_search=True,
         )

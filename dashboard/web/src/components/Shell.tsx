@@ -15,7 +15,7 @@ const pages = [
   ['docs', '文档库'],
   ['logs', '实时日志'],
   ['prompts', 'Prompt 人设'],
-  ['config', '配置密钥']
+  ['config', '服务连通性']
 ];
 
 export function Shell({ page, onNavigate, children }: ShellProps) {

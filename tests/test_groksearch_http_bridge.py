@@ -7,6 +7,45 @@ from fastapi import HTTPException
 from tools import groksearch_http_bridge as bridge
 
 
+def test_search_summary_uses_magpie_group_instead_of_legacy_keys_or_request_model(monkeypatch):
+    import httpx
+    monkeypatch.setenv("ARTETA_MAGPIE_URL", "https://magpie.example/v1")
+    monkeypatch.setenv("ARTETA_MAGPIE_API_KEY", "gateway-secret")
+    monkeypatch.setenv("GROK_API_KEY", "forbidden-key")
+    monkeypatch.setenv("GROK_API_URL", "https://legacy.example")
+    captured = []
+
+    def handle(request):
+        captured.append(request)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "summary"}}]})
+
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(
+        bridge.httpx, "AsyncClient",
+        lambda **kwargs: client_type(transport=httpx.MockTransport(handle), **kwargs),
+    )
+    result = asyncio.run(bridge._grok_research_summary(
+        "Arsenal", [{"title": "news", "href": "https://news.example"}], model="forbidden-model",
+    ))
+    assert result == "summary"
+    assert str(captured[0].url) == "https://magpie.example/v1/chat/completions"
+    assert captured[0].headers["authorization"] == "Bearer gateway-secret"
+    import json
+    assert json.loads(captured[0].content)["model"] == "group/artetabot"
+
+
+def test_search_never_calls_the_installed_grok_package_model(monkeypatch):
+    async def forbidden(*args, **kwargs):
+        raise AssertionError("independent Grok model must not be called")
+
+    async def search(**kwargs):
+        return {"results": [{"title": kwargs["query"]}]}
+
+    monkeypatch.setattr(bridge, "_call_grok_tool", forbidden)
+    monkeypatch.setattr(bridge, "_fallback_web_search", search)
+    assert asyncio.run(bridge._call_grok_tool_or_fallback("web_search", query="Arsenal"))["results"]
+
+
 def test_bridge_loads_env_file_without_shell_parsing(tmp_path, monkeypatch):
     env_file = tmp_path / ".env.prod"
     env_file.write_text(

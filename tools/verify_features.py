@@ -1046,13 +1046,13 @@ def agent_registry_phase5_admin_tools(ctx: RunContext) -> CaseResult:
     registry.clear_registry()
     tools.register_phase5_tools()
     specs = {spec.name: spec for spec in registry.list_enabled_tools()}
-    expected = ["mute_member", "read_logs", "run_verify_suite", "check_config", "update_config", "delete_message"]
+    expected = ["mute_member", "read_logs", "run_verify_suite", "check_config", "delete_message"]
     missing = [name for name in expected if name not in specs]
     wrong_permission = [name for name in expected if name in specs and specs[name].permission != "admin_action"]
 
     unique = uuid.uuid4().hex
     env_file = ctx.run_path("agent_registry", "phase5_%s.env" % unique)
-    write_text(env_file, "DEEPSEEK_MODEL=deepseek-v4-pro\n")
+    write_text(env_file, "ARTETA_MAGPIE_URL=http://127.0.0.1:3425/v1\n")
     audit_db = ctx.run_path("agent_registry", "agent_audit_%s.db" % unique)
     tool_ctx = context_mod.ToolContext(
         bot=None,
@@ -1064,7 +1064,7 @@ def agent_registry_phase5_admin_tools(ctx: RunContext) -> CaseResult:
     )
     config_result = admin_tools.check_config(tool_ctx)
     records = audit.AuditStore(audit_db).list_records()
-    if missing or wrong_permission or "DEEPSEEK_MODEL" not in config_result or not records:
+    if missing or wrong_permission or "ARTETA_MAGPIE_URL" not in config_result or "update_config" in specs or not records:
         return fail_result(
             "agent_registry",
             "phase5_admin_tools",

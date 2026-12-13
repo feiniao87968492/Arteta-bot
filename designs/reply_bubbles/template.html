@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ title }}</title>
+  <style>
+    * { box-sizing: border-box; }
+    html { background: transparent; }
+    body {
+      width: 640px;
+      margin: 0;
+      padding: 12px;
+      background: transparent;
+      color: #262d31;
+      font: 22px/1.7 "Microsoft YaHei", "PingFang SC", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    .bubble {
+      position: relative;
+      padding: 26px 30px;
+      border: 1px solid #e4e7ea;
+      border-radius: 32px;
+      background: #fff;
+      overflow: hidden;
+      display: flow-root;
+    }
+    p { margin: 0 0 14px; overflow-wrap: anywhere; }
+    p:last-child { margin-bottom: 0; }
+    strong { font-weight: 700; color: #b22d39; }
+    figure { margin: 0; flex: 0 0 auto; }
+    .sticker {
+      width: 108px;
+      height: 108px;
+      display: block;
+      border-radius: 18px;
+      object-fit: cover;
+      object-position: center 35%;
+    }
+    .float-right { float: right; margin: 4px 0 4px 20px; }
+    .white .bubble { border-radius: 32px 32px 32px 12px; }
+    .white .sticker { width: 104px; height: 104px; border-radius: 16px; }
+    .cream .bubble {
+      background: #fffaf1;
+      border-color: #eadfce;
+      border-radius: 32px 32px 12px 32px;
+      padding-left: 34px;
+    }
+    .cream .bubble::before {
+      content: "";
+      position: absolute;
+      width: 3px;
+      top: 30px;
+      bottom: 30px;
+      left: 15px;
+      border-radius: 3px;
+      background: #c34c47;
+    }
+    .cream strong { color: #a43c36; }
+    .cream .sticker { width: 88px; height: 88px; border-radius: 22px; }
+    .cream .float-left { float: left; margin: 4px 20px 8px 0; }
+    .mint .bubble {
+      background: #ecf5ef;
+      border-color: #d5e5d9;
+      border-radius: 32px 32px 32px 12px;
+    }
+    .mint strong { color: #276649; }
+    .closing { display: flex; align-items: center; gap: 20px; }
+    .closing p { flex: 1; margin: 0; }
+    .mint .sticker { width: 82px; height: 82px; border-radius: 22px; }
+    .night .bubble {
+      background: #203a33;
+      color: #edf4ef;
+      border-color: #203a33;
+      border-radius: 32px 32px 12px 32px;
+    }
+    .night strong { color: #d0e5a8; }
+    .night .layout { display: grid; grid-template-columns: 1fr 112px; gap: 24px; align-items: end; }
+    .night .sticker { width: 112px; height: 112px; border-radius: 24px; }
+    .blush .bubble {
+      background: #fff3f3;
+      border-color: #f0dfdf;
+      border-radius: 36px 36px 36px 12px;
+      padding: 24px 28px;
+    }
+    .blush strong { color: #a2434d; }
+    .blush .intro { display: flex; gap: 20px; align-items: center; margin-bottom: 14px; }
+    .blush .intro p { margin: 0; }
+    .blush .sticker { width: 72px; height: 72px; border-radius: 50%; }
+  </style>
+</head>
+<body class="{{ theme }}">
+  <article class="bubble" aria-label="机器人回复">
+    {% if theme == "white" %}
+      <p>{{ opening }}</p>
+      <figure class="float-right"><img class="sticker" alt="阿尔特塔" src="{{ image }}"></figure>
+      <p>{{ explanation }}</p>
+      <p><strong>{{ ending }}</strong></p>
+    {% elif theme == "cream" %}
+      <figure class="float-left"><img class="sticker" alt="阿尔特塔" src="{{ image }}"></figure>
+      <p>{{ opening }}</p>
+      <p>{{ explanation }}</p>
+      <p><strong>{{ ending }}</strong></p>
+    {% elif theme == "mint" %}
+      <p>{{ opening }}</p>
+      <p>{{ explanation }}</p>
+      <div class="closing">
+        <p><strong>{{ ending }}</strong></p>
+        <figure><img class="sticker" alt="阿尔特塔" src="{{ image }}"></figure>
+      </div>
+    {% elif theme == "night" %}
+      <div class="layout">
+        <div>
+          <p>{{ opening }}</p>
+          <p>{{ explanation }}</p>
+          <p><strong>{{ ending }}</strong></p>
+        </div>
+        <figure><img class="sticker" alt="阿尔特塔" src="{{ image }}"></figure>
+      </div>
+    {% elif theme == "blush" %}
+      <div class="intro">
+        <figure><img class="sticker" alt="阿尔特塔" src="{{ image }}"></figure>
+        <p>{{ opening }}</p>
+      </div>
+      <p>{{ explanation }}</p>
+      <p><strong>{{ ending }}</strong></p>
+    {% endif %}
+  </article>
+  <script>
+    const pictures = {{ images | tojson }};
+    const fixed = new URLSearchParams(location.search).get("fixed");
+    if (fixed !== "1") {
+      document.querySelector(".sticker").src = pictures[Math.floor(Math.random() * pictures.length)];
+    }
+    window.__READY__ = Promise.all(
+      Array.from(document.images, image => image.decode())
+    ).then(() => document.fonts.ready);
+  </script>
+</body>
+</html>

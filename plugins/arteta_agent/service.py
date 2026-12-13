@@ -10,8 +10,9 @@ from .planning.execution import (
 from .planning.plan_builder import build_plan
 from .policy.service import consume_policy_turn_if_needed, should_consume_policy_turn
 from .policy.service import mood_emoji_enabled
-from .registry import get_tool
+from .registry import get_tool, list_enabled_tools
 from .response.composer import compose_final_response, compose_trace_response
+from .response.contract import append_reply_contract, effective_temperature
 from .runtime.confirmation import (
     detect_pending_action_confirmation_id,
     execute_explicit_pending_action_confirmation,
@@ -56,7 +57,7 @@ def prepare_agent_run(
     trace,
     disabled_tools,
 ) -> PreparedAgentRun:
-    state = list(messages)
+    state = append_reply_contract(messages)
     if trace is None:
         trace = (getattr(ctx, "extra", {}) or {}).get("agent_trace")
     if trace is not None:
@@ -100,7 +101,14 @@ def required_current_information_call_ids(plan, planned_calls) -> List[str]:
 async def run_agent_request(request: AgentRequest) -> str:
     allowed = {"safe_read", "safe_write", "confirm_write", "admin_action"}
     ctx = request.ctx
+    request.temperature = effective_temperature(ctx.group_id, request.temperature)
     disabled_tools = get_disabled_tools(ctx.group_id)
+    if (ctx.extra or {}).get("public_information_only"):
+        allowed = {"safe_read"}
+        disabled_tools = set(disabled_tools) | {
+            tool.name for tool in list_enabled_tools()
+            if tool.permission != "safe_read" or tool.category not in {"web", "football"}
+        }
     prepared = prepare_agent_run(request.messages, ctx, request.trace, disabled_tools)
     state = prepared.state
     trace = prepared.trace

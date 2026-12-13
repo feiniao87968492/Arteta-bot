@@ -19,7 +19,7 @@ from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 
 import aiosqlite
 import pytest
@@ -326,23 +326,43 @@ def test_offline_web_verifier_ignores_and_restores_configured_providers(token):
         assert all(os.environ[key] == value for key, value in values.items())
 
 
-@given(body=st.text(alphabet="abc中文 ", min_size=1, max_size=100))
-def test_default_qq_reply_sends_exactly_one_image(body):
+@given(body=st.text(alphabet="abc中文 \n", min_size=1, max_size=1000), browser_fails=st.booleans())
+def test_default_qq_reply_always_uses_cream_and_sends_exactly_one_image(body, browser_fails):
     sent = []
+    rendered = []
 
     async def send(event, message):
         sent.append(message)
 
+    async def render_html(text, **kwargs):
+        rendered.append("cream_html")
+        if browser_fails:
+            raise RuntimeError("browser unavailable")
+        return b"image"
+
+    def render_fallback(text):
+        rendered.append("cream_pil")
+        return b"image"
+
+    def forbidden_legacy(text):
+        raise AssertionError("old tactical board must not render normal replies")
+
     namespace = selected_functions("plugins/arteta_chat.py", ["send_agent_answer_message"], {
+        "asyncio": asyncio,
         "choose_reply_transport": choose_reply_transport,
         "ReplyTransportDecision": ReplyTransportDecision,
         "needs_html_render": lambda text: False,
-        "text_to_tactical_board": lambda text: b"image",
+        "html_to_image": render_html,
+        "style_tags_to_html": lambda text: text,
+        "text_to_reply_bubble": render_fallback,
+        "text_to_tactical_board": forbidden_legacy,
+        "open": mock_open(),
         "MessageSegment": SimpleNamespace(image=lambda data: ("image", data)),
     })
     result = asyncio.run(namespace["send_agent_answer_message"](SimpleNamespace(send=send), None, body, []))
     assert result.mode == "image"
     assert sent == [("image", b"image")]
+    assert rendered == (["cream_html", "cream_pil"] if browser_fails else ["cream_html"])
 
 
 @given(actions=st.lists(st.sampled_from(["get", "close"]), min_size=1, max_size=30))
@@ -698,15 +718,12 @@ def test_vision_configured_provider_priority_and_timeout(model, timeout, failure
     config = vision.VisionConfig(
         vision_api_url="https://primary.example/v1", vision_api_key="primary",
         vision_model=model, vision_timeout=timeout,
-        siliconflow_api_key="fallback", siliconflow_model="fallback-model",
     )
     with patch.object(vision, "_normalize_image_data_url", lambda value: value), patch.object(vision, "_call_vision_api", call):
         result = asyncio.run(vision.analyze_image_base64("image", config))
-    assert result == "description"
+    assert result.startswith("[图片识别失败") if failure else result == "description"
     assert calls[0] == ("https://primary.example/v1", model, timeout)
-    assert len(calls) == (2 if failure else 1)
-    if failure:
-        assert calls[1] == (config.fallback_api_url(), "fallback-model", timeout)
+    assert len(calls) == 1
 
 
 def test_shutdown_imports_agent_client_only_inside_the_hook():

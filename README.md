@@ -8,10 +8,15 @@ Arteta Bot 是一个基于 NoneBot2、OneBot V11 和 NapCat 的 QQ 群聊机器�
 
 ## 架构状态
 
+- **模型接入统一到 Magpie**：除生图外，模型请求固定使用 `group/artetabot`。
+  Dashboard 仅保留服务连通性测试；供应商密钥、模型与回退在 Magpie 管理。
+  接入及 ECS 可达性要求见 [模型路由说明](Docs/dev/dashboard-provider-configuration.md)。
+
 - **Agent 架构重构已完成**：Routing、Planning、Runtime、Provider、Response、Policy、Executor 和 Audit 已从旧 planner 主循环中拆出，外部入口仍兼容 `run_agent_loop(...)`。
 - **当前事实链路已策略化**：足球转会、伤病、赛程、最近比赛和实时新闻类问题会进入 Freshness Policy，并优先使用 GrokSearch / Web 工具获取当前证据。
 - **安全边界由服务端执行**：工具参数校验、权限判断、PendingAction 原子消费、artifact 生成、审计记录和禁用工具过滤都不依赖模型文本声明。
 - **人格呈现已组件化**：prompt、style profile、开场去重、表情策略、好感度、Trace 展示和文本/图片传输决策由 response 层集中处理。
+- **回复体验与实时比赛**：减少证据审计式套话，默认聊天温度为 `1.15`；球员表现问题优先定位俱乐部/国家队最新完赛，支持情绪陪伴和机智回怼。实现、配置与验收见 [回复优化说明](Docs/dev/reply-optimization.md)。
 - **仍需人工证据的项目**：人格响应优化的代码与自动化验收已完成，12 条真实 QQ 回复截图和 before/after 截图仍作为 operator manual evidence 由人工补充。
 
 ## 核心能力

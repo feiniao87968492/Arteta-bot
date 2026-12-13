@@ -1,5 +1,8 @@
 # 阿森纳周报模块 — 技术文档
 
+> 周报模型调用现统一走 Magpie `group/artetabot`，不再读取独立 DeepSeek
+> 密钥和模型。接入配置见 [模型路由说明](dashboard-provider-configuration.md)。
+
 ## 1. 背景
 
 阿森纳周报（arteta_weekly）是机器人的核心功能模块之一。该模块每周一自动爬取多家体育媒体的阿森纳相关新闻，调用 DeepSeek 大语言模型生成阿尔特塔（Arteta）更衣室讲话风格的周报，将周报写入知识库供后续检索使用，并渲染为图片发布到所有 QQ 群。

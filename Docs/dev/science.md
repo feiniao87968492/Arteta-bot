@@ -1,5 +1,9 @@
 # 科学问题解答与渲染管线
 
+> 算法、图片识别和搜索摘要现统一使用 Magpie `group/artetabot`；
+> 下文旧 `ALGO_*`、`VISION_*` 供应商配置已停用，以
+> [模型路由说明](dashboard-provider-configuration.md) 为准。
+
 ## 1. 背景
 
 `/算法` 命令（兼容 `/数学`、`/物理`、`/amath`、`/代码`、`/leetcode`、`/计算`、`/战术演练` 等别名）用于解答数学、物理、算法等技术类问题。
@@ -121,7 +125,7 @@ GrokSearch itself is a separate Python 3.10+ FastMCP service. The bot runtime re
 
 Deployment fallback:
 
-`tools/groksearch_http_bridge.py` first tries to call the upstream `grok_search` FastMCP tools. If that package is not importable on the server, the HTTP bridge remains usable by falling back to the project's built-in Bing/DuckDuckGo/Jina search and page fetch helpers. When `GROK_API_URL`, `GROK_API_KEY`, and `GROK_MODEL` are configured, the fallback path also asks the Grok-compatible model for a short research summary, while still returning normal `results` / `content` fields for the bot.
+`tools/groksearch_http_bridge.py` routes search through the project's built-in Bing/DuckDuckGo/Jina helpers and uses Magpie `group/artetabot` for the short research summary. It no longer reads `GROK_API_URL`, `GROK_API_KEY`, or `GROK_MODEL` or calls the optional package's independent search model. Page fetch/source tools can still use the optional `grok_search` package, with the existing project page-fetch fallback.
 
 The bridge can load `/opt/arteta_bot/.env.prod` directly through `ARTETA_ENV_FILE`, so supervisor should not shell-source `.env.prod`; that file may contain values that are valid for NoneBot dotenv parsing but invalid shell syntax.
 

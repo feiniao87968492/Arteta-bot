@@ -1,5 +1,9 @@
 # AI 对话系统与 LLM 集成
 
+> 当前模型接入统一使用 Magpie `group/artetabot`，包括 Agent 激活、对话、
+> Function Calling 和画像分析。下文旧 `DEEPSEEK_*` 名称仅作为兼容实现说明，
+> 供应商密钥与模型字段已停用；以 [模型路由说明](dashboard-provider-configuration.md) 为准。
+
 > 本文档详细说明 Arteta Bot 的 AI 对话系统架构、LLM 集成方式以及 Function Calling 实现细节。
 > 阅读前建议先了解 [overview.md](overview.md) 中的整体架构。
 
@@ -445,7 +449,7 @@ AI 对话相关的配置通过 NoneBot 的 `.env` 文件加载，通过 `driver.
 | `DEEPSEEK_API_KEY` | DeepSeek API 密钥 | string |
 | `DEEPSEEK_API_URL` | 主对话与工具调用的完整聊天端点，默认 `https://api.deepseek.com/chat/completions` | string |
 | `DEEPSEEK_MODEL` | 主对话与工具调用模型，默认 `deepseek-v4-pro` | string |
-| `DEEPSEEK_TEMPERATURE` | 主对话生成温度，默认 `0.9`；画像分析仍固定 `0.3`，激活判定仍固定 `0` | float |
+| `DEEPSEEK_TEMPERATURE` | 主对话生成温度，默认 `1.15`；画像分析仍固定 `0.3`，激活判定仍固定 `0` | float |
 | `FOOTBALL_API_TOKEN` | football-data.org API Token | string |
 | `ARSENAL_ID` | 阿森纳在 football-data.org 的 ID（固定 57） | int |
 

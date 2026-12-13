@@ -1,8 +1,9 @@
 def register_phase1_tools():
     # Phase 1 keeps the original football/read tools behind the registry.
-    from . import football
+    from . import football, player_match
 
     football.register_tools()
+    player_match.register_tools()
 
 
 def register_phase2_tools():

@@ -21,7 +21,7 @@ def _format_search_results(results: list) -> str:
     for index, item in enumerate(results, start=1):
         url = _search_result_url(item)
         title = _clean_text(item.get("title")) or "(无标题)"
-        snippet = _clean_text(item.get("body") or item.get("snippet"))[:260]
+        snippet = _clean_text(item.get("body") or item.get("snippet"))[:6000]
         date = _clean_text(item.get("date") or item.get("published") or "")
         source_level = _source_level(url)
 

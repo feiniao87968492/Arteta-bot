@@ -37,6 +37,7 @@ class ProgressFormatterPolicy(object):
 
 
 TOOL_PROGRESS_CATALOG: Dict[str, ToolProgressSpec] = {
+    "get_player_recent_match": ToolProgressSpec("实时比赛数据服务", "比较俱乐部和国家队最新完赛，读取出场、赛果和技术统计"),
     "grok_search": ToolProgressSpec("实时检索服务", "检索最新新闻、官宣、记者原帖和 X/Twitter 实时线索"),
     "web_search": ToolProgressSpec("公网搜索服务", "搜索公开网页来源并筛选可继续核对的结果"),
     "web_fetch": ToolProgressSpec("网页读取服务", "读取原始页面正文、标题和发布时间"),

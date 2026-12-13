@@ -1,5 +1,9 @@
 # Agent Progress And Long-Form Replies
 
+> 2026-12-12：下文进度播报与自动撤回是历史实现，QQ 聊天入口现已移除这条发送链路。
+> 旧 `ARTETA_AGENT_PROGRESS_*` 配置和 `progress.*` 策略不能恢复预回复播报；内部事件仍保留。
+> 长回复和最终图片回复继续生效。当前回归与部署记录见 [开发者验证](developer-verification.md)。
+
 Date: 2026-07-14
 
 Task plan: `Docs/tasks/arteta_agent_react_longform_integrated_plan.md`

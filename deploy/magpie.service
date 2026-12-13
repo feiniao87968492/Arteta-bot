@@ -1,0 +1,25 @@
+[Unit]
+Description=Arteta Bot Magpie model gateway
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=arteta
+Group=arteta
+WorkingDirectory=/home/arteta
+Environment=HOME=/home/arteta
+Environment=MAGPIE_ADDR=127.0.0.1:3425
+Environment=MAGPIE_NO_ACCOUNTS=1
+Environment=MAGPIE_BUN=/home/arteta/.local/bin/bun
+Environment=PATH=/home/arteta/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/arteta/.local/bin/magpie serve
+Restart=always
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

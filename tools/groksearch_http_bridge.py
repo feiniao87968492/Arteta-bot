@@ -1,10 +1,11 @@
-"""HTTP bridge for the optional GrokSearch FastMCP server.
+"""HTTP bridge for public web search and optional GrokSearch page/source tools.
 
-Run this in a separate Python 3.10+ environment that has GrokSearch installed:
+Run from the project root (optional GrokSearch requires Python 3.10+):
 
     python -m uvicorn tools.groksearch_http_bridge:app --host 127.0.0.1 --port 8799
 
-The bot stays on Python 3.8 and calls this bridge through ARTETA_GROKSEARCH_*.
+The bot calls this bridge through ARTETA_GROKSEARCH_*.
+Model summaries use Magpie group/artetabot through ARTETA_MAGPIE_*.
 """
 
 import json
@@ -20,6 +21,7 @@ from pydantic import BaseModel
 
 
 from tools.bridge_env import _load_env_file
+from plugins.arteta_model_gateway import get_model_gateway
 
 
 _load_env_file(os.environ.get("ARTETA_ENV_FILE", ".env.prod"))
@@ -28,9 +30,6 @@ BRIDGE_API_KEY = (
     os.environ.get("ARTETA_GROKSEARCH_BRIDGE_KEY", "").strip()
     or os.environ.get("ARTETA_GROKSEARCH_API_KEY", "").strip()
 )
-GROK_API_URL = os.environ.get("GROK_API_URL", "").strip()
-GROK_API_KEY = os.environ.get("GROK_API_KEY", "").strip()
-GROK_MODEL = os.environ.get("GROK_MODEL", "grok-4.3-fast").strip()
 
 
 class WebSearchRequest(BaseModel):
@@ -132,8 +131,9 @@ def _load_project_web_access():
 
 
 async def _grok_research_summary(query: str, results: list, model: str = "") -> str:
-    if not GROK_API_URL or not GROK_API_KEY or not results:
+    if not results:
         return ""
+    gateway = get_model_gateway()
     compact_results = []
     for index, item in enumerate(results[:5], start=1):
         compact_results.append(
@@ -150,15 +150,15 @@ async def _grok_research_summary(query: str, results: list, model: str = "") -> 
         "Query: {0}\n\nResults:\n{1}".format(query, "\n\n".join(compact_results))
     )
     payload = {
-        "model": model or GROK_MODEL,
+        "model": gateway.model,
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": 180,
         "temperature": 0.2,
     }
-    headers = {"Authorization": "Bearer " + GROK_API_KEY, "Content-Type": "application/json"}
+    headers = {"Authorization": "Bearer " + gateway.api_key, "Content-Type": "application/json"}
     try:
         async with httpx.AsyncClient(timeout=18.0, follow_redirects=True, headers=headers) as client:
-            response = await client.post(GROK_API_URL.rstrip("/") + "/chat/completions", json=payload)
+            response = await client.post(gateway.chat_url, json=payload)
             response.raise_for_status()
             data = response.json()
     except Exception:
@@ -333,11 +333,6 @@ async def _fallback_web_fetch(url: str) -> Dict[str, Any]:
 
 
 async def _call_grok_tool_or_fallback(tool_name: str, **kwargs):
-    try:
-        return await _call_grok_tool(tool_name, **kwargs)
-    except HTTPException as exc:
-        if not _is_missing_groksearch(exc):
-            raise
     if tool_name == "web_search":
         return await _fallback_web_search(
             query=kwargs.get("query", ""),
@@ -345,6 +340,11 @@ async def _call_grok_tool_or_fallback(tool_name: str, **kwargs):
             freshness=kwargs.get("freshness", "recent"),
             model=kwargs.get("model", ""),
         )
+    try:
+        return await _call_grok_tool(tool_name, **kwargs)
+    except HTTPException as exc:
+        if not _is_missing_groksearch(exc):
+            raise
     if tool_name == "web_fetch":
         return await _fallback_web_fetch(kwargs.get("url", ""))
     raise HTTPException(status_code=503, detail="grok_search tool not available: {0}".format(tool_name))

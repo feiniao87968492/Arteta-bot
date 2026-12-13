@@ -2,12 +2,14 @@ import asyncio
 import inspect
 import json
 import logging
+import re
 import time
 from typing import Awaitable, Callable, Iterable, Optional, Set
 
 from ..context import ToolContext
 from ..executor import execute_tool_call_result
 from ..registry import get_tool
+from ..response.quality import needs_style_repair, STYLE_REPAIR_INSTRUCTION
 from ..progress.models import (
     PROGRESS_FINAL_SYNTHESIS_STARTED,
     PROGRESS_FINISHED,
@@ -112,6 +114,11 @@ class AgentRuntimeRunner:
         guard = LoopGuard(config)
         await self._emit_progress(AgentProgressEvent(kind=PROGRESS_RUN_STARTED), state)
         initial_calls = list(initial_tool_calls or [])
+        state.metadata["required_player_match_call_ids"] = [
+            str(call.get("id") or "") for call in initial_calls
+            if (call.get("function") or {}).get("name") == "get_player_recent_match"
+            and self._is_required_current_information_call(call, config)
+        ]
         if initial_calls:
             state.append_message({
                 "role": "assistant",
@@ -126,7 +133,10 @@ class AgentRuntimeRunner:
                 content = state.tool_results[-1].content if state.tool_results else ""
                 return AgentRunResult(content, STOP_REASON_INITIAL_TOOLS_COMPLETE, state)
 
-        for _ in range(config.max_rounds):
+        for round_index in range(config.max_rounds + 1):
+            repair_turn = state.metadata.pop("style_repair_pending", False)
+            if round_index >= config.max_rounds and not repair_turn:
+                break
             await self._emit_progress(AgentProgressEvent(
                 kind=PROGRESS_MODEL_ROUND_STARTED,
                 round_index=self._progress_round_index(state),
@@ -142,6 +152,29 @@ class AgentRuntimeRunner:
             state.append_message(assistant_msg)
             tool_calls = assistant_msg.get("tool_calls") or []
             if not tool_calls:
+                content = str(assistant_msg.get("content") or "").strip()
+                if re.fullmatch(r"(?:<tool_call>.*?</tool_call>\s*)+", content, re.DOTALL):
+                    if state.metadata.get("invalid_text_tool_call_retried"):
+                        return await self._finish_final_response(state, {
+                            "content": "刚才模型返回了无效的工具调用，没能生成正常回答，请再试一次。",
+                        })
+                    state.metadata["invalid_text_tool_call_retried"] = True
+                    state.append_message({
+                        "role": "user",
+                        "content": (
+                            "APP_GENERATED_TOOL_FORMAT_RETRY:\n"
+                            "Your previous response was a textual <tool_call> block, not an executed tool call. "
+                            "Use the provided structured tool_calls API if a tool is necessary; "
+                            "otherwise answer the original user request in natural language. "
+                            "Never return tool-call markup as the final answer."
+                        ),
+                    })
+                    continue
+                if needs_style_repair(content) and not state.metadata.get("style_repair_attempted"):
+                    state.metadata["style_repair_attempted"] = True
+                    state.metadata["style_repair_pending"] = True
+                    state.append_message({"role": "user", "content": STYLE_REPAIR_INSTRUCTION})
+                    continue
                 return await self._finish_final_response(state, assistant_msg)
 
             stopped = await self._execute_tool_calls(state, config, guard, tool_calls)
@@ -173,10 +206,23 @@ class AgentRuntimeRunner:
         completed_call_ids = self._completed_tool_call_ids(state)
         while index < len(calls):
             if self._should_skip_satisfied_current_information_call(calls[index], config, state):
-                completed_call_ids.add(str((calls[index] or {}).get("id") or ""))
+                skipped_call = calls[index] or {}
+                skipped_id = str(skipped_call.get("id") or "")
+                state.append_message({
+                    "role": "tool", "tool_call_id": skipped_id,
+                    "content": "[Skipped] Current information was already retrieved by the preceding tool. Use that observation; this fallback search was not executed.",
+                })
+                state.metadata.setdefault("skipped_current_information_call_ids", []).append(skipped_id)
+                completed_call_ids.add(skipped_id)
                 index += 1
                 continue
             batch = self._parallel_safe_batch(calls, index, config, completed_call_ids)
+            if any(
+                (call.get("function") or {}).get("name") in {"query_current_football_knowledge", "get_player_recent_match"}
+                and self._is_required_current_information_call(call, config)
+                for call in batch
+            ):
+                batch = batch[:1]
             if config.max_tool_calls > 0:
                 remaining = max(1, config.max_tool_calls - state.tool_call_count)
                 batch = batch[:remaining]
@@ -318,7 +364,13 @@ class AgentRuntimeRunner:
         if self._is_required_current_information_call(tool_call, config):
             state.required_web_tools_attempted.append(tool_result.name)
             if self._current_information_result_satisfied(tool_result):
-                state.current_information_satisfied = True
+                if tool_result.name == "get_player_recent_match":
+                    satisfied = state.metadata.setdefault("satisfied_player_match_call_ids", [])
+                    satisfied.append(str(tool_call.get("id") or ""))
+                    expected = state.metadata.get("required_player_match_call_ids", [])
+                    state.current_information_satisfied = all(call_id in satisfied for call_id in expected)
+                else:
+                    state.current_information_satisfied = True
             elif self._is_local_football_knowledge_result(tool_result):
                 state.required_web_failure_code = self._current_information_failure_code(tool_result)
             else:
@@ -368,7 +420,7 @@ class AgentRuntimeRunner:
         if not self._is_required_current_information_call(tool_call, config):
             return False
         function = (tool_call or {}).get("function") or {}
-        return str(function.get("name") or "") != "query_current_football_knowledge"
+        return str(function.get("name") or "") in {"web_search", "grok_search", "verify_recent_claim", "web_fetch", "fetch_x_post"}
 
     def _current_information_result_satisfied(self, tool_result: ToolResult) -> bool:
         if tool_result.status != TOOL_STATUS_OK:
@@ -397,7 +449,7 @@ class AgentRuntimeRunner:
         )
 
     def _is_local_football_knowledge_result(self, tool_result: ToolResult) -> bool:
-        return str(getattr(tool_result, "name", "") or "") == "query_current_football_knowledge"
+        return str(getattr(tool_result, "name", "") or "") in {"query_current_football_knowledge", "get_player_recent_match"}
 
     def _local_football_knowledge_status(self, tool_result: ToolResult) -> str:
         try:
@@ -412,7 +464,9 @@ class AgentRuntimeRunner:
         value = str(state.metadata.get("current_info_failure_message") or "").strip()
         if value:
             return value
-        return "这个问题依赖当前比赛或新闻信息，但这次联网查询没有获得可靠结果，我现在无法核实。"
+        from ..response.composer import compose_current_information_unavailable_response
+
+        return compose_current_information_unavailable_response()
 
     async def _finish_final_response(self, state: AgentState, assistant_msg: dict) -> AgentRunResult:
         content = (assistant_msg.get("content") or "").strip()

@@ -1,0 +1,94 @@
+import asyncio
+
+import httpx
+import pytest
+
+from dashboard.api.services.connectivity_service import ConnectivityService, ConnectivityError
+from dashboard.api.services.env_service import EnvService
+
+
+@pytest.mark.parametrize("provider", [
+    "magpie", "vision", "image_generation", "football_data", "grok_search", "x_fetch",
+])
+def test_probes_use_saved_service_settings_without_mutation(monkeypatch, tmp_path, provider):
+    env_file = tmp_path / ".env"
+    original = (
+        "ARTETA_MAGPIE_URL=https://magpie.example/v1\n"
+        "ARTETA_MAGPIE_API_KEY=magpie-secret\n"
+        "IMAGE_API_URL=https://image.example/v1\nIMAGE_API_KEY=image-secret\nIMAGE_MODEL=image-only\n"
+        "FOOTBALL_API_TOKEN=football-secret\n"
+        "ARTETA_GROKSEARCH_API_URL=https://search.example\nARTETA_GROKSEARCH_API_KEY=search-secret\n"
+        "ARTETA_X_FETCH_API_URL=https://fetch.example\nARTETA_X_FETCH_API_KEY=fetch-secret\n"
+        "DEEPSEEK_API_KEY=forbidden-old-key\nVISION_API_KEY=forbidden-vision-key\n"
+    )
+    env_file.write_text(original, encoding="utf-8")
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        if request.url.path == "/v1/models":
+            model = "image-only" if request.url.host == "image.example" else "group/artetabot"
+            return httpx.Response(200, json={"data": [{"id": model}]})
+        if request.url.host == "api.football-data.org":
+            return httpx.Response(200, json={"standings": []})
+        if request.url.path == "/v1/chat/completions":
+            return httpx.Response(200, json={"choices": [{"message": {"content": "OK"}}]})
+        if request.url.path == "/probe":
+            return httpx.Response(200, json={"status": "healthy"})
+        return httpx.Response(200, json={"results": [{"title": "result"}], "content": "content"})
+
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(
+        "dashboard.api.services.connectivity_service.httpx.AsyncClient",
+        lambda **kwargs: client_type(transport=httpx.MockTransport(handle), **kwargs),
+    )
+    result = asyncio.run(ConnectivityService(EnvService(str(env_file), [])).test(provider))
+    assert result["ok"] and result["duration_ms"] >= 0
+    assert env_file.read_text(encoding="utf-8") == original
+    assert all("forbidden" not in str(request.headers) for request in requests)
+    if provider in ("magpie", "vision"):
+        import json
+        payload = json.loads(requests[-1].content)
+        assert payload["model"] == "group/artetabot"
+        assert requests[-1].headers["authorization"] == "Bearer magpie-secret"
+        assert isinstance(payload["messages"][0]["content"], list) == (provider == "vision")
+    if provider == "image_generation":
+        assert len(requests) == 1 and requests[0].method == "GET"
+        assert requests[0].headers["authorization"] == "Bearer image-secret"
+
+
+@pytest.mark.parametrize("failure", ["missing_route", "http401", "empty", "bad_json", "timeout"])
+def test_magpie_probe_reports_failures_without_leaking_provider_response(monkeypatch, tmp_path, failure):
+    env_file = tmp_path / ".env"
+    env_file.write_text("", encoding="utf-8")
+
+    def handle(request):
+        if failure == "timeout":
+            raise httpx.ReadTimeout("secret-provider-key", request=request)
+        if failure == "http401":
+            return httpx.Response(401, text="secret-provider-key")
+        if failure == "bad_json":
+            return httpx.Response(200, text="secret-provider-key")
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [] if failure == "missing_route" else [{"id": "group/artetabot"}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": ""}}]})
+
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(
+        "dashboard.api.services.connectivity_service.httpx.AsyncClient",
+        lambda **kwargs: client_type(transport=httpx.MockTransport(handle), **kwargs),
+    )
+    with pytest.raises(ConnectivityError) as error:
+        asyncio.run(ConnectivityService(EnvService(str(env_file), [])).test("magpie"))
+    assert "secret-provider-key" not in str(error.value)
+
+
+def test_unknown_and_unconfigured_services_fail_before_any_network(monkeypatch, tmp_path):
+    env_file = tmp_path / ".env"
+    env_file.write_text("", encoding="utf-8")
+    monkeypatch.delenv("IMAGE_API_KEY", raising=False)
+    service = ConnectivityService(EnvService(str(env_file), []))
+    with pytest.raises(ConnectivityError, match="未知"):
+        asyncio.run(service.test("chat"))
+    with pytest.raises(ConnectivityError, match="未配置"):
+        asyncio.run(service.test("image_generation"))

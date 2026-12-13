@@ -19,7 +19,7 @@ dashboard/
 - 群聊档案读取和写入 `/opt/arteta_bot/arsenal_data.db`
 - 记忆管理读取和删除 `/opt/arteta_bot/chroma_db`
 - 实时日志读取 `/opt/arteta_bot/logs`
-- 配置密钥读取和更新 `/opt/arteta_bot/.env`
+- 服务连通性只读使用 `/opt/arteta_bot/.env.prod`，不提供密钥编辑
 - 前端由 FastAPI 托管 `dashboard/web/dist`
 
 关键环境变量：
@@ -112,32 +112,17 @@ npm --prefix dashboard/web run build
 python tools/verify_features.py --suite core
 ```
 
-## Provider configuration (current)
+## 模型路由与服务连通性
 
-This section supersedes the earlier legacy Config description. The Dashboard
-now manages external credentials as complete provider groups rather than
-individual environment fields. Each group is verified against its own provider
-before it can be applied:
+非生图模型请求统一使用 Magpie `group/artetabot`：QQ 和 Dashboard 对话、
+Agent 激活及工具循环、算法、图片识别、日报、周报、搜索结果摘要。
+供应商密钥、模型选择和回退顺序在 Magpie 管理。
 
-- Chat: `DEEPSEEK_*`; algorithm solving: `ALGO_*`; image generation:
-  `IMAGE_*`; vision: `VISION_*`.
-- Football data uses `FOOTBALL_API_TOKEN`; Grok Search uses
-  `ARTETA_GROKSEARCH_*`; X Fetch uses `ARTETA_X_FETCH_*`.
-- Chat and algorithm URLs are complete `/chat/completions` URLs. The other
-  providers use base URLs, with the runtime transport adding its endpoint.
+“服务连通性”页面只提供测试按钮，不返回密钥字段、不接受候选配置、
+不写 `.env`、不重启机器人。`/validate`、`/apply` 和旧的单字段写入入口已移除。
+读取测试列表和执行测试仍要求有效 Dashboard 管理员登录。
+生图继续使用 `IMAGE_*`；足球数据和抓取桥接的服务认证仍由后台环境提供，
+因为这些是数据/抓取协议，不能替换成模型聊天协议。
 
-The Config page never returns or pre-fills an API key. The operator enters all
-fields for one group, selects **Verify configuration**, and then selects
-**Apply and restart bot** within five minutes. Editing any field invalidates
-the receipt. A successful apply atomically replaces only that group in `.env`
-and restarts `arteta_bot`; if the first restart fails, the Dashboard restores
-the exact prior `.env` snapshot and attempts one recovery restart.
-
-The former `/api/config/keys*` endpoints and global restart endpoint are
-removed. Agent `update_config` calls also reject every provider-owned field, so
-they cannot bypass verification, atomic persistence, or restart recovery.
-Provider reads, validation, and apply all require a valid Dashboard admin
-Bearer token obtained through the login page; unauthenticated requests are
-rejected before provider data is read or a restart can be requested.
-See [dashboard-provider-configuration.md](dashboard-provider-configuration.md)
-for the endpoint contract, probe behaviour, and failure semantics.
+详见 [dashboard-provider-configuration.md](dashboard-provider-configuration.md)
+以及 [运维说明](../ops/dashboard-provider-configuration.md)。

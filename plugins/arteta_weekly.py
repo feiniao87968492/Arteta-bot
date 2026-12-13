@@ -15,6 +15,7 @@ from dashboard.api.services.prompt_service import get_prompt
 from plugins.arteta_render import text_to_tactical_board
 from plugins.arteta_power import is_bot_enabled
 from plugins.arteta_knowledge import clear_cache
+from plugins.arteta_model_gateway import get_model_gateway
 
 logger = logging.getLogger(__name__)
 
@@ -25,9 +26,10 @@ try:
 except AttributeError:
     config = driver.config.dict()
 
-DEEPSEEK_API_KEY = str(config.get("deepseek_api_key", "")).strip('"\'')
-DEEPSEEK_API_URL = str(config.get("deepseek_api_url", os.environ.get("DEEPSEEK_API_URL", "https://www.boxying.com/v1/chat/completions"))).strip('"\'')
-DEEPSEEK_MODEL = str(config.get("deepseek_model", "gpt-5.5")).strip('"\'')
+MODEL_GATEWAY = get_model_gateway(config)
+DEEPSEEK_API_KEY = MODEL_GATEWAY.api_key
+DEEPSEEK_API_URL = MODEL_GATEWAY.chat_url
+DEEPSEEK_MODEL = MODEL_GATEWAY.model
 WEEKLY_NEWS_ENABLED = str(config.get("weekly_news_enabled", "true")).lower() in ("true", "1", "yes")
 ADMIN_QQ = "2648955710"
 KNOWLEDGE_BASE_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "knowledge_base")
