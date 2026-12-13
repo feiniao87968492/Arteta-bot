@@ -48,13 +48,33 @@ class _LazyDiscoveryTimeout(Exception):
     pass
 
 
-def _release_lease_after_worker(worker, lease):
-    def release(done):
+class _DeferredLeaseRelease(object):
+    def __init__(self, lease):
+        self.lease = lease
+        self.worker_finished = False
+        self.audit_finished = False
+        self.released = False
+
+    def worker_done(self, done):
         if not done.cancelled():
             done.exception()
-        lease.release()
+        self.worker_finished = True
+        self._release_if_complete()
 
-    worker.add_done_callback(release)
+    def mark_audit_finished(self):
+        self.audit_finished = True
+        self._release_if_complete()
+
+    def _release_if_complete(self):
+        if self.worker_finished and self.audit_finished and not self.released:
+            self.released = True
+            self.lease.release()
+
+
+def _release_lease_after_worker(worker, lease):
+    deferred = _DeferredLeaseRelease(lease)
+    worker.add_done_callback(deferred.worker_done)
+    return deferred
 
 
 @dataclass
@@ -168,7 +188,7 @@ class FootballSyncService(object):
                     finished_at=started_at, status="skipped", error_summary="sync already running",
                 ))
             result = SyncResult()
-            defer_lease_release = False
+            deferred_lease_release = None
             try:
                 await _run_sync_storage(self._begin_sync, result, job_type, started_at)
                 if result.run is None:
@@ -229,12 +249,10 @@ class FootballSyncService(object):
                                     asyncio.shield(worker), timeout=max(0.0, deadline - asyncio.get_running_loop().time()),
                                 )
                             except asyncio.TimeoutError as exc:
-                                defer_lease_release = True
-                                _release_lease_after_worker(worker, lease)
+                                deferred_lease_release = _release_lease_after_worker(worker, lease)
                                 raise _LazyDiscoveryTimeout("lazy source discovery timed out") from exc
                             except asyncio.CancelledError:
-                                defer_lease_release = True
-                                _release_lease_after_worker(worker, lease)
+                                deferred_lease_release = _release_lease_after_worker(worker, lease)
                                 raise
                         items.extend(islice(discovered if discovered is not None else (), min(remaining, request_limit)))
                         result.sources_succeeded += 1
@@ -286,8 +304,10 @@ class FootballSyncService(object):
                             result.run.status = "failed"
                             self._record_error(result.run, "audit", "final run status could not be persisted")
                 finally:
-                    if not defer_lease_release:
+                    if deferred_lease_release is None:
                         lease.release()
+                    else:
+                        deferred_lease_release.mark_audit_finished()
             return result
 
     def _begin_sync(self, result, job_type, started_at):

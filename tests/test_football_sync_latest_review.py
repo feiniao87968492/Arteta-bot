@@ -298,12 +298,22 @@ def test_sync_consumes_lazy_source_iterables_off_event_loop(tmp_path):
 def test_lazy_source_timeout_keeps_worker_lease_until_iterator_finishes(tmp_path):
     module = load_module()
     service = make_service(module, tmp_path)
-    entered, release = threading.Event(), threading.Event()
+    entered, release_iterator = threading.Event(), threading.Event()
+    iterator_finished, audit_entered, release_audit = threading.Event(), threading.Event(), threading.Event()
+    finish_sync_run = service.sqlite_store.finish_sync_run
+
+    def paused_finish_sync_run(*args, **kwargs):
+        audit_entered.set()
+        assert release_audit.wait(5)
+        return finish_sync_run(*args, **kwargs)
+
+    service.sqlite_store.finish_sync_run = paused_finish_sync_run
 
     async def discover(source, request, now):
         def candidates():
             entered.set()
-            release.wait(5)
+            release_iterator.wait(5)
+            iterator_finished.set()
             yield news_item(module, "timed-out lazy candidate", now)
         return candidates()
 
@@ -313,17 +323,27 @@ def test_lazy_source_timeout_keeps_worker_lease_until_iterator_finishes(tmp_path
     async def invoke():
         task = asyncio.create_task(service.run_sync(now=NOW))
         try:
-            await asyncio.wait_for(
-                asyncio.get_running_loop().run_in_executor(None, entered.wait, 2),
-                2,
-            )
+            async def wait_for_events(*events):
+                for event in events:
+                    await asyncio.wait_for(
+                        asyncio.get_running_loop().run_in_executor(None, event.wait, 2),
+                        2,
+                    )
+
+            await wait_for_events(entered, audit_entered)
+            lease = SyncRunLease(service.sqlite_store.db_path)
+            assert not lease.acquire()
+            release_iterator.set()
+            await wait_for_events(iterator_finished)
+            await asyncio.sleep(0.02)
+            assert not lease.acquire(), "lease released before final run audit completed"
+            release_audit.set()
             result = await asyncio.wait_for(task, 1)
             assert result.run.status == "failed"
             assert result.run.failed_source_count == 1
-            lease = SyncRunLease(service.sqlite_store.db_path)
-            assert not lease.acquire()
         finally:
-            release.set()
+            release_iterator.set()
+            release_audit.set()
         for _ in range(200):
             lease = SyncRunLease(service.sqlite_store.db_path)
             if lease.acquire():

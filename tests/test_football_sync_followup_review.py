@@ -69,20 +69,26 @@ store.replace_expired_pending_item(item, build_item_chroma_id(item), store.find_
 
 
 def test_replacement_insert_failure_rolls_back_old_row(tmp_path, monkeypatch):
+    from plugins.arteta_football_intelligence import storage
+
     service, unused, context, options, incoming = replacement_setup(tmp_path)
     store = service.sqlite_store
     old = store.find_existing_item(incoming)
     store.mark_indexes_for_cleanup([old["chroma_id"]])
     calls = []
-    replace = store.replace_expired_pending_item
+    connect = sqlite3.connect
 
-    def tracked_replace(*args, **kwargs):
-        calls.append((args, kwargs))
-        return replace(*args, **kwargs)
+    def tracked_connect(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        conn.create_function("record_replacement_trigger", 0, lambda: calls.append(True) or 0)
+        return conn
 
-    monkeypatch.setattr(store, "replace_expired_pending_item", tracked_replace)
     with sqlite3.connect(store.db_path) as conn:
-        conn.execute("CREATE TRIGGER reject_replacement BEFORE UPDATE OF chroma_id ON football_news_items BEGIN SELECT RAISE(ABORT, 'fixture'); END")
+        conn.execute(
+            "CREATE TRIGGER reject_replacement BEFORE UPDATE OF chroma_id ON football_news_items "
+            "BEGIN SELECT record_replacement_trigger(); SELECT RAISE(ABORT, 'fixture'); END"
+        )
+    monkeypatch.setattr(storage.sqlite3, "connect", tracked_connect)
     assert not store.replace_expired_pending_item(incoming, build_item_chroma_id(incoming), old)
     assert len(calls) == 1
     assert store.find_existing_item(incoming)["id"] == old["id"]

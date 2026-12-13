@@ -945,8 +945,9 @@ Validation for this round: football-related selection **350 passed in 36.91s**; 
   and maintenance retry.
 - Lazy source iteration shares the configured discovery deadline. A timeout
   records a failed source and returns without waiting for a blocked iterator;
-  the worker retains the shared lease until it actually exits, because Python
-  cannot safely stop a thread that may still be running.
+  the shared lease remains held until both the lazy worker and final run-audit
+  storage operation complete, because Python cannot safely stop a thread that
+  may still be running.
 - Chroma count now preserves a genuine zero (no query is issued) and returns
   `None` on count failure. When count is unavailable, both search attempts use
   bounded requested/compatibility limits rather than fabricating a one-item
@@ -954,10 +955,12 @@ Validation for this round: football-related selection **350 passed in 36.91s**; 
 
 Validation for this follow-up: focused current-review selection **156 passed**;
 the complete football selection passed **347 tests**, and related tools/help/
-registry/freshness selection passed **209 tests**. The six changed Python files
+registry/freshness selection passed **209 tests**. The seven changed Python files
 passed Python 3.8 grammar parsing on host Python 3.10; this is not native Python
 3.8 execution. `git diff --check` passed. All tests use temporary SQLite/fake
 Chroma and local workers; no real source, QQ runtime, or deployment was used.
+The replacement rollback witness now proves the SQL trigger itself executed
+before asserting that its abort left the original row intact.
 The repository-root path calculation in `config.storage_paths()` was checked:
 three `dirname` operations from `plugins/arteta_football_intelligence/config.py`
 resolve to the repository root; no path change is warranted. SQL scanner
