@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
@@ -190,7 +191,11 @@ async def ingest_tool_observation(
 
 def _ingest_under_lease(sqlite_store, chroma_store, items, current):
     use_defaults = sqlite_store is None or chroma_store is None
-    lease = SyncRunLease(storage_paths()[0] if use_defaults else sqlite_store.db_path)
+    db_path = storage_paths()[0] if use_defaults else sqlite_store.db_path
+    parent = os.path.dirname(os.path.abspath(db_path))
+    if parent and not os.path.isdir(parent):
+        os.makedirs(parent)
+    lease = SyncRunLease(db_path)
     if not lease.acquire():
         return None
     result = WriteThroughResult()

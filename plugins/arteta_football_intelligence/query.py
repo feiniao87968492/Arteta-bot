@@ -18,6 +18,8 @@ def query_current_football_knowledge(
     now: int = None,
 ) -> FootballKnowledgeResult:
     current = int(now or time.time())
+    if query.max_age_seconds is not None and int(query.max_age_seconds) < 0:
+        raise ValueError("max_age_seconds must be non-negative")
     max_age = int(query.max_age_seconds or _default_query_max_age(query))
     retention_days = getattr(sqlite_store, "retention_days", None)
     if retention_days is None:

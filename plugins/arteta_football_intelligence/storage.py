@@ -252,6 +252,20 @@ class FootballNewsSQLiteStore(object):
         finally:
             conn.close()
 
+    def mark_retained_digests_pending(self, now: int, portal_days: int, structured_days: int) -> int:
+        conn = sqlite3.connect(self.db_path)
+        try:
+            cursor = conn.execute(
+                "UPDATE football_news_items SET digest_status = 'pending' "
+                "WHERE index_status = 'ready' AND digest_status = 'written' AND fetched_at >= "
+                "CASE WHEN source_type = 'legacy_portal' THEN ? ELSE ? END",
+                (int(now) - int(portal_days) * 86400, int(now) - int(structured_days) * 86400),
+            )
+            conn.commit()
+            return int(cursor.rowcount)
+        finally:
+            conn.close()
+
     def mark_indexes_for_rebuild(self, chroma_ids: List[str]) -> None:
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.executemany(

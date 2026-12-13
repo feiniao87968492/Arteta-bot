@@ -478,11 +478,13 @@ def test_empty_portal_is_a_failed_source_and_keeps_success_history(tmp_path):
         [SOURCE], service.sqlite_store, service.chroma_store,
         lambda source: asyncio.sleep(0, result="<html>access denied</html>"),
     ).discover
-    service.sources = [SOURCE, dict(SOURCE, name="second-empty")]
+    service.sources = [dict(SOURCE, source_id="portal-primary"), dict(SOURCE, name="second-empty")]
     empty = asyncio.run(service.run_sync(now=NOW + 60))
     assert empty.sources_succeeded == 0
     assert empty.run.status == "failed"
     assert empty.run.failed_source_count == 2
+    assert "source[portal-primary]" in empty.run.error_summary
+    assert "source[configured-2]" in empty.run.error_summary
     assert service.sqlite_store.count_news_items() == 1
     assert service.sqlite_store.latest_sync_run()["run_id"] != prior["run_id"]
     assert service.sqlite_store.latest_successful_sync_run() == old_success

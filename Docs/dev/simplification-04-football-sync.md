@@ -577,3 +577,20 @@ Chroma 一致性，并运行受权限保护的 retry/rebuild。操作系统会�
 原事件循环、竞争同步/维护被拒，并在重复取消后确认线程完成前任务及租约仍存活；
 线程恢复后验证审计/事实/向量并确认租约可重新获取。本次针对该测试单项 10 passed，
 相关同步、恢复、审计与编排测试 146 passed；这不是 Python 3.8 运行时环境测试。
+
+当前查询 freshness 合约中，未提供或传入 `max_age_seconds=0` 均使用事件类型默认
+新鲜窗口；负值在 SQLite 查询边界拒绝，不能关闭 stale 判定。内置门户和 Grok
+发现使用有 HTTP deadline 的 async httpx 请求，取消沿 await 传播；对违反协作取消的
+外部自定义 coroutine 不承诺强制停止或释放仍在运行的同步租约。
+
+历史 `source_type='media'` 本身不足以区分门户与结构化观察：当前结构化
+`candidate_to_item` 明确写入 `media`，旧版 portal 写入也可能回落至同值。无可验证
+的来源标记时不迁移分类、不缩短保留期；读取 freshness 仍独立判定 stale。缺少
+`source_type` 列的受支持旧表则由 schema migration 归类为 `legacy_portal`。
+
+默认手动/定时服务首次构造及维护 status 的 SQLite 初始化/迁移都从 async 入口
+移入 executor；服务对象由同步初始化锁只创建一次。发现失败审计使用显式
+`source_id`/`id` 经安全字符过滤后的标识，否则使用配置序号；不会输出来源 URL、
+query、API 凭据或异常正文。新数据库锁文件目录在 write-through 获取租约之前创建。
+门户 retention 删除混合来源摘要前，先把仍在各自保留期内的 ready 成员摘要置为
+pending，确保删除或重建故障不会令结构化事实永远失去摘要恢复义务。

@@ -1,9 +1,11 @@
 """Global football news sync and vector search."""
 
+import asyncio
 import html
 import logging
 import os
 import re
+import threading
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
@@ -385,19 +387,22 @@ def get_default_sqlite_store() -> FootballNewsSQLiteStore:
 
 
 _default_sync_service = None
+_default_sync_service_lock = threading.Lock()
 
 
 def get_default_sync_service() -> FootballSyncService:
     global _default_sync_service
-    if _default_sync_service is None:
-        sqlite_store = get_default_sqlite_store()
-        chroma_store = FootballNewsChromaStore(CHROMA_DB_DIR)
-        _default_sync_service = build_sync_service(NEWS_SOURCES, sqlite_store, chroma_store)
-    return _default_sync_service
+    with _default_sync_service_lock:
+        if _default_sync_service is None:
+            sqlite_store = get_default_sqlite_store()
+            chroma_store = FootballNewsChromaStore(CHROMA_DB_DIR)
+            _default_sync_service = build_sync_service(NEWS_SOURCES, sqlite_store, chroma_store)
+        return _default_sync_service
 
 
 async def run_default_sync(job_type: str = "manual") -> SyncResult:
-    return await get_default_sync_service().run_sync(job_type)
+    service = await asyncio.get_running_loop().run_in_executor(None, get_default_sync_service)
+    return await service.run_sync(job_type)
 
 
 def get_football_intelligence_status_text() -> str:
@@ -420,8 +425,8 @@ async def run_football_maintenance(action: str, user_id: str) -> str:
     if validated_action is None:
         raise ValueError(MAINTENANCE_USAGE)
     if validated_action == "status":
-        return get_football_intelligence_status_text()
-    service = get_default_sync_service()
+        return await asyncio.get_running_loop().run_in_executor(None, get_football_intelligence_status_text)
+    service = await asyncio.get_running_loop().run_in_executor(None, get_default_sync_service)
     result = await service.maintain_index(validated_action)
     if result is None:
         return "足球情报同步或维护正在运行，请稍后重试。"

@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import json
+import os
 import sqlite3
 import sys
 import threading
@@ -263,7 +264,7 @@ def test_default_write_through_initializes_once_offloop_under_lease(tmp_path, mo
     from plugins.arteta_football_intelligence import write_through, storage, vector_index
 
     module = load_module()
-    db_path = str(tmp_path / "default.db")
+    db_path = str(tmp_path / "nested" / "new" / "default.db")
     monkeypatch.setenv("ARTETA_DB_PATH", db_path)
     monkeypatch.setenv("ARTETA_CHROMA_DIR", str(tmp_path / "vectors"))
     monkeypatch.setattr(write_through, "_DEFAULT_STORES", None)
@@ -615,3 +616,132 @@ def test_actual_sync_storage_keeps_heartbeats_provider_loop_and_lease_until_work
     lease = SyncRunLease(service.sqlite_store.db_path)
     assert lease.acquire()
     lease.release()
+
+
+def test_negative_max_age_is_rejected_at_store_query_boundary(tmp_path, monkeypatch):
+    from test_football_intelligence_write_through import make_context
+    from plugins.arteta_agent.tools.football_news import query_current_football_knowledge as tool_query
+
+    module = load_module()
+    service = make_service(module, tmp_path)
+    with pytest.raises(ValueError, match="non-negative"):
+        query_current_football_knowledge(
+            service.sqlite_store,
+            FootballKnowledgeQuery(query="Arsenal", max_age_seconds=-1),
+            now=NOW,
+        )
+    monkeypatch.setitem(sys.modules, "plugins.arteta_football_news", SimpleNamespace(DB_PATH=service.sqlite_store.db_path))
+    with pytest.raises(ValueError, match="non-negative"):
+        asyncio.run(tool_query(make_context(), query="Arsenal", max_age_seconds=-1))
+
+
+def test_expiring_mixed_digest_requeues_retained_members_for_rewrite(tmp_path):
+    from plugins.arteta_football_intelligence.vector_index import StoredFootballNewsItem
+
+    module = load_module()
+    service = make_service(module, tmp_path)
+    fetched_at = NOW - 100 * 86400
+    portal = news_item(module, "expired portal digest member", fetched_at)
+    structured = copy.copy(news_item(module, "retained structured digest member", fetched_at))
+    structured.source_type = "media"
+    assert service.sqlite_store.insert_item(portal, "portal-digest-member")
+    assert service.sqlite_store.insert_item(structured, "structured-digest-member")
+    members = [StoredFootballNewsItem(row) for row in service.sqlite_store.list_recent_items(3650, now=NOW)]
+    digest_id = service.chroma_store.add_digest(members, fetched_at)
+    service.sqlite_store.mark_digest_written([item.stored_chroma_id for item in members])
+
+    assert service._cleanup_expired(NOW) == 1
+    retained = service.sqlite_store.list_recent_items(3650, now=NOW)
+    assert len(retained) == 1 and retained[0]["chroma_id"] == "structured-digest-member"
+    assert retained[0]["digest_status"] == "pending"
+    assert not service.chroma_store.contains_item(digest_id)
+    assert write_pending_digests(
+        service.sqlite_store, service.chroma_store,
+        retention_cutoffs=service._retention_cutoffs(NOW),
+    )["written"] == 1
+    assert service.chroma_store.contains_item(digest_id)
+    assert service.sqlite_store.list_recent_items(3650, now=NOW)[0]["digest_status"] == "written"
+
+
+@pytest.mark.parametrize("action", ["status", "sync"])
+def test_default_async_entrypoints_offload_cold_sqlite_initialization(tmp_path, monkeypatch, action):
+    module = load_module()
+    module.DB_PATH = str(tmp_path / "cold" / "nested" / "football.db")
+    module._default_sync_service = None
+    entered, resume, worker_threads = threading.Event(), threading.Event(), []
+    original_initialize = module.FootballNewsSQLiteStore.initialize
+
+    def blocked_initialize(store):
+        worker_threads.append(threading.get_ident())
+        entered.set()
+        assert resume.wait(5)
+        original_initialize(store)
+
+    monkeypatch.setattr(module.FootballNewsSQLiteStore, "initialize", blocked_initialize)
+    if action == "sync":
+        fake_chroma = SimpleNamespace(initialize=lambda: None)
+        monkeypatch.setattr(module, "FootballNewsChromaStore", lambda unused: fake_chroma)
+
+        class FakeService:
+            async def run_sync(self, job_type="manual"):
+                return module.SyncResult()
+
+        monkeypatch.setattr(module, "build_sync_service", lambda *args: FakeService())
+
+    async def exercise():
+        event_thread = threading.get_ident()
+        task = asyncio.create_task(
+            module.run_default_sync() if action == "sync"
+            else module.run_football_maintenance("status", module.ADMIN_QQ)
+        )
+        try:
+            async def wait_started():
+                while not entered.is_set():
+                    await asyncio.sleep(0.001)
+
+            await asyncio.wait_for(wait_started(), 2)
+            assert worker_threads and worker_threads[0] != event_thread
+            beats = []
+            for index in range(4):
+                beats.append(index)
+                await asyncio.sleep(0)
+            assert beats == [0, 1, 2, 3]
+        finally:
+            resume.set()
+        return await task
+
+    result = asyncio.run(exercise())
+    if action == "status":
+        assert isinstance(result, str) and result
+    else:
+        assert isinstance(result, module.SyncResult)
+    assert worker_threads and os.path.exists(module.DB_PATH)
+
+
+def test_builtin_httpx_portal_fetch_cooperatively_cancels_without_network(monkeypatch):
+    import httpx
+
+    module = load_module()
+    entered, cancelled = asyncio.Event(), []
+
+    async def handler(request):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client)
+
+    async def invoke():
+        task = asyncio.create_task(asyncio.wait_for(
+            module.fetch_source_html({"url": "https://football.invalid/news"}), timeout=0.05,
+        ))
+        await asyncio.wait_for(entered.wait(), 1)
+        with pytest.raises(asyncio.TimeoutError):
+            await task
+
+    asyncio.run(invoke())
+    assert cancelled == [True] and client.is_closed

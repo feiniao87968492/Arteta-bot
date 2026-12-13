@@ -171,7 +171,8 @@ class FootballSyncService(object):
                             result.sources_succeeded += 1
                         except Exception as exc:
                             run.failed_source_count += 1
-                            self._record_error(run, "source", type(exc).__name__)
+                            source_id = _safe_source_identity(source, result.sources_attempted)
+                            self._record_error(run, "source[%s]" % source_id, type(exc).__name__)
                 run.fetched_count = len(items)
                 selected = await _run_sync_storage(self.select_items, items) if self.select_items else items
                 result.fetched_items = len(selected)
@@ -249,6 +250,10 @@ class FootballSyncService(object):
             self.sqlite_store.mark_indexes_for_cleanup(expired_ids)
         list_digests = getattr(self.chroma_store, "list_expired_digest_ids", None)
         digest_ids = list_digests(*self._retention_cutoffs(started_at)) if callable(list_digests) else []
+        if digest_ids:
+            self.sqlite_store.mark_retained_digests_pending(
+                started_at, FOOTBALL_NEWS_RETENTION_DAYS, self.structured_retention_days,
+            )
         if expired_ids or digest_ids:
             self.chroma_store.delete_ids(expired_ids + digest_ids)
         if not expired_ids:
@@ -280,3 +285,17 @@ class FootballSyncService(object):
         message = "%s: %s" % (stage, error)
         logger.warning("[FootballSync] %s", message)
         run.error_summary = "; ".join(filter(None, [run.error_summary, message]))[:300]
+
+
+def _safe_source_identity(source, ordinal):
+    if isinstance(source, dict):
+        raw = source.get("source_id") or source.get("id")
+    else:
+        raw = getattr(source, "source_id", None) or getattr(source, "id", None)
+    if raw:
+        import re
+
+        safe = re.sub(r"[^A-Za-z0-9_.-]", "_", str(raw))[:48].strip("_.-")
+        if safe:
+            return safe
+    return "configured-%d" % max(1, int(ordinal))
