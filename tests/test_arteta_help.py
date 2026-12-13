@@ -41,6 +41,13 @@ def install_help_import_stubs():
     render_mod.needs_html_render = lambda *args, **kwargs: False
     remember("plugins.arteta_render", render_mod)
 
+    mute_mod = types.ModuleType("plugins.arteta_mute")
+    mute_mod.is_muted = lambda group: False
+    remember("plugins.arteta_mute", mute_mod)
+    power_mod = types.ModuleType("plugins.arteta_power")
+    power_mod.is_bot_enabled = lambda: True
+    remember("plugins.arteta_power", power_mod)
+
     return previous
 
 

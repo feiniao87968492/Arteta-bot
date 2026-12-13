@@ -368,6 +368,9 @@ def test_render_request_route_allows_data_and_exact_vendor_assets():
     asset_route.request.url = arteta_render.RENDER_ASSET_URL + "marked@15.0.12/lib/marked.umd.js"
     asyncio.run(arteta_render._serve_render_asset(asset_route))
     asset_route.fulfill.assert_awaited_once()
+    expected = (Path(arteta_render.RENDER_ASSET_DIR) / "marked@15.0.12/lib/marked.umd.js").resolve()
+    assert Path(asset_route.fulfill.call_args.kwargs["path"]).resolve() == expected
+    assert expected.is_file() and expected.stat().st_size > 0
 
 
 @pytest.mark.parametrize("url", [

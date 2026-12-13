@@ -4,6 +4,7 @@ import os
 import re
 import time
 import uuid
+import httpx
 from pathlib import Path
 from typing import List
 from urllib.parse import urlparse
@@ -78,12 +79,18 @@ def _document_type(url: str, content_type: str = "") -> str:
     return ""
 
 
+def _snapshot_url_key(url):
+    parsed = httpx.URL(url)
+    return parsed.copy_with(raw_path=parsed.raw_path, fragment=None)
+
+
 async def _capture_page_screenshot(url: str, fetched=None) -> bytes:
     from plugins.arteta_render import _get_browser
 
     if fetched is None:
         fetched = await web_access._fetch_url(url)
-    elif url not in {fetched.get("url"), fetched.get("final_url")}:
+    elif not any(_snapshot_url_key(url) == _snapshot_url_key(candidate)
+                 for candidate in (fetched.get("url"), fetched.get("final_url")) if candidate):
         raise ValueError("snapshot root must match validated fetched URL")
     browser = await _get_browser()
     page = await browser.new_page(
@@ -110,7 +117,8 @@ async def _capture_page_screenshot(url: str, fetched=None) -> bytes:
             await route.abort()
             return
         try:
-            content = fetched if request_url == url else await web_access._fetch_url(request_url)
+            is_root = _snapshot_url_key(request_url) == _snapshot_url_key(url)
+            content = fetched if is_root else await web_access._fetch_url(request_url)
             await route.fulfill(
                 body=content["text"], content_type=content.get("content_type") or "text/html",
             )
@@ -192,35 +200,34 @@ def _format_link_result(index: int, total: int, page: dict, source_url: str, sna
 async def _analyze_one(url: str, index: int, total: int, ctx=None):
     doc_type = _document_type(url)
     if doc_type:
-        return TOOL_STATUS_OK, "链接 {0}/{1}\n链接：{2}\n这是 PDF/DOCX 文档链接（{3}），请调用 read_document 读取文档内容，不要按网页链接分析。".format(index, total, url, doc_type)
+        return TOOL_STATUS_OK, "链接 {0}/{1}\n链接：{2}\n这是 PDF/DOCX 文档链接（{3}），请调用 read_document 读取文档内容，不要按网页链接分析。".format(index, total, url, doc_type), []
     try:
         fetched = await asyncio.wait_for(web_access._fetch_url(url), timeout=12.0)
     except asyncio.TimeoutError:
-        return TOOL_STATUS_TIMEOUT, "链接 {0}/{1}\n链接：{2}\n[LinkAnalyzeTimeout] 抓取超时。".format(index, total, url)
+        return TOOL_STATUS_TIMEOUT, "链接 {0}/{1}\n链接：{2}\n[LinkAnalyzeTimeout] 抓取超时。".format(index, total, url), []
     except Exception as exc:
-        return TOOL_STATUS_ERROR, "链接 {0}/{1}\n链接：{2}\n[LinkAnalyzeError] 抓取失败：{3}".format(index, total, url, exc.__class__.__name__)
+        return TOOL_STATUS_ERROR, "链接 {0}/{1}\n链接：{2}\n[LinkAnalyzeError] 抓取失败：{3}".format(index, total, url, exc.__class__.__name__), []
     doc_type = _document_type(fetched.get("final_url") or url, fetched.get("content_type") or "")
     if doc_type:
-        return TOOL_STATUS_OK, "链接 {0}/{1}\n链接：{2}\n这是 PDF/DOCX 文档链接（{3}），请调用 read_document 读取文档内容，不要按网页链接分析。".format(index, total, fetched.get("final_url") or url, doc_type)
+        return TOOL_STATUS_OK, "链接 {0}/{1}\n链接：{2}\n这是 PDF/DOCX 文档链接（{3}），请调用 read_document 读取文档内容，不要按网页链接分析。".format(index, total, fetched.get("final_url") or url, doc_type), []
     page = web_access._parse_page(fetched.get("final_url") or url, fetched.get("text") or "")
     snapshot_path = _write_snapshot(page, url)
     snapshot_image_path = await _write_snapshot_image(page, url, ctx=ctx, fetched=fetched)
+    result = _format_link_result(index, total, page, url, snapshot_path, snapshot_image_path)
+    artifacts = ["[LinkSnapshotImage: {0}]".format(snapshot_image_path)]
+    text_path = str(Path(snapshot_image_path + ".txt").resolve())
+    if ctx is not None and text_path in ctx.extra.get("render_text_artifacts", {}):
+        marker = "[TextArtifact: {0}]".format(text_path)
+        artifacts.append(marker)
+        result += "\n" + marker
     if ctx is not None:
-        image_marker = "[LinkSnapshotImage: {0}]".format(snapshot_image_path)
-        ctx.extra.setdefault("link_snapshot_artifacts", []).append(image_marker)
         ctx.extra.setdefault("trusted_artifacts", []).append({
-            "marker": image_marker,
+            "marker": artifacts[0],
             "group_id": str(ctx.group_id),
             "user_id": str(ctx.user_id),
             "request_id": str(ctx.request_id),
         })
-    result = _format_link_result(index, total, page, url, snapshot_path, snapshot_image_path)
-    text_path = str(Path(snapshot_image_path + ".txt").resolve())
-    if ctx is not None and text_path in ctx.extra.get("render_text_artifacts", {}):
-        marker = "[TextArtifact: {0}]".format(text_path)
-        ctx.extra["link_snapshot_artifacts"].append(marker)
-        result += "\n" + marker
-    return TOOL_STATUS_OK, result
+    return TOOL_STATUS_OK, result, artifacts
 
 
 async def analyze_links(ctx: ToolContext, url: str = "", max_links: int = MAX_LINKS) -> str:
@@ -228,7 +235,6 @@ async def analyze_links(ctx: ToolContext, url: str = "", max_links: int = MAX_LI
 
 
 async def _analyze_links_result(ctx: ToolContext, url: str = "", max_links: int = MAX_LINKS):
-    existing = len(ctx.extra.get("link_snapshot_artifacts", []))
     explicit = _clean_url(url)
     if explicit:
         if not web_access._safe_url(explicit):
@@ -245,11 +251,19 @@ async def _analyze_links_result(ctx: ToolContext, url: str = "", max_links: int 
     urls = urls[:limit]
     results = []
     statuses = []
+    artifacts = []
     for index, item in enumerate(urls, start=1):
-        status, content = await _analyze_one(item, index, len(urls), ctx=ctx)
+        try:
+            status, content, produced = await _analyze_one(item, index, len(urls), ctx=ctx)
+        except asyncio.TimeoutError:
+            status, produced = TOOL_STATUS_TIMEOUT, []
+            content = "链接 {0}/{1}\n链接：{2}\n[LinkAnalyzeTimeout] 处理超时。".format(index, len(urls), item)
+        except Exception as error:
+            status, produced = TOOL_STATUS_ERROR, []
+            content = "链接 {0}/{1}\n链接：{2}\n[LinkAnalyzeError] 处理失败：{3}".format(index, len(urls), item, type(error).__name__)
         statuses.append(status)
         results.append(content)
-    artifacts = ctx.extra.get("link_snapshot_artifacts", [])[existing:]
+        artifacts.extend(produced)
     status = TOOL_STATUS_ERROR if TOOL_STATUS_ERROR in statuses else (
         TOOL_STATUS_TIMEOUT if TOOL_STATUS_TIMEOUT in statuses else TOOL_STATUS_OK
     )

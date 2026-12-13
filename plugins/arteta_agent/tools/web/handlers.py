@@ -64,6 +64,7 @@ from .security import (
     _is_allowed_text_content_type,
     _safe_url,
     _unsafe_url_message,
+    _validate_public_http_url,
     _validate_public_http_url_async,
 )
 from .x_reader import (

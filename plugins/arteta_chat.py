@@ -391,8 +391,17 @@ def extract_agent_image_artifacts(text: str) -> list:
     for match in _AGENT_IMAGE_ARTIFACT_RE.finditer(str(text or "")):
         path = match.group(1).strip()
         normalized = path.replace("\\", "/")
+        candidate = Path(path)
+        accepted_root = normalized.startswith("artifacts/agent_tools/")
+        if candidate.is_absolute():
+            try:
+                accepted_root = any(_is_relative_to(candidate.resolve(), root) for root in (
+                    agent_artifact_root().resolve(), (Path.cwd() / "artifacts" / "agent_tools").resolve(),
+                ))
+            except (OSError, ValueError, RuntimeError):
+                accepted_root = False
         if (
-            normalized.startswith("artifacts/agent_tools/")
+            accepted_root
             and normalized.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))
             and ".." not in Path(normalized).parts
             and normalized not in seen
@@ -2292,7 +2301,8 @@ async def handle_refresh(bot: Bot, event: MessageEvent):
         f"最新截获数据：\n{intel}\n\n"
         f"[red]各位，保持专注，准备下一场硬仗！[/red]"
     )
-    await finish_cream_reply(refresh_cmd, reply, group_id=getattr(event, "group_id", "private"))
+    await finish_cream_reply(refresh_cmd, reply, group_id=getattr(event, "group_id", "private"),
+                             can_send=lambda: is_bot_enabled() and not is_muted(str(getattr(event, "group_id", "private"))))
 
 @box_cmd.handle()
 async def handle_box(bot: Bot, event: GroupMessageEvent):
@@ -2330,7 +2340,8 @@ async def handle_box(bot: Bot, event: GroupMessageEvent):
                 f"上次报到：{time_str}\n\n"
                 f"这名球员投入的能量惊人，[red]当前信任度评估：{fav}[/red]"
             )
-            await finish_cream_reply(box_cmd, reply, group_id=group_id)
+            await finish_cream_reply(box_cmd, reply, group_id=group_id,
+                                     can_send=lambda: is_bot_enabled() and not is_muted(group_id))
         else:
             await box_cmd.finish(f"查无此人，让他立刻投入训练！")
     except FinishedException:
@@ -2563,7 +2574,8 @@ async def handle_fav(bot: Bot, event: MessageEvent):
             f"信任度：{fav}\n\n"
             f"{attitude}"
         )
-        await finish_cream_reply(fav_cmd, reply, group_id=group_id)
+        await finish_cream_reply(fav_cmd, reply, group_id=group_id,
+                                 can_send=lambda: is_bot_enabled() and not is_muted(group_id))
 
 @rank_cmd.handle()
 async def handle_ranking(bot: Bot, event: GroupMessageEvent):
@@ -2688,7 +2700,8 @@ async def handle_profile(bot: Bot, event: MessageEvent):
         f"[blue]历史昵称记录[/blue]\n{nickname_history}\n\n"
         f"[blue]最近发言记录[/blue]\n{recent_messages}"
     )
-    await finish_cream_reply(profile_cmd, reply, group_id=group_id)
+    await finish_cream_reply(profile_cmd, reply, group_id=group_id,
+                             can_send=lambda: is_bot_enabled() and not is_muted(group_id))
 
 # bot 退出时清理 Playwright 浏览器
 @driver.on_shutdown

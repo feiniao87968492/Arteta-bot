@@ -12,7 +12,7 @@ COPY . .
 
 # 安装 Python 依赖
 RUN pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir nonebot2 nonebot-adapter-onebot nonebot-plugin-apscheduler httpx aiosqlite pillow duckduckgo_search
+    && pip install --no-cache-dir nonebot2 nonebot-adapter-onebot nonebot-plugin-apscheduler 'httpx>=0.27,<0.29' 'httpcore>=1.0,<1.1' aiosqlite pillow duckduckgo_search
 
 # 创建非 root 用户
 RUN useradd -m -u 1000 arteta && chown -R arteta:arteta /app

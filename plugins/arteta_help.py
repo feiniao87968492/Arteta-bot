@@ -3,6 +3,8 @@ import nonebot
 from nonebot import on_command
 from nonebot.adapters.onebot.v11 import Bot, MessageEvent, MessageSegment
 from plugins.arteta_reply_delivery import finish_cream_reply
+from plugins.arteta_mute import is_muted
+from plugins.arteta_power import is_bot_enabled
 
 help_cmd = on_command("帮助", aliases={"help", "menu", "指令", "命令"}, priority=1, block=True)
 
@@ -37,4 +39,5 @@ def build_help_text() -> str:
 async def handle_help(bot: Bot, event: MessageEvent):
     help_text = build_help_text()
 
-    await finish_cream_reply(help_cmd, help_text, group_id=getattr(event, "group_id", "private"))
+    await finish_cream_reply(help_cmd, help_text, group_id=getattr(event, "group_id", "private"),
+                             can_send=lambda: is_bot_enabled() and not is_muted(str(getattr(event, "group_id", "private"))))

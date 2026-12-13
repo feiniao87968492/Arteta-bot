@@ -449,3 +449,60 @@ verifier: **2 passed, 0 failed, 0 skipped**, report
 asyncio API audit: **30 complete-PR Python files passed** on Python 3.10; this
 does not claim execution on a Python 3.8 interpreter. No real network requests,
 browser, QQ sends, runtime data changes or deployment were used.
+
+## Review repair on f46fc71
+
+The remote, ECS shell and Docker installers' existing explicit package commands
+now apply the same quoted HTTPX/httpcore constraints as pyproject.toml. This is a source-only
+installer correction; no deployment runs. The synchronous public-URL validator
+is again re-exported by the legacy web_access/handlers API; async fetching still
+uses the offloop pinned boundary. The packaged-vendor test now asserts the exact
+local script path exists and has content, instead of checking only a fulfill call.
+
+Rendered refresh/box/favor/profile/help commands pass current power/mute
+predicates into the shared finish helper. An integer group ID is normalized to
+the mute store's string key. Each image, continuation chunk and incomplete notice
+uses the predicate after rendering and immediately before sending; task09 can
+replace the predicate with its shared effect guard without changing transport.
+The actual five command handlers have enabled, initially denied, revoked during
+render and revoked after the first accepted part regressions for both controls.
+
+Each link analysis returns its own producer artifact list, so concurrent calls
+on the same request cannot capture each other's markers. A per-link post-fetch
+failure is sanitized and aggregated while later links continue and earlier
+registered artifacts remain returned. Root screenshot fulfillment compares
+normalized raw request paths without fragments, preserving encoded paths/query
+while matching a browser-added trailing slash. It reuses the exact already
+validated root response. Chat extraction accepts absolute artifact paths only
+inside the same resolved allowed roots enforced by delivery; relative legacy
+paths remain supported and outside-root paths are rejected.
+
+Three findings do not change the established contracts. First, partial managed
+continuations remain single-attempt: preserving request-local files would not
+provide later-request recovery and could replay an accepted prefix or an
+ambiguously accepted chunk. Existing cancellation/cleanup/no-replay regressions
+remain required. Second, integer timestamps with row-ID ties are the documented
+history schema; this task does not introduce a request sequencing database or
+claim a stronger same-second total order. Third, distributed stalled DNS calls
+can saturate the bounded pool. This is a documented availability limit, not a
+reason to free a running worker's reservation or bypass public validation.
+Saturation fails closed immediately without queued workers, the event loop and
+default executor remain available, and capacity returns when resolvers finish.
+The new saturation regression proves these properties. System resolver lifetime
+is OS controlled; the caller deadline does not claim to interrupt getaddrinfo.
+Replacing the required bounded resolver with a process/resolver subsystem or
+adding distributed abuse controls is outside this renderer repair. The
+coordinator must assess that explicit limitation; no bot approval is inferred.
+
+Verification: prior459 plus50 new cases passed **509 tests in119.24s**. The
+final installer audit also found the ECS shell/Docker explicit installers, so
+the same two constraints were applied there and the final new regression file
+passed **52 tests in2.51s**, including all three install entrypoints. No Python
+runtime behavior changed after the full509 run. The initial focused run had
+114 passed/2 failed and exposed HTTPX's unequal empty-path URL representations;
+normalizing raw paths repaired the root-response reuse bug, and its two direct
+regressions passed before the full run. Offline render verifier **2/2**, report
+`artifacts/verify/20261213-221850/report.json`; Python3.8 grammar/annotation and
+asyncio-API audit **33 complete-PR Python files passed** on Python3.10, not an
+actual Python3.8 runtime run. No browser, real network/QQ calls, deployment,
+production data changes or merge was used for verification.
