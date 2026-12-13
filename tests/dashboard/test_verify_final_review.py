@@ -67,14 +67,14 @@ def test_revoked_request_keeps_expired_owned_evidence(tmp_path, monkeypatch, rev
     if revocation == "cancelled":
         service.launch_gate.cancel()
     if revocation == "during_scan":
-        original = service._read_metadata
+        original = verify_service.read_metadata_at
 
-        def revoke(path):
-            value = original(path)
+        def revoke(*args):
+            value = original(*args)
             allowed[0] = False
             return value
 
-        monkeypatch.setattr(service, "_read_metadata", revoke)
+        monkeypatch.setattr(verify_service, "read_metadata_at", revoke)
     monkeypatch.setattr(verify_service.subprocess, "Popen", lambda *args, **kwargs: pytest.fail("revoked request spawned"))
     with pytest.raises(VerificationCancelled if revocation == "cancelled" else PermissionError):
         service.start_run(["core"], [], False, False)
@@ -109,6 +109,7 @@ def test_failed_metadata_durability_never_spawns(tmp_path, monkeypatch, failure)
 
 def test_receipt_file_and_directory_flushes_precede_popen(tmp_path, monkeypatch):
     service = VerifyService(str(tmp_path))
+    Path(service.runs_root).mkdir(parents=True)
     observed = []
     real_fsync = os.fsync
 
@@ -120,7 +121,7 @@ def test_receipt_file_and_directory_flushes_precede_popen(tmp_path, monkeypatch)
     def spawned(*args, **kwargs):
         run = next(Path(service.runs_root).iterdir())
         assert json.loads((run / "run.json").read_text(encoding="utf-8"))["run_id"] == run.name
-        expected_syncs = ["file"] if os.name == "nt" else ["file", "directory", "directory"]
+        expected_syncs = ["file"] if os.name == "nt" else ["file", "directory", "verify"]
         assert observed == expected_syncs
         observed.append("spawn")
         return object()

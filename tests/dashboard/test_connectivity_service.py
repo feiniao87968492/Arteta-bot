@@ -10,7 +10,8 @@ from dashboard.api.services.env_service import EnvService
 @pytest.mark.parametrize("provider", [
     "magpie", "vision", "image_generation", "football_data", "grok_search", "x_fetch",
 ])
-def test_probes_use_saved_service_settings_without_mutation(monkeypatch, tmp_path, provider):
+@pytest.mark.parametrize("linked", [False, True])
+def test_probes_use_saved_service_settings_without_mutation(monkeypatch, tmp_path, provider, linked):
     env_file = tmp_path / ".env"
     original = (
         "ARTETA_MAGPIE_URL=https://magpie.example/v1\n"
@@ -22,6 +23,13 @@ def test_probes_use_saved_service_settings_without_mutation(monkeypatch, tmp_pat
         "DEEPSEEK_API_KEY=forbidden-old-key\nVISION_API_KEY=forbidden-vision-key\n"
     )
     env_file.write_text(original, encoding="utf-8")
+    configured = env_file
+    if linked:
+        configured = tmp_path / "linked.env"
+        try:
+            configured.symlink_to(env_file)
+        except OSError:
+            pytest.skip("host cannot create file links")
     requests = []
 
     def handle(request):
@@ -42,7 +50,7 @@ def test_probes_use_saved_service_settings_without_mutation(monkeypatch, tmp_pat
         "dashboard.api.services.connectivity_service.httpx.AsyncClient",
         lambda **kwargs: client_type(transport=httpx.MockTransport(handle), **kwargs),
     )
-    result = asyncio.run(ConnectivityService(EnvService(str(env_file), [])).test(provider))
+    result = asyncio.run(ConnectivityService(EnvService(str(configured), [])).test(provider))
     assert result["ok"] and result["duration_ms"] >= 0
     assert env_file.read_text(encoding="utf-8") == original
     assert all("forbidden" not in str(request.headers) for request in requests)

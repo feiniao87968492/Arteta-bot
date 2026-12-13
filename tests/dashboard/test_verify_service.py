@@ -473,8 +473,8 @@ def test_latest_report_caps_candidate_discovery(tmp_path, monkeypatch):
             yield source
 
     monkeypatch.setattr(verify_service, "open_artifact", tracked_open)
-    assert service.latest_report() == {"number": 0}
-    assert len(opened) == 2
+    assert service.latest_report() == {"number": 2}
+    assert len(opened) == 1
 
 
 def test_latest_report_caps_total_bytes_read(tmp_path, monkeypatch):

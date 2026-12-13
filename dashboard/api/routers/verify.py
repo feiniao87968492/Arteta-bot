@@ -44,7 +44,10 @@ def start_run(request: StartVerifyRequest):
 
 @router.get("/runs")
 def list_runs():
-    return ok(service.list_runs(limit=50))
+    try:
+        return ok(service.list_runs(limit=50))
+    except ValueError:
+        raise HTTPException(status_code=503, detail="Verification run discovery unavailable; inspect artifact capacity")
 
 
 @router.get("/runs/{run_id}/events")

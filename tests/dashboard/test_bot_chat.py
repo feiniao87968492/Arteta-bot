@@ -32,7 +32,8 @@ def test_dashboard_vision_config_does_not_borrow_image_generation_values(monkeyp
     assert config.vision_model == "group/artetabot"
 
 
-def test_dashboard_vision_uses_the_selected_environment_file(monkeypatch, tmp_path):
+@pytest.mark.parametrize("linked", [False, True])
+def test_dashboard_vision_uses_the_selected_environment_file(monkeypatch, tmp_path, linked):
     env_file = tmp_path / "selected.env"
     env_file.write_text(
         "ARTETA_MAGPIE_API_KEY=sk-selected\n"
@@ -48,7 +49,14 @@ def test_dashboard_vision_uses_the_selected_environment_file(monkeypatch, tmp_pa
         "VISION_TIMEOUT=60\n",
         encoding="utf-8",
     )
-    monkeypatch.setenv("DASHBOARD_ENV_FILE", str(env_file))
+    configured = env_file
+    if linked:
+        configured = tmp_path / "linked.env"
+        try:
+            configured.symlink_to(env_file)
+        except OSError:
+            pytest.skip("host cannot create file links")
+    monkeypatch.setenv("DASHBOARD_ENV_FILE", str(configured))
     monkeypatch.setattr("dashboard.api.services.bot_chat_service.REPO_ROOT", str(tmp_path))
 
     from dashboard.api.services.bot_chat_service import _build_vision_config_from_env
@@ -61,7 +69,8 @@ def test_dashboard_vision_uses_the_selected_environment_file(monkeypatch, tmp_pa
     assert config.vision_timeout == 45.0
 
 
-def test_dashboard_chat_uses_the_selected_environment_file(monkeypatch, tmp_path):
+@pytest.mark.parametrize("linked", [False, True])
+def test_dashboard_chat_uses_the_selected_environment_file(monkeypatch, tmp_path, linked):
     env_file = tmp_path / "selected.env"
     env_file.write_text(
         "ARTETA_MAGPIE_API_KEY=sk-selected\n"
@@ -82,8 +91,15 @@ def test_dashboard_chat_uses_the_selected_environment_file(monkeypatch, tmp_path
 
     from dashboard.api.services.bot_chat_service import BotChatService
 
+    configured = env_file
+    if linked:
+        configured = tmp_path / "linked.env"
+        try:
+            configured.symlink_to(env_file)
+        except OSError:
+            pytest.skip("host cannot create file links")
     service = BotChatService.__new__(BotChatService)
-    service.settings = type("Settings", (), {"env_file": str(env_file)})()
+    service.settings = type("Settings", (), {"env_file": str(configured)})()
     service.repo_root = str(tmp_path)
     service._configure_tools()
 

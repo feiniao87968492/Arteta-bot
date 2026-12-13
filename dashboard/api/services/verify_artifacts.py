@@ -1,4 +1,6 @@
 import os
+import json
+import uuid
 from contextlib import ExitStack, contextmanager
 
 from plugins.arteta_agent.developer_logs import _directory_fd, _file_fd, _is_plain_file, _log_fd, _same_file, _windows_fd
@@ -72,6 +74,19 @@ def open_artifact(root, path, text=False):
             yield source
 
 
+@contextmanager
+def artifact_reader(root, path):
+    root, path = os.path.abspath(root), os.path.abspath(path)
+    if os.path.dirname(path) != root or path == root:
+        raise ValueError("verification artifact path not allowed")
+    with _directory_fd(path) as descriptor:
+        if os.name != "nt":
+            import fcntl
+
+            fcntl.flock(descriptor, fcntl.LOCK_SH)
+        yield
+
+
 def read_metadata_at(path, descriptor, name):
     import json
 
@@ -125,7 +140,7 @@ def _clear_directory(path, descriptor, metadata_only=False, delete=True):
     names = os.listdir(path if os.name == "nt" else descriptor)
     if metadata_only and any(name != "run.json" for name in names):
         raise ValueError("incomplete verification artifact has unexpected data")
-    names.sort(key=lambda name: (name in {"result.json", "run.json"}, name))
+    names.sort(key=lambda name: (name in {"result.json", "run.json", "cleanup.json"}, name == "cleanup.json", name))
     for name in names:
         info = _stat_at(path, descriptor, name)
         if _is_plain_file(info, directory=True) and not metadata_only:
@@ -143,6 +158,22 @@ def _clear_directory(path, descriptor, metadata_only=False, delete=True):
             raise ValueError("verification artifact link or file not allowed")
 
 
+def write_cleanup_receipt(path, descriptor, receipt):
+    data = json.dumps(receipt)
+    if len(data.encode("utf-8")) > 65536:
+        raise ValueError("verification cleanup receipt exceeds limits")
+    name = ".cleanup-" + uuid.uuid4().hex + ".tmp"
+    with create_artifact_file(path, descriptor, name) as output:
+        output.write(data)
+        output.flush()
+        os.fsync(output.fileno())
+    if os.name == "nt":
+        os.replace(os.path.join(path, name), os.path.join(path, "cleanup.json"))
+    else:
+        os.replace(name, "cleanup.json", src_dir_fd=descriptor, dst_dir_fd=descriptor)
+        os.fsync(descriptor)
+
+
 def remove_artifact_tree(root, path, expected=None, metadata_only=False, validate=None, before_delete=None):
     root, path = os.path.abspath(root), os.path.abspath(path)
     if os.path.dirname(path) != root or path == root:
@@ -150,6 +181,10 @@ def remove_artifact_tree(root, path, expected=None, metadata_only=False, validat
     name = os.path.basename(path)
     with _directory_fd(root) as parent:
         with _child_directory(root, parent, name) as child:
+            if os.name != "nt":
+                import fcntl
+
+                fcntl.flock(child, fcntl.LOCK_EX | fcntl.LOCK_NB)
             opened = os.fstat(child)
             if expected is not None and not _same_file(expected, opened):
                 raise ValueError("verification artifact directory changed")
@@ -157,6 +192,6 @@ def remove_artifact_tree(root, path, expected=None, metadata_only=False, validat
                 validate(path, child)
             _clear_directory(path, child, metadata_only=metadata_only, delete=False)
             if before_delete is not None:
-                before_delete()
+                before_delete(path, child)
             _clear_directory(path, child, metadata_only=metadata_only)
         _remove_empty_at(root, parent, name, opened)

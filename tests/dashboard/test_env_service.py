@@ -1,4 +1,20 @@
 from dashboard.api.services.env_service import EnvService
+
+
+def test_linked_configuration_reads_work_but_ops_inspection_rejects_links(tmp_path):
+    import pytest
+
+    actual = tmp_path / "actual.env"
+    actual.write_text("DEEPSEEK_MODEL=linked-model\n", encoding="utf-8")
+    linked = tmp_path / "configured.env"
+    try:
+        linked.symlink_to(actual)
+    except OSError:
+        pytest.skip("host cannot create file links")
+    assert EnvService(str(linked), ["DEEPSEEK_MODEL"]).get("DEEPSEEK_MODEL") == "linked-model"
+    with pytest.raises(ValueError, match="regular file"):
+        EnvService(str(linked), ["DEEPSEEK_MODEL"], allow_linked=False).read_text()
+    assert actual.read_text(encoding="utf-8") == "DEEPSEEK_MODEL=linked-model\n"
 import os
 import pytest
 

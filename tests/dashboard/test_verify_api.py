@@ -203,3 +203,38 @@ def test_known_spawn_failure_returns_inspectable_id_and_truthful_route_status(ve
     events = client.get("/api/verify/runs/" + data["run_id"] + "/events", headers=headers)
     assert "failed to start (OSError)" in events.text
     assert "private-spawn-error" not in response.text + events.text
+
+
+@pytest.mark.parametrize("secret", ["", DEV_SECRET_KEY])
+@pytest.mark.parametrize("method,path", [
+    ("POST", "/api/verify/runs"), ("GET", "/api/verify/runs"),
+    ("GET", "/api/verify/runs/injected/events"), ("GET", "/api/verify/latest-report"),
+])
+def test_public_missing_ops_key_returns_503_before_decoding_or_storage(verify_client, monkeypatch, secret, method, path):
+    from dashboard.api import security
+
+    client, _, calls = verify_client
+    monkeypatch.setenv("DASHBOARD_PUBLIC", "true")
+    monkeypatch.setenv("DASHBOARD_SECRET_KEY", secret)
+    monkeypatch.setattr(security, "decode_access_token", lambda *args: pytest.fail("misconfigured ops decoded token"))
+    response = client.request(method, path, headers={"Authorization": "Bearer invalid.jwt.token"}, json={} if method == "POST" else None)
+    assert response.status_code == 503
+    assert "DASHBOARD_SECRET_KEY" in response.json()["detail"]
+    assert calls == []
+
+
+def test_run_discovery_capacity_returns_explicit_service_unavailable(verify_client, monkeypatch):
+    from dashboard.api.services.verify_service import VerifyService
+
+    client, headers, calls = verify_client
+
+    def full(*args, **kwargs):
+        raise ValueError("private-artifact-capacity-path")
+
+    monkeypatch.setattr(VerifyService, "list_runs", full)
+    monkeypatch.setattr(verify_router, "service", VerifyService("unused"))
+    response = client.get("/api/verify/runs", headers=headers)
+    assert response.status_code == 503
+    assert "capacity" in response.json()["detail"]
+    assert "private-artifact" not in response.text
+    assert calls == []

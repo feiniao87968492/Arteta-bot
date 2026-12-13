@@ -9,23 +9,25 @@ MAX_ENV_FILE_BYTES = 1024 * 1024
 
 
 class EnvService:
-    def __init__(self, env_file: str, whitelist: List[str]):
+    def __init__(self, env_file: str, whitelist: List[str], allow_linked: bool = True):
         self.env_file = env_file
         self.whitelist = list(whitelist)
+        self.allow_linked = allow_linked
 
     def _read_lines(self) -> List[str]:
         text = self.read_text()
         return text.splitlines()
 
     def read_text(self) -> str:
+        path = os.path.realpath(self.env_file) if self.allow_linked else self.env_file
         try:
-            expected = os.lstat(self.env_file)
+            expected = os.lstat(path)
         except FileNotFoundError:
             return ""
         if not stat.S_ISREG(expected.st_mode) or getattr(expected, "st_file_attributes", 0) & 0x400:
             raise ValueError("environment file must be a regular file")
         flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
-        descriptor = os.open(self.env_file, flags)
+        descriptor = os.open(path, flags)
         try:
             opened = os.fstat(descriptor)
             if not stat.S_ISREG(opened.st_mode) or getattr(opened, "st_file_attributes", 0) & 0x400:

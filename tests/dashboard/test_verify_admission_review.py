@@ -1,0 +1,149 @@
+import json
+import os
+import threading
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+from dashboard.api.services import verify_artifacts, verify_service
+from dashboard.api.services.verify_service import VerifyService
+from test_verify_artifacts import owned_run
+
+
+def test_concurrent_instances_admit_only_one_run_at_capacity(tmp_path, monkeypatch):
+    first, second = VerifyService(str(tmp_path)), VerifyService(str(tmp_path))
+    entered, release, competing = threading.Event(), threading.Event(), threading.Event()
+    original_check = first._check_capacity
+    spawned = []
+
+    def paused_check():
+        entered.set()
+        assert release.wait(timeout=5)
+        original_check()
+
+    def compete():
+        competing.set()
+        return second.start_run(["core"], [], False, False)
+
+    monkeypatch.setattr(first, "_check_capacity", paused_check)
+    monkeypatch.setattr(verify_service, "MAX_STORED_RUNS", 1)
+    monkeypatch.setattr(verify_service.subprocess, "Popen", lambda *args, **kwargs: spawned.append(args) or object())
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        initial = pool.submit(first.start_run, ["core"], [], False, False)
+        try:
+            assert entered.wait(timeout=2)
+            other = pool.submit(compete)
+            assert competing.wait(timeout=2)
+            assert not other.done()
+        finally:
+            release.set()
+        run_id = initial.result(timeout=5)
+        with pytest.raises(ValueError, match="capacity"):
+            other.result(timeout=5)
+    assert len(spawned) == 1
+    assert [path.name for path in Path(first.runs_root).iterdir()] == [run_id]
+
+
+@pytest.mark.parametrize("failed_name", ["output.log", "result.json", "run.json", "cleanup.json"])
+def test_partial_prune_retains_owned_completion_proof_and_retries(tmp_path, monkeypatch, failed_name):
+    service = VerifyService(str(tmp_path))
+    run = owned_run(service)
+    (run / "a-payload.bin").write_bytes(b"old payload")
+    (run / "output.log").write_text("old output", encoding="utf-8")
+    original = verify_artifacts.os.unlink
+
+    def fail_one(path, *args, **kwargs):
+        if os.path.basename(path) == failed_name:
+            raise OSError("private-storage-failure")
+        return original(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(verify_artifacts.os, "unlink", fail_one)
+        with pytest.raises(OSError):
+            service._prune_finished_runs()
+    assert run.exists()
+    with verify_artifacts.artifact_root(str(run)) as descriptor:
+        receipt = service._validate_finished(str(run), descriptor)
+    assert receipt["metadata"]["owner"] == verify_service.RUN_OWNER
+    assert receipt["metadata"]["run_id"] == run.name
+    assert receipt["result"]["returncode"] == 7
+    VerifyService(str(tmp_path))._prune_finished_runs()
+    assert not run.exists()
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_active_stream_keeps_finished_run_until_completion_or_close(tmp_path, disconnect):
+    service = VerifyService(str(tmp_path))
+    run = owned_run(service)
+    (run / "output.log").write_text("first\nsecond\n", encoding="utf-8")
+    stream = service.stream_lines(run.name)
+    assert next(stream) == "first"
+    other = VerifyService(str(tmp_path))
+    other._prune_finished_runs()
+    assert (run / "run.json").exists()
+    if disconnect:
+        stream.close()
+    else:
+        assert list(stream) == ["second", "[dashboard] verification exited with code 7"]
+    other._prune_finished_runs()
+    assert not run.exists()
+
+
+def test_stream_in_separate_process_pins_finished_evidence(tmp_path):
+    service = VerifyService(str(tmp_path))
+    run = owned_run(service)
+    (run / "output.log").write_text("first\nsecond\n", encoding="utf-8")
+    script = (
+        "import sys\n"
+        "from dashboard.api.services.verify_service import VerifyService\n"
+        "stream=VerifyService(sys.argv[1]).stream_lines(sys.argv[2])\n"
+        "print(next(stream),flush=True)\n"
+        "input()\n"
+        "print('\\n'.join(stream),flush=True)\n"
+    )
+    with subprocess.Popen([sys.executable, "-c", script, str(tmp_path), run.name],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, encoding="utf-8") as child:
+        try:
+            assert child.stdout.readline().strip() == "first"
+            service._prune_finished_runs()
+            assert (run / "run.json").exists()
+            output, errors = child.communicate("\n", timeout=10)
+            assert child.returncode == 0, errors
+            assert output.splitlines() == ["second", "[dashboard] verification exited with code 7"]
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+    service._prune_finished_runs()
+    assert not run.exists()
+
+
+@pytest.mark.parametrize("created_at", [float("nan"), float("inf"), float("-inf"), "NaN", "Infinity"])
+def test_nonfinite_creation_dates_do_not_poison_task_listing(tmp_path, created_at):
+    service = VerifyService(str(tmp_path))
+    valid = owned_run(service)
+    bad = valid.with_name("20261213-000000-" + "b" * 32)
+    bad.mkdir()
+    (bad / "run.json").write_text(json.dumps({"owner": verify_service.RUN_OWNER, "run_id": bad.name, "created_at": created_at}), encoding="utf-8")
+    result = service.list_runs()
+    assert result == [{"run_id": valid.name, "status": "finished", "created_at": 1.0}]
+    json.dumps(result, allow_nan=False)
+
+
+def test_new_nested_report_competes_with_more_than_two_hundred_flat_reports(tmp_path):
+    service = VerifyService(str(tmp_path))
+    root = Path(service.runs_root)
+    for number in range(201):
+        directory = root / str(1735689600000 + number)
+        directory.mkdir(parents=True)
+        (directory / "report.json").write_text('{"old":true}', encoding="utf-8")
+    newest = root / ("20261213-000000-" + "a" * 32)
+    report = newest / "reports" / "20261213-000000" / "report.json"
+    report.parent.mkdir(parents=True)
+    (newest / "run.json").write_text('{"created_at":2000000000}', encoding="utf-8")
+    report.write_text('{"newest":true}', encoding="utf-8")
+    assert service.latest_report() == {"newest": True}
