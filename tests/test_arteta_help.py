@@ -35,7 +35,11 @@ def install_help_import_stubs():
     adapter = types.ModuleType("nonebot.adapters.onebot.v11")
     adapter.Bot = object
     adapter.MessageEvent = type("MessageEvent", (), {})
-    adapter.MessageSegment = type("MessageSegment", (), {"image": staticmethod(lambda payload: payload)})
+    adapter.MessageSegment = type(
+        "MessageSegment",
+        (),
+        {"image": staticmethod(lambda payload: {"type": "image", "data": payload})},
+    )
     remember("nonebot.adapters.onebot.v11", adapter)
 
     render_mod = types.ModuleType("plugins.arteta_render")
@@ -103,11 +107,16 @@ class BuildHelpTextTests(unittest.TestCase):
             text = arteta_help.build_help_text()
             self.assertIn("仅固定特权账号，非任意群管理员", text)
             self.assertIn("手动生成并只发布到当前群", text)
-            self.assertIn("周报每周一 09:00 发机器人加入的所有群", text)
+            self.assertIn("周报每周一 09:00 目标为机器人加入的所有群", text)
             self.assertIn("已实现不代表当前已启用", text)
             self.assertIn("任意群成员可切换当前群主聊天命令", text)
             self.assertIn("Cream PIL", text)
             self.assertIn("确定性规则", text)
+            self.assertIn("完整命令、别名与权限条件见 Docs/user/commands.md", text)
+            self.assertIn("weeklynews", text)
+            self.assertIn("like_me", text)
+            self.assertIn("写入失败仍可能提示成功", text)
+            self.assertIn("多 bot 时可能漏发或重复", text)
         finally:
             restore_modules(previous)
 
@@ -139,10 +148,25 @@ class BuildHelpTextTests(unittest.TestCase):
                 side_effect=RuntimeError("font unavailable") if board_fails else None,
             )
             arteta_help.help_cmd.finish = AsyncMock()
+            arteta_help.logger = Mock()
             asyncio.run(arteta_help.handle_help(object(), object()))
-            arteta_help.help_cmd.finish.assert_awaited_once_with(
-                arteta_help.build_help_text() if expected is None else expected,
+            expected_message = (
+                arteta_help._plain_help_text(arteta_help.build_help_text())
+                if expected is None
+                else {"type": "image", "data": expected}
             )
+            arteta_help.help_cmd.finish.assert_awaited_once_with(
+                expected_message,
+            )
+            sent_message = arteta_help.help_cmd.finish.await_args.args[0]
+            if expected is None:
+                self.assertNotRegex(sent_message, r"\[/?(?:red|blue)\]")
+                self.assertNotIn("*", sent_message)
+                self.assertGreaterEqual(arteta_help.logger.warning.call_count, 1)
+            else:
+                self.assertIsInstance(sent_message, dict)
+                self.assertEqual(sent_message.get("type"), "image")
+                self.assertIs(sent_message.get("data"), expected)
             self.assertEqual(arteta_help.html_to_image.await_count, html_calls)
             self.assertEqual(arteta_help.text_to_tactical_board.call_count, board_calls)
         finally:
