@@ -80,7 +80,7 @@ class BuildHelpTextTests(unittest.TestCase):
             text = arteta_help.build_help_text()
 
             self.assertIn(
-                "clear/清除记忆/清空记忆：清空当前群的长期对话记忆（仅管理员）。",
+                "clear/清除记忆/清空记忆：清空当前群的长期对话记忆（仅固定特权账号）。",
                 text,
             )
         finally:
@@ -113,10 +113,23 @@ class BuildHelpTextTests(unittest.TestCase):
         try:
             text = arteta_help.build_help_text()
             self.assertIn("仅固定特权账号，非任意群管理员", text)
+            management = text.split("[blue]*--- 球队管理（仅固定特权账号，非任意群管理员）---*[/blue]\n")[1].split("\n\n")[0]
+            self.assertEqual(management.splitlines(), [
+                "下放/禁言/红牌 [@某人]：当前群禁言 10 分钟并扣 10 点信任度，机器人需群管理权限。",
+                "clear/清除记忆/清空记忆：清空当前群的长期对话记忆（仅固定特权账号）。",
+                "今日总结/日报/daily：手动生成当前群当日总结。",
+                "周报/weekly/weeklynews：手动目标为当前群；多个 bot 同在该群时可能重复发布，并尝试更新共享知识库（写入失败仍可能提示成功）。",
+                "刷新足球新闻/足球新闻刷新：更新全局足球资料，不群发新闻。",
+                "足球情报同步状态（也可用 /足球情报同步状态）：查看同步状态。",
+                "同步足球情报（也可用 /同步足球情报）：更新全局足球资料。",
+                "重试足球索引（也可用 /重试足球索引）：重试失败索引。",
+                "重建足球新闻索引（也可用 /重建足球新闻索引）：重建共享新闻索引。",
+            ])
             self.assertIn("手动目标为当前群；多个 bot 同在该群时可能重复发布", text)
             self.assertIn("周报每周一 09:00 目标为机器人加入的所有群", text)
             self.assertIn("已实现不代表当前已启用", text)
-            self.assertIn("任意群成员可切换当前群主聊天命令", text)
+            self.assertIn("任意群成员可切换当前群主聊天；塔闭嘴无角色校验", text)
+            self.assertIn("不更新后续聊天上下文或全局新闻索引", text)
             self.assertIn("Cream PIL", text)
             self.assertIn("确定性规则", text)
             self.assertIn("https://github.com/feiniao87968492/Arteta-bot/blob/main/Docs/user/commands.md", text)

@@ -1,6 +1,7 @@
 import ast
 import asyncio
 import re
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -80,14 +81,32 @@ def test_user_document_links_resolve(relative):
 
 def test_privileged_rows_do_not_grant_management_to_regular_group_admins():
     rows = command_rows()
-    for name in (
-        "下放", "clear", "今日总结", "周报", "刷新足球新闻", "足球情报同步状态",
-        "同步足球情报", "重试足球索引", "重建足球新闻索引",
-    ):
-        assert "特权账号" in rows[name][1], name
+    expected = {
+        "下放": "特权账号：@ 当前群成员禁言 10 分钟并扣 10 点信任度，机器人需群管理权限。",
+        "clear": "特权账号且仅限群聊：清除当前群长期对话记忆；不删除成员档案、誓言、足球新闻。",
+        "今日总结": "特权账号，群内：生成当前群当日总结；无消息或模型失败会提示。",
+        "周报": "特权账号，群内：生成阿森纳周报，目标为**当前群**；当前会经每个连接的 bot 发送，同群多 bot 时可能重复。尝试更新共享知识库，写入失败仍可能报告成功。",
+        "刷新足球新闻": "特权账号，群内：手动运行全局足球资料同步，返回同步结果。",
+        "足球情报同步状态": "特权账号，群内：查看共享足球资料的同步状态。",
+        "同步足球情报": "特权账号，群内：手动运行全局足球资料同步，与刷新足球新闻调用同一同步入口。",
+        "重试足球索引": "特权账号，群内：重试失败的新闻索引。",
+        "重建足球新闻索引": "特权账号，群内：重建全局足球新闻索引；不是清除群对话记忆。",
+    }
+    for name, permission in expected.items():
+        assert rows[name][1].strip() == permission, name
     assert "任意群成员" in rows["塔闭嘴"][1]
     assert "任意群成员" in rows["塔说话"][1]
     assert "普通用户" in rows["刷新情报"][1]
+    assert "无角色权限校验" in rows["塔闭嘴"][1]
+
+
+def test_docs_disclose_confirmed_daily_and_refresh_boundaries():
+    commands = COMMANDS_PATH.read_text(encoding="utf-8")
+    features = (ROOT / "Docs/user/features.md").read_text(encoding="utf-8")
+    assert "固定 86400 秒划定日期" in commands
+    assert "不更新后续主聊天上下文" in commands
+    assert "夏令时切换日可能错分消息" in features
+    assert "不写入后续主聊天上下文" in features
 
 
 def test_docs_disclose_confirmed_mention_and_reporting_boundaries():
@@ -107,6 +126,45 @@ def weekly_function(name, namespace):
     function.decorator_list = []
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)
     return namespace[name]
+
+
+def test_chat_scoring_uses_current_deterministic_pipeline_not_historical_helpers():
+    tree = ast.parse((ROOT / "plugins/arteta_chat.py").read_text(encoding="utf-8"))
+    function = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "process_chat")
+    calls = {
+        node.func.id: node for node in ast.walk(function)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        and node.func.id in {
+            "strip_legacy_favor_markers", "evaluate_favorability", "apply_favor_change",
+            "extract_favor_marker", "check_keyword_penalty",
+        }
+    }
+    assert set(calls) == {"strip_legacy_favor_markers", "evaluate_favorability", "apply_favor_change"}
+    assert calls["strip_legacy_favor_markers"].lineno < calls["evaluate_favorability"].lineno < calls["apply_favor_change"].lineno
+    assert [argument.id for argument in calls["evaluate_favorability"].args] == ["prompt", "answer"]
+
+
+def test_manual_weekly_handler_remains_registered_on_command_matcher():
+    path = ROOT / "plugins/arteta_weekly.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    command_assignment = next(
+        node for node in tree.body if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "weekly_cmd" for target in node.targets)
+    )
+    assert isinstance(command_assignment.value.func, ast.Name)
+    assert command_assignment.value.func.id == "on_command"
+    handler = next(
+        node for node in tree.body if isinstance(node, ast.AsyncFunctionDef)
+        and node.name == "handle_weekly_manual"
+    )
+    assert any(
+        isinstance(decorator, ast.Call)
+        and isinstance(decorator.func, ast.Attribute)
+        and isinstance(decorator.func.value, ast.Name)
+        and decorator.func.value.id == "weekly_cmd"
+        and decorator.func.attr == "handle"
+        for decorator in handler.decorator_list
+    )
 
 
 class FinishedHelpCheck(Exception):
@@ -179,3 +237,76 @@ def test_scheduled_weekly_generation_failure_does_not_publish():
     namespace["_generate_and_save"].return_value = None
     asyncio.run(weekly_function("weekly_news_job", namespace)())
     namespace["publish_to_groups"].assert_not_awaited()
+
+
+def weekly_delivery_namespace(memberships, render_fails=False):
+    deliveries = []
+    bots = {}
+    for bot_id, groups in memberships.items():
+        async def call_api(action, bot_id=bot_id, groups=groups, **kwargs):
+            if action == "get_group_list":
+                return [{"group_id": group_id} for group_id in groups]
+            assert action == "send_group_msg"
+            deliveries.append((bot_id, kwargs["group_id"], kwargs["message"]))
+        bots[bot_id] = SimpleNamespace(call_api=AsyncMock(side_effect=call_api))
+    namespace = weekly_namespace()
+    namespace.update({
+        "nonebot": SimpleNamespace(get_bots=lambda: bots),
+        "date": date,
+        "text_to_tactical_board": Mock(
+            return_value=b"weekly-image",
+            side_effect=RuntimeError("renderer unavailable") if render_fails else None,
+        ),
+        "MessageSegment": SimpleNamespace(image=lambda payload: {"type": "image", "data": payload}),
+    })
+    namespace["publish_to_groups"] = weekly_function("publish_to_groups", namespace)
+    return namespace, deliveries, bots
+
+
+@pytest.mark.parametrize("manual", [True, False])
+def test_single_bot_weekly_handler_delivers_real_publisher_targets(manual):
+    namespace, deliveries, bots = weekly_delivery_namespace({"bot": [42, 99]})
+    if manual:
+        event = SimpleNamespace(get_user_id=lambda: "privileged", group_id=42)
+        with pytest.raises(FinishedHelpCheck):
+            asyncio.run(weekly_function("handle_weekly_manual", namespace)(bots["bot"], event))
+    else:
+        asyncio.run(weekly_function("weekly_news_job", namespace)())
+    assert deliveries == [
+        ("bot", group_id, {"type": "image", "data": b"weekly-image"})
+        for group_id in ([42] if manual else [42, 99])
+    ]
+
+
+def test_manual_weekly_current_multibot_duplicate_limitation_owned_by_task10():
+    namespace, deliveries, bots = weekly_delivery_namespace({"first": [42], "second": [42, 99]})
+    event = SimpleNamespace(get_user_id=lambda: "privileged", group_id=42)
+    with pytest.raises(FinishedHelpCheck):
+        asyncio.run(weekly_function("handle_weekly_manual", namespace)(bots["first"], event))
+    assert [(bot_id, group_id) for bot_id, group_id, message in deliveries] == [("first", 42), ("second", 42)]
+
+
+def test_scheduled_weekly_current_target_overwrite_limitation_owned_by_task10():
+    namespace, deliveries, bots = weekly_delivery_namespace({"first": [42, 99], "second": [99]})
+    asyncio.run(weekly_function("weekly_news_job", namespace)())
+    assert [(bot_id, group_id) for bot_id, group_id, message in deliveries] == [("first", 99), ("second", 99)]
+    for bot in bots.values():
+        assert bot.call_api.await_args_list[0].args == ("get_group_list",)
+
+
+def test_weekly_publisher_render_failure_delivers_clean_text_to_target():
+    namespace, deliveries, bots = weekly_delivery_namespace({"bot": [42, 99]}, render_fails=True)
+    asyncio.run(namespace["publish_to_groups"]("report", group_ids=[42]))
+    assert len(deliveries) == 1
+    bot_id, group_id, message = deliveries[0]
+    assert (bot_id, group_id) == ("bot", 42)
+    assert isinstance(message, str) and message.endswith("report")
+    assert not re.search(r"\[/?(?:red|blue)\]", message)
+
+
+@pytest.mark.parametrize("report,memberships", [("", {"bot": [42]}), ("report", {})])
+def test_weekly_publisher_empty_report_or_no_bots_sends_nothing(report, memberships):
+    namespace, deliveries, bots = weekly_delivery_namespace(memberships)
+    asyncio.run(namespace["publish_to_groups"](report, group_ids=[42]))
+    assert deliveries == []
+    namespace["text_to_tactical_board"].assert_not_called()

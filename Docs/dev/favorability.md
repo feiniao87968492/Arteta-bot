@@ -4,12 +4,18 @@
 
 > **历史说明，不代表当前运行行为。** 本文后续章节记录过时的 LLM marker 随机评分与叠加关键词扣分实现。当前代码由 `plugins/arteta_agent/response/favorability.py` 中的 `evaluate_favorability()` 按输入/回复文本执行确定性规则：常规为 0，轻度负面 -1、中度 -3、重度 -8，特定持续贡献 +3、其他价值贡献 +2；旧 `【好感度...】` marker 只清理，不产生评分。固定特权账号跳过普通评分。用户提供的 `AGENTS.md` 是历史架构约定，本说明不修改该文件。
 
-## 1. 背景
+## 当前运行时调用链
+
+`process_chat()` 先执行 `strip_legacy_favor_markers(answer)`，再执行 `evaluate_favorability(prompt, answer, is_admin=...)`，最后对非特权账号调用 `apply_favor_change(...)`。用户输入和清理后的回复共同参与匹配；负面规则优先，其次价值贡献，最后持续贡献；只返回第一个命中的决定，不叠加。`extract_favor_marker()` 与 `check_keyword_penalty()` 仍作为旧接口兼容 helper 存在，但当前主聊天评分不调用它们。`tests/test_accurate_docs.py` 保护这一调用链，`tests/test_arteta_favorability.py` 验证评分行为。
+
+以下第 1–8 节和代码片段仅保留历史设计，不是当前操作指南。用户提供的 `AGENTS.md` / `CLAUDE.md` 中旧评分流程图也未随实现更新；依照本任务权限不重写这些约定，当前行为以本节、运行时代码和用户文档为准。
+
+## 1. 历史背景
 
 好感度系统经历了从纯关键词匹配到 LLM 主导的架构演进。
 
 - **早期方案**：仅依赖关键词黑名单进行扣分，缺乏对正面互动的识别能力，也无法区分不同程度的负面行为。
-- **当前方案**：以 LLM 标记评估为主系统，关键词扣分为辅助系统。LLM 根据对话上下文综合判断球员表现，输出结构化标记；关键词系统在 LLM 评估基础上额外扣分，作为安全兜底。
+- **当时方案（现已替代）**：以 LLM 标记评估为主系统，关键词扣分为辅助系统。LLM 根据对话上下文综合判断球员表现，输出结构化标记；关键词系统在 LLM 评估基础上额外扣分，作为安全兜底。
 
 ---
 
@@ -245,4 +251,4 @@ if is_admin:
 
 ---
 
-> 本文档基于 `plugins/arteta_chat.py` 中的 `FAVOR_MARKERS`、`extract_favor_marker()`、`check_keyword_penalty()`、`apply_favor_change()` 实现编写。如有疏漏，请以源码为准。
+> 历史章节基于旧版 `plugins/arteta_chat.py` 的 marker 与关键词双轨实现编写。当前主聊天调用链见本文顶部，不应使用历史章节推断当前评分。
