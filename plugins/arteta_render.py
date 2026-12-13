@@ -5,27 +5,19 @@ import os
 import html
 import base64
 import random
+import math
 from functools import lru_cache
+from html.parser import HTMLParser
 import jinja2
 import asyncio
 import logging
-import matplotlib
-matplotlib.use('Agg')
-import matplotlib.pyplot as plt
 from PIL import Image, ImageDraw, ImageFont
-from pilmoji import Pilmoji
 
 logger = logging.getLogger(__name__)
 
 FONT_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "msyh.ttc")
 TEMPLATE_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "templates")
 TEMPLATE_FILE = "arteta_render.html"
-HEADER_IMAGE_PATH = os.path.join(
-    os.path.dirname(os.path.dirname(__file__)),
-    "assets",
-    "render",
-    "situation_room_header.png",
-)
 REPLY_STICKER_PATHS = tuple(
     os.path.join(TEMPLATE_DIR, os.pardir, "assets", "render", filename)
     for filename in ("arteta_calm.webp", "arteta_puff.webp", "arteta_shout.webp")
@@ -61,29 +53,8 @@ async def _get_browser():
     return _playwright_browser
 
 
-def split_text_to_lines(text: str, font: ImageFont.FreeTypeFont, max_width: int):
-    lines = []
-    for paragraph in text.split('\n'):
-        if not paragraph.strip():
-            lines.append("")
-            continue
-        current_line = ""
-        for char in paragraph:
-            test_line = current_line + char
-            if font.getlength(test_line) <= max_width:
-                current_line = test_line
-            else:
-                lines.append(current_line)
-                current_line = char
-        if current_line:
-            lines.append(current_line)
-    return lines
-
-
 STYLE_TAG_RE = re.compile(r'\[(/?)(blue|red|bold|large|color|scale)(?:=([^\]]+))?\]')
-SPAN_STYLE_RE = re.compile(r'<span\s+style=["\']([^"\']*)["\']\s*>(.*?)</span>', re.I | re.S)
-SPAN_CLASS_RE = re.compile(r'<span\s+class=["\']([^"\']*)["\']\s*>(.*?)</span>', re.I | re.S)
-HTML_TAG_RE = re.compile(r'<[^>]+>')
+CODE_RE = re.compile(r'(```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`\n]*`)')
 DEFAULT_TEXT_COLOR = (30, 41, 59)
 STYLE_COLORS = {
     "blue": (2, 132, 199),
@@ -131,7 +102,7 @@ def _normalize_scale(value, default: float = 1.0) -> float:
         scale = float(str(value or "").strip().lower().rstrip("x"))
     except Exception:
         return default
-    return scale if scale > 0 else default
+    return max(0.5, min(5.0, scale)) if math.isfinite(scale) and scale > 0 else default
 
 
 def _format_scale(value) -> str:
@@ -153,10 +124,12 @@ def _style_wrappers_from_css(style: str) -> list:
                 wrappers.append(("[color={0}]".format(color), "[/color]"))
     if "font-weight:bold" in compact or "font-weight:700" in compact or "font-weight:800" in compact:
         wrappers.append(("[bold]", "[/bold]"))
-    size_match = re.search(r"font-size:(\d+(?:\.\d+)?)px", compact)
+    size_match = re.search(r"font-size:(\d+(?:\.\d+)?)(px|em)", compact)
     if size_match:
         size = float(size_match.group(1))
-        if size >= 56:
+        if size_match.group(2) == "em":
+            wrappers.append(("[scale={0}]".format(_format_scale(size)), "[/scale]"))
+        elif size >= 56:
             wrappers.append(("[scale={0}]".format(_format_scale(size / 28.0)), "[/scale]"))
         elif size >= 18:
             wrappers.append(("[large]", "[/large]"))
@@ -184,25 +157,62 @@ def _wrap_style_text(text: str, wrappers: list) -> str:
     return result
 
 
+class _InlineStyleParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self.spans = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "span":
+            self.parts.append(self.get_starttag_text())
+            return
+        attributes = dict(attrs)
+        wrappers = _style_wrappers_from_class(attributes.get("class", ""))
+        wrappers += _style_wrappers_from_css(attributes.get("style", ""))
+        self.parts.extend(start for start, end in wrappers)
+        self.spans.append(wrappers)
+
+    def handle_endtag(self, tag):
+        if tag == "span":
+            if self.spans:
+                self.parts.extend(end for start, end in reversed(self.spans.pop()))
+        else:
+            self.parts.append("</{0}>".format(tag))
+
+    def handle_data(self, data):
+        self.parts.append(data)
+
+    def normalized(self):
+        self.close()
+        while self.spans:
+            self.parts.extend(end for start, end in reversed(self.spans.pop()))
+        return "".join(self.parts)
+
+
+def _outside_code(text: str, transform) -> str:
+    return "".join(
+        part if index % 2 else transform(part)
+        for index, part in enumerate(CODE_RE.split(str(text or "")))
+    )
+
+
 def normalize_inline_style_markup(text: str) -> str:
-    def replace_style(match):
-        wrappers = _style_wrappers_from_css(match.group(1))
-        content = normalize_inline_style_markup(match.group(2))
-        return _wrap_style_text(content, wrappers) if wrappers else content
+    def normalize(part):
+        parser = _InlineStyleParser()
+        parser.feed(part)
+        return parser.normalized()
 
-    def replace_class(match):
-        wrappers = _style_wrappers_from_class(match.group(1))
-        content = normalize_inline_style_markup(match.group(2))
-        return _wrap_style_text(content, wrappers) if wrappers else content
-
-    normalized = SPAN_STYLE_RE.sub(replace_style, str(text or ""))
-    normalized = SPAN_CLASS_RE.sub(replace_class, normalized)
-    normalized = HTML_TAG_RE.sub("", normalized)
-    return html.unescape(normalized)
+    return _outside_code(text, normalize)
 
 
 def style_tags_to_html(text: str) -> str:
     normalized = normalize_inline_style_markup(text)
+    return _outside_code(normalized, _style_tags_to_html)
+
+
+def _style_tags_to_html(text: str) -> str:
+    normalized = html.escape(text, quote=False)
     normalized = normalized.replace("[red]", '<span class="arsenal-red">')
     normalized = normalized.replace("[/red]", '</span>')
     normalized = normalized.replace("[blue]", '<span class="arsenal-blue">')
@@ -230,6 +240,7 @@ def parse_inline_style_chunks(text: str) -> list:
     text = normalize_inline_style_markup(text)
     chunks = []
     state = {"color": DEFAULT_TEXT_COLOR, "bold": False, "large": False, "scale": 1.0}
+    stack = []
     pos = 0
     for match in STYLE_TAG_RE.finditer(text):
         if match.start() > pos:
@@ -241,6 +252,19 @@ def parse_inline_style_chunks(text: str) -> list:
                 "scale": state["scale"],
             })
         closing, tag, value = match.groups()
+        if any(code.start() <= match.start() < code.end() for code in CODE_RE.finditer(text)):
+            chunks.append(dict(state, text=match.group(0)))
+            pos = match.end()
+            continue
+        if closing:
+            for index in range(len(stack) - 1, -1, -1):
+                if stack[index][0] == tag:
+                    state = stack[index][1]
+                    del stack[index:]
+                    break
+            pos = match.end()
+            continue
+        stack.append((tag, dict(state)))
         if tag in STYLE_COLORS:
             state["color"] = DEFAULT_TEXT_COLOR if closing else STYLE_COLORS[tag]
         elif tag == "bold":
@@ -270,26 +294,6 @@ def _font_for_chunk(chunk: dict, normal_font, large_font):
     if scale != 1.0 and hasattr(normal_font, "font_variant"):
         return normal_font.font_variant(size=max(1, int(normal_font.size * scale)))
     return large_font if chunk.get("large") else normal_font
-
-
-def _draw_text(pilmoji, xy, text: str, font, fill, bold: bool = False):
-    x, y = xy
-    pilmoji.text((x, y), text, font=font, fill=fill)
-    if bold:
-        pilmoji.text((x + 1, y), text, font=font, fill=fill)
-
-
-def _load_header_image(width: int):
-    if not os.path.exists(HEADER_IMAGE_PATH):
-        return None
-    try:
-        with Image.open(HEADER_IMAGE_PATH) as source:
-            ratio = width / float(source.width)
-            height = max(1, int(source.height * ratio))
-            return source.convert("RGB").resize((width, height), Image.Resampling.LANCZOS)
-    except Exception as exc:
-        logger.warning("回复框顶部横幅加载失败: %s", exc)
-        return None
 
 
 @lru_cache(maxsize=3)
@@ -339,15 +343,37 @@ def _compress_reply_png(screenshot: bytes) -> bytes:
 def text_to_reply_bubble(text: str) -> bytes:
     """Render a Cream bubble when browser rendering is unavailable."""
     clean = normalize_inline_style_markup(str(text or ""))
-    clean = re.sub(r"<[^>]+>", "", clean)
-    clean = re.sub(r"```(?:[A-Za-z0-9_+-]+)?\n?", "", clean)
-    clean = clean.replace("```", "").replace("*", "")
-    clean = re.sub(r"\[/?(?:red|blue|green|bold|large|scale(?:=[^\]]+)?|color(?:=[^\]]+)?)\]", "", clean)
+    clean = _outside_code(clean, lambda part: re.sub(r"\*\*(.+?)\*\*|__(.+?)__", r"[bold]\1\2[/bold]", part))
+    clean = re.sub(r"```[A-Za-z0-9_+-]*\s*|~~~[A-Za-z0-9_+-]*\s*|```|~~~|`", "", clean)
     clean = re.sub(r"\n{3,}", "\n\n", clean).strip() or "…"
     font_path = _get_chinese_font()
     font = ImageFont.truetype(font_path, 22) if font_path else ImageFont.load_default()
-    lines = split_text_to_lines(clean, font, 455)
-    height = max(178, 76 + len(lines) * 32)
+    large_font = ImageFont.truetype(font_path, 27) if font_path else font
+    lines = []
+    for paragraph in clean.split("\n"):
+        if not paragraph:
+            lines.append([])
+            continue
+        chunks = parse_inline_style_chunks(paragraph)
+        line = []
+        line_width = 0
+        for chunk in chunks:
+            chunk_font = _font_for_chunk(chunk, font, large_font)
+            for char in chunk["text"]:
+                char_width = chunk_font.getlength(char)
+                if line and line_width + char_width > 455:
+                    lines.append(line)
+                    line = []
+                    line_width = 0
+                line.append((char, dict(chunk)))
+                line_width += char_width
+        if line:
+            lines.append(line)
+    heights = [
+        max([_font_for_chunk(style, font, large_font).getbbox("Tg")[3] - _font_for_chunk(style, font, large_font).getbbox("Tg")[1] for char, style in line] or [font.getbbox("Tg")[3] - font.getbbox("Tg")[1]]) + 12
+        for line in lines
+    ]
+    height = max(178, 100 + sum(heights))
     image = Image.new("RGBA", (REPLY_WIDTH, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image)
     draw.rounded_rectangle((12, 12, REPLY_WIDTH - 12, height - 12), radius=30, fill=(255, 250, 241, 255))
@@ -362,177 +388,24 @@ def text_to_reply_bubble(text: str) -> bytes:
             image.paste(sticker, (48, 43), mask)
         except OSError as exc:
             logger.warning("回复气泡配图读取失败: %s", exc)
-    for index, line in enumerate(lines):
-        draw.text((155, 38 + index * 32), line, font=font, fill=(30, 41, 59, 255))
+    y_position = 38
+    for line, line_height in zip(lines, heights):
+        x_position = 155
+        for char, style in line:
+            chunk_font = _font_for_chunk(style, font, large_font)
+            fill = tuple(style.get("color", DEFAULT_TEXT_COLOR)) + (255,)
+            draw.text((x_position, y_position), char, font=chunk_font, fill=fill)
+            if style.get("bold"):
+                draw.text((x_position + 1, y_position), char, font=chunk_font, fill=fill)
+            x_position += chunk_font.getlength(char)
+        y_position += line_height
     output = io.BytesIO()
     image.save(output, format="PNG", optimize=True)
     return _compress_reply_png(output.getvalue())
 
 
 def text_to_tactical_board(text: str) -> bytes:
-    text = normalize_inline_style_markup(text)
-    text = text.replace('*', '')
-    text = re.sub(r'(?m)^\s{0,3}#{1,6}\s*', '', text)
-    text = re.sub(r'^\s*[-+]\s+', '', text, flags=re.MULTILINE)
-    text = re.sub(r'^\s*\d+\.\s+', '', text, flags=re.MULTILINE)
-    text = re.sub(r'\n{3,}', '\n\n', text)
-
-    CANVAS_WIDTH = 1500
-    FRAME_MARGIN = 32
-    FRAME_TOP_GAP = 34
-    OUTER_BORDER = 5
-    RED_BORDER = 8
-    GOLD_BORDER = 3
-    FRAME_GAP = 9
-    PAPER_PADDING_X = 58
-    PAPER_PADDING_TOP = 54
-    PAPER_PADDING_BOTTOM = 64
-    CONTENT_X = FRAME_MARGIN + OUTER_BORDER + FRAME_GAP + RED_BORDER + FRAME_GAP + GOLD_BORDER + 7 + PAPER_PADDING_X
-    CONTENT_RIGHT = CONTENT_X
-    LINE_SPACING = 30
-    header_image = _load_header_image(CANVAS_WIDTH)
-    HEADER_HEIGHT = header_image.height if header_image else 120
-
-    try:
-        font = ImageFont.truetype(FONT_PATH, 45)
-        large_font = ImageFont.truetype(FONT_PATH, 54)
-        title_font = ImageFont.truetype(FONT_PATH, 55)
-    except IOError:
-        logger.warning(f"字体文件 {FONT_PATH} 未找到，使用 PIL 默认字体（输出质量会严重下降）")
-        font = ImageFont.load_default()
-        large_font = font
-        title_font = font
-
-    max_text_width = CANVAS_WIDTH - CONTENT_X - CONTENT_RIGHT
-    wrapped_lines = []
-
-    for paragraph in text.split('\n'):
-        if not paragraph.strip():
-            wrapped_lines.append([])
-            continue
-        if paragraph.strip() == '---':
-            wrapped_lines.append([{"text": "---", "color": None}])
-            continue
-        chunks = parse_inline_style_chunks(paragraph)
-
-        current_line = []
-        current_x = 0
-        for chunk in chunks:
-            temp_str = ""
-            color = chunk["color"]
-            chunk_font = _font_for_chunk(chunk, font, large_font)
-            for char in chunk["text"]:
-                if chunk_font.getlength(temp_str + char) + current_x <= max_text_width:
-                    temp_str += char
-                else:
-                    if temp_str:
-                        current_line.append({
-                            "text": temp_str,
-                            "color": color,
-                            "bold": chunk.get("bold", False),
-                            "large": chunk.get("large", False),
-                            "scale": chunk.get("scale", 1.0),
-                        })
-                    wrapped_lines.append(current_line)
-                    current_line = []
-                    current_x = 0
-                    temp_str = char
-            if temp_str:
-                current_line.append({
-                    "text": temp_str,
-                    "color": color,
-                    "bold": chunk.get("bold", False),
-                    "large": chunk.get("large", False),
-                    "scale": chunk.get("scale", 1.0),
-                })
-                current_x += chunk_font.getlength(temp_str)
-        if current_line:
-            wrapped_lines.append(current_line)
-
-    def line_height_for(line_segments):
-        fonts = [_font_for_chunk(segment, font, large_font) for segment in (line_segments or [{"large": False, "scale": 1.0}])]
-        heights = []
-        for item_font in fonts:
-            bbox = item_font.getbbox("Tg")
-            heights.append(bbox[3] - bbox[1])
-        fallback_bbox = font.getbbox("Tg")
-        return max(heights or [fallback_bbox[3] - fallback_bbox[1]]) + LINE_SPACING
-
-    text_height = sum(line_height_for(line) for line in wrapped_lines)
-    frame_top = HEADER_HEIGHT + FRAME_TOP_GAP
-    paper_top = frame_top + OUTER_BORDER + FRAME_GAP + RED_BORDER + FRAME_GAP + GOLD_BORDER + 7
-    y_start = paper_top + PAPER_PADDING_TOP
-    frame_bottom = y_start + text_height + PAPER_PADDING_BOTTOM
-    img_height = frame_bottom + FRAME_MARGIN
-
-    img = Image.new('RGB', (CANVAS_WIDTH, int(max(520, img_height))), color=(216, 210, 198))
-    draw = ImageDraw.Draw(img)
-
-    if header_image:
-        img.paste(header_image, (0, 0))
-    else:
-        draw.rectangle([0, 0, CANVAS_WIDTH, 15], fill=(219, 0, 7))
-        draw.text((CONTENT_X, 45), "PREMIER LEAGUE | SITUATION ROOM", font=title_font, fill=(219, 0, 7))
-
-    frame_left = FRAME_MARGIN
-    frame_right = CANVAS_WIDTH - FRAME_MARGIN
-    frame_outer = [frame_left, frame_top, frame_right, frame_bottom]
-    draw.rectangle(frame_outer, fill=(253, 252, 247), outline=(15, 76, 129), width=OUTER_BORDER)
-
-    red_rect = [
-        frame_left + OUTER_BORDER + FRAME_GAP,
-        frame_top + OUTER_BORDER + FRAME_GAP,
-        frame_right - OUTER_BORDER - FRAME_GAP,
-        frame_bottom - OUTER_BORDER - FRAME_GAP,
-    ]
-    draw.rectangle(red_rect, outline=(219, 0, 7), width=RED_BORDER)
-
-    gold_rect = [
-        red_rect[0] + RED_BORDER + FRAME_GAP,
-        red_rect[1] + RED_BORDER + FRAME_GAP,
-        red_rect[2] - RED_BORDER - FRAME_GAP,
-        red_rect[3] - RED_BORDER - FRAME_GAP,
-    ]
-    draw.rectangle(gold_rect, outline=(215, 191, 106), width=GOLD_BORDER)
-
-    paper_rect = [
-        gold_rect[0] + GOLD_BORDER + 7,
-        gold_rect[1] + GOLD_BORDER + 7,
-        gold_rect[2] - GOLD_BORDER - 7,
-        gold_rect[3] - GOLD_BORDER - 7,
-    ]
-    draw.rectangle(paper_rect, fill=(255, 254, 250), outline=(239, 227, 170), width=2)
-
-    with Pilmoji(img) as pilmoji:
-        if not header_image:
-            draw.line([(CONTENT_X, 115), (CANVAS_WIDTH - CONTENT_RIGHT, 115)], fill=(203, 213, 225), width=3)
-        y_text = y_start
-        for line_segments in wrapped_lines:
-            line_height = line_height_for(line_segments)
-            if not line_segments:
-                y_text += line_height
-                continue
-            if len(line_segments) == 1 and line_segments[0]["text"] == '---':
-                draw.line([(CONTENT_X, y_text + line_height // 2), (CANVAS_WIDTH - CONTENT_RIGHT, y_text + line_height // 2)], fill=(230, 230, 230), width=2)
-                y_text += line_height
-                continue
-            current_x = CONTENT_X
-            for segment in line_segments:
-                segment_font = _font_for_chunk(segment, font, large_font)
-                _draw_text(
-                    pilmoji,
-                    (current_x, y_text),
-                    segment["text"],
-                    font=segment_font,
-                    fill=segment["color"],
-                    bold=segment.get("bold", False),
-                )
-                current_x += segment_font.getlength(segment["text"])
-            y_text += line_height
-
-    img_byte_arr = io.BytesIO()
-    img.save(img_byte_arr, format='PNG', quality=95)
-    return img_byte_arr.getvalue()
+    return text_to_reply_bubble(text)
 
 
 async def html_to_image(markdown_text: str, render_mode: str = "full") -> bytes:
@@ -586,16 +459,14 @@ def _get_chinese_font():
 
 def favorability_bar_chart(data: list, title: str = "信任度排行", bar_color: tuple = (0.859, 0.0, 0.027)) -> bytes:
     """绘制横向柱状图。data 为 [(nickname, favorability, level, user_id), ...]"""
-    # 临时关闭 LaTeX 渲染（arteta_cmath.py 全局设了 usetex=True，会与中文冲突）
-    _old_usetex = plt.rcParams.get('text.usetex', False)
-    plt.rcParams['text.usetex'] = False
-    try:
-        return _do_bar_chart(data, title, bar_color)
-    finally:
-        plt.rcParams['text.usetex'] = _old_usetex
+    return _do_bar_chart(data, title, bar_color)
 
 
 def _do_bar_chart(data: list, title: str, bar_color: tuple) -> bytes:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
     from matplotlib.font_manager import FontProperties
 
     font_path = _get_chinese_font()

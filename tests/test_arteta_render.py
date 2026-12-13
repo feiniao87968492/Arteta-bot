@@ -1,6 +1,10 @@
 import io
 import asyncio
+import ast
 import base64
+import importlib.util
+import logging
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -21,6 +25,7 @@ from plugins.arteta_render import (
     style_tags_to_html,
     text_to_tactical_board,
 )
+from plugins.arteta_agent.response.transport import ReplyTransportDecision, choose_reply_transport
 
 
 def test_parse_inline_style_chunks_supports_rich_trace_style():
@@ -92,6 +97,31 @@ def test_style_tags_to_html_supports_custom_scale_and_color():
 
     assert 'style="color: #16a34a"' in html
     assert 'style="font-size: 5em"' in html
+
+
+@pytest.mark.parametrize("text", [
+    "[blue]重点[/blue] 普通回答",
+    "[red][bold][large]红色粗体大字[/large][/bold][/red]",
+    "[color=#16a34a][scale=1.8]绿色放大[/scale][/color]",
+    '<span class="arsenal-red arsenal-bold">旧 HTML 样式</span>',
+    '<span style="color: blue; font-size: 20px; font-weight: bold">CSS 样式</span>',
+    "代码 `x * 2` 和公式 $x^2 + y^2 = z^2$",
+])
+def test_pil_fallback_normalizes_supported_styles_and_preserves_code_formulas(text):
+    from plugins.arteta_render import text_to_reply_bubble
+
+    normalized = normalize_inline_style_markup(text)
+    assert "<span" not in normalized
+    rendered_html = style_tags_to_html(text)
+    assert "<script" not in rendered_html
+    assert "onerror=" not in rendered_html
+    if "`x * 2`" in text:
+        assert any("x * 2" in chunk["text"] for chunk in parse_inline_style_chunks(text))
+    if "$x^2 + y^2 = z^2$" in text:
+        assert any("$x^2 + y^2 = z^2$" in chunk["text"] for chunk in parse_inline_style_chunks(text))
+    image = Image.open(io.BytesIO(text_to_reply_bubble(text))).convert("RGBA")
+    assert image.width == 640
+    assert image.getpixel((0, 0))[3] == 0
 
 
 def test_agent_render_markdown_converts_style_tags_before_html(monkeypatch, tmp_path):
@@ -210,6 +240,71 @@ def test_render_asset_route_rejects_unknown_paths(url):
     route.fulfill.assert_not_awaited()
 
 
+def test_chat_forced_html_failure_uses_cream_pil_without_playwright(monkeypatch):
+    source = Path("plugins/arteta_chat.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    function = next(
+        node for node in tree.body
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "send_agent_answer_message"
+    )
+    sent = []
+
+    async def failed_html(text, **kwargs):
+        raise RuntimeError("forced browser failure")
+
+    async def send(event, message):
+        sent.append(message)
+
+    monkeypatch.setattr(arteta_render, "_get_browser", lambda: (_ for _ in ()).throw(AssertionError("PIL fallback must not start Playwright")))
+    namespace = {
+        "asyncio": asyncio,
+        "choose_reply_transport": choose_reply_transport,
+        "ReplyTransportDecision": ReplyTransportDecision,
+        "html_to_image": failed_html,
+        "style_tags_to_html": style_tags_to_html,
+        "text_to_reply_bubble": arteta_render.text_to_reply_bubble,
+        "text_to_tactical_board": lambda text: (_ for _ in ()).throw(AssertionError("Legacy tactical board must not run")),
+        "open": lambda *args, **kwargs: io.StringIO(),
+        "MessageSegment": type("Segments", (), {"image": staticmethod(lambda payload: ("image", payload))}),
+    }
+    exec(compile(ast.Module(body=[function], type_ignores=[]), "plugins/arteta_chat.py", "exec"), namespace)
+    result = asyncio.run(namespace["send_agent_answer_message"](
+        type("Bot", (), {"send": staticmethod(send)})(),
+        object(),
+        "**重点**\n公式 $x^2$，代码 `print(1)` 和表格 | A | B |",
+        [],
+    ))
+    assert result.mode == "image"
+    assert len(sent) == 1
+    assert sent[0][0] == "image"
+    with Image.open(io.BytesIO(sent[0][1])) as image:
+        rgba = image.convert("RGBA")
+        assert rgba.width == 640
+        assert rgba.getpixel((0, 0))[3] == 0
+
+
+def test_render_module_import_is_lazy_for_matplotlib():
+    import subprocess
+    import sys
+
+    output = subprocess.check_output([
+        sys.executable, "-c",
+        "import sys; import plugins.arteta_render; assert 'matplotlib' not in sys.modules",
+    ], text=True)
+    assert output == ""
+
+
+def test_favorability_chart_remains_png_and_does_not_enable_latex():
+    data = arteta_render.favorability_bar_chart([
+        ("球员甲", 120, "一线队", "1"),
+        ("球员乙", -25, "青训生", "2"),
+    ])
+    assert data.startswith(b"\x89PNG\r\n\x1a\n")
+    import matplotlib.pyplot as plt
+
+    assert plt.rcParams["text.usetex"] is False
+
+
 @settings(max_examples=20, deadline=None)
 @given(
     width=st.integers(min_value=64, max_value=200),
@@ -267,17 +362,15 @@ def test_html_to_image_closes_page_when_rendering_fails(monkeypatch):
     page.close.assert_awaited_once()
 
 
-def test_text_to_tactical_board_uses_image_header_and_notice_frame():
+def test_tactical_board_compatibility_adapter_returns_cream_image():
     image_bytes = text_to_tactical_board("hello")
 
     image = Image.open(io.BytesIO(image_bytes))
 
-    assert image.size[0] == 1500
-    assert image.size[1] > 500
-    assert image.getpixel((20, 20)) != (219, 0, 7)
-    assert image.getpixel((35, 561)) == (15, 76, 129)
-    assert image.getpixel((50, 579)) == (219, 0, 7)
-    assert image.getpixel((64, 594)) == (215, 191, 106)
+    assert image.size[0] == 640
+    image = image.convert("RGBA")
+    assert image.getpixel((0, 0))[3] == 0
+    assert image.getpixel((320, 20))[3] == 255
 
 
 def test_text_to_tactical_board_renders_scaled_custom_color_text():
@@ -290,3 +383,23 @@ def test_text_to_tactical_board_renders_scaled_custom_color_text():
             greenish_pixels += 1
 
     assert greenish_pixels > 100
+
+
+def test_legacy_cmath_adapter_is_pure_and_delegates_to_canonical_renderer(monkeypatch):
+    import importlib.util
+    from pathlib import Path
+
+    path = Path("plugins/arteta_cmath.py")
+    spec = importlib.util.spec_from_file_location("legacy_arteta_cmath", path)
+    arteta_cmath = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(arteta_cmath)
+
+    calls = []
+
+    def render(text):
+        calls.append(text)
+        return b"cream-png"
+
+    monkeypatch.setattr(arteta_render, "text_to_tactical_board", render)
+    assert arteta_cmath.generate_math_board("$x^2$") == b"cream-png"
+    assert calls == ["$x^2$"]

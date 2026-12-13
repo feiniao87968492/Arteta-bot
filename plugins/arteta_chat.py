@@ -28,7 +28,6 @@ from plugins.arteta_render import (
     text_to_tactical_board,
     text_to_reply_bubble,
     html_to_image,
-    needs_html_render,
     style_tags_to_html,
     favorability_bar_chart,
     close_browser as close_render_browser,
@@ -2398,14 +2397,11 @@ async def handle_algo(bot: Bot, event: MessageEvent):
             nickname=tool_context.nickname,
         )
         try:
-            if needs_html_render(answer):
-                html_answer = style_tags_to_html(answer)
-                try:
-                    img_bytes = await html_to_image(html_answer)
-                except Exception:
-                    img_bytes = text_to_tactical_board(answer)
-            else:
-                img_bytes = text_to_tactical_board(answer)
+            html_answer = style_tags_to_html(answer)
+            try:
+                img_bytes = await html_to_image(html_answer)
+            except Exception:
+                img_bytes = await asyncio.get_running_loop().run_in_executor(None, text_to_reply_bubble, answer)
             await algo_cmd.finish(MessageSegment.image(img_bytes))
         except FinishedException:
             raise

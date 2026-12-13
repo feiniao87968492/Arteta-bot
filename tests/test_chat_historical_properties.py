@@ -135,8 +135,9 @@ def test_algorithm_finished_exception_is_never_replied_to_again(html, fallback, 
     )
     wrapper = wrapped_body("render_and_finish", [protected], asynchronous=True)
     namespace = {
-        "answer": answer, "needs_html_render": lambda text: html,
+        "asyncio": asyncio, "answer": answer, "needs_html_render": lambda text: html,
         "style_tags_to_html": lambda text: text, "html_to_image": render,
+        "text_to_reply_bubble": lambda text: b"image",
         "text_to_tactical_board": lambda text: b"image",
         "algo_cmd": SimpleNamespace(finish=finish), "Message": str,
         "MessageSegment": SimpleNamespace(image=lambda data: ("image", data)),
@@ -204,14 +205,21 @@ def test_algorithm_reply_preserves_quoted_context_and_long_term_memory(quoted, g
         questions.append((ctx, question))
         return "assistant-answer"
 
+    rendered = []
+
+    async def render(text):
+        rendered.append(text)
+        return b"cream-html"
+
     async def finish(message):
         raise Finished()
 
     namespace = selected_functions("plugins/arteta_chat.py", ["handle_algo"], {
-        "Bot": object, "MessageEvent": Event, "GroupMessageEvent": Event, "ToolContext": ToolContext,
+        "asyncio": asyncio, "Bot": object, "MessageEvent": Event, "GroupMessageEvent": Event, "ToolContext": ToolContext,
         "is_bot_enabled": lambda: True, "fetch_quoted_chain": quote_chain, "ADMIN_QQ": "admin",
         "algo_cmd": SimpleNamespace(finish=finish), "Message": str,
-        "needs_html_render": lambda text: False, "text_to_tactical_board": lambda text: b"image",
+        "style_tags_to_html": lambda text: "cream:" + text, "html_to_image": render,
+        "text_to_reply_bubble": lambda text: b"cream-pil", "text_to_tactical_board": lambda text: b"legacy",
         "MessageSegment": SimpleNamespace(image=lambda data: ("image", data)),
         "FinishedException": Finished,
         "memory_store": SimpleNamespace(add_memory=lambda *args, **kwargs: memories.append((args, kwargs))),
@@ -225,5 +233,6 @@ def test_algorithm_reply_preserves_quoted_context_and_long_term_memory(quoted, g
     assert question.endswith(quoted)
     assert ctx.reply_text.endswith(quoted)
     assert ctx.group_id == str(group)
+    assert rendered == ["cream:assistant-answer"]
     assert len(memories) == 1
     assert memories[0][0][:4] == (str(group), "user", question, "assistant-answer")
