@@ -336,6 +336,48 @@ def test_prune_defers_candidate_held_by_active_output_reader(tmp_path):
         context.__exit__(None, None, None)
 
 
+def test_get_run_holds_reader_lock_through_metadata_snapshot(tmp_path, monkeypatch):
+    import threading
+    from dashboard.api.services import verify_service
+
+    service = VerifyService(str(tmp_path))
+    run_id = "20261213-000000-" + "a" * 32
+    run = Path(service.runs_root) / run_id
+    run.mkdir(parents=True)
+    (run / "run.json").write_text(json.dumps({"run_id": run_id, "owner": verify_service.RUN_OWNER}), encoding="utf-8")
+    (run / "result.json").write_text(json.dumps({"finished_at": 1, "returncode": 0}), encoding="utf-8")
+    monkeypatch.setattr(verify_service.time, "time", lambda: verify_service.FINISHED_RETENTION_SECONDS + 100)
+    snapshot_entered = threading.Event()
+    release_snapshot = threading.Event()
+    original_snapshot = service._read_run_snapshot
+
+    def blocked_snapshot(candidate):
+        snapshot_entered.set()
+        assert release_snapshot.wait(5)
+        return original_snapshot(candidate)
+
+    monkeypatch.setattr(service, "_read_run_snapshot", blocked_snapshot)
+    results = []
+
+    def read_snapshot():
+        try:
+            results.append(service.get_run(run_id))
+        except Exception as exc:
+            results.append(exc)
+
+    reader = threading.Thread(target=read_snapshot)
+    reader.start()
+    assert snapshot_entered.wait(5)
+    service._prune_finished_runs()
+    assert run.exists()
+    release_snapshot.set()
+    reader.join(5)
+    assert not reader.is_alive()
+    assert len(results) == 1
+    assert not isinstance(results[0], Exception)
+    assert results[0]["status"] == "finished"
+
+
 def test_successful_spawn_is_not_relabeled_when_parent_output_close_fails(tmp_path, monkeypatch, caplog):
     from contextlib import contextmanager
     from dashboard.api.services import verify_service

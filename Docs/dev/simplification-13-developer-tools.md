@@ -204,3 +204,9 @@ Verify 页面将收到的 4xx 拒绝与传输/5xx 的未知提交结果区分，
 - VerifyPage 重连失败保留所选 run ID 和现有输出，提示可重试重连，不触发第二次 POST。
 
 本轮聚焦验证：相关 pytest 256 passed、4 skipped；离线 verifier `agent_registry/phase5_admin_tools` passed；前端 `node --test dashboard/web/tests/verify-page.test.cjs` 8 passed；变更 Python 文件的 Python 3.8 AST 检查通过。平台跳过及最终当前 head 的 bot review 状态以主交接文件为准。
+
+## 最新复审：Verify 路由与文件遍历
+
+`/api/config` 路由级统一依赖真实已验证身份，避免新增或未来 handler 忘记逐个绑定依赖。Verify 运行列表把文件系统错误映射成不含路径/异常内容的 503；验证 run snapshot 在完整元数据和结果读取期间持有 artifact reader 锁，避免与已完成产物回收并发删除。容量扫描和递归清理均使用 `scandir`，限制条目数与深度并在超限/遍历错误时 fail closed；清理先做完整验证遍历，超限时不删除已发现的内容。远程/阻塞挂载仍是需运维接受的可用性边界：worker lease 不会在底层调用结束前释放，也不会用新线程掩盖卡住的 syscall。
+
+本次复审增补验证：配置路由无认证拒绝；Verify 列表的 `OSError` 返回脱敏 503；清理超过条目预算前不删除文件；容量恰好达到上限时 fail closed。聚焦验证命令与实际结果写入主协调器 `result-13.json`，Python 3.8 静态解析针对本次变更文件复核。

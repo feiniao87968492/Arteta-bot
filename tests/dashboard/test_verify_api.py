@@ -121,6 +121,22 @@ def test_started_run_survives_route_audit_failure(verify_client, tmp_path, monke
     assert list(fresh.stream_lines(data["run_id"], max_seconds=10)) == ["route injected start", "[dashboard] verification exited with code 0"]
 
 
+def test_run_listing_maps_filesystem_errors_to_sanitized_unavailable(verify_client, monkeypatch):
+    client, headers, calls = verify_client
+
+    class UnavailableService:
+        def list_runs(self, limit=20):
+            calls.append(("list-failed", limit))
+            raise OSError("private filesystem detail")
+
+    monkeypatch.setattr(verify_router, "service", UnavailableService())
+    response = client.get("/api/verify/runs", headers=headers)
+    assert response.status_code == 503
+    assert "private filesystem detail" not in response.text
+    assert "discovery unavailable" in response.text
+    assert calls == [("list-failed", 50)]
+
+
 @pytest.mark.parametrize("secret", ["", DEV_SECRET_KEY])
 @pytest.mark.parametrize("method,path", [
     ("POST", "/api/verify/runs"),

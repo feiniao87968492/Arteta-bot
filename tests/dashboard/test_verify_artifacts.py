@@ -130,6 +130,23 @@ def test_cleanup_prevalidation_preserves_metadata_on_unexpected_nested_link(tmp_
     assert (outside / "private.txt").read_text(encoding="utf-8") == "preserve"
 
 
+def test_cleanup_entry_budget_fails_closed_before_deleting(tmp_path, monkeypatch):
+    from dashboard.api.services import verify_artifacts
+
+    root = tmp_path / "runs"
+    run = root / ("20261213-000000-" + "a" * 32)
+    run.mkdir(parents=True)
+    files = [run / ("payload-{}".format(index)) for index in range(3)]
+    for path in files:
+        path.write_text("preserve", encoding="utf-8")
+    monkeypatch.setattr(verify_artifacts, "MAX_ARTIFACT_ENTRIES", 2)
+
+    with pytest.raises(ValueError, match="entry capacity"):
+        verify_artifacts.remove_artifact_tree(str(root), str(run))
+
+    assert all(path.read_text(encoding="utf-8") == "preserve" for path in files)
+
+
 def test_empty_interrupted_directories_do_not_exhaust_run_slots_or_get_deleted(tmp_path, monkeypatch):
     service = VerifyService(str(tmp_path))
     root = Path(service.runs_root)

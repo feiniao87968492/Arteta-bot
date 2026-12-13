@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import ExitStack
 from glob import iglob
 from typing import Dict, Generator, List, Optional
 
@@ -23,6 +24,7 @@ MAX_REPORT_BYTES = 16 * 1024 * 1024
 MAX_REPORT_CANDIDATES = 200
 MAX_REPORT_SCAN_BYTES = 32 * 1024 * 1024
 MAX_ARTIFACT_ENTRIES = 10000
+MAX_ARTIFACT_DEPTH = 64
 FINISHED_RUNS_TO_KEEP = 20
 FINISHED_RETENTION_SECONDS = 7 * 86400
 RUN_OWNER = "arteta-verify-v1"
@@ -389,26 +391,33 @@ class VerifyService:
         total = 0
         count = 0
         entries = 0
-        def traversal_failed(error):
-            raise error
-
-        for root, directories, files in os.walk(self.runs_root, followlinks=False, onerror=traversal_failed):
-            if root == self.runs_root:
-                for directory in directories:
-                    path = os.path.join(root, directory)
-                    if re.fullmatch(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{32}", directory) and not os.path.islink(path) and not os.listdir(path):
-                        continue
-                    count += 1
-            entries += len(directories) + len(files)
-            if entries >= MAX_ARTIFACT_ENTRIES:
-                raise ValueError("verification artifact entry capacity reached; inspect incomplete artifacts")
-            if count >= MAX_STORED_RUNS:
-                raise ValueError("verification artifact capacity reached; archive completed runs before starting another")
-            for name in files:
-                info = os.lstat(os.path.join(root, name))
-                total += info.st_size
-                if total >= MAX_STORED_BYTES:
-                    raise ValueError("verification artifact capacity reached; archive completed runs before starting another")
+        pending = [(self.runs_root, 0, True)]
+        while pending:
+            root, depth, direct_children = pending.pop()
+            with os.scandir(root) as children:
+                for entry in children:
+                    entries += 1
+                    if entries >= MAX_ARTIFACT_ENTRIES:
+                        raise ValueError("verification artifact entry capacity reached; inspect incomplete artifacts")
+                    is_directory = entry.is_dir(follow_symlinks=False)
+                    if direct_children and is_directory:
+                        if RUN_ID_RE.fullmatch(entry.name):
+                            with os.scandir(entry.path) as run_children:
+                                is_empty_run = next(run_children, None) is None
+                            if not is_empty_run:
+                                count += 1
+                        else:
+                            count += 1
+                        if count >= MAX_STORED_RUNS:
+                            raise ValueError("verification artifact capacity reached; archive completed runs before starting another")
+                    if is_directory:
+                        if depth >= MAX_ARTIFACT_DEPTH:
+                            raise ValueError("verification artifact depth limit reached; inspect incomplete artifacts")
+                        pending.append((entry.path, depth + 1, False))
+                    else:
+                        total += entry.stat(follow_symlinks=False).st_size
+                        if total >= MAX_STORED_BYTES:
+                            raise ValueError("verification artifact capacity reached; archive completed runs before starting another")
 
     def _run_dir(self, run_id: str) -> str:
         if not re.fullmatch(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{32}", run_id):
@@ -433,6 +442,26 @@ class VerifyService:
         return result
 
     def get_run(self, run_id: str) -> Dict[str, object]:
+        if not RUN_ID_RE.fullmatch(run_id):
+            raise KeyError("unknown verification run: " + run_id)
+        run_dir = os.path.join(self.runs_root, run_id)
+        try:
+            with artifact_reader(self.runs_root, run_dir):
+                return self._get_run_snapshot(run_id)
+        except FileNotFoundError:
+            raise KeyError("unknown verification run: " + run_id)
+
+    def _get_run_snapshot(self, run_id: str) -> Dict[str, object]:
+        run_dir = os.path.join(self.runs_root, run_id)
+        with ExitStack() as snapshot_files:
+            try:
+                snapshot_files.enter_context(open_artifact(self.runs_root, os.path.join(run_dir, "result.json")))
+            except (FileNotFoundError, OSError, ValueError):
+                pass
+            snapshot_files.enter_context(open_artifact(self.runs_root, os.path.join(run_dir, "run.json")))
+            return self._read_run_snapshot(run_id)
+
+    def _read_run_snapshot(self, run_id: str) -> Dict[str, object]:
         run_dir = self._run_dir(run_id)
         result = self._read_metadata(os.path.join(run_dir, "run.json"))
         try:
@@ -504,13 +533,13 @@ class VerifyService:
     def _stream_lines(self, run_id, max_seconds):
         run_dir = self._run_dir(run_id)
         deadline = time.monotonic() + max_seconds
-        initial = self.get_run(run_id)
+        initial = self._get_run_snapshot(run_id)
         completed = initial if initial["status"] != "uncompleted" else None
         try:
             source_context = open_artifact(self.runs_root, os.path.join(run_dir, "output.log"), text=True)
             source = source_context.__enter__()
         except FileNotFoundError:
-            if self.get_run(run_id)["status"] != "failed_to_start":
+            if self._get_run_snapshot(run_id)["status"] != "failed_to_start":
                 raise
             source_context = io.StringIO("")
             source = source_context.__enter__()
@@ -532,7 +561,7 @@ class VerifyService:
                         yield "[dashboard] verification output unavailable; terminal exit code retained"
                     return
                 else:
-                    status = self.get_run(run_id)
+                    status = self._get_run_snapshot(run_id)
                     if status["status"] != "uncompleted":
                         completed = status
                     else:

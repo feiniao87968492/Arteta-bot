@@ -7,6 +7,10 @@ from plugins.arteta_agent.developer_logs import _directory_fd, _file_fd, _is_pla
 from .verify_runner import sync_directory
 
 
+MAX_ARTIFACT_ENTRIES = 10000
+MAX_ARTIFACT_DEPTH = 64
+
+
 @contextmanager
 def artifact_root(root, create=False):
     path = os.path.abspath(root)
@@ -139,15 +143,29 @@ def _remove_empty_at(path, descriptor, name, expected):
 
 
 def _clear_directory(path, descriptor, metadata_only=False, delete=True):
-    names = os.listdir(path if os.name == "nt" else descriptor)
+    _clear_directory_bounded(path, descriptor, metadata_only, delete, [0], 0)
+
+
+def _clear_directory_bounded(path, descriptor, metadata_only, delete, budget, depth):
+    if depth > MAX_ARTIFACT_DEPTH:
+        raise ValueError("verification artifact depth limit reached; inspect incomplete artifacts")
+    names = []
+    with os.scandir(path if os.name == "nt" else descriptor) as children:
+        for entry in children:
+            budget[0] += 1
+            if budget[0] > MAX_ARTIFACT_ENTRIES:
+                raise ValueError("verification artifact entry capacity reached; inspect incomplete artifacts")
+            names.append(entry.name)
     if metadata_only and any(name != "run.json" for name in names):
         raise ValueError("incomplete verification artifact has unexpected data")
     names.sort(key=lambda name: (name in {"result.json", "run.json", "cleanup.json"}, name == "cleanup.json", name))
     for name in names:
         info = _stat_at(path, descriptor, name)
         if _is_plain_file(info, directory=True) and not metadata_only:
+            if depth >= MAX_ARTIFACT_DEPTH:
+                raise ValueError("verification artifact depth limit reached; inspect incomplete artifacts")
             with _child_directory(path, descriptor, name) as child:
-                _clear_directory(os.path.join(path, name), child, delete=delete)
+                _clear_directory_bounded(os.path.join(path, name), child, False, delete, budget, depth + 1)
             if delete:
                 _remove_empty_at(path, descriptor, name, info)
         elif _is_plain_file(info) and info.st_nlink == 1:

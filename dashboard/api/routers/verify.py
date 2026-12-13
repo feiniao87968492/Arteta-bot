@@ -46,7 +46,7 @@ def start_run(request: StartVerifyRequest):
 def list_runs():
     try:
         return ok(service.list_runs(limit=50))
-    except ValueError:
+    except (OSError, ValueError):
         raise HTTPException(status_code=503, detail="Verification run discovery unavailable; inspect artifact capacity")
 
 
