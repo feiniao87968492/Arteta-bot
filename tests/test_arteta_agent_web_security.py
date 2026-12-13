@@ -144,6 +144,12 @@ def test_async_public_dns_is_bounded_off_loop_and_keeps_capacity_until_worker_fi
         while not finished.is_set() and asyncio.get_running_loop().time() < deadline:
             await asyncio.sleep(0.005)
         assert finished.is_set()
+        deadline = asyncio.get_running_loop().time() + 1
+        while (
+            security._dns_capacity._value < security.MAX_DNS_LOOKUPS
+            and asyncio.get_running_loop().time() < deadline
+        ):
+            await asyncio.sleep(0.005)
         assert security._dns_capacity._value == security.MAX_DNS_LOOKUPS
         assert security._dns_capacity.acquire(False)
         security._dns_capacity.release()

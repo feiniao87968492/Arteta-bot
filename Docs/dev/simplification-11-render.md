@@ -884,3 +884,13 @@ physical send/history/memory ordering without requiring an impossible lock
 acquisition. The sender-path AST regression checks each primary live delivery
 entrypoint individually rather than allowing one helper call elsewhere in a
 module to satisfy the assertion.
+
+## Review follow-up: failed browser shutdown
+
+Browser and Playwright shutdown errors are no longer swallowed. The renderer
+retains the old handles and marks cleanup unconfirmed; later acquisitions retry
+cleanup and cannot reuse a connected-but-unconfirmed browser or launch a second
+instance until shutdown succeeds. A regression test covers both close/stop
+failure, fail-closed acquisition, and recovery. The bounded public-DNS test also
+waits for the worker future's capacity-release callback after observing worker
+completion, avoiding a race between its event and semaphore callback.

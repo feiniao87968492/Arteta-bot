@@ -32,6 +32,7 @@ _playwright = None
 _playwright_browser = None
 _browser_lock = None
 _browser_cleanup_task = None
+_browser_cleanup_failed = False
 _browser_start_pending = False
 _BROWSER_CLEANUP_TIMEOUT_SECONDS = 5.0
 _BROWSER_STARTUP_TIMEOUT_SECONDS = 15.0
@@ -161,6 +162,8 @@ async def _get_browser():
     async with _get_browser_lock():
         if _browser_start_pending:
             raise RuntimeError("previous browser startup is still pending cleanup")
+        if _browser_cleanup_failed:
+            await _close_browser_locked()
         if _playwright_browser is not None and _playwright_browser.is_connected():
             return _playwright_browser
         await _close_browser_locked()
@@ -186,40 +189,52 @@ async def _get_browser():
 
 
 async def _close_browser_locked():
-    global _playwright, _playwright_browser, _browser_cleanup_task
+    global _playwright, _playwright_browser, _browser_cleanup_task, _browser_cleanup_failed
     browser, playwright = _playwright_browser, _playwright
     if browser is None and playwright is None:
+        _browser_cleanup_failed = False
         return
     if _browser_cleanup_task is not None and not _browser_cleanup_task.done():
         raise RuntimeError("previous browser cleanup is still pending")
 
     async def cleanup():
+        cleanup_errors = []
         try:
             if browser is not None:
                 try:
                     await browser.close()
-                except Exception:
+                except Exception as exc:
                     logger.exception("关闭渲染浏览器失败")
+                    cleanup_errors.append(exc)
         finally:
             if playwright is not None:
                 try:
                     await playwright.stop()
-                except Exception:
+                except Exception as exc:
                     logger.exception("停止 Playwright 失败")
+                    cleanup_errors.append(exc)
+        if cleanup_errors:
+            raise RuntimeError("browser shutdown was not confirmed") from cleanup_errors[0]
 
     task = asyncio.create_task(cleanup())
     _browser_cleanup_task = task
 
     def clear_closed_instance(done):
-        global _playwright, _playwright_browser, _browser_cleanup_task
+        global _playwright, _playwright_browser, _browser_cleanup_task, _browser_cleanup_failed
         if done.cancelled():
+            if _playwright_browser is browser and _playwright is playwright:
+                _browser_cleanup_failed = True
             return
-        done.exception()
+        failure = done.exception()
         if _browser_cleanup_task is done:
             _browser_cleanup_task = None
         if _playwright_browser is browser and _playwright is playwright:
-            _playwright_browser = None
-            _playwright = None
+            if failure is None:
+                _playwright_browser = None
+                _playwright = None
+                _browser_cleanup_failed = False
+            else:
+                _browser_cleanup_failed = True
 
     task.add_done_callback(clear_closed_instance)
     deadline = asyncio.get_running_loop().time() + _BROWSER_CLEANUP_TIMEOUT_SECONDS
@@ -235,7 +250,18 @@ async def _close_browser_locked():
             cancellation = exc
             if asyncio.get_running_loop().time() >= deadline:
                 raise
-    task.result()
+    try:
+        task.result()
+    except BaseException:
+        if _playwright_browser is browser and _playwright is playwright:
+            _browser_cleanup_failed = True
+        raise
+    if _playwright_browser is browser and _playwright is playwright:
+        _playwright_browser = None
+        _playwright = None
+        _browser_cleanup_failed = False
+    if _browser_cleanup_task is task:
+        _browser_cleanup_task = None
     if cancellation is not None:
         raise cancellation
 

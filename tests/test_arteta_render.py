@@ -958,3 +958,79 @@ import plugins.arteta_cmath
 assert not any(name.split('.')[0] in forbidden for name in sys.modules)
 """
     subprocess.run([sys.executable, "-c", program], check=True, capture_output=True, text=True)
+
+
+def test_failed_browser_shutdown_stays_unavailable_until_confirmed(monkeypatch):
+    import sys
+    import types
+
+    async def exercise():
+        shutdown_fails = True
+        starts = []
+
+        class Browser:
+            close_calls = 0
+
+            def is_connected(self):
+                return True
+
+            async def close(self):
+                self.close_calls += 1
+                if shutdown_fails:
+                    raise RuntimeError("close failed")
+
+        class Playwright:
+            stop_calls = 0
+
+            def __init__(self):
+                self.browser = Browser()
+                self.chromium = types.SimpleNamespace(launch=self.launch)
+
+            async def launch(self, **kwargs):
+                return self.browser
+
+            async def stop(self):
+                self.stop_calls += 1
+                if shutdown_fails:
+                    raise RuntimeError("stop failed")
+
+        current = Playwright()
+
+        async def start():
+            starts.append(True)
+            return Playwright()
+
+        monkeypatch.setattr(arteta_render, "_playwright", current)
+        monkeypatch.setattr(arteta_render, "_playwright_browser", current.browser)
+        monkeypatch.setattr(arteta_render, "_browser_lock", None)
+        monkeypatch.setattr(arteta_render, "_browser_cleanup_task", None)
+        monkeypatch.setattr(arteta_render, "_browser_cleanup_failed", False)
+        monkeypatch.setattr(arteta_render, "_browser_start_pending", False)
+        monkeypatch.setitem(sys.modules, "playwright", types.ModuleType("playwright"))
+        api = types.ModuleType("playwright.async_api")
+        api.async_playwright = lambda: types.SimpleNamespace(start=start)
+        monkeypatch.setitem(sys.modules, "playwright.async_api", api)
+
+        with pytest.raises(RuntimeError, match="shutdown was not confirmed"):
+            await arteta_render.close_browser()
+        assert arteta_render._browser_cleanup_failed
+        assert arteta_render._playwright is current
+        assert arteta_render._playwright_browser is current.browser
+
+        with pytest.raises(RuntimeError, match="shutdown was not confirmed"):
+            await arteta_render._get_browser()
+        assert starts == []
+        assert arteta_render._playwright is current
+        assert arteta_render._playwright_browser is current.browser
+
+        shutdown_fails = False
+        replacement = await arteta_render._get_browser()
+        assert starts == [True]
+        assert current.browser.close_calls == current.stop_calls == 3
+        assert replacement is not current.browser
+        assert arteta_render._playwright_browser is replacement
+        assert arteta_render._playwright is not current
+        assert not arteta_render._browser_cleanup_failed
+        await arteta_render.close_browser()
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=5))
