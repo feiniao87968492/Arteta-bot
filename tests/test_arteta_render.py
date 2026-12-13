@@ -109,7 +109,7 @@ def test_style_tags_to_html_supports_custom_scale_and_color():
     '<span style="color: blue; font-size: 20px; font-weight: bold">CSS 样式</span>',
     "代码 `x * 2` 和公式 $x^2 + y^2 = z^2$",
 ])
-def test_pil_fallback_normalizes_supported_styles_and_preserves_code_formulas(text):
+def test_pil_fallback_normalizes_supported_styles_and_preserves_code_formulas(text, monkeypatch):
     from plugins.arteta_render import text_to_reply_bubble
 
     normalized = normalize_inline_style_markup(text)
@@ -121,9 +121,49 @@ def test_pil_fallback_normalizes_supported_styles_and_preserves_code_formulas(te
         assert any("x * 2" in chunk["text"] for chunk in parse_inline_style_chunks(text))
     if "$x^2 + y^2 = z^2$" in text:
         assert any("$x^2 + y^2 = z^2$" in chunk["text"] for chunk in parse_inline_style_chunks(text))
+    drawn = []
+    original_draw_text = ImageDraw.ImageDraw.text
+
+    def capture_draw(draw, position, value, *args, **kwargs):
+        drawn.append(value)
+        return original_draw_text(draw, position, value, *args, **kwargs)
+
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text", capture_draw)
     image = Image.open(io.BytesIO(text_to_reply_bubble(text))).convert("RGBA")
     assert image.width == 640
     assert image.getpixel((0, 0))[3] == 0
+    if "`x * 2`" in text:
+        assert "x * 2" in "".join(drawn)
+        assert "$x^2 + y^2 = z^2$" in "".join(drawn)
+
+
+def test_missing_chinese_font_returns_original_continuation(monkeypatch):
+    from PIL import ImageFont
+
+    class LatinOnlyFont:
+        def __init__(self):
+            self.font = ImageFont.load_default()
+
+        def getbbox(self, text):
+            text.encode("latin-1")
+            return self.font.getbbox(text)
+
+        def getlength(self, text):
+            text.encode("latin-1")
+            return arteta_render._font_text_width(self.font, text)
+
+    monkeypatch.setattr(arteta_render, "_load_reply_font", lambda size: LatinOnlyFont())
+    monkeypatch.setattr(arteta_render, "REPLY_STICKER_PATHS", [])
+    drawn = []
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text", lambda draw, position, text, **kwargs: drawn.append(text))
+    original = "中文公式 $x^2$ and `print(1)`"
+    image, continuation = arteta_render.render_reply_bubble_fallback(original)
+    assert image.startswith(b"\x89PNG")
+    assert continuation == original
+    assert "??" in "".join(drawn)
+    assert "$x^2$" in "".join(drawn)
+    assert "print(1)" in "".join(drawn)
+    assert arteta_render.FALLBACK_OMISSION_NOTICE in "".join(drawn)
 
 
 def test_pil_fallback_retains_literal_code_and_actual_style_chunks():
@@ -502,8 +542,10 @@ def test_chat_forced_html_failure_uses_cream_pil_without_playwright(monkeypatch,
         if isinstance(node, ast.AsyncFunctionDef) and node.name == "send_agent_answer_message"
     )
     sent = []
+    primary_calls = []
 
     async def failed_html(text, **kwargs):
+        primary_calls.append(text)
         raise RuntimeError("forced browser failure")
 
     async def send(event, message):
@@ -541,6 +583,7 @@ def test_chat_forced_html_failure_uses_cream_pil_without_playwright(monkeypatch,
         [],
     ))
     assert result.mode == "image"
+    assert primary_calls == [style_tags_to_html(answer)]
     image_segment = sent[0]
     if len(answer) > arteta_render.MAX_FALLBACK_INPUT_CHARS:
         assert len(sent) > 2

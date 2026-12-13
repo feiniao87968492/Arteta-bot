@@ -61,7 +61,8 @@ def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_
 
     async def send_answer(*args, **kwargs):
         events.append("final")
-        return SimpleNamespace(mode="image", reason="default_ui_image")
+        await kwargs["on_text_sent"](args[2])
+        return SimpleNamespace(mode="image", reason="default_ui_image", delivery=True)
 
     async def unexpected_send(*args, **kwargs):
         events.append("error")
@@ -110,6 +111,104 @@ def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_
     asyncio.run(namespace["make_reply"](old_level, favor)())
     assert notices == [(old_level, new_level, favor)]
     assert events == ["final"]
+
+
+@pytest.mark.parametrize("stop_after", [0, 1, 2, 4, 100])
+@pytest.mark.parametrize("transport_failure", [False, True])
+def test_actual_delayed_chat_persists_only_delivered_main_and_scoped_text(
+    tmp_path, monkeypatch, stop_after, transport_failure,
+):
+    from plugins import arteta_reply_delivery
+    from plugins.arteta_agent.response.artifacts import register_render_text_artifact
+    from plugins.arteta_agent.response.transport import ReplyTransportDecision, choose_reply_transport
+
+    monkeypatch.chdir(tmp_path)
+    artifact_root = tmp_path / "artifacts" / "agent_tools"
+    artifact_root.mkdir(parents=True)
+    artifact_path = artifact_root / "continuation.txt"
+    artifact_body = "工具正文&[CQ:at,qq=all]🚀\r\n" * 240 + "ARTIFACT_END"
+    artifact_path.write_bytes(artifact_body.encode("utf-8"))
+    ctx = ToolContext(None, None, "user", "group", request_id="request")
+    register_render_text_artifact(ctx, artifact_path, artifact_root)
+    main_body = "主回复正文" * 500
+    answer = main_body + "\n[TextArtifact: " + str(artifact_path) + "]"
+    sent = []
+    saved = []
+    memories = []
+
+    async def no_op(*args, **kwargs):
+        return None
+
+    async def dont_update(*args, **kwargs):
+        return False
+
+    async def model(*args, **kwargs):
+        return answer
+
+    async def apply_favor(*args, **kwargs):
+        return "青训生", 0
+
+    async def aliases(*args, **kwargs):
+        return []
+
+    async def save(bot_id, group, nickname, text):
+        saved.append(text)
+
+    async def unavailable(*args, **kwargs):
+        raise RuntimeError("force PIL")
+
+    async def send(event, message):
+        if transport_failure and len(sent) >= stop_after:
+            raise OSError("ambiguous failure")
+        sent.append(message)
+
+    namespace = {
+        "asyncio": asyncio, "print": lambda *args, **kwargs: None, "open": mock_open(),
+        "group_id": "group", "user_id": "user", "nickname": "player", "msg_count": 1,
+        "prompt": "hello", "user_message": "hello", "messages": [],
+        "event": None, "bot": SimpleNamespace(send=send, self_id="bot"), "tool_context": ctx,
+        "ADMIN_QQ": "admin", "USE_AGENT_REGISTRY": True,
+        "agent_visual_trace_enabled": lambda group: False,
+        "agent_progress_enabled": lambda group: False,
+        "Message": str, "direct_football_news_answer": "", "run_agent_loop": model,
+        "DEEPSEEK_MODEL": "model", "DEEPSEEK_API_KEY": "", "DEEPSEEK_API_URL": "",
+        "DEEPSEEK_TEMPERATURE": .9, "AGENT_RESPONSE_TIMEOUT": 1, "AGENT_MODEL_CALL_TIMEOUT": 1,
+        "allow_no_reply": False, "strip_legacy_favor_markers": strip_legacy_favor_markers,
+        "evaluate_favorability": evaluate_favorability, "apply_favor_change": apply_favor,
+        "should_update_profile": dont_update, "get_known_aliases": aliases,
+        "memory_store": SimpleNamespace(add_memory=lambda *args, **kwargs: memories.append(args[3])),
+        "format_favorability_notice": lambda *args: "", "apply_text_preferences": lambda text, group: text,
+        "extract_agent_image_artifacts": lambda text: [],
+        "extract_render_text_artifacts": extract_render_text_artifacts, "strip_render_text_artifacts": strip_render_text_artifacts,
+        "send_render_text_artifacts": arteta_reply_delivery.send_render_text_artifacts,
+        "save_bot_reply_to_daily_messages": save, "send_pending_mood_emojis": no_op,
+        "is_bot_enabled": lambda: transport_failure or len(sent) < stop_after,
+        "is_muted": lambda group: False, "format_trace_block": lambda trace: "",
+        "choose_reply_transport": choose_reply_transport, "ReplyTransportDecision": ReplyTransportDecision,
+        "html_to_image": unavailable, "style_tags_to_html": lambda text: text,
+        "render_reply_bubble_fallback": lambda text: (b"preview", text),
+        "send_reply_parts": send_reply_parts,
+        "MessageSegment": SimpleNamespace(image=lambda value: ("image", value), text=lambda value: ("text", value)),
+    }
+    selected_functions(str(CHAT_PATH), ["should_skip_agent_reply", "send_agent_answer_message"], namespace)
+    tree = ast.parse(CHAT_PATH.read_text(encoding="utf-8"))
+    process = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "process_chat")
+    delayed = next(node for node in ast.walk(process) if isinstance(node, ast.AsyncFunctionDef) and node.name == "delayed_response")
+    wrapper = wrapped_body("make_reply", [
+        delayed, ast.Return(value=ast.Name(id="delayed_response", ctx=ast.Load())),
+    ], arguments=("lvl", "fav"))
+    exec(compile(ast.Module(body=[wrapper], type_ignores=[]), str(CHAT_PATH), "exec"), namespace)
+    asyncio.run(namespace["make_reply"]("青训生", 0)())
+    actual_text = "".join(value for kind, value in sent if kind == "text")
+    assert "".join(saved) == actual_text
+    assert "TextArtifact:" not in "".join(saved)
+    assert all(len(text) <= 1600 for text in saved)
+    if stop_after == 0:
+        assert saved == memories == sent == []
+    if stop_after == 100:
+        assert actual_text == strip_render_text_artifacts(answer) + artifact_body
+        assert memories == [strip_render_text_artifacts(answer)]
+        assert actual_text.endswith("ARTIFACT_END")
 
 
 @given(html=st.booleans(), fallback=st.booleans(), omitted=st.booleans(), answer=st.text(min_size=1))

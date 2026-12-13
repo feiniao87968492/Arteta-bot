@@ -459,7 +459,9 @@ def _layout_pil_reply(text, font, large_font, truncated=False):
         chunk_height = bounds[3] - bounds[1] + 12
         style = {key: value for key, value in chunk.items() if key != "text"}
         segment = []
-        for char in _font_text(chunk_font, chunk["text"]):
+        drawable_text = _font_text(chunk_font, chunk["text"])
+        truncated = truncated or drawable_text != chunk["text"]
+        for char in drawable_text:
             width = _font_text_width(chunk_font, char) if char != "\n" else 0
             if char == "\n" or (line_width and line_width + width > 455):
                 if segment:

@@ -278,8 +278,8 @@ def test_manual_daily_summary_sends_one_result_without_redundant_text(group, bod
 
     async def render(sender, text):
         if fallback:
-            raise RuntimeError("render unavailable")
-        await sender(("image", b"image"))
+            return await send_reply_parts(None, lambda chunk: sender(("text", chunk)), continuation=text)
+        return await send_reply_parts(lambda image: sender(("image", image)), None, b"image")
 
     with tempfile.TemporaryDirectory(prefix="arteta-summary-property-") as directory:
         db_path = str(Path(directory) / "daily.db")

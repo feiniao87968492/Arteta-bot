@@ -10,6 +10,7 @@ from plugins.arteta_agent.tools import render as render_tools
 from plugins.arteta_agent.context import ToolContext
 from plugins.arteta_reply_delivery import (
     MAX_REPLY_TEXT_BYTES, finish_cream_reply, iter_reply_text_chunks, send_cream_reply, send_reply_parts,
+    ReplyDeliveryResult, ReplyRateLimited, ReplyRejected,
 )
 
 
@@ -52,7 +53,7 @@ def test_send_gate_is_rechecked_before_image_and_each_continuation(stop_after, a
     result = asyncio.run(send_reply_parts(image, chunk, b"png", text, awaitable_gate if async_gate else gate))
     expected_total = 1 + len(list(iter_reply_text_chunks(text)))
     assert len(sent) == min(stop_after, expected_total)
-    assert result == (stop_after >= expected_total)
+    assert bool(result) == (stop_after >= expected_total)
     if sent:
         assert sent[0] == ("image", b"png")
     if result:
@@ -85,7 +86,9 @@ def test_command_adapter_sends_image_then_bounded_text_before_finish(monkeypatch
 
 
 def test_cream_primary_failure_uses_real_bounded_pil_and_no_browser(monkeypatch):
+    primary_attempts = []
     async def unavailable(*args, **kwargs):
+        primary_attempts.append((args, kwargs))
         raise RuntimeError("Playwright not installed")
 
     monkeypatch.setattr(arteta_render, "html_to_image", unavailable)
@@ -93,6 +96,8 @@ def test_cream_primary_failure_uses_real_bounded_pil_and_no_browser(monkeypatch)
     image, continuation = asyncio.run(arteta_render.render_cream_reply("short reply"))
     assert image.startswith(b"\x89PNG")
     assert continuation is None
+    assert len(primary_attempts) == 1
+    assert primary_attempts[0][0] == ("short reply",)
 
 
 @pytest.mark.parametrize("tool", ["markdown", "tactical"])
@@ -186,6 +191,7 @@ def test_chat_public_send_allowed_keyword_gates_image_and_every_chunk(stop_after
         SimpleNamespace(send=send), object(), text, [], send_allowed=allowed,
     ))
     assert decision.mode == "image"
+    assert bool(decision.delivery) == (stop_after >= 1 + len(list(iter_reply_text_chunks(text))))
     expected_total = 1 + len(list(iter_reply_text_chunks(text)))
     assert len(sent) == min(stop_after, expected_total)
     if sent:
@@ -298,3 +304,303 @@ def test_link_snapshot_fallback_continuation_uses_same_scoped_delivery(monkeypat
     assert title in "".join(sent)
     assert "摘录正文" in "".join(sent)
     assert all(len(chunk.encode("utf-8")) <= MAX_REPLY_TEXT_BYTES for chunk in sent)
+
+
+@pytest.mark.parametrize("failure_after", [0, 1, 2])
+def test_ambiguous_delivery_failure_never_retries_and_reports_accepted_prefix(failure_after):
+    accepted = []
+    recorded = []
+    attempts = []
+
+    async def send(payload):
+        attempts.append(payload)
+        if len(accepted) == failure_after:
+            raise OSError("connection dropped; acceptance unknown")
+        accepted.append(payload)
+
+    async def record(text):
+        recorded.append(text)
+
+    result = asyncio.run(send_reply_parts(send, send, b"image", "x" * 4000, on_text_sent=record))
+    assert not result
+    assert isinstance(result.error, OSError)
+    assert len(attempts) == failure_after + 1
+    assert result.images_sent == int(failure_after > 0)
+    assert "".join(recorded) == "".join(accepted[1:])
+    assert result.text_chars == sum(len(value) for value in accepted[1:])
+
+
+@pytest.mark.parametrize("cancel_during_backoff", [False, True])
+def test_explicit_rejected_rate_limit_retry_is_bounded_and_rechecks_gate(cancel_during_backoff):
+    attempts = []
+    waits = []
+    allow = [True]
+
+    async def rejected(payload):
+        attempts.append(payload)
+        raise ReplyRateLimited("adapter explicitly rejected request")
+
+    async def sleep(delay):
+        waits.append(delay)
+        if cancel_during_backoff:
+            allow[0] = False
+
+    result = asyncio.run(send_reply_parts(None, rejected, continuation="body", can_send=lambda: allow[0], sleep=sleep))
+    assert not result
+    assert not result.any_sent
+    assert len(attempts) == (1 if cancel_during_backoff else 3)
+    assert waits == ([0.1] if cancel_during_backoff else [0.1, 0.3])
+    assert isinstance(result.error, ReplyRateLimited) if not cancel_during_backoff else result.error is None
+
+
+def test_rejected_rate_limit_recovery_delivers_exact_text_once():
+    attempts = []
+    sent = []
+    waits = []
+
+    async def send(text):
+        attempts.append(text)
+        if len(attempts) == 1:
+            raise ReplyRateLimited("definitely rejected")
+        sent.append(text)
+
+    async def sleep(delay):
+        waits.append(delay)
+
+    body = "完整内容" * 800
+    result = asyncio.run(send_reply_parts(None, send, continuation=body, sleep=sleep))
+    assert result.complete
+    assert "".join(sent) == body
+    assert waits == [0.1]
+
+
+@pytest.mark.parametrize("failed_part", [0, 1, 2])
+def test_report_delivery_failure_does_not_restart_report(monkeypatch, failed_part):
+    import logging
+    from datetime import date
+    from test_historical_properties import selected_functions
+
+    sent = []
+    attempts = []
+    body = "report" * 1000
+
+    async def render(text):
+        return b"image", body
+
+    async def send(name, **kwargs):
+        attempts.append(kwargs["message"])
+        if len(sent) == failed_part:
+            raise OSError("ambiguous send failure")
+        sent.append(kwargs["message"])
+
+    namespace = selected_functions("plugins/arteta_weekly.py", ["publish_to_groups"], {
+        "nonebot": SimpleNamespace(get_bots=lambda: {"bot": SimpleNamespace(call_api=send)}),
+        "date": date, "logger": logging.getLogger("partial-report"),
+        "render_cream_reply": render, "send_reply_parts": send_reply_parts,
+        "MessageSegment": SimpleNamespace(image=lambda payload: ("image", payload), text=lambda payload: ("text", payload)),
+    })
+    asyncio.run(namespace["publish_to_groups"](body, group_ids=[123]))
+    assert len(attempts) == failed_part + 1
+    assert len(sent) == failed_part
+    assert sum(part[0] == "image" for part in attempts) == 1
+
+
+def test_cream_double_render_failure_falls_back_before_any_send(monkeypatch):
+    async def render(text):
+        raise RuntimeError("both render paths unavailable")
+
+    sent = []
+
+    async def send(segment):
+        sent.append(segment)
+
+    monkeypatch.setattr(arteta_render, "render_cream_reply", render)
+    result = asyncio.run(send_cream_reply(send, "original body"))
+    assert result.complete
+    assert len(sent) == 1
+    assert sent[0].type == "text"
+    assert sent[0].data["text"] == "original body"
+
+
+@pytest.mark.parametrize("response", [False, {"status": "failed", "retcode": 0}, {"status": "ok", "retcode": 100}])
+def test_explicit_rejection_is_never_recorded_or_retried(response):
+    attempts = []
+    recorded = []
+
+    async def send(payload):
+        attempts.append(payload)
+        return response
+
+    async def record(text):
+        recorded.append(text)
+
+    result = asyncio.run(send_reply_parts(None, send, continuation="rejected", on_text_sent=record))
+    assert not result
+    assert isinstance(result.error, ReplyRejected)
+    assert not result.any_sent
+    assert attempts == ["rejected"]
+    assert recorded == []
+
+
+def test_recording_failure_after_send_is_separate_from_transport_acceptance():
+    sent = []
+
+    async def send(payload):
+        sent.append(payload)
+
+    async def broken_audit(*args):
+        raise OSError("audit store unavailable")
+
+    text = "x" * 3500
+    result = asyncio.run(send_reply_parts(
+        send, send, b"image", text, on_image_sent=broken_audit, on_text_sent=broken_audit,
+    ))
+    assert result.complete
+    assert result.error is None
+    assert result.images_sent == 1
+    assert result.text_chars == len(text)
+    assert result.recording_failures == len(sent)
+    assert sent[0] == b"image"
+    assert "".join(sent[1:]) == text
+
+
+@pytest.mark.parametrize("failure", ["false", "protocol", "network"])
+def test_public_transport_partial_rejection_returns_exact_accepted_prefix(failure):
+    from plugins.arteta_agent.response.transport import ReplyTransportDecision, choose_reply_transport
+    from test_historical_properties import selected_functions
+
+    sent = []
+    recorded = []
+    attempts = []
+    text = "raw code <tag>[red]literal[/red]</tag> & formula $x*2$\r\n" * 80
+
+    async def unavailable(*args, **kwargs):
+        raise RuntimeError("no HTML")
+
+    async def send(event, message):
+        attempts.append(message)
+        if len(sent) == 2:
+            if failure == "network":
+                raise OSError("acceptance unknown")
+            return False if failure == "false" else {"status": "failed", "retcode": 100}
+        sent.append(message)
+
+    async def record(body):
+        recorded.append(body)
+
+    namespace = selected_functions("plugins/arteta_chat.py", ["send_agent_answer_message"], {
+        "asyncio": asyncio, "choose_reply_transport": choose_reply_transport,
+        "ReplyTransportDecision": ReplyTransportDecision, "html_to_image": unavailable,
+        "style_tags_to_html": lambda body: "rendered preview differs from raw",
+        "render_reply_bubble_fallback": lambda body: (b"bounded preview", body),
+        "send_reply_parts": send_reply_parts,
+        "open": lambda *args, **kwargs: __import__("io").StringIO(),
+        "MessageSegment": SimpleNamespace(image=lambda value: ("image", value), text=lambda value: ("text", value)),
+    })
+    result = asyncio.run(namespace["send_agent_answer_message"](
+        SimpleNamespace(send=send), None, text, [], on_text_sent=record,
+    ))
+    assert result.mode == "image"
+    assert not result.delivery.complete
+    assert result.delivery.images_sent == 1
+    assert len(attempts) == 3
+    assert recorded == [sent[1][1]]
+    assert text.startswith(recorded[0])
+    assert result.delivery.text_chars == len(recorded[0])
+
+
+@pytest.mark.parametrize("manual", [False, True])
+@pytest.mark.parametrize("failure_after", [0, 1, 2])
+def test_daily_report_partial_send_never_replays_body(tmp_path, monkeypatch, manual, failure_after):
+    import aiosqlite
+    import logging
+    import sqlite3
+    import time
+    from datetime import date, datetime
+    from test_historical_properties import selected_functions
+
+    attempts = []
+    accepted = []
+
+    async def render(text):
+        return b"image", text
+
+    async def send(**kwargs):
+        attempts.append(kwargs["message"])
+        if len(accepted) == failure_after:
+            raise OSError("delivery unknown")
+        accepted.append(kwargs["message"])
+
+    async def call_api(name, **kwargs):
+        assert name == "send_group_msg"
+        return await send(**kwargs)
+
+    async def generate(rows):
+        return "report" * 1000
+
+    class Finished(Exception):
+        pass
+
+    async def finish(*args):
+        raise Finished()
+
+    monkeypatch.setattr(arteta_render, "render_cream_reply", render)
+    db_path = str(tmp_path / "daily.db")
+    bot = SimpleNamespace(send_group_msg=send, call_api=call_api)
+    namespace = selected_functions("plugins/arteta_daily.py", ["init_db", "daily_summary_job", "handle_manual_summary"], {
+        "aiosqlite": aiosqlite, "sqlite3": sqlite3, "time": time, "date": date, "datetime": datetime,
+        "DB_PATH": db_path, "ADMIN_QQ": "admin", "SUMMARY_ENABLED": True,
+        "is_bot_enabled": lambda: True,
+        "nonebot": SimpleNamespace(get_bots=lambda: {"bot": bot}),
+        "logger": logging.getLogger("daily-partial"), "Bot": object, "GroupMessageEvent": object,
+        "manual_cmd": SimpleNamespace(finish=finish), "generate_summary": generate,
+        "send_cream_reply": send_cream_reply, "send_reply_parts": send_reply_parts,
+    })
+    namespace["init_db"]()
+    with sqlite3.connect(db_path) as db:
+        db.execute(
+            "INSERT INTO daily_messages(user_id,group_id,nickname,message,timestamp) VALUES ('user','123','player','hello',?)",
+            (int(time.time()),),
+        )
+    if manual:
+        with pytest.raises(Finished):
+            asyncio.run(namespace["handle_manual_summary"](bot, SimpleNamespace(group_id=123, get_user_id=lambda: "admin")))
+    else:
+        asyncio.run(namespace["daily_summary_job"]())
+    assert len(accepted) == failure_after
+    assert len(attempts) == failure_after + 1
+    assert sum(segment.type == "image" for segment in attempts) == 1
+
+
+def test_primary_image_records_raw_source_after_acceptance_not_html_preview():
+    from plugins.arteta_agent.response.transport import ReplyTransportDecision, choose_reply_transport
+    from test_historical_properties import selected_functions
+
+    original = "[red]raw <literal> & $x*2$[/red]"
+    sent = []
+    recorded = []
+    attempts = []
+
+    async def render(html, **kwargs):
+        attempts.append(html)
+        return b"rendered primary image"
+
+    async def send(event, message):
+        sent.append(message)
+
+    async def record(text):
+        assert sent == [("image", b"rendered primary image")]
+        recorded.append(text)
+
+    namespace = selected_functions("plugins/arteta_chat.py", ["send_agent_answer_message"], {
+        "choose_reply_transport": choose_reply_transport, "ReplyTransportDecision": ReplyTransportDecision,
+        "html_to_image": render, "style_tags_to_html": lambda text: "<span>transformed preview</span>",
+        "send_reply_parts": send_reply_parts,
+        "MessageSegment": SimpleNamespace(image=lambda value: ("image", value), text=lambda value: ("text", value)),
+    })
+    result = asyncio.run(namespace["send_agent_answer_message"](
+        SimpleNamespace(send=send), None, original, [], on_text_sent=record,
+    ))
+    assert result.delivery.complete
+    assert attempts == ["<span>transformed preview</span>"]
+    assert recorded == [original]

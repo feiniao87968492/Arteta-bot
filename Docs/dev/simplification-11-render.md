@@ -62,7 +62,7 @@ The legacy byte APIs cannot carry a second text result without changing their si
 
 Text-artifact paths alone never authorize reads. The render tool registers the resolved file in the current ToolContext with group/user/request scope. The post-answer consumer accepts only registered `.txt` files resolving inside `artifacts/agent_tools`, validates the same scope, and streams their UTF-8 content through the common bounded sender. Forged markers, outside paths, cross-group/user/request attempts and missing files are rejected. Artifact image sends and every text continuation recheck power/mute immediately before sending. Tests execute the real tool-result adapter and response composer before resolving/sending the full continuation, including CRLF and literal CQ text, and stop mid-continuation when `send_allowed` turns false.
 
-Final follow-up verification on 2026-12-13:
+Previous-head follow-up verification on 2026-12-13:
 
 ```text
 python -m pytest tests/test_arteta_render.py tests/test_reply_delivery.py tests/test_arteta_memory.py tests/test_chat_historical_properties.py tests/test_historical_properties.py::test_default_qq_reply_always_uses_cream_and_sends_exactly_one_image tests/test_historical_properties.py::test_weekly_publish_targets_and_text_fallback tests/test_historical_properties.py::test_manual_daily_summary_sends_one_result_without_redundant_text tests/test_arteta_agent_registry.py tests/test_arteta_help.py tests/dashboard/test_bot_chat.py -q --tb=short
@@ -73,3 +73,50 @@ python tools/verify_features.py --suite render --case template_exists --case tex
 ```
 
 Python 3.8 grammar parsing and annotation checks passed for all 18 Python files changed by this PR, including untracked new modules before staging. This is a host-interpreter AST/annotation check, not a Python 3.8 runtime execution. Whitespace validation passed with the repository's CRLF convention. The focused tests include the two previously failing memory stubs, scoped render-tool and link-snapshot continuations, complete Dashboard reply fields, forced browser failure, short-reply one-image behavior, per-chunk gates, overlapping browser cleanup and fresh-process cmath import purity. No live bot startup, QQ sends or deployment was performed.
+
+## Delivery correctness follow-up on dd13458
+
+- `send_reply_parts` returns a boolean-compatible `ReplyDeliveryResult` with
+  completion, accepted image count, accepted text character count, transport
+  error and separate recording-failure count. `False`, `status=failed` and
+  nonzero `retcode` are explicit non-acceptance; `None` remains compatible with
+  conventional adapter/fake callbacks. Ambiguous network errors are not retried.
+- `ReplyTransportDecision` retains `mode` and `reason` and adds `delivery`.
+  Public chat keeps `send_allowed=None`, checks it for every part/retry, and
+  invokes `on_text_sent` only after acceptance. Full HTML images record the raw
+  source text rather than transformed HTML; bounded PIL previews record only
+  accepted original continuation chunks, never the entire preview source early.
+- The actual delayed chat path writes accepted main/artifact text incrementally
+  to conversation history; scoped files are streamed in 1,600-character blocks
+  and escaped-UTF8-bounded sends without joining the whole artifact in memory.
+  Cancellation/rejection before any part creates no sent-history or vector
+  reply. Partial main replies put only their accepted prefix in vector memory;
+  scoped artifact chunks enter daily conversation history as delivered. Audit
+  or memory failures after acceptance are logged separately and never resend.
+- Daily and weekly reports select image versus full-text fallback before
+  transport starts. A partial/failed send returns a non-complete outcome and
+  logs the limitation; it never restarts the report body. Task10 retains ownership
+  of subscription, bot/group selection and publish policy; this only fixes the
+  shared transport outcome.
+- Bounded retries apply only to typed `ReplyRateLimited`, which means the adapter
+  explicitly guarantees this attempt was rejected before acceptance. At most two
+  retries wait 0.1 and 0.3 seconds; the gate is checked before every attempt.
+  Sleeps are injectable in tests. Generic QQ retcodes/messages are not guessed
+  to be safe rejection signals, so the current QQ adapter does not automatically
+  retry unclassified rate-limit/network errors or promise exactly-once delivery.
+- Unsupported-glyph substitution now marks the PIL image as incomplete and
+  returns the original continuation even for short text. Regressions intercept
+  actual Pillow draw calls for formulas/code and missing Chinese fonts, and
+  count real HTML-primary attempts before forcing fallback.
+- The complete command fixture now supplies all render entrypoints and its
+  policy getter; the full affected command suite is part of final verification.
+  New tests cover actual delayed chat denial/partial transport errors, exact raw
+  continuation history, direct False/protocol rejection, post-acceptance audit
+  failure, bounded retries/cancellation, and scheduled/manual report partial sends.
+
+Final current follow-up verification: the previous combined command plus the
+entire `tests/test_arteta_chat_commands.py` suite reports **368 passed in 93.61s**.
+`python artifacts/verify/task11_py38.py` checks all **20 changed Python files**
+with Python 3.8 grammar and rejects incompatible annotations. The two offline
+render verifier cases pass. No actual Chromium, QQ sends, ECS deployment or
+runtime-data changes are part of this verification.

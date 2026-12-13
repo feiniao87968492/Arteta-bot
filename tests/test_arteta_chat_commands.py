@@ -125,12 +125,16 @@ def install_chat_import_stubs(memory_module, config_values=None):
     remember("plugins.arteta_power", power_mod)
 
     render_mod = types.ModuleType("plugins.arteta_render")
-    render_mod.text_to_tactical_board = lambda *args, **kwargs: None
-    render_mod.text_to_reply_bubble = lambda *args, **kwargs: None
+    render_mod.text_to_tactical_board = lambda *args, **kwargs: b"image"
+    render_mod.text_to_reply_bubble = lambda *args, **kwargs: b"image"
+    render_mod.render_reply_bubble_fallback = lambda text: (b"image", None)
     async def fake_html_to_image(text, **kwargs):
         return text
 
     render_mod.html_to_image = fake_html_to_image
+    async def fake_render_cream_reply(text, **kwargs):
+        return b"image", None
+    render_mod.render_cream_reply = fake_render_cream_reply
     render_mod.needs_html_render = lambda *args, **kwargs: False
     render_mod.style_tags_to_html = lambda text: text
     render_mod.favorability_bar_chart = lambda *args, **kwargs: None
@@ -213,6 +217,7 @@ def install_chat_import_stubs(memory_module, config_values=None):
 
     behavior_policy_mod = types.ModuleType("plugins.arteta_agent.behavior_policy")
     behavior_policy_mod.format_group_policies = lambda group_id: ""
+    behavior_policy_mod.get_group_policy = lambda group_id, key: {}
     remember("plugins.arteta_agent.behavior_policy", behavior_policy_mod)
 
     return previous
@@ -1206,7 +1211,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
                 pass
             restore_modules(previous)
 
-    def test_process_chat_reports_error_without_starting_progress_reporter(self):
+    def test_process_chat_memory_audit_failure_does_not_resend_accepted_reply(self):
         arteta_chat, previous = load_arteta_chat_module({
             "arteta_use_agent_registry": True,
         })
@@ -1327,7 +1332,8 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
             asyncio.run(exercise())
 
             self.assertEqual([], reporters)
-            self.assertTrue(any("回复处理出错" in item for item in sent))
+            self.assertEqual(1, len(sent))
+            self.assertFalse(any("回复处理出错" in item for item in sent))
         finally:
             try:
                 arteta_chat.asyncio.create_task = original_create_task

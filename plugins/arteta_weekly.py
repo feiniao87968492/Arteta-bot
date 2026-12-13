@@ -371,32 +371,23 @@ async def publish_to_groups(report: str, group_ids: list = None):
 
     try:
         img_bytes, continuation = await render_cream_reply(final_text)
-        for bot in bots.values():
-            for group in targets:
-                gid = group["group_id"]
-                try:
-                    await send_reply_parts(
-                        lambda image: bot.call_api("send_group_msg", group_id=gid, message=MessageSegment.image(image)),
-                        lambda chunk: bot.call_api("send_group_msg", group_id=gid, message=MessageSegment.text(chunk)),
-                        img_bytes, continuation,
-                    )
-                    logger.info(f"[WeeklyNews] 已发送群 {gid}")
-                except Exception as e:
-                    logger.warning(f"[WeeklyNews] 群 {gid} 发送失败: {e}")
     except Exception as e:
         logger.error(f"[WeeklyNews] 图片渲染失败: {e}，尝试发送纯文本")
-        plain_text = final_text.replace('[red]', '').replace('[/red]', '') \
-                               .replace('[blue]', '').replace('[/blue]', '') \
-                               .replace('*', '').strip()
-        for bot in bots.values():
-            for group in targets:
-                try:
-                    await send_reply_parts(
-                        None, lambda chunk: bot.call_api("send_group_msg", group_id=group["group_id"], message=MessageSegment.text(chunk)),
-                        continuation=plain_text,
-                    )
-                except Exception as e2:
-                    logger.warning(f"[WeeklyNews] 群文本发送也失败: {e2}")
+        img_bytes = None
+        continuation = final_text.replace('[red]', '').replace('[/red]', '') \
+                                 .replace('[blue]', '').replace('[/blue]', '').strip()
+    for bot in bots.values():
+        for group in targets:
+            gid = group["group_id"]
+            delivery = await send_reply_parts(
+                lambda image: bot.call_api("send_group_msg", group_id=gid, message=MessageSegment.image(image)),
+                lambda chunk: bot.call_api("send_group_msg", group_id=gid, message=MessageSegment.text(chunk)),
+                img_bytes, continuation,
+            )
+            if delivery:
+                logger.info(f"[WeeklyNews] 已发送群 {gid}")
+            else:
+                logger.warning(f"[WeeklyNews] 群 {gid} 周报未完整送达，不重发已发送内容")
 
 
 # ===== 定时任务 =====

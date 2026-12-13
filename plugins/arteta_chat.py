@@ -218,6 +218,7 @@ async def send_agent_answer_message(
     agent_image_artifacts,
     user_requested_image: bool = False,
     send_allowed=None,
+    on_text_sent=None,
 ):
     decision = choose_reply_transport(
         answer,
@@ -239,12 +240,17 @@ async def send_agent_answer_message(
         )
     else:
         continuation = None
-    await send_reply_parts(
+    async def image_sent():
+        if continuation is None and on_text_sent is not None:
+            await on_text_sent(answer)
+
+    delivery = await send_reply_parts(
         lambda image: bot.send(event, MessageSegment.image(image)),
         lambda chunk: bot.send(event, MessageSegment.text(chunk)),
         img_bytes, continuation, can_send=send_allowed,
+        on_text_sent=on_text_sent, on_image_sent=image_sent,
     )
-    return decision
+    return ReplyTransportDecision(decision.mode, decision.reason, delivery)
 
 
 def should_skip_agent_reply(answer: str) -> bool:
@@ -2150,16 +2156,6 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                 if await should_update_profile(user_id, group_id, msg_count):
                     asyncio.create_task(update_user_profile(user_id, group_id, nickname, lvl, fav))
 
-                known_aliases = await get_known_aliases(user_id, group_id, nickname)
-                memory_store.add_memory(
-                    group_id,
-                    user_id,
-                    user_message,
-                    answer,
-                    nickname=nickname,
-                    aliases=known_aliases,
-                )
-
                 favor_notice = format_favorability_notice(inc, old_level, lvl, fav)
                 if favor_notice:
                     answer += "\n\n" + favor_notice
@@ -2178,13 +2174,43 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                     if trace_block:
                         answer = append_agent_visual_trace(answer, trace)
 
+                delivered_main_chars = 0
+
+                async def record_sent_text(text):
+                    try:
+                        await save_bot_reply_to_daily_messages(
+                            str(getattr(bot, "self_id", "arteta_bot")), group_id, "Arteta", text,
+                        )
+                    except Exception as save_exc:
+                        print(f"[RecentContext] save delivered reply failed group={group_id}: {type(save_exc).__name__}")
+
+                async def record_main_text(text):
+                    nonlocal delivered_main_chars
+                    delivered = text[:max(0, len(context_answer) - delivered_main_chars)]
+                    delivered_main_chars += len(delivered)
+                    if delivered:
+                        await record_sent_text(delivered)
+
                 transport_decision = await send_agent_answer_message(
                     bot,
                     event,
                     answer,
                     agent_image_artifacts,
                     send_allowed=lambda: is_bot_enabled() and not is_muted(group_id),
+                    on_text_sent=record_main_text,
                 )
+                if delivered_main_chars:
+                    try:
+                        known_aliases = await get_known_aliases(user_id, group_id, nickname)
+                        memory_store.add_memory(
+                            group_id, user_id, user_message, context_answer[:delivered_main_chars],
+                            nickname=nickname, aliases=known_aliases,
+                        )
+                    except Exception as memory_exc:
+                        print(f"[Memory] delivered reply storage failed group={group_id}: {type(memory_exc).__name__}")
+                if not transport_decision.delivery:
+                    print(f"[ReplyDelivery] incomplete main reply group={group_id} user={user_id}")
+                    return
                 print(
                     "[delayed_response] 发送回复成功 "
                     f"mode={transport_decision.mode} reason={transport_decision.reason} "
@@ -2205,20 +2231,15 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                         print(f"[AgentArtifact] sent image artifact={resolved_artifact}")
                     except Exception as artifact_exc:
                         print(f"[AgentArtifact] send failed artifact={artifact_path}: {artifact_exc}")
-                await send_render_text_artifacts(
+                artifact_delivery = await send_render_text_artifacts(
                     lambda chunk: bot.send(event, MessageSegment.text(chunk)),
                     agent_text_artifacts, tool_context,
                     send_allowed=lambda: is_bot_enabled() and not is_muted(group_id),
+                    on_text_sent=record_sent_text,
                 )
-                try:
-                    await save_bot_reply_to_daily_messages(
-                        str(getattr(bot, "self_id", "arteta_bot")),
-                        group_id,
-                        "Arteta",
-                        context_answer,
-                    )
-                except Exception as save_exc:
-                    print(f"[RecentContext] save bot reply failed group={group_id}: {save_exc}")
+                if not artifact_delivery:
+                    print(f"[ReplyDelivery] incomplete artifact continuation group={group_id} user={user_id}")
+                    return
                 sent_emojis = await send_pending_mood_emojis(tool_context)
                 if sent_emojis:
                     print(f"[MoodEmoji] sent_after_main count={sent_emojis} group={group_id} user={user_id}")

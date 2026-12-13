@@ -238,18 +238,14 @@ async def daily_summary_job():
                     f"{summary_text}"
                 )
 
-                try:
-                    await send_cream_reply(
-                        lambda message: bot.send_group_msg(group_id=int(group_id), message=message),
-                        final_text,
-                    )
+                delivery = await send_cream_reply(
+                    lambda message: bot.send_group_msg(group_id=int(group_id), message=message),
+                    final_text,
+                )
+                if delivery:
                     logger.info(f"[DailySummary] ✅ 已发送群 {group_id} 的每日总结")
-                except Exception as e:
-                    logger.warning(f"[DailySummary] 图片渲染失败，尝试文字发送: {e}")
-                    await send_reply_parts(
-                        None, lambda chunk: bot.send_group_msg(group_id=int(group_id), message=MessageSegment.text(chunk)),
-                        continuation=final_text,
-                    )
+                else:
+                    logger.warning(f"[DailySummary] 群 {group_id} 总结未完整送达，不重发已发送内容")
 
             except Exception as e:
                 logger.error(f"[DailySummary] 群 {group_id} 总结发送失败: {e}")
@@ -311,14 +307,10 @@ async def handle_manual_summary(bot: Bot, event: GroupMessageEvent):
         f"{summary_text}"
     )
 
-    try:
-        await send_cream_reply(
-            lambda message: bot.call_api("send_group_msg", group_id=int(group_id), message=message), final_text,
-        )
-    except Exception:
-        await send_reply_parts(
-            None, lambda chunk: bot.call_api("send_group_msg", group_id=int(group_id), message=MessageSegment.text(chunk)),
-            continuation=final_text,
-        )
+    delivery = await send_cream_reply(
+        lambda message: bot.call_api("send_group_msg", group_id=int(group_id), message=message), final_text,
+    )
+    if not delivery:
+        logger.warning(f"[DailySummary] 群 {group_id} 手动总结未完整送达，不重发已发送内容")
 
     await manual_cmd.finish()
