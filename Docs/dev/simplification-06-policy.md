@@ -846,3 +846,31 @@ preserved and typed display assertions corrected. The first full selection
 971/3 failures were remaining old audit-prose/display assertions, now replaced
 with typed-value plus independently retained audit evidence checks. No failure
 was excluded. No live provider/QQ/runtime-data/deployment or merge operations.
+# Latest review follow-up: dispatch and legacy preservation
+
+The executor re-reads the canonical disabled-tool set immediately before
+invoking either a normal or confirmed handler. If the block becomes active
+between planning and dispatch, the handler is not called; a policy-store failure
+at that boundary also fails closed. This narrows the race at the actual effect
+boundary without claiming that a policy update can cancel a handler already
+invoked.
+
+Migration records the source-content hash before publishing its backup. A retry
+whose source changed after that observation is rejected for reconciliation;
+it cannot replace the original pending evidence with newer bytes. Legacy UI
+target fallbacks are validated independently, so invalid nested values do not
+mask a valid direct-map value. Existing generic SQLite phrase-style rows are
+moved to the canonical phrase table during schema opening, preserving mode,
+audit metadata, TTL, and revision; malformed rows remain untouched for repair.
+
+Temperature bounds are compared numerically without converting arbitrary-size
+integers to float. Request TTL is based on its start snapshot: requests already
+in flight with the final active revision may all finish using that snapshot;
+later requests cannot read it after the first completed consumption expires it.
+The regression test records this overlap contract rather than promising a
+reservation system or cancellation of in-flight model requests.
+
+Follow-up verification: all policy suites with the behavior-policy store and
+runtime selection passed (**485 passed**); Agent registry and public-tool tests
+passed (**204 passed**). Python 3.8 grammar parsing passed for all five changed
+Python files; this uses the host parser's 3.8 grammar, not a Python 3.8 runtime.

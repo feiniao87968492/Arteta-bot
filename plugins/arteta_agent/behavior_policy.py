@@ -178,7 +178,7 @@ def _normalize_value(key, value):
     if key in ENUM_POLICY_VALUES and (not isinstance(value, str) or value not in ENUM_POLICY_VALUES[key]):
         raise ValueError("unsupported policy value")
     if key == "reply.temperature":
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= float(value) <= 2:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0 or value > 2:
             raise ValueError("reply.temperature must be between 0 and 2")
     if key in PROFILE_REFRESH_POLICY_BOUNDS:
         minimum, maximum = PROFILE_REFRESH_POLICY_BOUNDS[key]
@@ -214,9 +214,16 @@ def _legacy_entries(kind, group):
             if not isinstance(targets, dict):
                 continue
             for target, value in targets.items():
-                if target in ALLOWED_TARGETS and target not in seen:
+                if target not in ALLOWED_TARGETS:
+                    continue
+                key = "render." + target
+                try:
+                    _normalize_value(key, value)
+                except (ValueError, TypeError, OverflowError):
+                    continue
+                if target not in seen:
                     seen.add(target)
-                    yield "render." + target, {"value": value, "source": "legacy_ui"}
+                    yield key, {"value": value, "source": "legacy_ui"}
     if kind == "tool":
         seen = set()
         for blocks in (group.get("tools", {}), group):
@@ -263,7 +270,7 @@ def _migration_complete(conn, identity, path):
 
 
 def _migrate_source(conn, kind, path, identity):
-    pending = conn.execute("SELECT backup_path, content_hash FROM behavior_policy_pending_sources WHERE source_path=?", (identity,)).fetchone()
+    pending = conn.execute("SELECT backup_path, content_hash, observed_hash FROM behavior_policy_pending_sources WHERE source_path=?", (identity,)).fetchone()
     if pending is None:
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -277,8 +284,13 @@ def _migrate_source(conn, kind, path, identity):
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
             raise
-        pending = conn.execute("SELECT backup_path, content_hash FROM behavior_policy_pending_sources WHERE source_path=?", (identity,)).fetchone()
+        pending = conn.execute("SELECT backup_path, content_hash, observed_hash FROM behavior_policy_pending_sources WHERE source_path=?", (identity,)).fetchone()
+        if pending is None and _migration_complete(conn, identity, path):
+            return True
+    observed_hash = pending[2] if pending is not None else ""
     verified_pending = pending is not None and bool(pending[1])
+    if observed_hash and path.exists() and hashlib.sha256(store.read_legacy_bytes(path)).hexdigest() != observed_hash:
+        raise OSError("legacy source conflicts with pending migration; reconcile source before cutover")
     if verified_pending and hashlib.sha256(store.read_legacy_bytes(store.Path(pending[0]))).hexdigest() != pending[1]:
         raise OSError("pending legacy backup verification failed")
     if verified_pending and path.exists() and hashlib.sha256(store.read_legacy_bytes(path)).hexdigest() != pending[1]:
@@ -299,6 +311,29 @@ def _migrate_source(conn, kind, path, identity):
         if verified_pending:
             raise OSError("pending legacy migration cannot recover its source; restore the source or verified backup")
         raise OSError("legacy policy source unavailable or malformed; reconcile source before cutover") from None
+    content_hash = hashlib.sha256(content).hexdigest()
+    if observed_hash and observed_hash != content_hash:
+        raise OSError("legacy source conflicts with observed migration content")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if _migration_complete(conn, identity, path):
+            conn.execute("COMMIT")
+            return True
+        if not conn.execute("SELECT 1 FROM behavior_policy_pending_sources WHERE source_path=?", (identity,)).fetchone():
+            raise OSError("legacy migration reservation disappeared before observation")
+        conn.execute("UPDATE behavior_policy_pending_sources SET observed_hash=? WHERE source_path=? AND observed_hash=''",
+                     (content_hash, identity))
+        recorded_observation = conn.execute("SELECT observed_hash FROM behavior_policy_pending_sources WHERE source_path=?", (identity,)).fetchone()
+        if recorded_observation is None and _migration_complete(conn, identity, path):
+            conn.execute("COMMIT")
+            return True
+        if recorded_observation is None or recorded_observation[0] != content_hash:
+            raise OSError("legacy source conflicts with observed migration content")
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
     backup = store.preserve_legacy_backup(path, content)
     conn.execute("BEGIN IMMEDIATE")
     try:

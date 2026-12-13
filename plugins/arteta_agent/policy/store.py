@@ -149,10 +149,19 @@ def connect():
         conn.execute("PRAGMA busy_timeout=50")
         if conn.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
             _enable_wal(conn)
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "behavior_policy_pending_sources" in tables:
+            pending_columns = {row[1] for row in conn.execute("PRAGMA table_info(behavior_policy_pending_sources)")}
+            if "observed_hash" not in pending_columns:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("ALTER TABLE behavior_policy_pending_sources ADD COLUMN observed_hash TEXT NOT NULL DEFAULT ''")
+                conn.execute("COMMIT")
         if _schema_ready(conn):
+            _migrate_legacy_phrase_rows(conn)
             return conn
         conn.execute("BEGIN IMMEDIATE")
         if _schema_ready(conn):
+            _migrate_legacy_phrase_rows(conn)
             conn.execute("COMMIT")
             return conn
         conn.execute("""CREATE TABLE IF NOT EXISTS behavior_policies (
@@ -165,7 +174,11 @@ def connect():
         conn.execute("""CREATE TABLE IF NOT EXISTS behavior_policy_migrations (
             source_path TEXT PRIMARY KEY, rejected_count INTEGER NOT NULL DEFAULT 0)""")
         conn.execute("""CREATE TABLE IF NOT EXISTS behavior_policy_pending_sources (
-            source_path TEXT PRIMARY KEY, backup_path TEXT NOT NULL, content_hash TEXT NOT NULL)""")
+            source_path TEXT PRIMARY KEY, backup_path TEXT NOT NULL, content_hash TEXT NOT NULL,
+            observed_hash TEXT NOT NULL DEFAULT '')""")
+        pending_columns = {row[1] for row in conn.execute("PRAGMA table_info(behavior_policy_pending_sources)")}
+        if "observed_hash" not in pending_columns:
+            conn.execute("ALTER TABLE behavior_policy_pending_sources ADD COLUMN observed_hash TEXT NOT NULL DEFAULT ''")
         policy_columns = {row[1] for row in conn.execute("PRAGMA table_info(behavior_policies)")}
         if "revision" not in policy_columns:
             conn.execute("ALTER TABLE behavior_policies ADD COLUMN revision TEXT NOT NULL DEFAULT ''")
@@ -184,6 +197,7 @@ def connect():
                 except (ValueError, TypeError):
                     mode = "hard"
                 conn.execute("UPDATE behavior_phrase_styles SET mode=? WHERE group_id=? AND phrase=?", (mode, group_id, phrase))
+        _migrate_legacy_phrase_rows(conn)
         conn.execute("UPDATE behavior_policies SET revision=lower(hex(randomblob(16))) WHERE revision=''")
         conn.execute("UPDATE behavior_phrase_styles SET revision=lower(hex(randomblob(16))) WHERE revision=''")
         conn.execute("""CREATE TRIGGER IF NOT EXISTS behavior_policy_insert_revision
@@ -203,3 +217,23 @@ def connect():
     except BaseException:
         conn.close()
         raise
+
+
+def _migrate_legacy_phrase_rows(conn):
+    for group_id, value_json, mode, reason, source, remaining, revision in conn.execute(
+        "SELECT group_id,value_json,mode,reason,source,remaining_turns,revision FROM behavior_policies WHERE policy_key='render.phrase_style'"
+    ).fetchall():
+        try:
+            value = json.loads(value_json)
+        except (ValueError, TypeError, RecursionError):
+            continue
+        if not isinstance(value, dict) or not isinstance(value.get("phrase"), str) or not value["phrase"].strip():
+            continue
+        value.setdefault("mode", mode)
+        value.setdefault("reason", reason)
+        value.setdefault("source", source)
+        conn.execute("""INSERT OR IGNORE INTO behavior_phrase_styles
+            (group_id,phrase,value_json,remaining_turns,mode,revision) VALUES (?,?,?,?,?,?)""",
+            (group_id, value["phrase"].strip(), json.dumps(value, ensure_ascii=False, allow_nan=False), remaining,
+             mode, revision))
+        conn.execute("DELETE FROM behavior_policies WHERE group_id=? AND policy_key='render.phrase_style'", (group_id,))

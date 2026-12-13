@@ -88,7 +88,7 @@ def test_unknown_phrase_fields_are_already_rejected_through_real_public_boundari
     result = asyncio.run(executor.execute_tool_call_result({"function": {
         "name": "update_behavior_policy", "arguments": json.dumps(args),
     }}, context()))
-    assert result.status == "error" and result.error_code == "ValueError"
+    assert result.status == "invalid_arguments"
     assert policy.get_phrase_styles("one") == []
     with sqlite3.connect(str(store.sqlite_path())) as conn:
         assert conn.execute("SELECT COUNT(*) FROM behavior_phrase_styles").fetchone()[0] == 0
