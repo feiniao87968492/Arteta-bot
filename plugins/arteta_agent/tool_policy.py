@@ -6,6 +6,9 @@ from .behavior_policy import CHINESE_NUMBERS, _parse_turns
 
 
 TOOL_NAME_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)")
+RETIRED_SCIENCE_TOOLS = {"solve_algorithm_problem", "solve_math_question", "solve_code_question"}
+
+
 def parse_tool_block_instruction(text: str) -> Dict[str, object]:
     # Turn natural-language test commands into an enforceable policy. This is
     # intentionally outside prompts so the model cannot "agree" and bypass it.
@@ -46,7 +49,10 @@ def get_group_tool_blocks(group_id: str) -> Dict[str, dict]:
 
 
 def get_disabled_tools(group_id: str) -> Set[str]:
-    return behavior_policy.get_disabled_tools(group_id)
+    disabled = set(behavior_policy.get_disabled_tools(group_id))
+    if disabled & RETIRED_SCIENCE_TOOLS:
+        disabled.add("solve_science_question")
+    return disabled
 
 
 def consume_group_policy_turn(group_id: str) -> None:

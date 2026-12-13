@@ -12,7 +12,7 @@ def _get_arteta_chat():
 
 
 def _build_user_text(ctx: ToolContext, question: str) -> str:
-    parts = [str(question or ctx.raw_message or "").strip()]
+    parts = [str(question or "").strip() or str(ctx.raw_message or "").strip()]
     if ctx.reply_text:
         parts.append("【引用消息】\n" + ctx.reply_text)
     if ctx.image_analysis:

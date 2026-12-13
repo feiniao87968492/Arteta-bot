@@ -29,8 +29,10 @@ solve_science_question(
 `heuristic_router.py` 根据它构造带 `question/subject` 的 `solve_science_question` 必需调用，
 `plan_builder.py` 保留单工具直接回答约束。模型可见性复用相同判定，避免两份关键词表漂移。
 明确数学符号和综合题意也走统一入口；普通 `1-0`、`2:1`、`3比0` 及“赢几个”的比分聊天不强制或暴露理科工具；
-美元金额中的单个 `$` 不作为公式定界符，避免统一判定后把比分及奖金聊天升级为必需解题；
-“计算 1-0 等于多少”仍进入 `math`。
+美元金额中的单个 `$`，或 `$100 和 $200` 这样的多金额文本不作为公式定界符，
+避免统一判定后把比分及奖金聊天升级为必需解题；“计算 1-0 等于多少”、
+“计算 2^3”和“计算 x+1”仍进入 `math`。泛指“这题/这道题”还需“怎么解/怎么做”等解题意图，
+不以“这题太简单了”或带“这题”的比分闲聊强制调用解题工具。
 
 `solve_algorithm_problem` 仅作为未注册的内部适配，由现有 `handle_algo` 调用：
 其默认 `algorithm` 学科与旧命令行为一致，仍能解答数学、物理和代码。
@@ -74,6 +76,43 @@ python tools/verify_features.py --suite agent_registry --case phase3_safe_write_
 与其它精简任务合并时需保留各自非 science 改动，尤其注册表与 verifier 的并行修改。
 
 外部调用方如仍显式请求旧注册工具名，必须改用新工具及学科参数；executor 会拒绝旧工具名，
-不会提供绕过权限的隐藏注册。既有针对旧工具名的临时停用策略不自动迁移为整个 science 工具停用，
-避免扩大用户原来的作用范围；以后停用请针对 `solve_science_question`。本轮未改写用户运行时策略数据。
+不会提供绕过权限的隐藏注册。复审修复后，既有旧工具名的有效停用策略在读取时同样禁用统一工具，
+以防升级后绕过既有组策略。由于统一实现没有可强制隔离的学科权限边界（`general` 和旧算法适配
+也能回答多学科问题），在原策略有效期间保守禁用整个 science 工具，不依赖模型自报学科放行。
+原策略仍保留原工具名、群作用域、TTL 和来源；不写入新的 canonical 策略，不改变到期时间，
+原策略到期后自动恢复；以后停用请针对 `solve_science_question`。本轮未改写用户运行时策略数据。
 回滚只需 revert 本任务提交，既有命令、数据和配置无迁移负担。
+
+## PR #2 复审修复轮
+
+已先读取协调器 `fix-03.md`、共享架构契约及 GitHub 六条实际 review threads。
+Codex 两条与 Sourcery 四条均在本任务边界内处理：
+
+- **多金额误判**：inline `$...$` 的闭定界符不得同时成为下一个金额的开头；检查后续数字、空白、正负号和小数起点，并忽略转义 `$`。保留数字公式、inline/display dollar LaTeX、`\(...\)`、`\[...\]` 和 `\frac`。覆盖中文/英文、千分位、标点、多个金额及比分组合。
+- **显式代数漏判**：明确计算意图加数字/标识符操作数可识别幂、加减乘除（含 `**`、负数和 Unicode 减号），恢复 `计算 2^3`、`计算 x+1` 的必需工具、schema 可见性、直接作答和引用图片路径；不放宽普通比分。
+- **泛指题目误触发**：移除“这题/这道题”单独触发综合解题的行为；需解题请求。比分 guard 不再把普通“题目”当技术上下文。
+- **空白题目 fallback**：先 strip 显式 `question` 再选择原始消息，继续附加引用和图片说明；executor schema 和权限不变。
+- **旧禁用策略兼容**：中央 `tool_policy.get_disabled_tools` 对原三个工具名做无副作用读取适配；required plan、模型 schema 和 executor 使用同一禁用集合。测试真实持久化策略、跨群隔离、TTL 到期、所有学科（含 `general`）与模型强行调用拒绝。
+
+共享路径新增最小适配 `plugins/arteta_agent/tool_policy.py`，需后续统一策略任务合并时保留。
+没有新增配置、旁路策略文件、注册别名、跨群权限、Dashboard/renderer/Web 后端改动，
+也未删除用户策略或长期记忆。旧 `/算法` 仍保持其原有入口和行为；这不是对命令层权限的扩展。
+复审中的旧 head 通过记录仅为历史证据，新 head 必须重新请求 Codex 和 Sourcery review；本 session 不合并。
+
+复审最终回归（2026-12-13）：
+
+```text
+python -m pytest tests/test_arteta_agent_science.py tests/test_arteta_agent_routing.py tests/test_arteta_agent_planning.py tests/test_arteta_agent_progress_formatter.py tests/test_arteta_agent_runtime.py tests/test_arteta_agent_runtime_progress.py tests/test_arteta_agent_registry.py tests/test_arteta_chat_vision.py tests/test_chat_historical_properties.py::test_algorithm_reply_preserves_quoted_context_and_long_term_memory -q
+404 passed in 21.25s
+
+python -m pytest tests/test_arteta_agent_behavior_policy_store.py -q
+15 passed in 1.77s
+
+python tools/verify_features.py --suite agent_registry --case phase3_safe_write_tools --suite agent_loop --case forces_math_tool --case does_not_expose_math_tool_for_scoreline_chat --json-only
+3 passed, 0 failed, 0 skipped
+report: artifacts/verify/20261213-114416/report.json
+```
+
+本次四个修改的 Python 文件全部通过 Python 3.8 grammar AST、内置泛型注解及 PEP 604
+联合注解检查；`git -c core.whitespace=cr-at-eol diff --check` 通过，沿用仓库已有 CRLF。
+没有运行已知无关失败的全量套件来替代上述定向验收，没有实际 QQ/付费模型副作用或生产部署。

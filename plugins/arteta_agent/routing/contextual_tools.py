@@ -197,7 +197,9 @@ MATH_MARKERS = (
     "三角",
     "微积分",
 )
-GENERAL_SCIENCE_MARKERS = ("理科", "科学题", "解题", "这题", "这道题")
+GENERAL_SCIENCE_MARKERS = ("理科", "科学题", "解题")
+CALCULATION_MARKERS = ("计算", "算一下", "怎么算", "等于", "解一下")
+QUESTION_SOLVING_MARKERS = ("怎么解", "怎么做", "怎么算", "怎么求", "求解", "解一下", "帮我解")
 MATH_INTENT_MARKERS = (
     "数学",
     "求解",
@@ -249,15 +251,23 @@ def has_scoreline_without_technical_context(text: str) -> bool:
         return False
     technical_markers = (
         ALGORITHM_MARKERS + CODE_MARKERS + SCIENCE_MARKERS + MATH_MARKERS
-        + GENERAL_SCIENCE_MARKERS + ("计算", "算一下", "怎么算", "等于", "题目", "解一下")
+        + GENERAL_SCIENCE_MARKERS + CALCULATION_MARKERS
     )
     return not has_any_marker(text, technical_markers)
 
 
 def math_notation_route(text: str) -> bool:
-    if re.search(r"(\\frac|\$[^$\n]+\$|[∫√π∞≤≥≠]|[a-zA-Z]\s*\^|[a-zA-Z]\s*[=<>])", text):
+    if re.search(r"(?<![\\$])\$\$[^$]+\$\$(?!\$)", text):
         return True
-    if re.search(r"\d+\s*[\+\*/=]\s*\d+", text):
+    if re.search(r"(?<![\\$])\$(?!\$)[^$\n]+(?<!\\)\$(?!\$|\s*[+-]?(?:\d|\.\d))", text):
+        return True
+    if re.search(r"(\\frac|\\\(.+?\\\)|\\\[.+?\\\]|[∫√π∞≤≥≠]|[a-zA-Z]\s*\^|[a-zA-Z]\s*[=<>])", text):
+        return True
+    if has_any_marker(text, CALCULATION_MARKERS) and re.search(
+        r"(?:\d+(?:\.\d+)?|[a-zA-Z]\w*)\s*(?:\*\*|[+*/^−-])\s*(?:\d+(?:\.\d+)?|[a-zA-Z]\w*)", text,
+    ):
+        return True
+    if re.search(r"\d+\s*[\+*/=]\s*\d+", text):
         return any(marker in text for marker in MATH_INTENT_MARKERS)
     if re.search(r"\d+\s*-\s*\d+", text):
         return any(marker in text for marker in MATH_INTENT_MARKERS) and not has_scoreline_without_technical_context(text)
@@ -277,6 +287,8 @@ def science_subject_for_text(text: str) -> str:
     if any(marker in text for marker in MATH_MARKERS) or math_notation_route(text):
         return "math"
     if has_any_marker(text, GENERAL_SCIENCE_MARKERS):
+        return "general"
+    if has_any_marker(text, ("这题", "这道题", "题目")) and has_any_marker(text, QUESTION_SOLVING_MARKERS):
         return "general"
     return ""
 

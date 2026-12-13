@@ -114,6 +114,64 @@ def test_empty_question_requests_input_without_calling_model(model_calls):
     assert model_calls == []
 
 
+@pytest.mark.parametrize("question", ["", " ", "\n\t", "\u3000"])
+def test_blank_question_uses_raw_message_before_appending_quoted_images(question, model_calls):
+    result = asyncio.run(execute_tool_call_result(
+        tool_call({"question": question}),
+        context(raw_message="计算 x+1", reply_text="条件 x=2", image_analysis="示意图"),
+    ))
+    assert result.status == "ok"
+    assert model_calls[0][1] == "题目类型：general\n\n计算 x+1\n\n【引用消息】\n条件 x=2\n\n【图片内容】\n示意图"
+
+
+@pytest.mark.parametrize("retired", RETIRED_TOOLS)
+def test_retired_disable_blocks_unified_schema_and_executor_until_original_ttl_expires(retired, model_calls):
+    from plugins.arteta_agent import behavior_policy, tool_policy
+
+    tool_policy.set_group_tool_block("group", retired, turns=1, reason="temporary science block")
+    disabled = tool_policy.get_disabled_tools("group")
+    assert retired in disabled and TOOL_NAME in disabled
+    assert registry.build_openai_tools(exclude_names=disabled) == []
+    assert TOOL_NAME not in tool_policy.get_disabled_tools("other-group")
+    assert TOOL_NAME not in behavior_policy.get_disabled_tools("group")
+    for subject in science.SCIENCE_SUBJECTS:
+        result = asyncio.run(execute_tool_call_result(
+            tool_call({"question": "求导 x^2", "subject": subject}), context(),
+        ))
+        assert result.status == "disabled"
+    assert model_calls == []
+    tool_policy.consume_group_policy_turn("group")
+    assert tool_policy.get_disabled_tools("group") == set()
+    assert len(registry.build_openai_tools(exclude_names=tool_policy.get_disabled_tools("group"))) == 1
+    result = asyncio.run(execute_tool_call_result(tool_call({"question": "求导 x^2"}), context()))
+    assert result.status == "ok"
+
+
+@pytest.mark.parametrize("retired", RETIRED_TOOLS)
+def test_retired_disable_prevents_required_tool_and_model_selected_bypass(retired, monkeypatch, model_calls):
+    from plugins.arteta_agent import planner, tool_policy
+
+    tool_policy.set_group_tool_block("group", retired, turns=2)
+    calls = []
+
+    async def reply(*args, **kwargs):
+        assert TOOL_NAME in kwargs["disabled_tools"]
+        calls.append(True)
+        if len(calls) == 1:
+            return {"role": "assistant", "content": "", "tool_calls": [tool_call({"question": "求导 x^2"})]}
+        return {"role": "assistant", "content": "理科工具暂时停用。"}
+
+    monkeypatch.setattr(planner, "call_llm_with_tools", reply)
+    trace = new_trace("agent_registry")
+    answer = asyncio.run(planner.run_agent_loop(
+        [{"role": "user", "content": "计算 x+1"}], context(extra={"agent_trace": trace}), "model", "key",
+    ))
+    assert answer == "理科工具暂时停用。"
+    assert model_calls == []
+    assert len(trace["tools"]) == 1
+    assert trace["tools"][0]["status"] == "disabled"
+
+
 @pytest.mark.parametrize("arguments", [
     {"subject": "chemistry"},
     {"subject": "algorithm / Python"},
@@ -174,8 +232,25 @@ def test_disabled_science_tool_is_enforced_for_required_and_model_calls(monkeypa
     ("x^2-1=0", "math"),
     ("∫ x dx", "math"),
     ("$x^2 + 1$", "math"),
+    ("$2+3$", "math"),
+    ("$100$", "math"),
+    ("$x+y$的结果", "math"),
+    ("$a$and $b$", "math"),
+    ("$$x^2 + 1$$", "math"),
+    (r"\(x+1\)", "math"),
+    (r"\[2^3\]", "math"),
+    (r"求值 $\frac{1}{2}$", "math"),
+    ("计算 2^3", "math"),
+    ("计算 x+1", "math"),
+    ("计算 x + y", "math"),
+    ("算一下 2.5^3", "math"),
+    ("计算 2**3", "math"),
+    ("计算 -2^3", "math"),
+    ("计算 (x+1)/2", "math"),
+    ("计算 3−1", "math"),
     ("计算 1-0 等于多少", "math"),
     ("这道题 1-0 怎么算", "math"),
+    ("这道题怎么做", "general"),
     ("LeetCode 两数之和，用 Python", "algorithm"),
     ("分析动态规划的复杂度", "algorithm"),
     ("Python 代码报错", "code"),
@@ -192,12 +267,26 @@ def test_all_science_routes_share_subject_detection_and_direct_required_tool(tex
     assert plan.constraints["execute_single_required_tool"] is True
     assert plan.constraints["direct_tool_response"] is True
     assert TOOL_NAME not in detect_contextual_tool_exclusions(messages, ctx)
+    visible = registry.build_openai_tools(exclude_names=detect_contextual_tool_exclusions(messages, ctx))
+    assert [tool["function"]["name"] for tool in visible] == [TOOL_NAME]
+    assert visible[0]["function"]["parameters"]["properties"]["subject"]["enum"] == list(science.SCIENCE_SUBJECTS)
 
 
 @pytest.mark.parametrize("text", [
     "1-0", "2:1", "3比0", "@阿尔特塔 老子1-0",
     "阿森纳 3比0 赢几个", "比分 2:1 你觉得怎么样",
     "阿森纳 3比0，奖金 $100",
+    "阿森纳 3比0，奖金 $100 和 $200",
+    "阿森纳 3比0，奖金 $100.50、$200.75。",
+    "阿森纳 3比0，奖金 $100,$200;$300!",
+    "阿森纳 3比0，奖金 $ 100 和 $ 200",
+    "阿森纳 3比0，奖金 $100 和 $-200",
+    "阿森纳 3比0，奖金 $.50 和 $.75",
+    "阿森纳 3比0，奖金 $100 和 $ +200",
+    "Arsenal 3:0, bonuses $100 and $200.",
+    "Arsenal 3:0, bonuses US$1,000.50, US$2,000.75.",
+    r"Arsenal 3:0, bonuses \$100 and \$200.",
+    "这题阿森纳 3比0，你觉得呢", "这道题比分 2:1，太简单了", "题目公布的比分是 1-0",
 ])
 def test_scorelines_neither_force_nor_expose_science(text, monkeypatch, model_calls):
     from plugins.arteta_agent import planner
@@ -207,6 +296,7 @@ def test_scorelines_neither_force_nor_expose_science(text, monkeypatch, model_ca
     assert science_subject_for_text(text) == ""
     assert TOOL_NAME not in [call.name for call in route_message(messages, ctx).required_tools]
     assert TOOL_NAME in detect_contextual_tool_exclusions(messages, ctx)
+    assert registry.build_openai_tools(exclude_names=detect_contextual_tool_exclusions(messages, ctx)) == []
 
     async def reply(*args, **kwargs):
         assert TOOL_NAME in kwargs["disabled_tools"]
@@ -219,10 +309,26 @@ def test_scorelines_neither_force_nor_expose_science(text, monkeypatch, model_ca
     assert model_calls == []
 
 
+@pytest.mark.parametrize("text", [
+    "奖金 $100 和 $200", "$100 $200", "$100.50，$200.75！", "$100, $200, $300",
+    "这个多少钱？$100 or $200?", "Bonuses: $100 and $200.", "I paid $1,000.50; she paid $2,000.75.",
+    "这题太简单了", "这道题真有趣", "题目今天公布了",
+])
+def test_casual_question_references_and_currency_do_not_force_direct_science_plan(text):
+    messages = [{"role": "user", "content": text}]
+    ctx = context(raw_message=text)
+    assert science_subject_for_text(text) == ""
+    decision = route_message(messages, ctx)
+    assert TOOL_NAME not in [call.name for call in decision.required_tools]
+    assert not build_plan(decision, ctx).constraints.get("direct_tool_response")
+
+
 @pytest.mark.parametrize("subject,text", [
     ("general", "这题怎么解"),
     ("physics", "物理电路题"),
     ("math", "求导 x^2"),
+    ("math", "计算 2^3"),
+    ("math", "计算 x+1"),
     ("algorithm", "LeetCode 两数之和"),
     ("code", "Python 报错"),
 ])
