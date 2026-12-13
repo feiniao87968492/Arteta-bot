@@ -11,6 +11,7 @@ from plugins.arteta_football_intelligence.models import FootballKnowledgeQuery
 from plugins.arteta_football_intelligence.query import query_current_football_knowledge
 from plugins.arteta_football_intelligence.run_lease import SyncRunLease
 from plugins.arteta_football_intelligence.vector_index import StoredFootballNewsItem, repair_pending_indexes
+from plugins.arteta_football_intelligence.sources.base import FootballSourceRequest
 from test_arteta_football_news import FakeFootballNewsCollection, load_module
 from test_football_sync_recovery import news_item
 from test_football_sync_service import NOW, make_service
@@ -225,9 +226,57 @@ def test_portal_service_uses_configured_candidate_cap(tmp_path, monkeypatch):
     module = load_module()
     monkeypatch.setenv("ARTETA_FOOTBALL_SYNC_MAX_CANDIDATES", "7")
     sqlite_store = module.FootballNewsSQLiteStore(str(tmp_path / "portal-cap.db"))
+    sqlite_store.initialize()
     chroma_store = module.FootballNewsChromaStore(collection=FakeFootballNewsCollection())
-    service = module.build_sync_service([], sqlite_store, chroma_store)
+    service = module.build_sync_service([{"id": "bounded-source"}], sqlite_store, chroma_store)
     assert service.max_candidates == 7
+
+    observed_limits = []
+
+    async def discover(source, request, now):
+        observed_limits.append(request.max_candidates)
+        return [news_item(module, "configured-cap-%s" % index, now) for index in range(20)]
+
+    service.discover = discover
+    result = asyncio.run(service.run_sync(
+        requests=[FootballSourceRequest(query="Arsenal", max_candidates=100)], now=NOW,
+    ))
+
+    assert observed_limits == [7]
+    assert result.fetched_items == result.inserted_items == 7
+    assert service.sqlite_store.count_news_items() == 7
+
+
+def test_lazy_source_timeout_advances_persisted_source_request_cursor(tmp_path):
+    module = load_module()
+    service = make_service(module, tmp_path)
+    service.sources = [{"id": "cursor-source", "timeout_seconds": 0.02}]
+    requests = [
+        FootballSourceRequest(query="first-pair", max_candidates=1),
+        FootballSourceRequest(query="later-pair", max_candidates=1),
+    ]
+    seen = []
+
+    async def discover(source, request, now):
+        seen.append(request.query)
+        if request.query == "first-pair":
+            def blocked_candidates():
+                import time
+                time.sleep(0.05)
+                yield news_item(module, "late-first-pair", now)
+            return blocked_candidates()
+        return [news_item(module, "later-pair-result", now)]
+
+    service.discover = discover
+    first = asyncio.run(service.run_sync(requests=requests, now=NOW))
+    second = asyncio.run(service.run_sync(requests=requests, now=NOW + 1))
+    third = asyncio.run(service.run_sync(requests=requests, now=NOW + 2))
+
+    assert first.run.status == "failed"
+    assert second.inserted_items == 1
+    assert seen[0:2] == ["first-pair", "later-pair"]
+    assert seen[3] == "later-pair"
+    assert third.sources_attempted == 2
 
 
 def test_small_global_budget_visits_every_source_topic_pair_across_restarts(tmp_path):

@@ -69,7 +69,7 @@ def _has_current_schema_shape(conn: sqlite3.Connection) -> bool:
     }
     required_tables = {
         "football_news_items", "football_story_clusters", "football_sync_runs",
-        "football_sync_cursors", "football_ingestion_failures",
+        "football_sync_cursors", "football_ingestion_failures", "football_chroma_cleanup",
     }
     if not required_tables.issubset(tables):
         return False

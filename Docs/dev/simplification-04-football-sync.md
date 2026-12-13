@@ -895,7 +895,7 @@ request 保留参数名；修正后 34 项通过、3 项 fallback fixture 失败
 
 ### Current-head review follow-up
 
-Discovery-pair cursor advancement now occurs only after the collected items have been ingested; on a failed ingestion, the prior cursor remains unchanged and a fresh database starts from pair zero, so an in-memory-only discovery batch is retried. Current-schema fast-path checks required news columns, `lease_owner`, named repair indexes, tables and triggers before returning. If digest-status triggers are missing, legacy invalid values are normalized to `pending` as the trigger repair runs. Chroma search caps both primary and compatibility queries to the collection's actual size, and category metadata predicates include common case variants before normalized post-filtering.
+Discovery-pair cursor advancement occurs after successful ingestion; a failed ingestion leaves the prior cursor unchanged so the in-memory-only batch is retried. A timed-out lazy source advances past only that attempted source/request pair before exiting, ensuring later pairs get a turn while the timed-out pair is retried on a later cycle. Current-schema fast-path checks required news columns, `lease_owner`, repair indexes, cleanup tables and triggers before returning; a missing cleanup table is recreated. If digest-status triggers are missing, legacy invalid values are normalized to `pending` as the trigger repair runs. Chroma search caps both primary and compatibility queries to the collection's actual size, keeps the compatibility candidate request observable in tests, and uses the portal retention window even when the configured structured retention is shorter; source-specific filtering still enforces each source's own expiry.
 
 Regression tests cover interrupted ingestion and retry, repair of a current-version schema missing columns/indexes, digest-status repair after a missing trigger, small Chroma collections, and uppercase legacy league categories.
 
@@ -994,3 +994,28 @@ Focused verification for this follow-up:
 python -m pytest tests/test_football_intelligence_storage.py tests/test_football_intelligence_write_through.py tests/test_football_intelligence_orchestrator.py tests/test_football_sync_review_fixes.py -q --tb=short
 64 passed
 ```
+
+### Current-head review follow-up
+
+- The schema fast path now verifies `football_chroma_cleanup`; if a database has
+  the current migration marker but that recovery table is missing, normal
+  initialization recreates it before sync/maintenance accesses it.
+- A lazy-source timeout advances the persisted discovery cursor past the
+  attempted source/request pair before exiting. Later pairs receive a turn on
+  the next run, while ingestion failures still leave the cursor unchanged for
+  retry.
+- Search's requested window is capped by the maximum of structured retention,
+  configured store retention, and the portal's 90-day retention. The existing
+  source-type predicates continue to enforce each source's own expiry.
+- Regressions assert actual configured candidate limits and ingestion counts,
+  both primary/compatibility Chroma queries and their collection-bounded
+  limits, the portal-only 60-day result with a 30-day structured setting, the
+  missing cleanup-table repair, and cursor progress after a lazy timeout.
+
+Validation: five focused regressions **5 passed**; complete football selection
+**363 passed in 39.69s**; related tools, registry, help and zero-cap tests
+**209 passed in 3.78s**; six changed Python files passed Python 3.8 AST grammar
+parsing on host Python 3.10; `git diff --check` passed. Native Python 3.8 was not
+run. The shared executor's evidence-derived `safe_write` authorization finding
+is outside this sync-owned implementation boundary and remains unresolved for
+the shared policy owner; this handoff does not claim merge approval.

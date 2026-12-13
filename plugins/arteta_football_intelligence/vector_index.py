@@ -307,7 +307,13 @@ class FootballNewsChromaStore(object):
             return "足球新闻向量库尚未初始化。"
         if not query:
             return "请提供要查询的足球新闻关键词。"
-        safe_days = max(1, min(int(days or SEARCH_DEFAULT_DAYS), max(self.retention_days, self.structured_retention_days)))
+        safe_days = max(
+            1,
+            min(
+                int(days or SEARCH_DEFAULT_DAYS),
+                max(FOOTBALL_NEWS_RETENTION_DAYS, self.retention_days, self.structured_retention_days),
+            ),
+        )
         current = int(now or time.time())
         cutoff = current - safe_days * 86400
         category_keys = set(category_search_keys(category)) if category else None

@@ -148,6 +148,29 @@ def test_current_migration_marker_repairs_missing_columns_and_indexes(tmp_path):
         ).fetchone() == ("preserved", "https://example.test/preserved", "title", 20)
 
 
+def test_current_migration_marker_recreates_missing_chroma_cleanup_table(tmp_path):
+    path = str(tmp_path / "missing-chroma-cleanup.db")
+    store = FootballNewsSQLiteStore(path)
+    store.initialize()
+    with sqlite3.connect(path) as conn:
+        conn.execute("DROP TABLE football_chroma_cleanup")
+        conn.commit()
+
+        ensure_football_intelligence_schema(conn)
+
+        assert "football_chroma_cleanup" in {
+            row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'",
+            ).fetchall()
+        }
+        conn.execute(
+            "INSERT INTO football_chroma_cleanup(chroma_id, created_at) VALUES (?, ?)",
+            ("recoverable-vector", 123),
+        )
+        conn.commit()
+        assert store.list_pending_chroma_cleanup() == ["recoverable-vector"]
+
+
 def test_current_migration_marker_normalizes_digest_status_when_trigger_is_missing(tmp_path):
     with sqlite3.connect(str(tmp_path / "partial-digest-triggers.db")) as conn:
         ensure_football_intelligence_schema(conn)

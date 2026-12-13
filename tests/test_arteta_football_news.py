@@ -256,6 +256,8 @@ class FakeFootballNewsCollection(object):
             matching[0].update(document=document, metadata=metadata)
 
     def query(self, query_texts, n_results, where=None):
+        if hasattr(self, "query_calls"):
+            self.query_calls.append((n_results, where))
         if n_results > len(self.added):
             raise ValueError("n_results exceeds collection size")
         docs = []
@@ -301,16 +303,39 @@ class FootballNewsChromaTests(unittest.TestCase):
         module = load_module()
         now = 1716400000
         collection = FakeFootballNewsCollection()
+        collection.query_calls = []
         store = module.FootballNewsChromaStore(collection=collection)
-        item = module.NewsItem(
-            "small collection result", "https://example.com/small", "source",
-            "premier_league", "summary", now, now,
-        ).with_hash()
-        store.add_item(item)
+        for index in range(12):
+            item = module.NewsItem(
+                "small collection result %s" % index,
+                "https://example.com/small/%s" % index, "source",
+                "premier_league", "summary", now, now,
+            ).with_hash()
+            store.add_item(item)
 
         result = store.search("match", now=now, n_results=8)
 
-        self.assertIn("small collection result", result)
+        self.assertIn("small collection result 0", result)
+        self.assertEqual([8, 12], [limit for limit, _where in collection.query_calls])
+        self.assertNotEqual(collection.query_calls[0][1], collection.query_calls[1][1])
+
+    def test_chroma_search_honors_portal_retention_when_structured_window_is_shorter(self):
+        module = load_module()
+        now = 1716400000
+        collection = FakeFootballNewsCollection()
+        store = module.FootballNewsChromaStore(collection=collection)
+        store.retention_days = 30
+        store.structured_retention_days = 30
+        item = module.NewsItem(
+            "retained portal item", "https://example.com/portal-retained", "portal",
+            "premier_league", "summary", now - 60 * 86400, now - 60 * 86400,
+        ).with_hash()
+        store.add_item(item)
+
+        result = store.search("portal", days=80, now=now)
+
+        self.assertIn("retained portal item", result)
+        self.assertIn("https://example.com/portal-retained", result)
 
     def test_chroma_search_category_filter_includes_uppercase_legacy_value(self):
         module = load_module()

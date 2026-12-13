@@ -261,6 +261,7 @@ class FootballSyncService(object):
                         source_id = _safe_source_identity(source, source_index + 1)
                         self._record_error(run, "source[%s]" % source_id, type(exc).__name__)
                         run.status = "partial" if result.sources_succeeded else "failed"
+                        next_pair = (pair_index + 1) % pair_count
                         break
                     except Exception as exc:
                         run.failed_source_count += 1
