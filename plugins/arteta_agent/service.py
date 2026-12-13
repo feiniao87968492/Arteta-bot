@@ -2,6 +2,7 @@ from dataclasses import dataclass, field
 from typing import List, Optional, Set
 
 from .context import ToolContext
+from .developer_tools import denied_developer_tools
 from .planning.execution import (
     initial_tool_calls_from_plan,
     initial_tool_dependencies_from_plan,
@@ -112,7 +113,7 @@ async def run_agent_request(request: AgentRequest) -> str:
     prepared = prepare_agent_run(request.messages, ctx, request.trace, disabled_tools)
     state = prepared.state
     trace = prepared.trace
-    disabled_tools = prepared.disabled_tools
+    disabled_tools = prepared.disabled_tools | denied_developer_tools(ctx)
 
     confirmed_action_id = detect_pending_action_confirmation_id(state)
     if confirmed_action_id:

@@ -25,10 +25,12 @@ async def call_llm_with_tools(
     disabled_tools=None,
     temperature: float = 1.15,
     request_timeout: float = 80.0,
+    tool_context=None,
 ):
     tools = build_openai_tools(
         include_permissions=allowed_permissions,
         exclude_names=set(disabled_tools or []),
+        tool_context=tool_context,
     )
     provider = OpenAICompatibleProvider(
         client=get_shared_async_client(),

@@ -1,4 +1,5 @@
 import json
+import os
 
 from dashboard.api.config import ENV_WHITELIST, REPO_ROOT, get_settings
 from dashboard.api.services.env_service import EnvService
@@ -8,6 +9,7 @@ from dashboard.api.services.sqlite_service import SQLiteService
 
 from ..audit import record_tool_audit
 from ..context import ToolContext
+from ..developer_tools import redact_operational_text, require_developer_tools
 from ..registry import ToolSpec, ensure_tool
 
 
@@ -43,16 +45,23 @@ async def delete_message(ctx: ToolContext, message_id: str) -> str:
 
 
 def read_logs(ctx: ToolContext, name: str = "arteta_bot.log", limit: int = 100) -> str:
+    require_developer_tools(ctx)
     logs_dir = (ctx.extra or {}).get("logs_dir") or _settings().logs_dir
-    lines = LogsService(str(logs_dir)).tail(str(name), limit=max(1, min(int(limit or 100), 500)))
+    service = LogsService(str(logs_dir))
+    root = os.path.realpath(str(logs_dir))
+    target = os.path.realpath(os.path.join(root, str(name)))
+    if str(name) not in {item["name"] for item in service.list_logs()} or os.path.commonpath([root, target]) != root:
+        raise ValueError("log name not allowed")
+    lines = service.tail(str(name), limit=max(1, min(int(limit or 100), 500)))
     detail = "read log {0} ({1} lines)".format(name, len(lines))
     record_tool_audit(ctx, "read_logs", "ok", detail)
     if not lines:
         return "日志为空或不存在。"
-    return "\n".join(lines)
+    return redact_operational_text("\n".join(lines))
 
 
 def run_verify_suite(ctx: ToolContext, suite: str = "agent_registry", cases=None, online: bool = False, allow_side_effects: bool = False) -> str:
+    require_developer_tools(ctx)
     repo_root = str((ctx.extra or {}).get("repo_root") or REPO_ROOT)
     case_list = cases if isinstance(cases, list) else []
     run_id = _get_verify_service(repo_root).start_run([str(suite or "agent_registry")], case_list, bool(online), bool(allow_side_effects))
@@ -62,6 +71,7 @@ def run_verify_suite(ctx: ToolContext, suite: str = "agent_registry", cases=None
 
 
 def check_config(ctx: ToolContext) -> str:
+    require_developer_tools(ctx)
     env_file = str((ctx.extra or {}).get("env_file") or _settings().env_file)
     items = EnvService(env_file, ENV_WHITELIST).list_masked()
     record_tool_audit(ctx, "check_config", "ok", "checked config {0}".format(env_file))

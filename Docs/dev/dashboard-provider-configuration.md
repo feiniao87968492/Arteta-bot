@@ -75,7 +75,7 @@ POST /api/config/restart-bot
 ```
 
 不存在验证 receipt、配置落盘或自动重启流程。Agent 的配置工具也不开放网关凭据。
-原 Agent `update_config` 工具已移除，`check_config` 保留脱敏只读检查。
+原 Agent `update_config` 工具已移除。`check_config` 默认隐藏且禁止执行；仅服务端显式开发模式下，实时 Bot 上下文中的管理员经二次确认可以脱敏只读检查，不能写配置。详见 [开发运维工具边界](simplification-13-developer-tools.md)。
 
 ## 本地验证
 

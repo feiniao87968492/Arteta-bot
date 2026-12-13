@@ -1,6 +1,8 @@
+import inspect
 from typing import Awaitable, Callable
 
 from ..context import ToolContext
+from ..developer_tools import denied_developer_tools
 from ..executor import execute_tool_call, execute_tool_call_result
 from ..registry import get_tool
 from ..response.composer import compose_current_information_unavailable_response
@@ -66,15 +68,19 @@ async def _runtime_model_call(
     runtime_state: AgentState,
     chat_model_call: ChatModelCall,
 ) -> dict:
+    context_kwargs = {}
+    if "tool_context" in inspect.signature(chat_model_call).parameters:
+        context_kwargs["tool_context"] = runtime_state.ctx
     return await chat_model_call(
         state_messages,
         runtime_state.metadata["model"],
         runtime_state.metadata["api_key"],
         api_url=runtime_state.metadata["api_url"],
         allowed_permissions=runtime_state.allowed_permissions,
-        disabled_tools=runtime_state.disabled_tools,
+        disabled_tools=runtime_state.disabled_tools | denied_developer_tools(runtime_state.ctx),
         temperature=runtime_state.metadata["temperature"],
         request_timeout=runtime_state.metadata["model_call_timeout"],
+        **context_kwargs,
     )
 
 

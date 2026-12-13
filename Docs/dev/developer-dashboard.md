@@ -2,6 +2,8 @@
 
 开发者前端是 Arteta Bot 的内网维护面板，用于查看群聊档案、管理 ChromaDB 记忆、运行本地功能验证、浏览文档库、查看日志和脱敏配置 API Key。
 
+Dashboard 是经过认证的首选运维入口。Agent 的 `read_logs`、`check_config`、`run_verify_suite` 默认关闭；服务端开发开关、实时 Bot 管理员上下文和二次确认缺一不可，Dashboard 模拟对话不因此获得运维权限。详见 [开发运维工具边界](simplification-13-developer-tools.md)。
+
 ## 架构
 
 ```text

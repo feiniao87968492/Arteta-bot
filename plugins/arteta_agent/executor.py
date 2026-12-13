@@ -5,6 +5,7 @@ import time
 
 from .audit import record_tool_audit
 from .context import ToolContext
+from .developer_tools import denied_developer_tools
 from .pending import store_from_context
 from .permissions import check_permission, group_scope_allowed
 from .registry import ToolArgumentError, get_tool, parse_and_validate_arguments
@@ -251,6 +252,15 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
         content = "[ToolDisabled] tool {0} is temporarily disabled for this group.".format(name)
         result = _make_result(trace, name, spec.permission, {}, TOOL_STATUS_DISABLED, content)
         _record_executor_audit(ctx, name, result.status, "disabled_tool", spec.permission, {})
+        return result
+
+    if name in denied_developer_tools(ctx):
+        result = _make_result(
+            trace, name, spec.permission, {}, TOOL_STATUS_DISABLED,
+            "[PermissionDenied] Operational Agent tools require server developer mode and a live administrator context. Use authenticated Dashboard operations.",
+            error_code="developer_tools_denied",
+        )
+        _record_executor_audit(ctx, name, result.status, "developer_tools_denied", spec.permission, {})
         return result
 
     confirmed_action_id = str((getattr(ctx, "extra", {}) or {}).get("confirmed_action_id") or "").strip()

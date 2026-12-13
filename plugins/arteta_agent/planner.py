@@ -21,7 +21,7 @@ def _latest_user_content(messages) -> str:
     return latest_user_content(messages)
 
 
-async def call_llm_with_tools(messages, model: str, api_key: str, api_url: str = DEFAULT_CHAT_API_URL, allowed_permissions=None, disabled_tools=None, temperature: float = 1.15, request_timeout: float = 80.0):
+async def call_llm_with_tools(messages, model: str, api_key: str, api_url: str = DEFAULT_CHAT_API_URL, allowed_permissions=None, disabled_tools=None, temperature: float = 1.15, request_timeout: float = 80.0, tool_context=None):
     return await provider_call_llm_with_tools(
         messages=messages,
         model=model,
@@ -31,6 +31,7 @@ async def call_llm_with_tools(messages, model: str, api_key: str, api_url: str =
         disabled_tools=disabled_tools,
         temperature=temperature,
         request_timeout=request_timeout,
+        tool_context=tool_context,
     )
 
 
