@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import sqlite3
+import sys
 import threading
 
 import pytest
@@ -13,6 +14,144 @@ from plugins.arteta_football_intelligence.vector_index import StoredFootballNews
 from test_arteta_football_news import FakeFootballNewsCollection, load_module
 from test_football_sync_recovery import news_item
 from test_football_sync_service import NOW, make_service
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "chroma"])
+def test_actual_legacy_agent_search_keeps_heartbeat_during_storage_read(tmp_path, monkeypatch, backend):
+    from plugins.arteta_agent.tools.football_news import search_football_news
+    from plugins.arteta_agent.context import ToolContext
+    from plugins.arteta_football_intelligence.storage import FootballNewsSQLiteStore
+    from plugins.arteta_football_intelligence.vector_index import FootballNewsChromaStore
+
+    module = load_module()
+    service = make_service(module, tmp_path)
+    monkeypatch.setitem(sys.modules, "plugins.arteta_football_news", module)
+    monkeypatch.setattr(module, "DB_PATH", service.sqlite_store.db_path)
+    monkeypatch.setattr(module, "CHROMA_DB_DIR", str(tmp_path / "unused-vectors"))
+    entered, release = threading.Event(), threading.Event()
+    threads = []
+    target = FootballNewsSQLiteStore if backend == "sqlite" else FootballNewsChromaStore
+    original = target.initialize
+    if backend == "sqlite":
+        monkeypatch.setattr(FootballNewsChromaStore, "initialize", lambda store: None)
+    monkeypatch.setattr(FootballNewsChromaStore, "search", lambda *args, **kwargs: "fallback read")
+
+    def paused(store):
+        threads.append(threading.get_ident())
+        entered.set()
+        assert release.wait(5)
+        if backend == "sqlite":
+            return original(store)
+
+    monkeypatch.setattr(target, "initialize", paused)
+
+    async def invoke():
+        task = asyncio.create_task(search_football_news(ToolContext(None, None, "user", "group"), query="Arsenal"))
+        try:
+            async def started():
+                while not entered.is_set():
+                    await asyncio.sleep(0.001)
+            await asyncio.wait_for(started(), 2)
+            assert threads and threads[0] != threading.get_ident()
+            ticks = []
+            for index in range(3):
+                ticks.append(index)
+                await asyncio.sleep(0)
+            assert ticks == [0, 1, 2] and not task.done()
+        finally:
+            release.set()
+        return await asyncio.wait_for(task, 2)
+
+    result = asyncio.run(invoke())
+    assert result and (backend != "chroma" or result == "fallback read")
+
+
+def test_categorized_portal_sqlite_search_preserves_freshness_without_chroma(tmp_path, monkeypatch):
+    from plugins import arteta_tools
+    from plugins.arteta_football_intelligence.vector_index import FootballNewsChromaStore
+
+    module = load_module()
+    service = make_service(module, tmp_path)
+    monkeypatch.setitem(sys.modules, "plugins.arteta_football_news", module)
+    monkeypatch.setattr(module, "DB_PATH", service.sqlite_store.db_path)
+    wanted = news_item(module, "Arsenal portal category match", NOW)
+    unrelated = news_item(module, "Arsenal different category", NOW)
+    unrelated.category = "la_liga"
+    assert service.sqlite_store.insert_item(wanted, "wanted")
+    assert service.sqlite_store.insert_item(unrelated, "unrelated")
+    monkeypatch.setattr(FootballNewsChromaStore, "initialize", lambda store: pytest.fail("valid SQLite category result fell through to Chroma"))
+    result = asyncio.run(arteta_tools._search_football_news("Arsenal", category="premier_league"))
+    assert wanted.title in result and unrelated.title not in result
+    assert '"verification": "fresh"' in result and wanted.url in result
+    rows = service.sqlite_store.list_recent_items(14, now=NOW)
+    assert all(not row["competition"] for row in rows)
+
+
+def test_global_candidate_cap_rotates_topics_across_service_restarts(tmp_path):
+    from plugins.arteta_football_intelligence.sources.base import FootballSourceRequest
+
+    module = load_module()
+    service = make_service(module, tmp_path)
+    service.max_candidates = 1
+    requests = [FootballSourceRequest(query="topic-%s" % index, max_candidates=4) for index in range(3)]
+    seen = []
+
+    async def discover(source, request, now):
+        seen.append(request.query)
+        return [news_item(module, request.query + "-%s" % index, now) for index in range(4)]
+
+    for index in range(3):
+        service = type(service)(service.sqlite_store, service.chroma_store, service.sources, discover, max_candidates=1)
+        result = asyncio.run(service.run_sync(requests=requests, now=NOW + index))
+        assert result.run.status == "success" and result.run.query_count == 1
+        assert result.fetched_items == result.inserted_items == 1
+    assert seen == ["topic-0", "topic-1", "topic-2"]
+    rows = service.sqlite_store.list_recent_items(90, now=NOW + 3)
+    assert {row["title"] for row in rows} == {"topic-%s-0" % index for index in range(3)}
+    assert all(request.max_candidates == 4 for request in requests)
+
+
+@pytest.mark.parametrize("action", ["retry", "rebuild"])
+@pytest.mark.parametrize("failure", ["before_vector_delete", "after_vector_delete"])
+def test_retention_increase_restores_cleanup_pending_facts_and_actual_vectors(tmp_path, monkeypatch, action, failure):
+    module = load_module()
+    service = make_service(module, tmp_path)
+    service.structured_retention_days = 120
+    retained = news_item(module, "retained after policy change", NOW - 130 * 86400)
+    retained.source_type = "media"
+    expired = news_item(module, "still expired portal", NOW - 130 * 86400)
+    expired.source_type = "legacy_portal"
+    for item, identity in [(retained, "retained"), (expired, "expired")]:
+        assert service.sqlite_store.insert_item(item, identity)
+        row = next(row for row in service.sqlite_store.list_recent_items(3650, now=NOW) if row["chroma_id"] == identity)
+        service.chroma_store.add_item(StoredFootballNewsItem(row))
+    before = next(row for row in service.sqlite_store.list_recent_items(3650, now=NOW) if row["chroma_id"] == "retained")
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("cleanup failure")
+
+    target, attribute = (service.chroma_store, "delete_ids") if failure == "before_vector_delete" else (service.sqlite_store, "delete_older_than")
+    with monkeypatch.context() as patch:
+        patch.setattr(target, attribute, fail)
+        with pytest.raises(RuntimeError, match="cleanup failure"):
+            service._cleanup_expired(NOW)
+    assert service.sqlite_store.count_items_by_index_status("cleanup_pending") == 2
+    assert service.chroma_store.contains_item("retained") is (failure == "before_vector_delete")
+    service = type(service)(
+        service.sqlite_store, service.chroma_store, service.sources, service.discover,
+        retention_days=90, structured_retention_days=150,
+    )
+    result = asyncio.run(service.maintain_index(action))
+    assert result["failed"] == 0
+    rows = service.sqlite_store.list_recent_items(3650, now=NOW)
+    assert len(rows) == 1 and rows[0]["chroma_id"] == "retained" and rows[0]["index_status"] == "ready"
+    for field in ("id", "title", "url", "summary", "fetched_at", "published_at", "content_hash"):
+        assert rows[0][field] == before[field]
+    assert service.chroma_store.contains_item("retained") and not service.chroma_store.contains_item("expired")
+    vector = next(value for value in service.chroma_store.collection.added if value["id"] == "retained")
+    assert retained.title in vector["document"] and vector["metadata"]["url"] == retained.url
+    visible = query_current_football_knowledge(service.sqlite_store, FootballKnowledgeQuery(query="retained"), now=NOW)
+    assert visible.status == "stale" and visible.items[0].title == retained.title
 
 
 @pytest.mark.parametrize("missing", ["digest_attempted_at", "lease_owner", "index"])

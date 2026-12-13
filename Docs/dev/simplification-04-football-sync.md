@@ -738,6 +738,37 @@ service 在进入 orchestrator 前也转换了 null，已在实际服务边界�
 限额副本及原 request 未被改写。最终完整选择全部通过。没有执行真实 Chroma、
 来源网络、QQ、Python 3.8 runtime 或部署验证。
 
+### e88be22 后续四项修复
+
+旧 Agent `search_football_news` 兼容入口将整个同步 SQLite/Chroma 读取及结果格式化交给
+executor，异步工具入口保持不变。真实 Agent adapter 的暂停初始化测试分别阻塞两种后端，
+确认 worker 不在事件循环线程、心跳继续前进且结果返回；不另建搜索实现。分类参数使用
+`FootballKnowledgeQuery.category` 对 SQLite 原有 category 列过滤，避免把 portal 的分类
+误当 competition。原有 competition 过滤不变；分类匹配的 portal 结果可直接获得 fresh、
+来源和链接，无需依赖 Chroma。Task05 合并时应保留该内部兼容入口及 offloop 读取边界。
+
+发现请求从当前已持久化审计 run 的 SQLite rowid 推导轮转起点，不新增配置、JSON 状态
+或调度平台。全局候选数和每请求限额仍严格限制实际摄入；连续 run 从不同主题开始，
+重建 service 后仍继续轮转。测试使用三个每次足以占满额度的主题、全局 cap=1，逐次验证
+三个主题实际写入 SQLite，且不改写调用方请求。
+
+保留期增大后，仍在新保留范围内的 cleanup_pending 行先恢复 pending，保留原始事实、
+身份和时间，并恢复 pending digest 义务；随后使用既有 retry/rebuild 重建实际向量。
+仍过期的 portal 行按自己的90天边界继续清理，不因结构化保留期延长而复活。四个真实
+维护测试覆盖删除向量前失败、删除向量后 SQLite 清理失败，以及 retry/rebuild 两条恢复
+路径。恢复资料仍按独立 freshness 判 stale，不重新标成最新新闻。
+
+完整足球选择 `305 passed in34.33s`（原297加8），相关工具/help/registry/零限额选择
+`209 passed in4.40s`，最新复审文件 `31 passed in1.54s`，54文件通过 Python3.8
+grammar/annotation 静态检查，未执行原生3.8运行时。首跑最新文件30过1失败，原因是
+SQLite 心跳测试释放暂停后误走未模拟的 Chroma 初始化并超时；已明确模拟两种 fallback
+并设置临时向量路径，未修改生产保护来使测试通过。通过的验证使用临时 SQLite/fake
+Chroma，不提供实际 Chroma/provider/QQ/ECS 运行结论。
+
+共享 safe_write 证据诱导写入缺陷仍未解决；本轮新增的同类意见也保留未解决，并沿用
+既有复现及协调依赖。没有将生产证据标签视作授权，也未并发修改 task06 的共享权限实现。
+三条固定 INDEX_STATUSES SQL 字面量告警仍按实际无不可信输入调用链回复，不增加 ORM。
+
 ### 9bf6ad3 后续复审核验
 
 新增空字符串/纯空格 Chroma ID 的真实 retry 回归：从 ready 行开始，经公开异步维护入口

@@ -167,6 +167,8 @@ class FootballSyncService(object):
                 if not source_requests or self.max_candidates == 0:
                     run.status = "success"
                     return result
+                offset = await _run_sync_storage(self.sqlite_store.discovery_request_offset, run.run_id, len(source_requests))
+                source_requests = source_requests[offset:] + source_requests[:offset]
                 await _run_sync_storage(self._prepare_sync, result, started_at)
                 items = []
                 for request in source_requests:
@@ -269,6 +271,9 @@ class FootballSyncService(object):
                     self._record_error(result.run, "index", ingested.error_summary)
 
     def _cleanup_expired(self, started_at):
+        self.sqlite_store.restore_retained_cleanup_items(
+            FOOTBALL_NEWS_RETENTION_DAYS, started_at, self.structured_retention_days,
+        )
         expired_ids = self.sqlite_store.list_expired_chroma_ids(FOOTBALL_NEWS_RETENTION_DAYS, now=started_at, structured_days=self.structured_retention_days)
         if expired_ids:
             self.sqlite_store.mark_indexes_for_cleanup(expired_ids)

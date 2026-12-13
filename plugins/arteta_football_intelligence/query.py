@@ -25,7 +25,8 @@ def query_current_football_knowledge(
     if retention_days is None:
         retention_days = load_settings().retention_days
     structured_days = getattr(sqlite_store, "structured_retention_days", retention_days)
-    rows = sqlite_store.list_recent_items(days=max(FOOTBALL_NEWS_RETENTION_DAYS, int(structured_days)), now=current)
+    filters = {"category": query.category} if query.category else {}
+    rows = sqlite_store.list_recent_items(days=max(FOOTBALL_NEWS_RETENTION_DAYS, int(structured_days)), now=current, **filters)
     rows = [row for row in rows if int(row.get("fetched_at") or 0) >= current - (
         FOOTBALL_NEWS_RETENTION_DAYS if row.get("source_type") == "legacy_portal" else int(structured_days)) * 86400]
     candidates = [_row_to_item(row) for row in rows if row.get("index_status") != "cleanup_pending"]

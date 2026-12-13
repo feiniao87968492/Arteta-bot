@@ -349,6 +349,21 @@ class FootballNewsSQLiteStore(object):
         finally:
             conn.close()
 
+    def restore_retained_cleanup_items(self, days: int, now: int, structured_days: int) -> int:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            cursor = conn.execute(
+                "UPDATE football_news_items SET index_status = 'pending', digest_status = 'pending', updated_at = ? "
+                "WHERE index_status = 'cleanup_pending' AND fetched_at >= "
+                "CASE WHEN source_type = 'legacy_portal' THEN ? ELSE ? END",
+                (int(now), int(now) - int(days) * 86400, int(now) - int(structured_days) * 86400),
+            )
+            return int(cursor.rowcount)
+
+    def discovery_request_offset(self, run_id: str, request_count: int) -> int:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            row = conn.execute("SELECT rowid FROM football_sync_runs WHERE run_id = ?", (run_id,)).fetchone()
+        return (int(row[0]) - 1) % request_count if row and request_count else 0
+
     def list_expired_chroma_ids(self, days: int, now: Optional[int] = None, structured_days=None) -> List[str]:
         current = int(now or time.time())
         cutoff = current - int(days) * 86400

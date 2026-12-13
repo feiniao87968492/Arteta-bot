@@ -448,6 +448,12 @@ async def _search_news(q: str) -> str:
 
 
 async def _search_football_news(query: str, category=None, days: int = 14) -> str:
+    return await asyncio.get_running_loop().run_in_executor(
+        None, lambda: _search_football_news_sync(query, category, days),
+    )
+
+
+def _search_football_news_sync(query: str, category=None, days: int = 14) -> str:
     """查询本地足球新闻向量库。"""
     try:
         from plugins.arteta_football_news import CHROMA_DB_DIR, DB_PATH
@@ -467,7 +473,7 @@ async def _search_football_news(query: str, category=None, days: int = 14) -> st
             sqlite_store,
             FootballKnowledgeQuery(
                 query=str(query or ""),
-                competitions=[category_value] if category_value else [],
+                category=category_value or "",
                 max_age_seconds=max(1, safe_days) * 86400,
                 max_results=8,
             ),

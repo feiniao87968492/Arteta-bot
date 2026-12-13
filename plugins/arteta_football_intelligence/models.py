@@ -104,6 +104,7 @@ class FootballKnowledgeQuery:
     max_age_seconds: int = 0
     min_source_level: str = ""
     max_results: int = 6
+    category: str = ""
 
 
 @dataclass
