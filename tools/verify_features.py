@@ -874,9 +874,6 @@ def agent_registry_phase3_safe_write_tools(ctx: RunContext) -> CaseResult:
     specs = {spec.name: spec for spec in registry.list_enabled_tools()}
     expected = [
         "solve_science_question",
-        "solve_algorithm_problem",
-        "solve_code_question",
-        "solve_math_question",
         "generate_today_group_summary",
         "render_markdown_to_image",
         "generate_image",
@@ -886,13 +883,21 @@ def agent_registry_phase3_safe_write_tools(ctx: RunContext) -> CaseResult:
     ]
     missing = [name for name in expected if name not in specs]
     wrong_permission = [name for name in expected if name in specs and specs[name].permission != "safe_write"]
-    if missing or wrong_permission:
+    science_tools = [name for name, spec in specs.items() if spec.category == "science"]
+    science_schema = specs["solve_science_question"].parameters if "solve_science_question" in specs else {}
+    science_properties = science_schema.get("properties", {})
+    science_contract_ok = (
+        science_tools == ["solve_science_question"]
+        and science_properties.get("subject", {}).get("enum") == ["general", "physics", "math", "algorithm", "code"]
+        and science_properties.get("language", {}).get("type") == "string"
+    )
+    if missing or wrong_permission or not science_contract_ok:
         return fail_result(
             "agent_registry",
             "phase3_safe_write_tools",
             "Phase-3 safe-write tools are missing or have unexpected permissions",
             start,
-            details={"missing": missing, "wrong_permission": wrong_permission, "registered": sorted(specs.keys())},
+            details={"missing": missing, "wrong_permission": wrong_permission, "registered": sorted(specs.keys()), "science_contract_ok": science_contract_ok},
         )
     return pass_result(
         "agent_registry",
@@ -1380,15 +1385,16 @@ def agent_loop_forces_math_tool(ctx: RunContext) -> CaseResult:
     registry.clear_registry()
     agent_trace = trace_mod.new_trace("agent_registry")
 
-    async def math_handler(ctx, question=""):
+    async def math_handler(ctx, question="", subject="general"):
+        assert subject == "math"
         return "math solved: {0}".format(question)
 
     registry.register_tool(registry.ToolSpec(
-        name="solve_math_question",
+        name="solve_science_question",
         description="solve math",
         parameters={
             "type": "object",
-            "properties": {"question": {"type": "string"}},
+            "properties": {"question": {"type": "string"}, "subject": {"type": "string"}},
             "required": [],
         },
         handler=math_handler,
@@ -1423,18 +1429,18 @@ def agent_loop_forces_math_tool(ctx: RunContext) -> CaseResult:
         planner.call_llm_with_tools = original_call
 
     tools = agent_trace.get("tools") or []
-    if llm_called or not result.startswith("math solved:") or not tools or tools[0].get("name") != "solve_math_question" or tools[0].get("status") != "ok":
+    if llm_called or not result.startswith("math solved:") or not tools or tools[0].get("name") != "solve_science_question" or tools[0].get("status") != "ok":
         return fail_result(
             "agent_loop",
             "forces_math_tool",
-            "Obvious math question did not return solve_math_question result directly",
+            "Obvious math question did not return solve_science_question result directly",
             start,
             details={"result": result, "tools": tools, "llm_called": llm_called},
         )
     return pass_result(
         "agent_loop",
         "forces_math_tool",
-        "Obvious math questions force solve_math_question and keep the call visible in trace",
+        "Obvious math questions force solve_science_question with subject=math and keep the call visible in trace",
         start,
         details={"result": result, "tools": tools, "llm_called": llm_called},
     )
@@ -1454,7 +1460,7 @@ def agent_loop_does_not_expose_math_tool_for_scoreline_chat(ctx: RunContext) -> 
         return "math solved: {0}".format(question)
 
     registry.register_tool(registry.ToolSpec(
-        name="solve_math_question",
+        name="solve_science_question",
         description="solve math",
         parameters={
             "type": "object",
@@ -1463,6 +1469,7 @@ def agent_loop_does_not_expose_math_tool_for_scoreline_chat(ctx: RunContext) -> 
         },
         handler=math_handler,
         permission="safe_write",
+        category="science",
     ))
     tool_ctx = context_mod.ToolContext(
         bot=None,
@@ -1478,7 +1485,7 @@ def agent_loop_does_not_expose_math_tool_for_scoreline_chat(ctx: RunContext) -> 
     async def fake_call(messages, model, api_key, api_url="", allowed_permissions=None, disabled_tools=None, temperature=0.9, request_timeout=80.0):
         nonlocal llm_called, exposed_math_tool
         llm_called = True
-        exposed_math_tool = "solve_math_question" not in set(disabled_tools or [])
+        exposed_math_tool = "solve_science_question" not in set(disabled_tools or [])
         return {"role": "assistant", "content": "这是普通聊天，不是数学题。"}
 
     try:
@@ -1499,14 +1506,14 @@ def agent_loop_does_not_expose_math_tool_for_scoreline_chat(ctx: RunContext) -> 
         return fail_result(
             "agent_loop",
             "does_not_expose_math_tool_for_scoreline_chat",
-            "Scoreline-like chat incorrectly forced or exposed solve_math_question",
+            "Scoreline-like chat incorrectly forced or exposed solve_science_question",
             start,
             details={"result": result, "tools": tools, "llm_called": llm_called, "exposed_math_tool": exposed_math_tool},
         )
     return pass_result(
         "agent_loop",
         "does_not_expose_math_tool_for_scoreline_chat",
-        "Scoreline-like chat does not force or expose solve_math_question",
+        "Scoreline-like chat does not force or expose solve_science_question",
         start,
         details={"result": result, "tools": tools, "llm_called": llm_called, "exposed_math_tool": exposed_math_tool},
     )

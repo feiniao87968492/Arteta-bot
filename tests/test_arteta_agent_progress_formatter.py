@@ -30,17 +30,17 @@ def test_formatter_shows_real_grok_search_tool_name_without_parameters():
     assert "🔎" not in message
 
 
-def test_formatter_uses_math_specific_action_copy():
+def test_formatter_uses_unified_science_action_copy():
     message = format_progress_event(AgentProgressEvent(
         kind=PROGRESS_TOOL_BATCH_STARTED,
         tools=[ProgressToolCall(
             call_id="call-math",
-            name="solve_math_question",
-            permission="safe_read",
+            name="solve_science_question",
+            permission="safe_write",
         )],
     ))
 
-    assert message == "[Action] 我将调用 solve_math_question 数学专用解题 Agent 服务，核对题目条件并完成推导。"
+    assert message == "[Action] 我将调用 solve_science_question 理科综合解题 Agent 服务，建立计算模型并核对公式和结果。"
 
 
 def test_formatter_observation_uses_safe_duration_and_error_whitelist():

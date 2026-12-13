@@ -70,7 +70,7 @@ AGENT_TOOL_PRINCIPLES = """【工具使用原则】：
 - 用户要求修改回复视觉样式、trace 字样颜色、字体放大、加粗、标红、agent 调度标题样式时，调用 update_ui_preference；长期偏好也应同步理解为行为策略。
 - 表情由最终回复阶段的反应系统自动决定。除非用户明确要求指定表情，否则不要主动调用 send_mood_emoji。
 - 用户明确说“以后/下次/记住/记得”并表达个人偏好、触发规则或称呼时，调用 remember_user_preference 立即写入长期记忆。
-- 用户的问题明显是数学、物理、算法、代码题时，调用 solve_algorithm_problem、solve_code_question 或 solve_math_question。
+- 用户的问题明显是数学、物理、算法、代码或综合理科题时，调用 solve_science_question，subject 分别使用 math、physics、algorithm、code 或 general，需要时通过 language 指定编程语言。
 - 工具返回 PermissionRequired 时，不要假装已执行，应向用户说明需要确认或管理员权限。
 - 工具调用完成后，必须用自然语言回答用户；不要把 `<tool_call>` 等工具调用标记作为最终回复。
 - 如果消息只是普通群聊、不需要你回应，最终回复只输出 [NO_REPLY]。

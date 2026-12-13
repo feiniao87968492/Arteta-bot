@@ -549,7 +549,7 @@ class AgentRuntimeRunner:
 
     def _synthesis_scene(self, state: AgentState) -> str:
         names = [str(getattr(result, "name", "") or "") for result in list(state.tool_results or [])]
-        if any(name in {"solve_math_question", "solve_algorithm_problem", "solve_code_question", "solve_science_question"} for name in names):
+        if "solve_science_question" in names:
             return "math"
         if any(name == "analyze_image" for name in names):
             return "image"

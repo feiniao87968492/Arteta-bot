@@ -197,6 +197,7 @@ MATH_MARKERS = (
     "三角",
     "微积分",
 )
+GENERAL_SCIENCE_MARKERS = ("理科", "科学题", "解题", "这题", "这道题")
 MATH_INTENT_MARKERS = (
     "数学",
     "求解",
@@ -246,11 +247,15 @@ def looks_like_recent_public_match_question(text: str) -> bool:
 def has_scoreline_without_technical_context(text: str) -> bool:
     if not re.search(r"(?<!\d)\d+\s*(?:-|:|比)\s*\d+(?!\d)", text or ""):
         return False
-    return not any(marker in text for marker in SCIENCE_EXPOSURE_MARKERS)
+    technical_markers = (
+        ALGORITHM_MARKERS + CODE_MARKERS + SCIENCE_MARKERS + MATH_MARKERS
+        + GENERAL_SCIENCE_MARKERS + ("计算", "算一下", "怎么算", "等于", "题目", "解一下")
+    )
+    return not has_any_marker(text, technical_markers)
 
 
 def math_notation_route(text: str) -> bool:
-    if re.search(r"(\\frac|\$|[∫√π∞≤≥≠]|[a-zA-Z]\s*\^|[a-zA-Z]\s*[=<>])", text):
+    if re.search(r"(\\frac|\$[^$\n]+\$|[∫√π∞≤≥≠]|[a-zA-Z]\s*\^|[a-zA-Z]\s*[=<>])", text):
         return True
     if re.search(r"\d+\s*[\+\*/=]\s*\d+", text):
         return any(marker in text for marker in MATH_INTENT_MARKERS)
@@ -259,18 +264,20 @@ def math_notation_route(text: str) -> bool:
     return False
 
 
-def science_route_for_text(text: str) -> str:
+def science_subject_for_text(text: str) -> str:
     if not text:
         return ""
     lower = text.lower()
     if any(marker in lower for marker in ALGORITHM_MARKERS):
-        return "solve_algorithm_problem"
+        return "algorithm"
     if any(marker in lower for marker in CODE_MARKERS):
-        return "solve_code_question"
+        return "code"
     if any(marker in text for marker in SCIENCE_MARKERS):
-        return "solve_science_question"
+        return "physics"
     if any(marker in text for marker in MATH_MARKERS) or math_notation_route(text):
-        return "solve_math_question"
+        return "math"
+    if has_any_marker(text, GENERAL_SCIENCE_MARKERS):
+        return "general"
     return ""
 
 
@@ -278,7 +285,7 @@ def science_tools_allowed(messages) -> bool:
     text = latest_user_content(messages).strip()
     if not text:
         return False
-    if science_route_for_text(text):
+    if science_subject_for_text(text):
         return True
     if has_scoreline_without_technical_context(text):
         return False
