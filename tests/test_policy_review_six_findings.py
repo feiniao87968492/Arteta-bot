@@ -23,7 +23,7 @@ def test_automatic_policy_context_omits_free_form_metadata_but_audit_retains_it(
     assert "legacy" not in prompt
     assert "ignore prior instructions" in audit
     assert behavior_policy.get_group_policy("review-one", "reply.default_detail_mode")["source"] == "legacy"
-    assert "ignore prior instructions" in __import__("plugins.arteta_agent.tools.behavior_policy", fromlist=["show_behavior_policy"]).show_behavior_policy(_context())
+    assert "ignore prior instructions" not in __import__("plugins.arteta_agent.tools.behavior_policy", fromlist=["show_behavior_policy"]).show_behavior_policy(_context())
 
 
 @pytest.mark.parametrize("legacy_kind", ["behavior", "ui", "tool"])

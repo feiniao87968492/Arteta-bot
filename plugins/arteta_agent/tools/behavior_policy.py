@@ -18,7 +18,7 @@ def _require_policy_context(ctx):
 
 def show_behavior_policy(ctx: ToolContext) -> str:
     _require_policy_context(ctx)
-    return behavior_policy.format_group_policies(ctx.group_id, include_metadata=True)
+    return behavior_policy.format_group_policies(ctx.group_id)
 
 
 def update_behavior_policy(
@@ -51,9 +51,12 @@ def update_behavior_policy(
         renew=renew,
     )
     ttl = " ttl={0}".format(item["ttl_turns"]) if item.get("ttl_turns") else ""
+    visible_value = item.get("value")
+    if key == "render.phrase_style":
+        visible_value = {name: field for name, field in visible_value.items() if name not in {"reason", "source"}}
     return "已更新本群行为策略：{0}={1}{2}".format(
         item["key"],
-        behavior_policy.format_policy_value(item.get("value")),
+        behavior_policy.format_policy_value(visible_value),
         ttl,
     )
 

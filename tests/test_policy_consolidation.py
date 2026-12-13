@@ -78,7 +78,10 @@ def test_invalid_legacy_document_retries_without_overwriting_sqlite(tmp_path, mo
     monkeypatch.setenv("ARTETA_AGENT_BEHAVIOR_POLICY_PATH", str(source))
     policy.set_group_policy("one", "emoji.enabled", True)
     source.write_text("{broken", encoding="utf-8")
-    assert policy.get_group_policy("one", "emoji.enabled")["value"] is True
+    with pytest.raises(OSError, match="unavailable or malformed"):
+        policy.get_group_policy("one", "emoji.enabled")
+    with sqlite3.connect(str(store.sqlite_path())) as conn:
+        assert conn.execute("SELECT value_json FROM behavior_policies WHERE policy_key='emoji.enabled'").fetchone()[0] == "true"
     assert not source.with_name(source.name + ".bak").exists()
     write_json(source, {"groups": {"one": {"policies": {"progress.enabled": {"value": False}}}}})
     assert policy.get_group_policy("one", "progress.enabled")["value"] is False
@@ -186,7 +189,8 @@ def test_phrase_style_has_ttl_and_is_consumed_through_runtime_boundary():
     from plugins.arteta_agent.service import prepare_agent_run, finish_agent_run
 
     tools.update_behavior_policy(context(), "render.phrase_style", value_json=json.dumps({"phrase": "focus", "color": "red"}), ttl_turns=1)
-    assert "render.phrase_style" in tools.show_behavior_policy(context())
+    shown = tools.show_behavior_policy(context())
+    assert "phrase_style_data" in shown and '"phrase": "focus"' in shown
     assert ui_preferences.apply_text_preferences("focus", "one") == "[red]focus[/red]"
     assert ui_preferences.apply_text_preferences("focus", "two") == "focus"
     prepared = prepare_agent_run([], context(), None, set())

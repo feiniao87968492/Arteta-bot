@@ -254,7 +254,11 @@ def test_reads_do_not_acquire_writer_lock_after_schema_and_migration_initializat
         source.write_text("{malformed", encoding="utf-8")
     else:
         write_json(source, {"groups": {"one": {"policies": {"emoji.enabled": {"value": False}}}}})
-    assert policy.get_group_policy("one", "emoji.enabled")["value"] is False
+    if malformed_source:
+        with pytest.raises(OSError, match="unavailable or malformed"):
+            policy.get_group_policy("one", "emoji.enabled")
+    else:
+        assert policy.get_group_policy("one", "emoji.enabled")["value"] is False
     statements = []
     original_connect = policy._connect_sqlite
 
@@ -270,7 +274,11 @@ def test_reads_do_not_acquire_writer_lock_after_schema_and_migration_initializat
     with ThreadPoolExecutor(max_workers=1) as executor:
         try:
             future = executor.submit(policy.get_group_policy, "one", "emoji.enabled")
-            assert future.result(timeout=2)["value"] is False
+            if malformed_source:
+                with pytest.raises(OSError, match="unavailable or malformed"):
+                    future.result(timeout=2)
+            else:
+                assert future.result(timeout=2)["value"] is False
         finally:
             writer.execute("ROLLBACK")
             writer.close()

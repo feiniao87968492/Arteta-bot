@@ -184,7 +184,8 @@ def test_oversized_legacy_source_is_unmarked_and_preserved(tmp_path, monkeypatch
     with path.open("wb") as stream:
         stream.write(b" " * (limit + 1))
     monkeypatch.setattr(Path, "read_bytes", lambda *args: pytest.fail("unbounded legacy read"))
-    assert policy.list_group_policies("one") == {}
+    with pytest.raises(OSError, match="unavailable or malformed"):
+        policy.list_group_policies("one")
     assert path.stat().st_size == limit + 1
     assert not path.with_name(path.name + ".bak").exists()
     with sqlite3.connect(str(store.sqlite_path())) as conn:

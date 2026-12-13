@@ -224,11 +224,21 @@ def _legacy_entries(kind, group):
                 continue
             for name, item in blocks.items():
                 if name not in seen and isinstance(item, dict) and "remaining_turns" in item:
-                    seen.add(name)
-                    yield "tool." + name + ".disabled", {
+                    key = "tool." + name + ".disabled"
+                    record = {
                         "value": True, "ttl_turns": item["remaining_turns"],
                         "reason": item.get("reason", ""), "source": "legacy_tool",
                     }
+                    try:
+                        validate_policy_key(key)
+                        if record["ttl_turns"] is not None and type(record["ttl_turns"]) is not int:
+                            raise ValueError("invalid legacy expiry")
+                        _metadata(record["reason"])
+                    except (ValueError, TypeError, OverflowError):
+                        yield key, record
+                        continue
+                    seen.add(name)
+                    yield key, record
 
 
 def _migrate_json_to_sqlite_if_needed(conn):
@@ -254,11 +264,26 @@ def _migration_complete(conn, identity, path):
 
 def _migrate_source(conn, kind, path, identity):
     pending = conn.execute("SELECT backup_path, content_hash FROM behavior_policy_pending_sources WHERE source_path=?", (identity,)).fetchone()
-    if pending and hashlib.sha256(store.read_legacy_bytes(store.Path(pending[0]))).hexdigest() != pending[1]:
+    if pending is None:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if _migration_complete(conn, identity, path):
+                conn.execute("COMMIT")
+                return True
+            conn.execute("""INSERT OR IGNORE INTO behavior_policy_pending_sources
+                (source_path, backup_path, content_hash) VALUES (?, '', '')""", (identity,))
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        pending = conn.execute("SELECT backup_path, content_hash FROM behavior_policy_pending_sources WHERE source_path=?", (identity,)).fetchone()
+    verified_pending = pending is not None and bool(pending[1])
+    if verified_pending and hashlib.sha256(store.read_legacy_bytes(store.Path(pending[0]))).hexdigest() != pending[1]:
         raise OSError("pending legacy backup verification failed")
-    if pending and path.exists() and hashlib.sha256(store.read_legacy_bytes(path)).hexdigest() != pending[1]:
+    if verified_pending and path.exists() and hashlib.sha256(store.read_legacy_bytes(path)).hexdigest() != pending[1]:
         raise OSError("legacy source conflicts with pending backup; reconcile source before cutover")
-    recovering = not path.exists() and pending is not None
+    recovering = not path.exists() and verified_pending
     try:
         if recovering:
             backup = store.Path(pending[0])
@@ -271,10 +296,9 @@ def _migrate_source(conn, kind, path, identity):
         if not isinstance(data, dict) or not isinstance(data.get("groups"), dict):
             raise ValueError("invalid legacy policy document")
     except (OSError, UnicodeError, ValueError, RecursionError):
-        if pending:
+        if verified_pending:
             raise OSError("pending legacy migration cannot recover its source; restore the source or verified backup")
-        logger.warning("Legacy policy source unavailable or malformed; SQLite retained, migration will retry")
-        return True
+        raise OSError("legacy policy source unavailable or malformed; reconcile source before cutover") from None
     backup = store.preserve_legacy_backup(path, content)
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -284,6 +308,9 @@ def _migrate_source(conn, kind, path, identity):
         conn.execute("""INSERT OR IGNORE INTO behavior_policy_pending_sources
             (source_path, backup_path, content_hash) VALUES (?, ?, ?)""",
             (identity, str(backup.resolve()), hashlib.sha256(content).hexdigest()))
+        conn.execute("""UPDATE behavior_policy_pending_sources SET backup_path=?, content_hash=?
+            WHERE source_path=? AND content_hash=''""",
+            (str(backup.resolve()), hashlib.sha256(content).hexdigest(), identity))
         recorded = conn.execute("SELECT content_hash FROM behavior_policy_pending_sources WHERE source_path=?", (identity,)).fetchone()
         if recorded[0] != hashlib.sha256(content).hexdigest():
             raise OSError("legacy source conflicts with pending backup; reconcile source before cutover")

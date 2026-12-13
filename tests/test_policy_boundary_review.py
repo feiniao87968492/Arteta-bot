@@ -73,10 +73,10 @@ def test_orphan_backup_after_publication_before_pending_commit_fails_closed(tmp_
         local.setattr(store, "preserve_legacy_backup", interrupted)
         with pytest.raises(OSError):
             policy.list_group_policies("one")
-    with pytest.raises(OSError, match="orphan.*reconcile"):
+    with pytest.raises(OSError, match="unavailable.*reconcile"):
         policy.list_group_policies("one")
     with sqlite3.connect(str(store.sqlite_path())) as connection:
-        assert connection.execute("SELECT COUNT(*) FROM behavior_policy_pending_sources").fetchone()[0] == 0
+        assert connection.execute("SELECT backup_path,content_hash FROM behavior_policy_pending_sources").fetchall() == [("", "")]
         assert connection.execute("SELECT COUNT(*) FROM behavior_policy_migrations").fetchone()[0] == 0
         assert connection.execute("SELECT COUNT(*) FROM behavior_policies").fetchone()[0] == 0
     assert any(backup.read_bytes() == original for backup in tmp_path.glob("policy.json.bak*"))

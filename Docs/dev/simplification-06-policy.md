@@ -788,3 +788,61 @@ parser. Initial focused48/2 failure was an overly narrow expected disabled-tool
 set: compatibility preserves the old science alias alongside its canonical
 tool. The corrected assertions verify both aliases and the stored legacy TTL;
 production alias behavior was unchanged. No live operations or deployment.
+
+## Review repair on 13c816a: model observations and failed migration
+
+The registered `show_behavior_policy` tool now uses the same typed, validated
+policy-data formatter as automatic model context. Free-form audit `reason` and
+`source` fields from either policy rows or phrase rules do not enter its sync or
+async tool observation. They remain stored unchanged and available to explicit
+human audit formatting (`include_metadata=True`). This does not claim that
+quoting arbitrary prose removes prompt injection; tool permissions and confirmed
+effects remain independently enforced. An actual runtime/executor/model witness
+starts with member-written reasons and verifies the later admin model sees the
+typed preferences, without those reasons or sources.
+The adjacent phrase-update acknowledgement also omits stored reason/source from
+its returned value, so an admin patch cannot reintroduce a member's old audit
+reason through the update result. Stored metadata remains available to audit.
+
+An existing, not-yet-migrated source that is malformed, unreadable or disappears
+now fails the policy read closed. Before the first read, the existing pending-
+source table records observation with empty backup/hash fields; those fields mean
+that no backup has yet been authenticated, not that import succeeded. This narrow
+stage prevents a later missing-file check from silently forgetting a source that
+was observed but never imported. Repair the configured source to resume migration.
+After a verified backup is published, the same pending row receives its actual
+path/hash and follows the existing interrupted-import recovery protocol. Completed
+migration markers, exact backups and once-only/no-resurrection semantics remain.
+Never-observed optional legacy files may remain absent on a fresh installation;
+absence is not used to dismiss an already observed pending source.
+
+Strict source-read failure applies to policy snapshots and actual executor
+disabled-tool checks. Tests inject malformed JSON, bad encoding/document shape,
+read denial and a first-read disappearance. They assert no model/backend call,
+no completed marker, preserved source bytes and existing SQLite facts, repeated
+denial after disappearance, then exact backup and block enforcement after source
+restoration. Another group can use the tool after reconciliation.
+
+Nested legacy tool records gain precedence over direct-map records only after
+their key, expiry type and metadata validate. Invalid nested entries still count
+as rejected and remain in the source/backup; a valid direct entry can now migrate.
+Valid inactive negative expiries still suppress direct records, while legacy
+null/zero retain their permanent semantics. Tests verify fallback, canonical
+science alias blocking, group isolation, exact evidence, expiry/no-resurrection
+and valid nested precedence. No new store, configuration or permission authority
+is introduced.
+
+Validation: full previous959 plus15 new cases **974 passed in131.64s**. After
+that run started, the adjacent phrase-update acknowledgement filter and its
+assertion were added; final affected selection **478 passed in30.23s** includes
+all15 new cases, policy migration/boundary tests, registry and consumer tests.
+Isolated verifier **3 passed** at
+`artifacts/task06-migration-failclosed-isolated/20261213-225647/report.json`;
+**47** complete-PR Python files passed Python3.8 AST/annotation checks on the
+host parser. This is not native Python3.8 runtime or bot approval evidence.
+Initial focused200/2 failures exposed a test's incorrect treatment of legacy
+null as invalid and an obsolete phrase display expectation; permanent null was
+preserved and typed display assertions corrected. The first full selection
+971/3 failures were remaining old audit-prose/display assertions, now replaced
+with typed-value plus independently retained audit evidence checks. No failure
+was excluded. No live provider/QQ/runtime-data/deployment or merge operations.

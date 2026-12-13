@@ -473,8 +473,9 @@ def test_behavior_policy_tools_update_and_show_group_policy(tmp_path, monkeypatc
 
     assert "emoji.enabled=false" in updated
     assert "ttl=10" in updated
-    assert "emoji.enabled=false" in shown
-    assert "十轮内不要发表情" in shown
+    shown_data = json.loads(shown.split("\n", 1)[1])["policy_data"]
+    assert shown_data["emoji.enabled"] == {"value": False, "mode": "soft", "ttl_turns": 10}
+    assert "十轮内不要发表情" not in shown
 
 
 def test_behavior_policy_tools_accept_route_preferences(tmp_path, monkeypatch):
@@ -500,7 +501,8 @@ def test_behavior_policy_tools_accept_route_preferences(tmp_path, monkeypatch):
 
     assert "route.public_current_fact.preferred_tool=verify_recent_claim" in updated
     assert stored["value"] == "verify_recent_claim"
-    assert "route.public_current_fact.preferred_tool=verify_recent_claim" in shown
+    shown_data = json.loads(shown.split("\n", 1)[1])["policy_data"]
+    assert shown_data["route.public_current_fact.preferred_tool"]["value"] == "verify_recent_claim"
 
 
 def test_behavior_policy_accepts_progress_and_reply_preferences(tmp_path, monkeypatch):
