@@ -496,16 +496,13 @@ def test_latest_report_caps_candidate_discovery(tmp_path, monkeypatch):
     from dashboard.api.services import verify_service
 
     service = VerifyService(str(tmp_path))
-    paths = []
     for index in range(3):
         run_id = "20261213-00000{}-{}".format(index, str(index) * 32)
         run = Path(service.runs_root) / run_id
         run.mkdir(parents=True)
         (run / "run.json").write_text(json.dumps({"owner": "arteta-verify-v1", "run_id": run_id, "created_at": index + 1}), encoding="utf-8")
         (run / "report.json").write_text("invalid" if index >= 1 else json.dumps({"number": index}), encoding="utf-8")
-        paths.append(str(run / "report.json"))
     monkeypatch.setattr(verify_service, "MAX_REPORT_CANDIDATES", 2)
-    monkeypatch.setattr(verify_service, "iglob", lambda pattern: iter(paths if pattern.endswith("report.json") and "reports" not in pattern else []))
     opened = []
     original_open = verify_service.open_artifact
 
@@ -526,16 +523,13 @@ def test_latest_report_caps_total_bytes_read(tmp_path, monkeypatch):
     from dashboard.api.services import verify_service
 
     service = VerifyService(str(tmp_path))
-    paths = []
     for index, body in enumerate((b"invalid", b'{"ok":true}')):
         run_id = "20261213-00000{}-{}".format(index, str(index) * 32)
         run = Path(service.runs_root) / run_id
         run.mkdir(parents=True)
         (run / "run.json").write_text(json.dumps({"owner": "arteta-verify-v1", "run_id": run_id, "created_at": index + 1}), encoding="utf-8")
         (run / "report.json").write_bytes(body)
-        paths.append(str(run / "report.json"))
     monkeypatch.setattr(verify_service, "MAX_REPORT_SCAN_BYTES", 7)
-    monkeypatch.setattr(verify_service, "iglob", lambda pattern: iter(paths if pattern.endswith("report.json") and "reports" not in pattern else []))
     opened = []
     original_open = verify_service.open_artifact
 
@@ -548,7 +542,20 @@ def test_latest_report_caps_total_bytes_read(tmp_path, monkeypatch):
 
     monkeypatch.setattr(verify_service, "open_artifact", tracked_open)
     assert service.latest_report() is None
-    assert opened == [paths[1]]
+    assert len(opened) == 1 and opened[0].endswith(os.path.join("20261213-000001-" + "1" * 32, "report.json"))
+
+
+def test_latest_report_bounds_directories_even_without_report_candidates(tmp_path, monkeypatch):
+    from dashboard.api.services import verify_service
+
+    service = VerifyService(str(tmp_path))
+    root = Path(service.runs_root)
+    root.mkdir(parents=True)
+    for index in range(5):
+        (root / "unrelated-{}".format(index)).mkdir()
+    monkeypatch.setattr(verify_service, "MAX_ARTIFACT_ENTRIES", 3)
+
+    assert service.latest_report() is None
 
 
 def test_retention_only_removes_verified_owned_finished_runs(tmp_path, monkeypatch):

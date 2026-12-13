@@ -1,6 +1,7 @@
 import os
 import json
 import uuid
+import hashlib
 from contextlib import ExitStack, contextmanager
 
 from plugins.arteta_agent.developer_logs import _directory_fd, _file_fd, _is_plain_file, _log_fd, _same_file, _windows_fd
@@ -9,6 +10,45 @@ from .verify_runner import sync_directory
 
 MAX_ARTIFACT_ENTRIES = 10000
 MAX_ARTIFACT_DEPTH = 64
+
+
+@contextmanager
+def _windows_artifact_lock(root, path, blocking):
+    import ctypes
+    from ctypes import wintypes
+
+    normalized = os.path.normcase(os.path.abspath(os.path.join(root, path)))
+    mutex_name = "Local\\ArtetaVerifyArtifact-" + hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_semaphore = kernel.CreateSemaphoreW
+    create_semaphore.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_long, wintypes.LPCWSTR]
+    create_semaphore.restype = wintypes.HANDLE
+    wait_for = kernel.WaitForSingleObject
+    wait_for.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    wait_for.restype = wintypes.DWORD
+    release = kernel.ReleaseSemaphore
+    release.argtypes = [wintypes.HANDLE, ctypes.c_long, ctypes.POINTER(ctypes.c_long)]
+    release.restype = wintypes.BOOL
+    close = kernel.CloseHandle
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+    handle = create_semaphore(None, 1, 1, mutex_name)
+    if not handle:
+        raise OSError(ctypes.get_last_error(), "Cannot coordinate verification artifact access")
+    acquired = False
+    try:
+        result = wait_for(handle, 0xFFFFFFFF if blocking else 0)
+        if result == 0:
+            acquired = True
+        elif result == 0x102:
+            raise BlockingIOError("verification artifact is being read")
+        else:
+            raise OSError(ctypes.get_last_error(), "Cannot coordinate verification artifact access")
+        yield
+    finally:
+        if acquired:
+            release(handle, 1, None)
+        close(handle)
 
 
 @contextmanager
@@ -84,13 +124,18 @@ def artifact_reader(root, path):
     if os.path.dirname(path) != root or path == root:
         raise ValueError("verification artifact path not allowed")
     with _directory_fd(path) as descriptor:
-        if os.name != "nt":
+        if os.name == "nt":
+            with _windows_artifact_lock(root, os.path.basename(path), True):
+                if not _same_file(os.fstat(descriptor), os.lstat(path)):
+                    raise FileNotFoundError(path)
+                yield
+        else:
             import fcntl
 
             fcntl.flock(descriptor, fcntl.LOCK_SH)
-        if not _same_file(os.fstat(descriptor), os.lstat(path)):
-            raise FileNotFoundError(path)
-        yield
+            if not _same_file(os.fstat(descriptor), os.lstat(path)):
+                raise FileNotFoundError(path)
+            yield
 
 
 def read_metadata_at(path, descriptor, name):
@@ -200,18 +245,28 @@ def remove_artifact_tree(root, path, expected=None, metadata_only=False, validat
         raise ValueError("verification artifact path not allowed")
     name = os.path.basename(path)
     with _directory_fd(root) as parent:
-        with _child_directory(root, parent, name) as child:
-            if os.name != "nt":
+        if os.name == "nt":
+            with _windows_artifact_lock(root, name, False):
+                with _child_directory(root, parent, name) as child:
+                    _remove_artifact_tree_locked(path, child, expected, metadata_only, validate, before_delete)
+                    opened = os.fstat(child)
+                _remove_empty_at(root, parent, name, opened)
+        else:
+            with _child_directory(root, parent, name) as child:
                 import fcntl
 
                 fcntl.flock(child, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            opened = os.fstat(child)
-            if expected is not None and not _same_file(expected, opened):
-                raise ValueError("verification artifact directory changed")
-            if validate is not None:
-                validate(path, child)
-            _clear_directory(path, child, metadata_only=metadata_only, delete=False)
-            if before_delete is not None:
-                before_delete(path, child)
-            _clear_directory(path, child, metadata_only=metadata_only)
-        _remove_empty_at(root, parent, name, opened)
+                _remove_artifact_tree_locked(path, child, expected, metadata_only, validate, before_delete)
+                _remove_empty_at(root, parent, name, os.fstat(child))
+
+
+def _remove_artifact_tree_locked(path, child, expected, metadata_only, validate, before_delete):
+    opened = os.fstat(child)
+    if expected is not None and not _same_file(expected, opened):
+        raise ValueError("verification artifact directory changed")
+    if validate is not None:
+        validate(path, child)
+    _clear_directory(path, child, metadata_only=metadata_only, delete=False)
+    if before_delete is not None:
+        before_delete(path, child)
+    _clear_directory(path, child, metadata_only=metadata_only)

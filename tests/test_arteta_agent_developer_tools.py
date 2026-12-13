@@ -494,9 +494,10 @@ def test_redaction_longest_secret_first_and_historical_credential_forms(monkeypa
         "Proxy-Authorization: Custom opaque-value", "Cookie: session=old-cookie; csrf=hidden",
         "Set-Cookie: private-cookie=historical; HttpOnly", "credentials=historical-credential",
         'DATABASE_URL="postgres://old:oldpass@host/db"', "url postgresql://historical-user:historical-password@host/db",
+        "PROXY_AUTHORIZATION=historical-proxy-secret", "proxy_authorization: historical-proxy-token",
     ])
     result = redact_operational_text(source)
-    for secret in ("hidden", "fixture-short", "dbuser", "dbpassword", "session-cookie-value", "dXNlcjpwYXNz", "opaque-value", "old-cookie", "historical", "oldpass"):
+    for secret in ("hidden", "fixture-short", "dbuser", "dbpassword", "session-cookie-value", "dXNlcjpwYXNz", "opaque-value", "old-cookie", "historical", "oldpass", "historical-proxy-secret", "historical-proxy-token"):
         assert secret not in result
     assert "<masked>" in result
 

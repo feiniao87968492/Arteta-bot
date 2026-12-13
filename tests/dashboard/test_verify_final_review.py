@@ -39,7 +39,9 @@ def test_unreadable_capacity_subtree_fails_closed_before_new_run(tmp_path, monke
     original = os.scandir
 
     def cannot_scan(path):
-        if os.path.abspath(path) == str(nested):
+        if isinstance(path, int) and os.path.samefile(path, nested):
+            raise PermissionError("private-storage-path")
+        if not isinstance(path, int) and os.path.abspath(path) == str(nested):
             raise PermissionError("private-storage-path")
         return original(path)
 
@@ -49,6 +51,64 @@ def test_unreadable_capacity_subtree_fails_closed_before_new_run(tmp_path, monke
         service.start_run(["core"], [], False, False)
     assert list(Path(service.runs_root).iterdir()) == [nested.parent]
     assert (nested / "original.bin").read_bytes() == b"preserve"
+
+
+def test_capacity_walk_uses_opened_directory_after_path_replacement(tmp_path, monkeypatch):
+    if os.name == "nt":
+        pytest.skip("Windows directory handles deny replacement while held")
+    service = VerifyService(str(tmp_path))
+    victim = Path(service.runs_root) / "operator-data"
+    victim.mkdir(parents=True)
+    (victim / "inside.bin").write_bytes(b"safe")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "large.bin").write_bytes(b"x" * 128)
+    moved = victim.with_name("operator-data-held")
+    original = verify_service._child_directory
+    replaced = []
+
+    @contextmanager
+    def replace_after_open(path, descriptor, name):
+        with original(path, descriptor, name) as child:
+            if path == service.runs_root and name == victim.name and not replaced:
+                victim.rename(moved)
+                victim.symlink_to(outside, target_is_directory=True)
+                replaced.append(True)
+            yield child
+
+    monkeypatch.setattr(verify_service, "_child_directory", replace_after_open)
+    monkeypatch.setattr(verify_service, "MAX_STORED_BYTES", 64)
+
+    service._check_capacity()
+
+    assert replaced == [True]
+    assert (moved / "inside.bin").read_bytes() == b"safe"
+    assert (outside / "large.bin").exists()
+    assert victim.is_symlink()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows capacity-scan handle witness")
+def test_windows_capacity_scan_denies_replacing_scanned_directory(tmp_path, monkeypatch):
+    service = VerifyService(str(tmp_path))
+    victim = Path(service.runs_root) / "operator-data"
+    victim.mkdir(parents=True)
+    (victim / "inside.bin").write_bytes(b"safe")
+    original = verify_service.os.scandir
+    attempts = []
+
+    def try_replace(path):
+        if isinstance(path, str) and os.path.abspath(path) == str(victim):
+            attempts.append(path)
+            with pytest.raises(OSError):
+                victim.rename(victim.with_name("operator-data-replaced"))
+        return original(path)
+
+    monkeypatch.setattr(verify_service.os, "scandir", try_replace)
+    service._check_capacity()
+
+    assert attempts
+    assert (victim / "inside.bin").read_bytes() == b"safe"
+    assert not victim.with_name("operator-data-replaced").exists()
 
 
 @pytest.mark.parametrize("revocation", ["denied", "cancelled", "during_scan"])

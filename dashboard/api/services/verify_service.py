@@ -10,12 +10,11 @@ import threading
 import time
 import uuid
 from contextlib import ExitStack
-from glob import iglob
 from typing import Dict, Generator, List, Optional
 
-from plugins.arteta_agent.developer_logs import _same_file
+from plugins.arteta_agent.developer_logs import _is_plain_file, _same_file
 from .verify_runner import sync_directory, write_result
-from .verify_artifacts import artifact_reader, artifact_root, create_artifact_file, create_child_directory, open_artifact, read_metadata_at, remove_artifact_tree, write_cleanup_receipt
+from .verify_artifacts import _child_directory, _stat_at, artifact_reader, artifact_root, create_artifact_file, create_child_directory, open_artifact, read_metadata_at, remove_artifact_tree, write_cleanup_receipt
 
 
 MAX_STORED_RUNS = 100
@@ -386,38 +385,41 @@ class VerifyService:
         write_cleanup_receipt(path, descriptor, self._validate_finished(path, descriptor))
 
     def _check_capacity(self) -> None:
-        if not os.path.isdir(self.runs_root):
+        if not os.path.lexists(self.runs_root):
             return
         total = 0
         count = 0
         entries = 0
-        pending = [(self.runs_root, 0, True)]
-        while pending:
-            root, depth, direct_children = pending.pop()
-            with os.scandir(root) as children:
-                for entry in children:
-                    entries += 1
-                    if entries >= MAX_ARTIFACT_ENTRIES:
-                        raise ValueError("verification artifact entry capacity reached; inspect incomplete artifacts")
-                    is_directory = entry.is_dir(follow_symlinks=False)
-                    if direct_children and is_directory:
-                        if RUN_ID_RE.fullmatch(entry.name):
-                            with os.scandir(entry.path) as run_children:
-                                is_empty_run = next(run_children, None) is None
-                            if not is_empty_run:
-                                count += 1
+        with artifact_root(self.runs_root) as root_descriptor:
+            def scan(directory_path, directory_descriptor, depth, direct_children):
+                nonlocal total, count, entries
+                child_count = 0
+                source = directory_path if os.name == "nt" else directory_descriptor
+                with os.scandir(source) as children:
+                    for entry in children:
+                        entries += 1
+                        if entries >= MAX_ARTIFACT_ENTRIES:
+                            raise ValueError("verification artifact entry capacity reached; inspect incomplete artifacts")
+                        child_count += 1
+                        is_directory = entry.is_dir(follow_symlinks=False)
+                        if is_directory:
+                            if depth >= MAX_ARTIFACT_DEPTH:
+                                raise ValueError("verification artifact depth limit reached; inspect incomplete artifacts")
+                            child_path = os.path.join(directory_path, entry.name)
+                            with _child_directory(directory_path, directory_descriptor, entry.name) as child_descriptor:
+                                nested_count = scan(child_path, child_descriptor, depth + 1, False)
+                            if direct_children:
+                                if not RUN_ID_RE.fullmatch(entry.name) or nested_count:
+                                    count += 1
+                                if count >= MAX_STORED_RUNS:
+                                    raise ValueError("verification artifact capacity reached; archive completed runs before starting another")
                         else:
-                            count += 1
-                        if count >= MAX_STORED_RUNS:
-                            raise ValueError("verification artifact capacity reached; archive completed runs before starting another")
-                    if is_directory:
-                        if depth >= MAX_ARTIFACT_DEPTH:
-                            raise ValueError("verification artifact depth limit reached; inspect incomplete artifacts")
-                        pending.append((entry.path, depth + 1, False))
-                    else:
-                        total += entry.stat(follow_symlinks=False).st_size
-                        if total >= MAX_STORED_BYTES:
-                            raise ValueError("verification artifact capacity reached; archive completed runs before starting another")
+                            total += entry.stat(follow_symlinks=False).st_size
+                            if total >= MAX_STORED_BYTES:
+                                raise ValueError("verification artifact capacity reached; archive completed runs before starting another")
+                return child_count
+
+            scan(self.runs_root, root_descriptor, 0, True)
 
     def _run_dir(self, run_id: str) -> str:
         if not re.fullmatch(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{32}", run_id):
@@ -572,15 +574,63 @@ class VerifyService:
 
     def latest_report(self) -> Optional[Dict[str, object]]:
         verify_root = self.runs_root
-        if not os.path.isdir(verify_root):
+        if not os.path.lexists(verify_root):
             return None
         reports = []
-        for pattern in (os.path.join(verify_root, "*", "report.json"), os.path.join(verify_root, "*", "reports", "*", "report.json")):
-            for path in iglob(pattern):
-                if len(reports) >= MAX_ARTIFACT_ENTRIES:
-                    logging.getLogger(__name__).warning("Verification report discovery reached its candidate limit")
-                    return None
-                reports.append(path)
+        visited = [0]
+
+        def visit_entry():
+            visited[0] += 1
+            if visited[0] > MAX_ARTIFACT_ENTRIES:
+                raise ValueError("verification report discovery entry limit reached")
+
+        try:
+            with artifact_root(verify_root) as root_descriptor:
+                source = verify_root if os.name == "nt" else root_descriptor
+                with os.scandir(source) as run_entries:
+                    for run_entry in run_entries:
+                        visit_entry()
+                        if not run_entry.is_dir(follow_symlinks=False):
+                            continue
+                        run_path = os.path.join(verify_root, run_entry.name)
+                        try:
+                            with _child_directory(verify_root, root_descriptor, run_entry.name) as run_descriptor:
+                                try:
+                                    info = _stat_at(run_path, run_descriptor, "report.json")
+                                    if _is_plain_file(info) and info.st_nlink == 1:
+                                        reports.append(os.path.join(run_path, "report.json"))
+                                except FileNotFoundError:
+                                    pass
+                                reports_info = None
+                                try:
+                                    reports_info = _stat_at(run_path, run_descriptor, "reports")
+                                except FileNotFoundError:
+                                    pass
+                                if reports_info is None or not _is_plain_file(reports_info, directory=True):
+                                    continue
+                                reports_path = os.path.join(run_path, "reports")
+                                with _child_directory(run_path, run_descriptor, "reports") as reports_descriptor:
+                                    reports_source = reports_path if os.name == "nt" else reports_descriptor
+                                    with os.scandir(reports_source) as report_entries:
+                                        for report_entry in report_entries:
+                                            visit_entry()
+                                            if not report_entry.is_dir(follow_symlinks=False):
+                                                continue
+                                            try:
+                                                with _child_directory(reports_path, reports_descriptor, report_entry.name) as report_descriptor:
+                                                    try:
+                                                        report_info = _stat_at(os.path.join(reports_path, report_entry.name), report_descriptor, "report.json")
+                                                    except FileNotFoundError:
+                                                        continue
+                                                    if _is_plain_file(report_info) and report_info.st_nlink == 1:
+                                                        reports.append(os.path.join(reports_path, report_entry.name, "report.json"))
+                                            except (OSError, ValueError):
+                                                continue
+                        except (OSError, ValueError):
+                            continue
+        except (OSError, ValueError):
+            logging.getLogger(__name__).warning("Verification report discovery is unavailable or exceeded its entry limit")
+            return None
         candidates = []
         for path in reports:
             relative = os.path.relpath(path, verify_root).split(os.sep)
