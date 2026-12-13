@@ -50,7 +50,8 @@ def _is_generated_signing_secret(secret: str) -> bool:
         known_weak = {b"0123456789abcdef" * 2, bytes(range(32)), b"abcdefghijklmnopqrstuvwxyzABCDEF"}
         return (
             len(decoded) >= 32
-            and len(set(decoded)) >= 8
+            and len(set(decoded)) >= 12
+            and not re.search(r"(.)\1{5,}", secret)
             and decoded not in known_weak
             and base64.urlsafe_b64encode(decoded).decode("ascii").rstrip("=") == secret
             and not any(word in secret.lower() for word in ("changeme", "change-me", "secret", "password"))

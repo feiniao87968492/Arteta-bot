@@ -216,6 +216,24 @@ Verify 页面将收到的 4xx 拒绝与传输/5xx 的未知提交结果区分，
 
 The mount-table check prevents configured paths on identified remote mounts from monopolizing the sole worker. It is not a guarantee against a local device/kernel stall or an administrator changing mount topology after validation; paths must remain on operator-controlled local storage. Python cannot safely terminate a thread blocked inside a filesystem syscall, so the slot remains occupied until the worker actually exits. Tests cover most-specific mount selection, escaped mount points, path-boundary matching, and rejection inside the worker without touching production paths.
 
+## ac0bf903 review follow-up
+
+JWT signing-key validation applies in `_secret_key`, so all Dashboard routes using
+the shared JWT dependency reject weak keys when configured as public or bound to
+a non-loopback host; local loopback development remains compatible. The
+validation rejects short, low-diversity, repeated-run and known-default values,
+but cannot prove operator-chosen secret entropy. Generate deployment secrets with
+`secrets.token_urlsafe(32)` and keep the configuration restricted.
+
+The synchronous `run_verify_suite` and `check_config` compatibility functions
+now take the same nonblocking single-operation slot as the registered
+worker-backed handlers. This prevents direct callers from running concurrent
+verification or configuration I/O outside the worker bound. Latest-report
+discovery treats a candidate removed by concurrent retention cleanup as stale
+and continues to the next valid report; other storage I/O errors still surface
+as unavailable. The LogsPage unavailable-state regression executes its
+component with a rejected API request and asserts the rendered alert.
+
 ## 62c41d6 review follow-up
 
 JWT signing on a public or non-loopback bind now rejects missing, built-in, or malformed/known-weak signing keys before issuing or verifying tokens. Loopback-only development retains its process-local fallback and accepts its existing test/local secrets. Operators should configure `DASHBOARD_SECRET_KEY` with `secrets.token_urlsafe(32)` for exposed deployments; format checks cannot prove a human-supplied value has cryptographic entropy. This is the application-level guard and does not replace network/proxy controls.

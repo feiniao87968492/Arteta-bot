@@ -984,6 +984,36 @@ def test_registered_verify_handler_offloads_scan_with_bounded_admission(ctx, mon
     asyncio.run(exercise())
 
 
+def test_direct_compatibility_operations_share_bounded_admission(ctx, tmp_path, monkeypatch):
+    import threading
+
+    entered, release = threading.Event(), threading.Event()
+
+    class BlockedService:
+        def start_run(self, *args):
+            entered.set()
+            assert release.wait(5)
+            return "bounded-run"
+
+    monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
+    monkeypatch.setattr(admin, "_get_verify_service", lambda root: BlockedService())
+    monkeypatch.setattr(admin, "REPO_ROOT", str(tmp_path))
+
+    async def exercise():
+        pending = asyncio.create_task(get_tool("run_verify_suite").handler(ctx))
+        try:
+            assert await asyncio.get_running_loop().run_in_executor(None, entered.wait, 3)
+            with pytest.raises(ValueError, match="busy"):
+                admin.run_verify_suite(ctx)
+            with pytest.raises(ValueError, match="busy"):
+                admin.check_config(ctx)
+        finally:
+            release.set()
+        assert "bounded-run" in await pending
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("revocation", ["timeout", "off", "actor", "group"])
 def test_blocked_prune_then_cancel_or_revoke_cannot_spawn(ctx, tmp_path, monkeypatch, revocation):
     import threading

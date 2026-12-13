@@ -556,6 +556,34 @@ def test_latest_report_uses_creation_order_and_skips_incomplete_reports(tmp_path
     assert service.latest_report() == {"number": 2}
 
 
+def test_latest_report_skips_candidate_removed_by_concurrent_pruner(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from dashboard.api.services import verify_service
+
+    service = VerifyService(str(tmp_path))
+    report_paths = []
+    for number, created_at in [(1, 100), (2, 200)]:
+        run_id = "20261213-000000-" + str(number) * 32
+        run = Path(service.runs_root) / run_id
+        run.mkdir(parents=True)
+        (run / "run.json").write_text(json.dumps({"owner": verify_service.RUN_OWNER, "run_id": run_id, "created_at": created_at}), encoding="utf-8")
+        report = run / "report.json"
+        report.write_text(json.dumps({"number": number}), encoding="utf-8")
+        report_paths.append(str(report))
+
+    original_open = verify_service.open_artifact
+
+    @contextmanager
+    def prune_newest(root, path, text=False):
+        if path == report_paths[1]:
+            raise FileNotFoundError(path)
+        with original_open(root, path, text=text) as source:
+            yield source
+
+    monkeypatch.setattr(verify_service, "open_artifact", prune_newest)
+    assert service.latest_report() == {"number": 1}
+
+
 def test_latest_report_read_is_bounded_with_valid_legacy_fallback(tmp_path, monkeypatch):
     from dashboard.api.services import verify_service
 

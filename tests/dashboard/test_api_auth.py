@@ -78,3 +78,18 @@ def test_dashboard_private_route_accepts_token_from_password_login(monkeypatch):
     response = client.get("/api/docs/tree", headers={"Authorization": "Bearer " + login.json()["data"]["token"]})
 
     assert response.status_code == 200
+
+
+def test_public_dashboard_rejects_forged_token_signed_with_guessable_key(monkeypatch):
+    from jose import jwt
+    from dashboard.api.security import ALGORITHM
+
+    weak_key = "guessable-" + "A" * 40
+    monkeypatch.setenv("DASHBOARD_HOST", "0.0.0.0")
+    monkeypatch.setenv("DASHBOARD_PUBLIC", "true")
+    monkeypatch.setenv("DASHBOARD_SECRET_KEY", weak_key)
+    token = jwt.encode({"sub": "admin"}, weak_key, algorithm=ALGORITHM)
+    response = TestClient(create_app()).get("/api/overview", headers={"Authorization": "Bearer " + token})
+
+    assert response.status_code == 503
+    assert "generated with secrets.token_urlsafe(32)" in response.json()["detail"]

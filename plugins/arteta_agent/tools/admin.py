@@ -21,6 +21,25 @@ _OPERATION_SLOT = threading.BoundedSemaphore(1)
 _OPERATION_STATE = threading.local()
 
 
+def _run_direct_operation(ctx, operation, *args):
+    require_developer_tools(ctx)
+    if not _OPERATION_SLOT.acquire(blocking=False):
+        raise ValueError("Developer operation busy; inspect the existing operation before explicitly retrying")
+    previous_gate = getattr(_OPERATION_STATE, "launch_gate", None)
+    launch_gate = VerificationLaunchGate()
+    previous_extra = ctx.extra
+    ctx.extra = dict(previous_extra or {})
+    ctx.extra["_developer_operation_state"] = launch_gate
+    _OPERATION_STATE.launch_gate = launch_gate
+    try:
+        require_developer_tools(ctx)
+        return operation(ctx, *args)
+    finally:
+        _OPERATION_STATE.launch_gate = previous_gate
+        ctx.extra = previous_extra
+        _OPERATION_SLOT.release()
+
+
 async def _offload_operation(ctx, operation, *args):
     require_developer_tools(ctx)
     if not _OPERATION_SLOT.acquire(blocking=False):
@@ -100,7 +119,7 @@ async def read_logs(ctx: ToolContext, name: str = "arteta_bot.log", limit: int =
     return await _offload_operation(ctx, _read_logs, name, limit)
 
 
-def run_verify_suite(ctx: ToolContext, suite: str = "agent_registry", cases=None, online: bool = False, allow_side_effects: bool = False) -> str:
+def _run_verify_suite(ctx: ToolContext, suite: str = "agent_registry", cases=None, online: bool = False, allow_side_effects: bool = False) -> str:
     require_developer_tools(ctx)
     case_list = cases if isinstance(cases, list) else []
     service = _get_verify_service(REPO_ROOT)
@@ -136,10 +155,14 @@ def run_verify_suite(ctx: ToolContext, suite: str = "agent_registry", cases=None
 
 
 async def run_verify_suite_async(ctx: ToolContext, suite: str = "agent_registry", cases=None, online: bool = False, allow_side_effects: bool = False) -> str:
-    return await _offload_operation(ctx, run_verify_suite, suite, cases, online, allow_side_effects)
+    return await _offload_operation(ctx, _run_verify_suite, suite, cases, online, allow_side_effects)
 
 
-def check_config(ctx: ToolContext) -> str:
+def run_verify_suite(ctx: ToolContext, suite: str = "agent_registry", cases=None, online: bool = False, allow_side_effects: bool = False) -> str:
+    return _run_direct_operation(ctx, _run_verify_suite, suite, cases, online, allow_side_effects)
+
+
+def _check_config(ctx: ToolContext) -> str:
     require_developer_tools(ctx)
     env_file = str(_settings().env_file)
     require_local_controlled_path(env_file)
@@ -151,8 +174,11 @@ def check_config(ctx: ToolContext) -> str:
 
 
 async def check_config_async(ctx: ToolContext) -> str:
-    require_developer_tools(ctx)
-    return await _offload_operation(ctx, check_config)
+    return await _offload_operation(ctx, _check_config)
+
+
+def check_config(ctx: ToolContext) -> str:
+    return _run_direct_operation(ctx, _check_config)
 
 
 def update_favor(ctx: ToolContext, user_id: str, favor: int = None, delta: int = None, group_id: str = "", nickname: str = "") -> str:

@@ -719,6 +719,8 @@ class VerifyService:
                 report = json.loads(data.decode("utf-8"))
                 if isinstance(report, dict):
                     return report
+            except FileNotFoundError:
+                continue
             except OSError as exc:
                 raise ArtifactStorageUnavailable("verification report storage unavailable") from exc
             except ValueError:
