@@ -11,6 +11,7 @@ SEARCH_DEFAULT_DAYS = 14
 SEARCH_MAX_DAYS = FOOTBALL_NEWS_RETENTION_DAYS
 DIGEST_BATCH_SIZE = 32
 DIGEST_MAX_PAGES = 8
+DIGEST_MAX_WORK_ROWS = DIGEST_BATCH_SIZE * DIGEST_MAX_PAGES
 MAX_DIGEST_DOCUMENT_CHARS = 24000
 
 
@@ -25,6 +26,7 @@ class StoredFootballNewsItem(object):
         self.fetched_at = int(row.get("fetched_at") or 0)
         self.content_hash = str(row.get("content_hash") or "")
         self.stored_chroma_id = str(row.get("chroma_id") or "")
+        self.stored_row_id = int(row.get("id") or 0)
 
     def with_hash(self):
         return self
@@ -162,6 +164,11 @@ class FootballNewsChromaStore(object):
             for item in items
         ]).encode("utf-8")).hexdigest()
         chroma_id = "football_news_digest_%s_%s" % (int(fetched_at), digest_hash[:12])
+        if items and all(getattr(item, "stored_row_id", 0) > 0 for item in items):
+            buckets = {(item.stored_row_id - 1) // DIGEST_BATCH_SIZE for item in items}
+            if len(buckets) != 1:
+                raise ValueError("digest must use one persisted row bucket")
+            chroma_id = "football_news_digest_%s_bucket_%s" % (int(fetched_at), next(iter(buckets)))
         writer = self.collection.update if self.contains_item(chroma_id) else self.collection.add
         writer(
             documents=[build_digest_document(items, fetched_at)],
@@ -311,19 +318,23 @@ def write_pending_digests(sqlite_store, chroma_store, min_fetched_at=None) -> di
     watermark = sqlite_store.digest_retry_watermark()
     written = 0
     errors = []
-    for page in range(DIGEST_MAX_PAGES):
-        pending = sqlite_store.list_pending_digest_items(limit=DIGEST_BATCH_SIZE, min_fetched_at=min_fetched_at, max_attempted_at=watermark)
+    remaining = DIGEST_MAX_WORK_ROWS
+    while remaining >= DIGEST_BATCH_SIZE + 1:
+        pending = sqlite_store.list_pending_digest_items(limit=1, min_fetched_at=min_fetched_at, max_attempted_at=watermark)
+        remaining -= len(pending)
         if not pending:
             break
-        batches = {(int(row["fetched_at"]), (int(row["id"]) - 1) // DIGEST_BATCH_SIZE): row for row in pending}
-        for (fetched_at, bucket), representative in batches.items():
-            rows = sqlite_store.list_digest_batch(representative["id"], fetched_at, DIGEST_BATCH_SIZE)
-            try:
-                sqlite_store.mark_digest_attempted([int(row["id"]) for row in rows])
-                chroma_store.add_digest([StoredFootballNewsItem(row) for row in rows], fetched_at)
-                sqlite_store.mark_digest_written([str(row["chroma_id"]) for row in rows])
-                written += 1
-            except Exception as exc:
-                if len(errors) < DIGEST_BATCH_SIZE * DIGEST_MAX_PAGES:
-                    errors.append(("%s: %s" % (type(exc).__name__, exc))[:300])
+        representative = pending[0]
+        fetched_at = int(representative["fetched_at"])
+        rows = sqlite_store.list_digest_batch(representative["id"], fetched_at, DIGEST_BATCH_SIZE)
+        remaining -= len(rows)
+        if not rows:
+            break
+        try:
+            sqlite_store.mark_digest_attempted([int(row["id"]) for row in rows])
+            chroma_store.add_digest([StoredFootballNewsItem(row) for row in rows], fetched_at)
+            sqlite_store.mark_digest_written([str(row["chroma_id"]) for row in rows])
+            written += 1
+        except Exception as exc:
+            errors.append(("%s: %s" % (type(exc).__name__, exc))[:300])
     return {"written": written, "failed": len(errors), "errors": errors}

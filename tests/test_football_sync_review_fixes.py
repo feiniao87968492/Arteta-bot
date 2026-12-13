@@ -55,8 +55,8 @@ def test_digest_backlog_is_bounded_and_persisted_fairness_advances_past_bad_larg
 
     service.chroma_store.add_digest = fail_old
     first = write_pending_digests(store, service.chroma_store)
-    assert first["failed"] == DIGEST_MAX_PAGES and first["written"] == 0
-    assert len(requested) == DIGEST_MAX_PAGES
+    assert first["failed"] == DIGEST_MAX_PAGES - 1 and first["written"] == 0
+    assert len(requested) == DIGEST_MAX_PAGES - 1
     restarted = module.FootballNewsSQLiteStore(store.db_path)
     restarted.initialize()
     second = write_pending_digests(restarted, service.chroma_store)
@@ -166,7 +166,9 @@ def test_rebuild_preserves_distinct_legacy_facts_and_only_repairs_bad_ids(tmp_pa
     assert store.insert_item(first, ids[0])
     assert store.insert_item(second, ids[1])
     with sqlite3.connect(store.db_path) as conn:
+        conn.execute("DROP TRIGGER football_news_dedupe_content_update")
         conn.execute("UPDATE football_news_items SET content_hash='same-legacy-hash'")
+    store.initialize()
     before = store.list_recent_items(90, now=NOW)
     service.chroma_store.collection.add(documents=["unrelated"], metadatas=[{"kind": "item", "fetched_at": NOW}], ids=["unrelated-id"])
     result = asyncio.run(service.maintain_index("rebuild"))
@@ -371,6 +373,14 @@ def test_write_through_busy_is_bounded_reported_and_does_not_block_event_loop(tm
     lease = SyncRunLease(service.sqlite_store.db_path)
     assert lease.acquire()
     monkeypatch.setattr(write_through, "WRITE_LEASE_ATTEMPTS", 3)
+    acquire = SyncRunLease.acquire
+    attempts = []
+
+    def tracked_acquire(candidate):
+        attempts.append(candidate.path)
+        return acquire(candidate)
+
+    monkeypatch.setattr(SyncRunLease, "acquire", tracked_acquire)
     ticks = []
 
     async def invoke():
@@ -390,4 +400,5 @@ def test_write_through_busy_is_bounded_reported_and_does_not_block_event_loop(tm
     finally:
         lease.release()
     assert result.rejected == 1 and result.accepted == 0 and result.reason_codes == ["sync_busy"]
+    assert attempts == [lease.path] * 3
     assert ticks == list(range(5)) and service.sqlite_store.count_news_items() == 0

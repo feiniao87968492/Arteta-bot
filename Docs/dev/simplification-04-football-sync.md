@@ -394,3 +394,68 @@ passed
 Python 3.8/Linux 运行证明。真实旧搜索适配器的 SQLite 与 Chroma 两条读取路径
 均验证超过 90 天但尚在 structured 保留期内的事实仍可返回。新 SQLite helper
 显式关闭连接，历史 chroma_id 查找有索引；无用户运行时文件改动。
+
+## 第八轮 1eaeff7 八项复审
+
+本轮先核对 PRIMARY fix-04.md、架构约定以及 GitHub 实际八个未解决线程。
+发散检查覆盖异步维护与取消、共享清理/写入租约、遗留 hash 冲突、摘要扩展后的
+真实工作预算、修复前后摘要身份、SQLite/旧工具新鲜度，以及零预算来源访问。
+权限、别名、数据保留和业务策略边界不新增另一套实现。
+
+- `maintain_index` 在实际 async 边界将 SQLite/Chroma 重试或重建整体放到 executor。
+  线程自己获取并 finally 释放原共享租约；await 使用 shield，取消/超时不会取消
+  已开始的工作或提前释放租约。取消后 async 锁可能释放，但其它同步/维护/写入
+  仍受同一个文件租约拒绝，不会与尚未完成的线程并发修改。线程异常被观察，
+  不声称取消能强停 Chroma。真实线程事件测试覆盖 retry/rebuild、取消/超时、
+  心跳推进、竞争租约失败、最终实际向量写入及完成后重新获取。
+- 静态 UPDATE trigger 拒绝将 hash 改为其它行已拥有的值，排除自身。原值未变的
+  更新仍允许，保留遗留冲突行的字段修复/重建能力；迁移不会删除或合并遗留事实。
+  测试先按旧库条件构造冲突再重复迁移，同时验证冲突写入被拒绝、原数据保留。
+- 摘要每次显式预算为 **256 个实际加载行**，同时计算 pending 候选和展开的
+  ready bucket 行，每个向量写入必须消耗至少一个候选和实际内容。剩余不足一个
+  完整 bucket 的最大 33 行时停止，避免截断 bucket 产生残缺快照。密集情况下
+  每次最多处理七个完整 32 行摘要；稀疏 bucket 可在同一总预算内推进更多摘要。
+  原每次最多八页候选的表述由此替代。持久化尝试水位继续提供跨次公平性，新增
+  单列水位索引，使 MAX 查询不扫描全部历史。测试仪表记录实际返回行数和向量
+  写入次数，覆盖 320 个稀疏 bucket 与密集 bucket，并保留 400 条坏批次后的
+  新批次真正前进测试。SQLite 原文和单摘要 24000 字符展示上限不变。
+- 持久化行的摘要 ID 由 fetched_at 与固定 SQLite 行号 bucket 决定，不再取决于
+  当前 ready 成员的 hash。部分成功后的 retry 会 update 同一快照；rebuild 从
+  SQLite 覆写同一 ID。无 SQLite 行号的旧公开 add_digest 调用仍使用旧 hash ID；
+  已存在的旧格式摘要和无关向量不做猜测式删除，继续原保留期清理。不能从旧
+  摘要的截断文本可靠反推行归属，因此不承诺迁移时删除所有未知历史部分摘要；
+  新路径在修复前后不再新增不同 ID 的部分/完整重复快照。
+- fresh 结果仅返回 max_age 窗口内的匹配项，过期状态也不参与当前冲突判断；
+  完全没有窗内项时保留 stale/conflict 与 requires_web_refresh。旧工具实际
+  `_search_football_news` 在非 fresh 的 SQLite 结果前明确标注状态和需要联网
+  核实，保留资料不会被当成最新消息。Chroma 仍用原时间范围过滤，不放宽新鲜度。
+- request 或 service 的零/负候选预算均为经过审计的空操作：不访问来源、不
+  初始化向量、不摄入或清理数据。正预算同时限制不遵守 request limit 的来源
+  返回值；全局上限仍生效。busy 测试直接记录真实 acquire 尝试，必须恰好三次，
+  删除重试循环会使测试失败。
+
+共享变更仅为 `plugins/arteta_tools.py` 的非 fresh 状态展示，Task05 合并旧搜索
+适配器时须保留该标注与 structured 保留期。本轮不改注册、权限、报告订阅、
+renderer、主工作区分支或运行时数据。依然要求排空旧 worker 后切换，新租约
+不能约束旧进程。仅临时 SQLite、fake Chroma/来源和本机线程/子进程验证；
+无真实来源访问、QQ 发送、生产部署或合并。最终测试和 head 评审状态写入
+PRIMARY result-04.json；当前 head 的安全检查成功不等于实际代码评审批准。
+
+本轮最终证据：
+
+```text
+python -m pytest tests -q -k "football_intelligence or football_sync_service or football_sync_recovery or football_sync_review_fixes or football_sync_current_review or arteta_football_news" --tb=short
+204 passed in 32.70s
+
+python -m pytest tests/test_arteta_tools.py tests/test_arteta_agent_registry.py tests/test_arteta_help.py tests/test_football_sync_current_review.py::test_nonpositive_candidate_cap_does_not_fetch_ingest_or_initialize_vectors -q --tb=short
+209 passed in 4.12s
+
+python artifacts/task04-python38-review.py
+Python 3.8 grammar/annotation checks: 52 files PASS
+```
+
+保留全部原187足球用例并新增17项；第二个选择保留原205项并重跑四个更强的
+实际 constructor 零/负预算用例。聚焦35项也通过；没有失败用例被隐藏。
+最后补测三个正预算/超量来源/无类型旧 request 适配用例，完整204项再次通过。
+本轮 fetch 的 origin/main 仍为 db89601404f40913ddea1d81ce61cf3f4e285752，
+已在本分支历史中，不需要 rebase。工作区及完整 PR 空白检查通过。

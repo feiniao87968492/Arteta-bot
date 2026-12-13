@@ -51,6 +51,10 @@ def query_current_football_knowledge(
         candidates = qualified
     candidates.sort(key=lambda item: int(item.last_verified_at or item.fetched_at or item.published_at or 0), reverse=True)
     newest = int(candidates[0].last_verified_at or candidates[0].fetched_at or candidates[0].published_at or 0)
+    fresh_candidates = [item for item in candidates if max_age <= 0 or
+                        int(item.last_verified_at or item.fetched_at or item.published_at or 0) >= current - max_age]
+    if fresh_candidates:
+        candidates = fresh_candidates
     if _has_conflict(candidates):
         return FootballKnowledgeResult(
             status="conflict",

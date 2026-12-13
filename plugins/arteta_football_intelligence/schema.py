@@ -169,6 +169,7 @@ def _create_indexes(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_football_news_digest_retry "
         "ON football_news_items(digest_status, index_status, digest_attempted_at, fetched_at, id)"
     )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_football_news_digest_watermark ON football_news_items(digest_attempted_at)")
     indexes = conn.execute("PRAGMA index_list(football_news_items)").fetchall()
     if any(row[1] == "idx_football_news_content_hash" and row[2] for row in indexes):
         conn.execute("DROP INDEX idx_football_news_content_hash")
@@ -176,6 +177,12 @@ def _create_indexes(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE TRIGGER IF NOT EXISTS football_news_dedupe_content BEFORE INSERT ON football_news_items "
         "WHEN EXISTS (SELECT 1 FROM football_news_items WHERE content_hash = NEW.content_hash) "
+        "BEGIN SELECT RAISE(ABORT, 'duplicate football content hash'); END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS football_news_dedupe_content_update BEFORE UPDATE OF content_hash ON football_news_items "
+        "WHEN NEW.content_hash IS NOT OLD.content_hash AND EXISTS "
+        "(SELECT 1 FROM football_news_items WHERE content_hash = NEW.content_hash AND id != OLD.id) "
         "BEGIN SELECT RAISE(ABORT, 'duplicate football content hash'); END"
     )
     conn.execute(

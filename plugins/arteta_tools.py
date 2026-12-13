@@ -472,7 +472,7 @@ async def _search_football_news(query: str, category=None, days: int = 14) -> st
             ),
         )
         if result.items:
-            lines = []
+            lines = [] if result.status == "fresh" else ["[足球情报状态：%s；以下为保留资料，不能视为最新消息，需要联网核实。]" % result.status]
             for item in result.items:
                 date_text = datetime.fromtimestamp(int(item.fetched_at or item.published_at or 0)).strftime("%Y-%m-%d")
                 lines.append("• [%s] %s｜%s｜%s｜%s" % (

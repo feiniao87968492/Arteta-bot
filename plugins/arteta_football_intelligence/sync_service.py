@@ -45,7 +45,7 @@ class FootballSyncService(object):
             self.sqlite_store.retention_days = int(retention_days)
             self.chroma_store.retention_days = int(retention_days)
         self.write_digest = write_digest
-        self.max_candidates = max(1, int(max_candidates))
+        self.max_candidates = max(0, int(max_candidates))
         self._lock = asyncio.Lock()
 
     async def maintain_index(self, action):
@@ -54,29 +54,34 @@ class FootballSyncService(object):
         if self._lock.locked():
             return None
         async with self._lock:
-            lease = SyncRunLease(self.sqlite_store.db_path)
-            if not lease.acquire():
+            worker = asyncio.get_running_loop().run_in_executor(None, self._maintain_index, action)
+            worker.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+            return await asyncio.shield(worker)
+
+    def _maintain_index(self, action):
+        lease = SyncRunLease(self.sqlite_store.db_path)
+        if not lease.acquire():
+            return None
+        try:
+            self.sqlite_store.recover_interrupted_sync_runs()
+            if self.sqlite_store.has_unknown_running_sync_runs():
                 return None
-            try:
-                self.sqlite_store.recover_interrupted_sync_runs()
-                if self.sqlite_store.has_unknown_running_sync_runs():
-                    return None
-                self._initialize_index()
-                self.sqlite_store.ensure_repair_identities()
-                if self.retention_days is not None:
-                    self._cleanup_expired(int(time.time()))
-                if action == "retry":
-                    result = repair_pending_indexes(self.sqlite_store, self.chroma_store)
-                    cutoff = int(time.time()) - int(self.retention_days) * 86400 if self.retention_days is not None else None
-                    digests = write_pending_digests(self.sqlite_store, self.chroma_store, min_fetched_at=cutoff)
-                    result["failed"] += digests["failed"]
-                    return result
-                return rebuild_index_from_sqlite(
-                    self.sqlite_store, self.chroma_store,
-                    days=self.retention_days if self.retention_days is not None else 3650,
-                )
-            finally:
-                lease.release()
+            self._initialize_index()
+            self.sqlite_store.ensure_repair_identities()
+            if self.retention_days is not None:
+                self._cleanup_expired(int(time.time()))
+            if action == "retry":
+                result = repair_pending_indexes(self.sqlite_store, self.chroma_store)
+                cutoff = int(time.time()) - int(self.retention_days) * 86400 if self.retention_days is not None else None
+                digests = write_pending_digests(self.sqlite_store, self.chroma_store, min_fetched_at=cutoff)
+                result["failed"] += digests["failed"]
+                return result
+            return rebuild_index_from_sqlite(
+                self.sqlite_store, self.chroma_store,
+                days=self.retention_days if self.retention_days is not None else 3650,
+            )
+        finally:
+            lease.release()
 
     async def run_sync(self, job_type="manual", requests=None, now=None) -> SyncResult:
         started_at = int(time.time() if now is None else now)
@@ -110,7 +115,9 @@ class FootballSyncService(object):
             result = SyncResult(run=run)
             try:
                 source_requests = list(requests) if requests is not None else [None]
-                if not source_requests:
+                source_requests = [request for request in source_requests
+                                   if request is None or int(getattr(request, "max_candidates", self.max_candidates)) > 0]
+                if not source_requests or self.max_candidates == 0:
                     run.status = "success"
                     return result
                 self._initialize_index()
@@ -136,10 +143,11 @@ class FootballSyncService(object):
                             if request is not None and hasattr(request, "max_candidates"):
                                 bounded_request = copy.copy(request)
                                 bounded_request.max_candidates = min(
-                                    max(1, int(request.max_candidates or remaining)), remaining,
+                                    int(request.max_candidates), remaining,
                                 )
                             discovered = await self.discover(source, bounded_request, started_at)
-                            items.extend(list(discovered or [])[:remaining])
+                            request_limit = int(getattr(bounded_request, "max_candidates", remaining))
+                            items.extend(list(discovered or [])[:min(remaining, request_limit)])
                             result.sources_succeeded += 1
                         except Exception as exc:
                             run.failed_source_count += 1
