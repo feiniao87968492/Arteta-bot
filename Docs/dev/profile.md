@@ -221,7 +221,7 @@ CREATE TABLE IF NOT EXISTS profile_updates (
 - 有界规则只识别姓名、年龄、职业/教育/所在地、兴趣和支持球队等明确句型，并与现有档案比对、摘要去重。
 - 用户可用 `更新档案` / `刷新我的档案` 明确更新本人画像。Agent 写工具依然需要 `confirm_write`，普通用户只能更新本人当前群档案。
 - 默认自动尝试冷却 600 秒，明确请求冷却 60 秒。失败会记录最近尝试以抑制连续调用，但不修改成功时间；冷却后可以重试。
-- 统一 Behavior Policy：`reply.profile_refresh.interval_seconds` 默认 86400、允许 3600–2592000；`reply.profile_refresh.cooldown_seconds` 默认 600、允许 60–86400。只接受整数，不增加孤立开关。
+- 统一 Behavior Policy：`reply.profile_refresh.interval_seconds` 默认 86400、允许 3600–2592000；`reply.profile_refresh.cooldown_seconds` 默认 600、允许 60–86400。只接受整数，不增加孤立开关；这两个影响全群成本的设置仅管理员可修改。
 - 分析上下文限制为最多 20 条、单条 1000 字符、总计 12000 字符；LLM 输出最多 600 tokens，只合并已知字段，成功时间由本地程序设置。
 - SQLite 短 lease 避免并发刷新；条件更新避免覆盖并发写入的新档案。模型、JSON 或事务失败不会标记成功。
 

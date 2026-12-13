@@ -20,6 +20,8 @@
 - `更新档案` and `刷新我的档案` are explicit self-service aliases. The Agent
   write tool remains confirmation-gated and ordinary users may only update
   their own profile in the current group.
+- Only admins may change the group-wide refresh interval or attempt cooldown,
+  since both affect provider costs for every group member.
 
 ## Policy
 

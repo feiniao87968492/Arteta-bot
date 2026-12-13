@@ -213,6 +213,7 @@ def install_chat_import_stubs(memory_module, config_values=None):
 
     behavior_policy_mod = types.ModuleType("plugins.arteta_agent.behavior_policy")
     behavior_policy_mod.format_group_policies = lambda group_id: ""
+    behavior_policy_mod.get_group_policy = lambda group_id, key: {}
     remember("plugins.arteta_agent.behavior_policy", behavior_policy_mod)
 
     return previous
@@ -408,47 +409,23 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
         try:
             captured_payload = {}
 
-            class FakeCursor:
-                def __init__(self, rows=None, row=None):
-                    self.rows = rows or []
-                    self.row = row
-
-                async def __aenter__(self):
-                    return self
-
-                async def __aexit__(self, exc_type, exc, tb):
-                    return False
-
-                async def fetchone(self):
-                    return self.row
-
-                async def fetchall(self):
-                    return self.rows
-
-            class FakeDb:
-                async def __aenter__(self):
-                    return self
-
-                async def __aexit__(self, exc_type, exc, tb):
-                    return False
-
-                def execute(self, sql, params=()):
-                    if "SELECT profile_json" in sql:
-                        return FakeCursor(row=('{}',))
-                    if "SELECT COUNT" in sql:
-                        return FakeCursor(row=(3,))
-                    if "SELECT message, timestamp" in sql:
-                        return FakeCursor(rows=[("最近阿森纳怎么样", 1700000000)])
-                    return FakeCursor()
-
-                async def commit(self):
-                    return None
-
             class FakeResponse:
                 status_code = 200
 
                 def json(self):
                     return {"choices": [{"message": {"content": '{"personality":"test"}'}}]}
+
+            class FakeProfileRefreshService:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                async def refresh(self, user_id, group_id, generate, explicit=False):
+                    result = await generate({
+                        "rows": [("最近阿森纳怎么样", 1700000000)],
+                        "raw_profile": "{}",
+                        "message_count": 3,
+                    })
+                    return bool(explicit and result)
 
             class FakeClient:
                 def __init__(self, timeout=None):
@@ -464,13 +441,30 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
                     captured_payload.update(kwargs.get("json") or {})
                     return FakeResponse()
 
-            arteta_chat.aiosqlite.connect = lambda *args, **kwargs: FakeDb()
+            arteta_chat.ProfileRefreshService = FakeProfileRefreshService
+            arteta_chat.resolve_profile_refresh_policy = lambda group_id: None
             arteta_chat.httpx.AsyncClient = FakeClient
 
-            asyncio.run(arteta_chat.update_user_profile("u1", "g1", "球员", "一线队", 100))
+            self.assertTrue(asyncio.run(arteta_chat.update_user_profile(
+                "u1", "g1", "球员", "一线队", 100, explicit=True,
+            )))
 
             self.assertLessEqual(captured_payload["max_tokens"], 600)
             self.assertEqual("json_object", captured_payload["response_format"]["type"])
+        finally:
+            restore_modules(previous)
+
+    def test_profile_policy_store_failure_falls_back_to_defaults(self):
+        arteta_chat, previous = load_arteta_chat_module()
+        try:
+            def fail_policy_lookup(group_id):
+                raise RuntimeError("policy store unavailable")
+
+            arteta_chat.resolve_profile_refresh_policy = fail_policy_lookup
+            service = arteta_chat._get_profile_refresh_service("g1")
+
+            self.assertEqual(86400, service.policy.interval_seconds)
+            self.assertEqual(600, service.policy.cooldown_seconds)
         finally:
             restore_modules(previous)
 

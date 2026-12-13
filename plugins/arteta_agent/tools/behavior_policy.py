@@ -16,6 +16,9 @@ def update_behavior_policy(
     reason: str = "",
     mode: str = "soft",
 ) -> str:
+    normalized_key = str(key or "").strip()
+    if normalized_key in behavior_policy.PROFILE_REFRESH_POLICY_KEYS and not ctx.is_admin:
+        return "修改档案刷新频率仅限管理员。"
     parsed_value = behavior_policy.parse_policy_value(value=value, value_json=value_json)
     item = behavior_policy.set_group_policy(
         ctx.group_id,

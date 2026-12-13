@@ -82,6 +82,8 @@ from plugins.arteta_agent.ui_preferences import apply_text_preferences
 from plugins.arteta_agent.behavior_policy import format_group_policies
 from plugins.arteta_agent.profile_refresh import (
     ProfileRefreshService,
+    ProfileRefreshPolicy,
+    has_displayable_profile,
     resolve_profile_refresh_policy,
 )
 try:
@@ -1067,7 +1069,12 @@ def find_recent_messages_by_alias(group_id: str, query_text: str, limit: int = 3
 
 
 def _get_profile_refresh_service(group_id: str):
-    return ProfileRefreshService(DB_PATH, policy=resolve_profile_refresh_policy(group_id))
+    try:
+        policy = resolve_profile_refresh_policy(group_id)
+    except Exception as exc:
+        logger.warning("[Profile] policy lookup failed; using validated defaults: %s", type(exc).__name__)
+        policy = ProfileRefreshPolicy()
+    return ProfileRefreshService(DB_PATH, policy=policy)
 
 
 async def should_update_profile(user_id: str, group_id: str, message_count: int = 0) -> bool:
@@ -1142,7 +1149,7 @@ async def get_profile_section(user_id: str, group_id: str) -> str:
 
     profile = json.loads(row[0])
 
-    if not profile.get("personality"):
+    if not has_displayable_profile(profile):
         return ""
 
     # 处理外号列表
@@ -2509,7 +2516,7 @@ async def handle_profile(bot: Bot, event: MessageEvent):
     # 人格画像信息
     personality_section = ""
     pp = profile.get("personality_profile", {})
-    if pp.get("personality"):
+    if has_displayable_profile(pp):
         # 处理外号列表
         nicknames = pp.get('nicknames', [])
         nicknames_str = "、".join(nicknames) if nicknames else "暂无"

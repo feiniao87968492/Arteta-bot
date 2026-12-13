@@ -8,6 +8,7 @@ import pytest
 from plugins.arteta_agent.profile_refresh import (
     ProfileRefreshPolicy,
     ProfileRefreshService,
+    has_displayable_profile,
     merge_profile,
     meaningful_fact_hashes,
     resolve_profile_refresh_policy,
@@ -20,7 +21,8 @@ NOW = 1800000000
 def make_db(path, profile=None, messages=None):
     connection = sqlite3.connect(str(path))
     connection.execute(
-        "CREATE TABLE players (user_id TEXT, group_id TEXT, nickname TEXT, profile_json TEXT, "
+        "CREATE TABLE players (user_id TEXT, group_id TEXT, nickname TEXT, level TEXT DEFAULT '青训生', "
+        "favorability INTEGER DEFAULT 0, last_seen INTEGER, profile_json TEXT DEFAULT '{}', "
         "PRIMARY KEY (user_id, group_id))"
     )
     connection.execute(
@@ -31,7 +33,7 @@ def make_db(path, profile=None, messages=None):
         "new_profile TEXT, trigger_message TEXT, timestamp INTEGER)"
     )
     connection.execute(
-        "INSERT INTO players VALUES (?, ?, ?, ?)",
+        "INSERT INTO players (user_id, group_id, nickname, profile_json) VALUES (?, ?, ?, ?)",
         ("u1", "g1", "球员", json.dumps(profile or {}, ensure_ascii=False)),
     )
     for index, message in enumerate(messages or [], 1):
@@ -51,7 +53,7 @@ def service(path, clock=None, policy=None):
 
 def test_chatter_and_message_volume_do_not_trigger_profile_refresh(tmp_path):
     db_path = tmp_path / "profiles.db"
-    make_db(db_path, {"personality": "开朗"}, ["哈哈", "今晚比赛真精彩", "收到", "加油" * 200])
+    make_db(db_path, {"personality": "开朗"}, ["哈哈", "今晚比赛真精彩", "收到", "加油", "又赢了" * 200])
     policy = ProfileRefreshPolicy(interval_seconds=86400, cooldown_seconds=600)
     assert not asyncio.run(service(db_path, policy=policy).eligible("u1", "g1"))
 
@@ -119,6 +121,26 @@ def test_meaningful_fact_refresh_records_success_and_deduplicates_fact(tmp_path)
     assert asyncio.run(profile_service.refresh("u1", "g1", generate))
     assert not asyncio.run(profile_service.eligible("u1", "g1"))
     assert len(calls) == 1
+    connection = sqlite3.connect(str(db_path))
+    stored_hashes = json.loads(connection.execute(
+        "SELECT fact_hashes_json FROM profile_refresh_state"
+    ).fetchone()[0])
+    assert stored_hashes == meaningful_fact_hashes(["我叫张三"], {"personality": "谨慎"}, ProfileRefreshPolicy())
+    connection.close()
+
+
+def test_unincorporated_fact_remains_eligible_after_cooldown(tmp_path):
+    db_path = tmp_path / "profiles.db"
+    make_db(db_path, {"personality": "谨慎"}, ["我平时喜欢摄影"])
+    current = [NOW]
+    profile_service = service(db_path, clock=lambda: current[0])
+
+    async def omit_fact(snapshot):
+        return {"real_name": "张三"}
+
+    assert asyncio.run(profile_service.refresh("u1", "g1", omit_fact))
+    current[0] += 601
+    assert asyncio.run(profile_service.eligible("u1", "g1"))
 
 
 def test_explicit_refresh_bypasses_daily_interval_but_respects_short_cooldown(tmp_path):
@@ -179,13 +201,19 @@ def test_invalid_or_empty_model_profile_does_not_mark_success(tmp_path):
 
 def test_profile_prompt_context_is_bounded(tmp_path):
     db_path = tmp_path / "profiles.db"
-    make_db(db_path, {"personality": "开朗"}, ["闲聊内容" * 1000 for _ in range(50)])
+    make_db(db_path, {"personality": "开朗", "last_profile_update": NOW - 90000}, ["闲聊内容" * 1000 for _ in range(50)])
     policy = ProfileRefreshPolicy(max_messages=5, max_message_chars=20, max_context_chars=70)
     snapshot_service = service(db_path, policy=policy)
-    assert not asyncio.run(snapshot_service.eligible("u1", "g1"))
-    connection = sqlite3.connect(str(db_path))
-    assert connection.execute("SELECT COUNT(*) FROM profile_refresh_state").fetchone()[0] == 1
-    connection.close()
+    snapshots = []
+
+    async def generate(snapshot):
+        snapshots.append(snapshot)
+        return {"interests": "测试"}
+
+    assert asyncio.run(snapshot_service.refresh("u1", "g1", generate))
+    assert len(snapshots[0]["rows"]) <= 5
+    assert all(len(message) <= 20 for message, _ in snapshots[0]["rows"])
+    assert sum(len(message) for message, _ in snapshots[0]["rows"]) <= 70
 
 
 def test_profile_refresh_policy_uses_common_policy_keys_and_rejects_bad_values(monkeypatch):
@@ -223,6 +251,32 @@ def test_profile_refresh_policy_updates_use_shared_persisted_policy_store(tmp_pa
     assert stored["groups"]["g1"]["policies"]["reply.profile_refresh.interval_seconds"]["value"] == 172800
 
 
+def test_refresh_policy_changes_require_admin(monkeypatch):
+    from plugins.arteta_agent.tools import behavior_policy as policy_tools
+    from plugins.arteta_agent.context import ToolContext
+
+    calls = []
+    monkeypatch.setattr(
+        policy_tools.behavior_policy,
+        "set_group_policy",
+        lambda *args, **kwargs: calls.append((args, kwargs)) or {"key": args[1], "value": args[2]},
+    )
+    member = ToolContext(bot=None, event=None, user_id="u1", group_id="g1", is_admin=False, extra={})
+    assert "仅限管理员" in policy_tools.update_behavior_policy(
+        member, "reply.profile_refresh.interval_seconds", value="3600",
+    )
+    assert "仅限管理员" in policy_tools.update_behavior_policy(
+        member, "reply.profile_refresh.cooldown_seconds", value="60",
+    )
+    assert not calls
+
+    admin = ToolContext(bot=None, event=None, user_id="admin", group_id="g1", is_admin=True, extra={})
+    assert "已更新" in policy_tools.update_behavior_policy(
+        admin, "reply.profile_refresh.interval_seconds", value="86400",
+    )
+    assert len(calls) == 1
+
+
 def test_profile_refresh_merges_only_known_fields_and_limits_values():
     current = {"real_name": "张三", "personality": "热情", "last_profile_update": 10}
     updated = merge_profile(
@@ -234,12 +288,62 @@ def test_profile_refresh_merges_only_known_fields_and_limits_values():
     assert updated["real_name"] == "张三"
     assert updated["personality"] == "热情"
     assert len(updated["interests"]) == 2000
-    assert len(updated["nicknames"]) == 32
+    assert len(updated["nicknames"]) <= 32
+    assert "阿森纳球迷" in updated["nicknames"]
     assert updated["last_profile_update"] == NOW
     assert updated["message_count_at_update"] == 25
     assert "admin" not in updated
+    assert merge_profile({"nicknames": ["旧别名", "重复"]}, {"nicknames": ["新别名", "重复"]}, NOW, 25)["nicknames"] == ["旧别名", "重复", "新别名"]
     with pytest.raises(ValueError):
         merge_profile(current, {"admin": True}, NOW, 25)
+
+
+def test_profile_content_is_displayable_without_personality_field():
+    assert has_displayable_profile({"real_name": "张三"})
+    assert not has_displayable_profile({"personality": "", "real_name": ""})
+
+
+def test_explicit_refresh_can_create_missing_player_but_requires_saved_messages(tmp_path):
+    db_path = tmp_path / "profiles.db"
+    make_db(db_path)
+    connection = sqlite3.connect(str(db_path))
+    connection.execute("DELETE FROM players")
+    connection.execute(
+        "INSERT INTO messages (user_id, group_id, message, timestamp) VALUES (?, ?, ?, ?)",
+        ("u1", "g1", "我喜欢摄影", NOW),
+    )
+    connection.commit()
+    connection.close()
+    calls = []
+
+    async def generate(snapshot):
+        calls.append(snapshot)
+        return {"interests": "摄影"}
+
+    assert asyncio.run(service(db_path).refresh("u1", "g1", generate, explicit=True))
+    assert sqlite3.connect(str(db_path)).execute("SELECT nickname FROM players").fetchone()[0] == "u1"
+
+    no_history_path = tmp_path / "empty.db"
+    make_db(no_history_path)
+    connection = sqlite3.connect(str(no_history_path))
+    connection.execute("DELETE FROM messages")
+    connection.commit()
+    connection.close()
+    assert not asyncio.run(service(no_history_path).refresh("u1", "g1", generate, explicit=True))
+    assert len(calls) == 1
+
+
+def test_refresh_database_setup_failure_returns_false(monkeypatch, tmp_path):
+    from plugins.arteta_agent import profile_refresh
+
+    def fail_connect(*args, **kwargs):
+        raise sqlite3.OperationalError("database unavailable")
+
+    monkeypatch.setattr(profile_refresh.aiosqlite, "connect", fail_connect)
+    async def generate(snapshot):
+        raise AssertionError("provider should not run")
+
+    assert not asyncio.run(service(tmp_path / "missing.db").refresh("u1", "g1", generate))
 
 
 def test_profile_tool_cannot_update_another_users_profile(monkeypatch):
