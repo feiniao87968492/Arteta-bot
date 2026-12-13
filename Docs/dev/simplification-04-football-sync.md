@@ -239,6 +239,10 @@ retention_days 及候选/抓取限额未修改，本轮常量是原门户/搜索
 
 第五轮本地验证：
 
+推送后的 security scanner 对 trigger 名称/操作的代码常量拼接提出 SQL 注入告警；
+这些值不含外部输入，仍将两条 DDL 改成完整固定 SQL，消除拼接与审查歧义。
+INSERT/UPDATE 验证及迁移行为保持相同，并在最终提交前重新执行足球回归。
+
 ```text
 python -m pytest tests/test_football_sync_service.py tests/test_arteta_football_news.py tests/test_football_intelligence_orchestrator.py tests/test_football_intelligence_storage.py tests/test_football_intelligence_ingestion.py tests/test_football_intelligence_sources.py tests/test_football_intelligence_schema.py tests/test_football_intelligence_query.py tests/test_arteta_help.py -q --tb=short
 122 passed in 14.65s

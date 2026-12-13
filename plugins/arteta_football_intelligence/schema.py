@@ -142,13 +142,16 @@ def _ensure_digest_status(conn: sqlite3.Connection) -> None:
         "UPDATE football_news_items SET digest_status = 'pending' "
         "WHERE digest_status IS NULL OR digest_status NOT IN ('pending', 'written')"
     )
-    for operation in ("INSERT", "UPDATE OF digest_status"):
-        trigger_name = "football_news_digest_status_" + operation.split()[0].lower()
-        conn.execute(
-            "CREATE TRIGGER IF NOT EXISTS %s BEFORE %s ON football_news_items "
-            "WHEN NEW.digest_status IS NULL OR NEW.digest_status NOT IN ('pending', 'written') "
-            "BEGIN SELECT RAISE(ABORT, 'invalid football digest status'); END" % (trigger_name, operation)
-        )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS football_news_digest_status_insert BEFORE INSERT ON football_news_items "
+        "WHEN NEW.digest_status IS NULL OR NEW.digest_status NOT IN ('pending', 'written') "
+        "BEGIN SELECT RAISE(ABORT, 'invalid football digest status'); END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS football_news_digest_status_update BEFORE UPDATE OF digest_status ON football_news_items "
+        "WHEN NEW.digest_status IS NULL OR NEW.digest_status NOT IN ('pending', 'written') "
+        "BEGIN SELECT RAISE(ABORT, 'invalid football digest status'); END"
+    )
 
 
 def _create_indexes(conn: sqlite3.Connection) -> None:
