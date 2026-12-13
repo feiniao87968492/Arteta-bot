@@ -17,7 +17,7 @@ from nonebot_plugin_apscheduler import scheduler
 
 from plugins.arteta_football_intelligence.storage import FootballNewsSQLiteStore as BaseFootballNewsSQLiteStore
 from plugins.arteta_football_intelligence.storage import build_content_hash, normalize_title
-from plugins.arteta_football_intelligence.config import FOOTBALL_NEWS_RETENTION_DAYS, storage_paths
+from plugins.arteta_football_intelligence.config import FOOTBALL_NEWS_RETENTION_DAYS, load_settings, storage_paths
 from plugins.arteta_football_intelligence.vector_index import (
     FootballNewsChromaStore as BaseFootballNewsChromaStore,
 )
@@ -372,6 +372,7 @@ def build_sync_service(sources, sqlite_store, chroma_store, fetcher=fetch_source
         sqlite_store, chroma_store, sources, discover,
         select_items=lambda items: apply_category_quotas(items, CATEGORY_QUOTAS),
         retention_days=RETENTION_DAYS, write_digest=True,
+        max_candidates=load_settings().max_candidates,
     )
 
 

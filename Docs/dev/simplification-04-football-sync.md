@@ -900,3 +900,14 @@ Discovery-pair cursor advancement now occurs only after the collected items have
 Regression tests cover interrupted ingestion and retry, repair of a current-version schema missing columns/indexes, digest-status repair after a missing trigger, small Chroma collections, and uppercase legacy league categories.
 
 Verification for this follow-up: football selection **346 passed in 36.90s**; related tools, registry, help and freshness tests **225 passed in 3.98s**; 9 changed Python files passed Python 3.8 grammar parsing on host Python 3.10; `git diff --check` passed. No native Python 3.8 runtime, live Chroma, provider, QQ, or deployment verification was performed.
+
+### Bounded recovery follow-up
+
+- File leases use the normalized real database path, so symlink aliases of the same SQLite database share one lock file.
+- The legacy portal service applies `ARTETA_FOOTBALL_SYNC_MAX_CANDIDATES` through the existing shared settings loader; the service-level global cap remains the final bound.
+- Malformed digest bucket metadata is treated as unknown and follows the conservative cleanup/requeue path instead of aborting cleanup.
+- Digest retry persists its last processed SQLite row ID in the existing cursor table. Each bounded pass continues after that row and wraps when needed, preventing a long old backlog from indefinitely starving later facts; attempt marks and cursor advancement are committed together.
+
+Focused regressions cover symlink-lock contention, configured portal candidate limits, malformed digest metadata, and a multi-pass old-backlog/new-row fairness case. No separate lease or cursor store was introduced.
+
+Validation for this round: football-related selection **350 passed in 36.91s**; related tools, registry, help and freshness tests **225 passed in 4.53s**; 7 changed Python files passed Python 3.8 grammar parsing on host Python 3.10; `git diff --check` passed. Native Python 3.8 runtime and production backends were not exercised.

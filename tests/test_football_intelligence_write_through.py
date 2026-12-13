@@ -2,6 +2,7 @@ import asyncio
 import inspect
 import json
 import logging
+import os
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -125,6 +126,26 @@ def test_cancelled_write_through_observes_worker_outcome_and_keeps_lease(tmp_pat
     assert "private-test-secret" not in caplog.text and secret not in caplog.text
     assert store.count_news_items() == (0 if fails else 1)
     assert loop_errors == []
+
+
+def test_sync_lease_uses_same_lock_for_symlinked_database_paths(tmp_path):
+    from plugins.arteta_football_intelligence.run_lease import SyncRunLease
+
+    target = tmp_path / "canonical.db"
+    target.touch()
+    alias = tmp_path / "alias.db"
+    try:
+        os.symlink(str(target), str(alias))
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip("symlink creation is unavailable: %s" % type(exc).__name__)
+    canonical_lease = SyncRunLease(str(target))
+    alias_lease = SyncRunLease(str(alias))
+    assert canonical_lease.path == alias_lease.path
+    assert canonical_lease.acquire()
+    try:
+        assert not alias_lease.acquire()
+    finally:
+        canonical_lease.release()
 
 
 def test_write_through_ingests_structured_football_web_source(tmp_path):

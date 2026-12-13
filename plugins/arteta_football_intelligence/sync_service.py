@@ -319,8 +319,17 @@ class FootballSyncService(object):
                     continue
                 digest_id = str(record.get("id") or "")
                 fetched_at = int(metadata.get("fetched_at") or 0)
-                bucket = metadata.get("digest_bucket")
-                if bucket is None or int(bucket) < 0:
+                raw_bucket = metadata.get("digest_bucket")
+                invalid_bucket = False
+                try:
+                    bucket = int(raw_bucket) if raw_bucket is not None else None
+                    if bucket is not None and bucket < 0:
+                        bucket = None
+                        invalid_bucket = True
+                except (TypeError, ValueError, OverflowError):
+                    bucket = None
+                    invalid_bucket = raw_bucket is not None
+                if bucket is None and not invalid_bucket:
                     match = re.fullmatch(r"football_news_digest_\d+_bucket_(\d+)", digest_id)
                     bucket = int(match.group(1)) if match else None
                 if bucket is None:

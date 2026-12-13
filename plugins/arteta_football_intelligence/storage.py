@@ -223,12 +223,32 @@ class FootballNewsSQLiteStore(object):
         finally:
             conn.close()
 
-    def list_pending_digest_items(self, limit: Optional[int] = 100, min_fetched_at: Optional[int] = None, max_attempted_at: Optional[int] = None) -> List[Dict[str, object]]:
+    def list_pending_digest_items(
+        self, limit: Optional[int] = 100, min_fetched_at: Optional[int] = None,
+        max_attempted_at: Optional[int] = None, after_id: Optional[int] = None,
+        at_or_before_id: Optional[int] = None,
+    ) -> List[Dict[str, object]]:
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         try:
             cutoff = int(min_fetched_at) if min_fetched_at is not None else -9223372036854775808
-            if max_attempted_at is None:
+            if after_id is not None or at_or_before_id is not None:
+                row_limit = max(1, min(int(limit or 32), 100))
+                if after_id is not None:
+                    rows = conn.execute(
+                        "SELECT * FROM football_news_items WHERE digest_status = 'pending' "
+                        "AND index_status = 'ready' AND fetched_at >= ? AND digest_attempted_at <= ? "
+                        "AND id > ? ORDER BY id LIMIT ?",
+                        (cutoff, int(max_attempted_at), int(after_id), row_limit),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT * FROM football_news_items WHERE digest_status = 'pending' "
+                        "AND index_status = 'ready' AND fetched_at >= ? AND digest_attempted_at <= ? "
+                        "AND id <= ? ORDER BY id LIMIT ?",
+                        (cutoff, int(max_attempted_at), int(at_or_before_id), row_limit),
+                    ).fetchall()
+            elif max_attempted_at is None:
                 rows = conn.execute(PENDING_DIGEST_SQL, (cutoff, max(1, int(limit)) if limit is not None else -1)).fetchall()
             else:
                 rows = conn.execute(
@@ -243,6 +263,16 @@ class FootballNewsSQLiteStore(object):
     def digest_retry_watermark(self) -> int:
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
             return int(conn.execute("SELECT COALESCE(MAX(digest_attempted_at), 0) FROM football_news_items").fetchone()[0])
+
+    def digest_retry_cursor(self) -> int:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            row = conn.execute(
+                "SELECT continuation_token FROM football_sync_cursors WHERE source_key = 'digest_retry_rows'",
+            ).fetchone()
+        try:
+            return max(0, int(row[0])) if row else 0
+        except (TypeError, ValueError):
+            return 0
 
     def list_digest_batch(self, row_id: int, fetched_at: int, batch_size: int) -> List[Dict[str, object]]:
         first = ((int(row_id) - 1) // batch_size) * batch_size + 1
@@ -259,6 +289,13 @@ class FootballNewsSQLiteStore(object):
             conn.execute("BEGIN IMMEDIATE")
             attempt = int(conn.execute("SELECT COALESCE(MAX(digest_attempted_at), 0) + 1 FROM football_news_items").fetchone()[0])
             conn.executemany("UPDATE football_news_items SET digest_attempted_at = ? WHERE id = ?", [(attempt, int(row_id)) for row_id in row_ids])
+            if row_ids:
+                conn.execute(
+                    "INSERT OR REPLACE INTO football_sync_cursors "
+                    "(source_key, last_success_at, continuation_token, updated_at) "
+                    "VALUES ('digest_retry_rows', 0, ?, ?)",
+                    (str(max(int(row_id) for row_id in row_ids)), int(time.time())),
+                )
 
     def ensure_repair_identities(self) -> None:
         with closing(sqlite3.connect(self.db_path)) as conn, conn:

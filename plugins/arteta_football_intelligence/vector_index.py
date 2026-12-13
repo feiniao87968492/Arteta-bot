@@ -462,12 +462,21 @@ def rebuild_index_from_sqlite(sqlite_store, chroma_store, days: int = 3650, now:
 
 def write_pending_digests(sqlite_store, chroma_store, min_fetched_at=None, retention_cutoffs=None) -> dict:
     watermark = sqlite_store.digest_retry_watermark()
+    cursor = sqlite_store.digest_retry_cursor()
     written = 0
     errors = []
     failed = 0
     remaining = DIGEST_MAX_WORK_ROWS
     while remaining >= DIGEST_BATCH_SIZE + 1:
-        pending = sqlite_store.list_pending_digest_items(limit=1, min_fetched_at=min_fetched_at, max_attempted_at=watermark)
+        pending = sqlite_store.list_pending_digest_items(
+            limit=1, min_fetched_at=min_fetched_at,
+            max_attempted_at=watermark, after_id=cursor if cursor else None,
+        )
+        if not pending and cursor:
+            pending = sqlite_store.list_pending_digest_items(
+                limit=1, min_fetched_at=min_fetched_at,
+                max_attempted_at=watermark, at_or_before_id=cursor,
+            )
         remaining -= len(pending)
         if not pending:
             break

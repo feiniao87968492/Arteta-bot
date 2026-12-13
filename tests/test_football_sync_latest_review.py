@@ -171,6 +171,37 @@ def test_global_candidate_cap_rotates_topics_across_service_restarts(tmp_path):
     assert all(request.max_candidates == 4 for request in requests)
 
 
+def test_digest_cleanup_treats_malformed_bucket_metadata_as_unknown(tmp_path, monkeypatch):
+    module = load_module()
+    service = make_service(module, tmp_path)
+    pending_calls = []
+    deleted = []
+    old_digest = {
+        "id": "football_news_digest_%s_bucket_0" % (NOW - 130 * 86400),
+        "metadata": {"fetched_at": NOW - 130 * 86400, "digest_bucket": "broken"},
+    }
+    monkeypatch.setattr(service.chroma_store, "get_digest_page", lambda offset, limit: [old_digest] if offset == 0 else [])
+    monkeypatch.setattr(service.chroma_store, "digest_is_expired", lambda metadata, cutoff, structured_cutoff: True)
+    monkeypatch.setattr(service.chroma_store, "delete_ids", lambda ids: deleted.extend(ids))
+    monkeypatch.setattr(
+        service.sqlite_store,
+        "mark_digest_bucket_pending",
+        lambda fetched, bucket, *args: pending_calls.append((fetched, bucket)),
+    )
+    service._cleanup_expired_digests(NOW)
+    assert pending_calls == [(NOW - 130 * 86400, None)]
+    assert deleted == [old_digest["id"]]
+
+
+def test_portal_service_uses_configured_candidate_cap(tmp_path, monkeypatch):
+    module = load_module()
+    monkeypatch.setenv("ARTETA_FOOTBALL_SYNC_MAX_CANDIDATES", "7")
+    sqlite_store = module.FootballNewsSQLiteStore(str(tmp_path / "portal-cap.db"))
+    chroma_store = module.FootballNewsChromaStore(collection=FakeFootballNewsCollection())
+    service = module.build_sync_service([], sqlite_store, chroma_store)
+    assert service.max_candidates == 7
+
+
 def test_small_global_budget_visits_every_source_topic_pair_across_restarts(tmp_path):
     from plugins.arteta_football_intelligence.sources.base import FootballSourceRequest
 
@@ -221,6 +252,42 @@ def test_digest_attempt_write_failure_stops_pass_and_later_retry_writes_digest(t
     assert retried["failed"] == 0 and retried["written"] == 1
     assert service.sqlite_store.list_recent_items(14, now=NOW)[0]["digest_status"] == "written"
     assert any(item["metadata"].get("kind") == "daily_digest" for item in service.chroma_store.collection.added)
+
+
+def test_digest_persisted_cursor_prevents_old_backlog_starving_new_rows(tmp_path, monkeypatch):
+    import plugins.arteta_football_intelligence.vector_index as vector_index
+    from plugins.arteta_football_intelligence.vector_index import write_pending_digests
+
+    module = load_module()
+    service = make_service(module, tmp_path)
+    store, chroma = service.sqlite_store, service.chroma_store
+    old_fetched_at = NOW - 60
+    for index in range(12):
+        assert store.insert_item(
+            news_item(module, "old backlog %s" % index, old_fetched_at),
+            "old-backlog-%s" % index,
+        )
+    assert store.insert_item(news_item(module, "new healthy row", NOW), "new-healthy")
+    monkeypatch.setattr(vector_index, "DIGEST_BATCH_SIZE", 2)
+    monkeypatch.setattr(vector_index, "DIGEST_MAX_WORK_ROWS", 8)
+    original_add_digest = chroma.add_digest
+
+    def fail_old_batches(items, fetched_at):
+        if fetched_at == old_fetched_at:
+            raise RuntimeError("old rows unavailable")
+        return original_add_digest(items, fetched_at)
+
+    monkeypatch.setattr(chroma, "add_digest", fail_old_batches)
+    passes = []
+    for unused in range(4):
+        store = module.FootballNewsSQLiteStore(store.db_path)
+        store.initialize()
+        passes.append(write_pending_digests(store, chroma))
+        if any("new healthy row" in item["document"] for item in chroma.collection.added):
+            break
+    assert any("new healthy row" in item["document"] for item in chroma.collection.added)
+    assert len(passes) <= 4
+    assert store.digest_retry_cursor() > 0
 
 
 @pytest.mark.parametrize("action", ["retry", "rebuild"])

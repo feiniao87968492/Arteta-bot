@@ -4,7 +4,8 @@ import os
 
 class SyncRunLease(object):
     def __init__(self, db_path):
-        self.path = os.path.abspath(db_path) + ".football-sync.lock"
+        canonical_db_path = os.path.normcase(os.path.realpath(os.path.abspath(db_path)))
+        self.path = canonical_db_path + ".football-sync.lock"
         self.handle = None
 
     def acquire(self):
