@@ -9,7 +9,7 @@ from dashboard.api.schemas import ok
 from dashboard.api.security import require_auth
 from dashboard.api.services.chroma_service import ChromaService
 from dashboard.api.services.env_service import EnvService
-from dashboard.api.services.logs_service import LogsService
+from dashboard.api.services.logs_service import LogsService, LogsUnavailable
 from dashboard.api.services.sqlite_service import SQLiteService
 from plugins.arteta_power import get_state as get_power_state
 
@@ -57,7 +57,12 @@ def _sync_status(path: str):
 def overview():
     settings = get_settings()
     groups = SQLiteService(settings.db_path).list_groups()
-    logs = LogsService(settings.logs_dir).list_logs()
+    try:
+        logs = LogsService(settings.logs_dir).list_logs()
+        logs_error = None
+    except LogsUnavailable:
+        logs = []
+        logs_error = "Log storage is unavailable"
     try:
         keys = EnvService(settings.env_file, ENV_WHITELIST).list_masked()
         config_error = None
@@ -75,7 +80,7 @@ def overview():
             },
             "groups": {"count": len(groups), "items": groups[:5]},
             "chroma": ChromaService(settings.chroma_dir).health(),
-            "logs": {"count": len(logs), "items": logs[:5]},
+            "logs": {"count": len(logs), "items": logs[:5], "error": logs_error},
             "config": {"keys": keys, "error": config_error},
             "latest_report": None,
             "readonly": settings.readonly,

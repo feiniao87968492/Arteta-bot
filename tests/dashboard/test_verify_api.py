@@ -137,6 +137,21 @@ def test_run_listing_maps_filesystem_errors_to_sanitized_unavailable(verify_clie
     assert calls == [("list-failed", 50)]
 
 
+def test_event_route_emits_sanitized_storage_failure_event(verify_client, monkeypatch):
+    client, headers, _ = verify_client
+
+    class UnavailableService:
+        def stream_lines(self, run_id):
+            raise PermissionError("private-artifact-path")
+            yield "unreachable"
+
+    monkeypatch.setattr(verify_router, "service", UnavailableService())
+    response = client.get("/api/verify/runs/injected-run/events", headers=headers)
+    assert response.status_code == 200
+    assert "verification artifacts unavailable" in response.text
+    assert "private-artifact-path" not in response.text
+
+
 @pytest.mark.parametrize("secret", ["", DEV_SECRET_KEY])
 @pytest.mark.parametrize("method,path", [
     ("POST", "/api/verify/runs"),

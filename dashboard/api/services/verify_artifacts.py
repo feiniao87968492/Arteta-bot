@@ -52,6 +52,32 @@ def _windows_artifact_lock(root, path, blocking):
 
 
 @contextmanager
+def admission_lock(root):
+    if os.name == "nt":
+        with _windows_artifact_lock(root, ".admission", True):
+            yield
+        return
+    import fcntl
+
+    name = ".admission.lock"
+    with artifact_root(root, create=True) as descriptor:
+        lock_fd = os.open(
+            name,
+            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=descriptor,
+        )
+        try:
+            info = os.fstat(lock_fd)
+            if not _is_plain_file(info) or info.st_nlink != 1 or not _same_file(info, _stat_at(root, descriptor, name)):
+                raise ValueError("verification admission lock is not a private regular file")
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(lock_fd)
+
+
+@contextmanager
 def artifact_root(root, create=False):
     path = os.path.abspath(root)
     missing = []

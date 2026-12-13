@@ -42,12 +42,13 @@ def test_run_readers_reject_planted_link_files(tmp_path, filename, kind):
         assert result["status"] == "uncompleted"
         assert "outside-private" not in json.dumps(result)
         assert "secret" not in result
+    elif filename == "output.log":
+        lines = list(service.stream_lines(run.name))
+        assert any("verification artifacts unavailable" in line for line in lines)
+        assert "outside-private" not in "\n".join(lines)
     else:
         with pytest.raises((ValueError, OSError)):
-            if filename == "output.log":
-                list(service.stream_lines(run.name))
-            else:
-                service.get_run(run.name)
+            service.get_run(run.name)
     assert outside.read_text(encoding="utf-8") == '{"secret":"outside-private"}'
 
 

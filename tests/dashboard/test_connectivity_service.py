@@ -18,6 +18,20 @@ def test_oversized_configuration_returns_sanitized_connectivity_failure(tmp_path
     assert "PRIVATE" not in str(error.value)
 
 
+def test_configuration_io_failure_is_sanitized_connectivity_error(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text("", encoding="utf-8")
+    service = EnvService(str(env_file), [])
+
+    def unavailable():
+        raise PermissionError("private-config-path")
+
+    monkeypatch.setattr(service, "_parse", unavailable)
+    with pytest.raises(ConnectivityError, match="连接失败") as error:
+        asyncio.run(ConnectivityService(service).test("magpie"))
+    assert "private-config-path" not in str(error.value)
+
+
 @pytest.mark.parametrize("provider", [
     "magpie", "vision", "image_generation", "football_data", "grok_search", "x_fetch",
 ])

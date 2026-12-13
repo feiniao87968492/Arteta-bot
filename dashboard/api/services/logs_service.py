@@ -1,11 +1,15 @@
 import os
 from typing import Dict, List
 
-from plugins.arteta_agent.developer_logs import _directory_fd, controlled_file_stat, read_log_tail
+from plugins.arteta_agent.developer_logs import _directory_fd, controlled_file_stat, read_log_tail, require_local_controlled_path
 from plugins.arteta_agent.developer_tools import redact_operational_text
 
 
 MAX_LOG_TAIL_LINES = 500
+
+
+class LogsUnavailable(OSError):
+    pass
 
 class LogsService:
     def __init__(self, logs_dir: str):
@@ -24,12 +28,16 @@ class LogsService:
     def list_logs(self) -> List[Dict[str, object]]:
         logs = []
         try:
+            require_local_controlled_path(self.logs_dir)
+        except (OSError, ValueError) as exc:
+            raise LogsUnavailable("log storage unavailable") from exc
+        try:
             with _directory_fd(self.logs_dir) as descriptor:
                 source = self.logs_dir if os.name == "nt" else descriptor
                 with os.scandir(source) as entries:
                     names = sorted(entry.name for entry in entries)
-        except (OSError, ValueError):
-            return []
+        except (OSError, ValueError) as exc:
+            raise LogsUnavailable("log storage unavailable") from exc
         for name in names:
             if not name.startswith("arteta_bot") and not name.startswith("dashboard_audit"):
                 continue
@@ -42,6 +50,10 @@ class LogsService:
 
     def tail(self, name: str, limit: int = 200) -> List[str]:
         self._resolve(name)
+        try:
+            require_local_controlled_path(self.logs_dir)
+        except (OSError, ValueError) as exc:
+            raise LogsUnavailable("log storage unavailable") from exc
         try:
             lines = read_log_tail(self.logs_dir, name, max(1, min(int(limit or 200), MAX_LOG_TAIL_LINES)))
             return [redact_operational_text(line) for line in lines]

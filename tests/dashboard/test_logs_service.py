@@ -69,6 +69,7 @@ def test_path_traversal_rejected(tmp_path):
 
 
 def test_dashboard_tail_rejects_symlink_and_caps_bytes(tmp_path, monkeypatch):
+    import os
     from plugins.arteta_agent import developer_logs
 
     logs = tmp_path / "logs"
@@ -86,6 +87,35 @@ def test_dashboard_tail_rejects_symlink_and_caps_bytes(tmp_path, monkeypatch):
     linked.unlink()
     linked.write_text("x" * 10000 + "\nlast\n", encoding="utf-8")
     monkeypatch.setattr(developer_logs, "MAX_LOG_TAIL_BYTES", 32)
+    original_read = os.read
+    read_bytes = []
+
+    def tracked_read(descriptor, size):
+        data = original_read(descriptor, size)
+        try:
+            if os.fstat(descriptor).st_ino == linked.stat().st_ino:
+                read_bytes.append(len(data))
+        except OSError:
+            pass
+        return data
+
+    monkeypatch.setattr(developer_logs.os, "read", tracked_read)
     lines = service.tail(linked.name, limit=20)
     assert lines[-1] == "last"
     assert sum(len(line.encode("utf-8")) for line in lines) <= 32
+    assert sum(read_bytes) <= 33
+
+
+def test_log_directory_failure_is_not_reported_as_empty(tmp_path, monkeypatch):
+    from dashboard.api.services import logs_service
+
+    service = LogsService(str(tmp_path / "logs"))
+
+    def unavailable(path):
+        raise ValueError("private remote mount")
+
+    monkeypatch.setattr(logs_service, "require_local_controlled_path", unavailable)
+    with pytest.raises(logs_service.LogsUnavailable, match="log storage unavailable"):
+        service.list_logs()
+    with pytest.raises(logs_service.LogsUnavailable, match="log storage unavailable"):
+        service.tail("arteta_bot.log")

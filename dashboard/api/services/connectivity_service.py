@@ -60,7 +60,7 @@ class ConnectivityService:
             raise ConnectivityError("请求超时，请检查网关、路由组及上游服务")
         except httpx.HTTPStatusError as exc:
             raise ConnectivityError("服务返回 HTTP {0}".format(exc.response.status_code))
-        except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, AttributeError):
+        except (httpx.HTTPError, OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
             raise ConnectivityError("连接失败或响应格式无效，请检查服务后台配置")
         return {
             "provider": provider_id, "ok": True,

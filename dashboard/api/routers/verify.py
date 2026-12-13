@@ -9,7 +9,7 @@ from dashboard.api.config import REPO_ROOT, get_settings
 from dashboard.api.schemas import ok
 from dashboard.api.security import require_verified_ops_auth
 from dashboard.api.services.audit_service import AuditService
-from dashboard.api.services.verify_service import VerifyService
+from dashboard.api.services.verify_service import ArtifactStorageUnavailable, VerifyService
 
 router = APIRouter(prefix="/api/verify", tags=["verify"], dependencies=[Depends(require_verified_ops_auth)])
 service = VerifyService(REPO_ROOT)
@@ -28,6 +28,8 @@ def start_run(request: StartVerifyRequest):
         raise HTTPException(status_code=403, detail="readonly mode")
     try:
         run_id = service.start_run(request.suites, request.cases, request.online, request.allow_side_effects)
+    except ArtifactStorageUnavailable:
+        raise HTTPException(status_code=503, detail="Verification artifact storage unavailable")
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     try:
@@ -56,12 +58,18 @@ def events(run_id: str):
         try:
             for line in service.stream_lines(run_id):
                 yield "data: " + line.replace("\n", " ") + "\n\n"
-        except KeyError as exc:
-            yield "data: " + str(exc).replace("\n", " ") + "\n\n"
+        except KeyError:
+            yield "data: verification run unavailable\n\n"
+        except (OSError, ValueError) as exc:
+            logging.getLogger(__name__).warning("Verification event stream unavailable (%s)", type(exc).__name__)
+            yield "data: verification artifacts unavailable; inspect this run before retry\n\n"
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")
 
 
 @router.get("/latest-report")
 def latest_report():
-    return ok(service.latest_report())
+    try:
+        return ok(service.latest_report())
+    except ArtifactStorageUnavailable:
+        raise HTTPException(status_code=503, detail="Verification artifact storage unavailable")

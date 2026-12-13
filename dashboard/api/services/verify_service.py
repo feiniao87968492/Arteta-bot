@@ -12,9 +12,9 @@ import uuid
 from contextlib import ExitStack
 from typing import Dict, Generator, List, Optional
 
-from plugins.arteta_agent.developer_logs import _is_plain_file, _same_file
+from plugins.arteta_agent.developer_logs import _is_plain_file, _same_file, require_local_controlled_path
 from .verify_runner import sync_directory, write_result
-from .verify_artifacts import _child_directory, _stat_at, artifact_reader, artifact_root, create_artifact_file, create_child_directory, open_artifact, read_metadata_at, remove_artifact_tree, write_cleanup_receipt
+from .verify_artifacts import _child_directory, _stat_at, admission_lock, artifact_reader, artifact_root, create_artifact_file, create_child_directory, open_artifact, read_metadata_at, remove_artifact_tree, write_cleanup_receipt
 
 
 MAX_STORED_RUNS = 100
@@ -50,6 +50,10 @@ class VerificationCancelled(Exception):
 
 
 class VerificationAccessDenied(Exception):
+    pass
+
+
+class ArtifactStorageUnavailable(OSError):
     pass
 
 
@@ -137,8 +141,16 @@ class VerifyService:
         return args
 
     def start_run(self, suites: List[str], cases: List[str], online: bool, allow_side_effects: bool) -> str:
+        self._require_local_artifacts()
         with _ADMISSION_LOCK:
-            return self._admit_run(suites, cases, online, allow_side_effects)
+            with admission_lock(self.runs_root):
+                return self._admit_run(suites, cases, online, allow_side_effects)
+
+    def _require_local_artifacts(self):
+        try:
+            require_local_controlled_path(self.runs_root)
+        except (OSError, ValueError) as exc:
+            raise ArtifactStorageUnavailable("verification artifact storage unavailable") from exc
 
     def _admit_run(self, suites, cases, online, allow_side_effects):
         options = self.build_args(suites, cases, online, allow_side_effects)
@@ -444,6 +456,7 @@ class VerifyService:
         return result
 
     def get_run(self, run_id: str) -> Dict[str, object]:
+        self._require_local_artifacts()
         if not RUN_ID_RE.fullmatch(run_id):
             raise KeyError("unknown verification run: " + run_id)
         run_dir = os.path.join(self.runs_root, run_id)
@@ -485,6 +498,7 @@ class VerifyService:
         return result
 
     def list_runs(self, limit: int = 20) -> List[Dict[str, object]]:
+        self._require_local_artifacts()
         if type(limit) is not int or not 1 <= limit <= 50:
             raise ValueError("run list limit must be between 1 and 50")
         try:
@@ -515,13 +529,16 @@ class VerifyService:
                 created_at = float(state.get("created_at") or 0)
                 if not math.isfinite(created_at):
                     continue
-            except (KeyError, OSError, ValueError, TypeError, OverflowError):
+            except OSError:
+                raise
+            except (KeyError, ValueError, TypeError, OverflowError):
                 continue
             summaries.append({"run_id": entry.name, "status": state.get("status", "uncompleted"), "created_at": created_at})
         summaries.sort(key=lambda item: float(item.get("created_at") or 0), reverse=True)
         return summaries[:limit]
 
     def stream_lines(self, run_id: str, max_seconds: float = 300.0) -> Generator[str, None, None]:
+        self._require_local_artifacts()
         if not re.fullmatch(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{32}", run_id):
             raise KeyError("unknown verification run: " + run_id)
         run_dir = os.path.join(self.runs_root, run_id)
@@ -531,6 +548,9 @@ class VerifyService:
                 yield from self._stream_lines(run_id, max_seconds)
         except FileNotFoundError:
             raise KeyError("unknown verification run: " + run_id)
+        except (OSError, ValueError) as exc:
+            logging.getLogger(__name__).warning("Verification event stream unavailable (%s)", type(exc).__name__)
+            yield "[dashboard] verification artifacts unavailable; inspect this run before retry"
 
     def _stream_lines(self, run_id, max_seconds):
         run_dir = self._run_dir(run_id)
@@ -573,6 +593,7 @@ class VerifyService:
         yield "[dashboard] stream time limit reached; reconnect for output and completion status"
 
     def latest_report(self) -> Optional[Dict[str, object]]:
+        self._require_local_artifacts()
         verify_root = self.runs_root
         if not os.path.lexists(verify_root):
             return None

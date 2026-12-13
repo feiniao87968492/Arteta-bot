@@ -104,6 +104,26 @@ def test_mount_type_lookup_uses_most_specific_mount():
     assert _mount_type_for_path("/mnt/remote space/config/.env", mountinfo) == "cifs"
 
 
+@pytest.mark.parametrize("filesystem", ["fuseblk", "fuse.sshfs", "fuse.other"])
+@pytest.mark.skipif(os.name == "nt", reason="Linux mount table filesystem types")
+def test_fuse_mount_types_are_rejected(filesystem, monkeypatch):
+    import builtins
+    import io
+    from plugins.arteta_agent import developer_logs
+
+    mountinfo = "20 1 0:1 / / rw - ext4 /dev/root rw\n21 20 0:2 / /mnt/blocked rw - {0} server:/export rw\n".format(filesystem).encode()
+    original_open = builtins.open
+
+    def open_mountinfo(path, mode="r", *args, **kwargs):
+        if path == "/proc/self/mountinfo":
+            return io.BytesIO(mountinfo)
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", open_mountinfo)
+    with pytest.raises(ValueError, match="local controlled storage"):
+        developer_logs.require_local_controlled_path("/mnt/blocked/logs")
+
+
 @pytest.mark.skipif(os.name == "nt", reason="Linux mount table policy")
 def test_remote_mount_is_rejected_by_path_policy(monkeypatch):
     import builtins
@@ -300,8 +320,16 @@ def test_real_service_provider_schema_boundary(mode, is_admin, ctx, monkeypatch)
 
 def test_model_hallucination_cannot_create_operational_pending_action(ctx, monkeypatch):
     from plugins.arteta_agent import planner
+    from plugins.arteta_agent.runtime import service as runtime_service
 
     calls = []
+    executor_results = []
+    original_executor = runtime_service.execute_tool_call_result
+
+    async def recording_executor(tool_call, tool_context):
+        result = await original_executor(tool_call, tool_context)
+        executor_results.append(result)
+        return result
 
     async def fake_model(*args, **kwargs):
         calls.append(kwargs)
@@ -311,10 +339,10 @@ def test_model_hallucination_cannot_create_operational_pending_action(ctx, monke
         return {"content": "denied", "tool_calls": []}
 
     monkeypatch.setattr(planner, "call_llm_with_tools", fake_model)
+    monkeypatch.setattr(runtime_service, "execute_tool_call_result", recording_executor)
     answer = asyncio.run(planner.run_agent_loop([{"role": "user", "content": "你好"}], ctx, "test", "unused"))
     assert "denied" in answer
-    denied = asyncio.run(execute_tool_call_result(call("read_logs"), ctx))
-    assert denied.error_code == "developer_tools_denied"
+    assert any(result.error_code == "developer_tools_denied" for result in executor_results)
     assert calls
     assert store_from_context(ctx).list_actions() == []
 

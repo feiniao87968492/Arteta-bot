@@ -65,7 +65,7 @@ def require_local_controlled_path(path):
     mount_type = _mount_type_for_path(target, raw.decode("utf-8", errors="replace"))
     if not mount_type:
         raise ValueError("cannot verify local operational storage")
-    if mount_type in REMOTE_FILESYSTEM_TYPES or mount_type.startswith("fuse."):
+    if mount_type in REMOTE_FILESYSTEM_TYPES or mount_type.startswith("fuse"):
         raise ValueError("operational paths must use local controlled storage")
 
 

@@ -174,6 +174,82 @@ def test_metadata_and_arguments_are_bounded_and_legacy_report_remains_readable(t
         service._read_metadata(str(legacy / "oversize.json"))
 
 
+def test_verification_artifact_root_rejects_nonlocal_storage_before_access(tmp_path, monkeypatch):
+    from dashboard.api.services import verify_service
+
+    service = VerifyService(str(tmp_path))
+
+    def reject_remote(path):
+        raise ValueError("operational paths must use local controlled storage")
+
+    monkeypatch.setattr(verify_service, "require_local_controlled_path", reject_remote)
+    with pytest.raises(verify_service.ArtifactStorageUnavailable):
+        service.start_run(["core"], [], False, False)
+    with pytest.raises(verify_service.ArtifactStorageUnavailable):
+        service.list_runs()
+    with pytest.raises(verify_service.ArtifactStorageUnavailable):
+        list(service.stream_lines("20261214-000000-" + "a" * 32))
+    with pytest.raises(verify_service.ArtifactStorageUnavailable):
+        service.latest_report()
+    assert not Path(service.runs_root).exists()
+
+
+def test_capacity_admission_is_serialized_across_processes(tmp_path):
+    import subprocess
+    import sys
+    import time
+
+    service = VerifyService(str(tmp_path))
+    runs = Path(service.runs_root)
+    placeholder = runs / ("20260101-000000-" + "a" * 32)
+    placeholder.mkdir(parents=True)
+    (placeholder / "operator-evidence.txt").write_text("preserve", encoding="utf-8")
+    gate = tmp_path / "start"
+    ready_paths = [tmp_path / "ready-1", tmp_path / "ready-2"]
+    code = """
+import sys, time
+from pathlib import Path
+import dashboard.api.services.verify_service as module
+from dashboard.api.services.verify_service import VerifyService
+module.MAX_STORED_RUNS = 2
+original_capacity = VerifyService._check_capacity
+def slow_capacity(self):
+    original_capacity(self)
+    time.sleep(0.4)
+VerifyService._check_capacity = slow_capacity
+module.subprocess.Popen = lambda *args, **kwargs: object()
+ready, gate = Path(sys.argv[2]), Path(sys.argv[3])
+ready.write_text("ready", encoding="utf-8")
+deadline = time.monotonic() + 10
+while not gate.exists() and time.monotonic() < deadline:
+    time.sleep(0.01)
+try:
+    VerifyService(sys.argv[1]).start_run(["core"], [], False, False)
+    print("started")
+except ValueError:
+    print("denied")
+"""
+    processes = [
+        subprocess.Popen(
+            [sys.executable, "-c", code, str(tmp_path), str(ready), str(gate)],
+            cwd=os.getcwd(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        for ready in ready_paths
+    ]
+    deadline = time.monotonic() + 15
+    while not all(path.exists() for path in ready_paths) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert all(path.exists() for path in ready_paths)
+    gate.write_text("go", encoding="utf-8")
+    outcomes = []
+    for process in processes:
+        stdout, stderr = process.communicate(timeout=20)
+        assert process.returncode == 0, stderr
+        outcomes.append(stdout.strip())
+    assert sorted(outcomes) == ["denied", "started"]
+    assert (placeholder / "operator-evidence.txt").read_text(encoding="utf-8") == "preserve"
+
+
 @pytest.mark.parametrize("failure", ["output", "spawn"])
 def test_known_start_failure_is_terminal_and_sanitized(tmp_path, monkeypatch, failure):
     from contextlib import contextmanager
@@ -534,16 +610,76 @@ def test_latest_report_caps_total_bytes_read(tmp_path, monkeypatch):
     opened = []
     original_open = verify_service.open_artifact
 
+    bytes_read = []
+    bounded_report = Path(service.runs_root) / ("20261213-000001-" + "1" * 32) / "report.json"
+
+    class TrackingReader:
+        def __init__(self, source):
+            self.source = source
+
+        def fileno(self):
+            return self.source.fileno()
+
+        def read(self, size=-1):
+            data = self.source.read(size)
+            bytes_read.append(len(data))
+            return data
+
     @contextmanager
     def tracked_open(root, path):
-        if str(path).endswith("report.json"):
+        if os.path.abspath(path) == str(bounded_report):
             opened.append(path)
-        with original_open(root, path) as source:
-            yield source
+            with original_open(root, path) as source:
+                yield TrackingReader(source)
+        else:
+            with original_open(root, path) as source:
+                yield source
 
     monkeypatch.setattr(verify_service, "open_artifact", tracked_open)
     assert service.latest_report() is None
     assert len(opened) == 1 and opened[0].endswith(os.path.join("20261213-000001-" + "1" * 32, "report.json"))
+    assert sum(bytes_read) <= verify_service.MAX_REPORT_SCAN_BYTES
+
+
+def test_list_runs_does_not_hide_unreadable_run(tmp_path, monkeypatch):
+    from dashboard.api.services import verify_service
+
+    service = VerifyService(str(tmp_path))
+    run_id = "20261214-000000-" + "b" * 32
+    run = Path(service.runs_root) / run_id
+    run.mkdir(parents=True)
+    (run / "run.json").write_text(json.dumps({"owner": verify_service.RUN_OWNER, "run_id": run_id, "created_at": 1}), encoding="utf-8")
+
+    def unreadable(_):
+        raise PermissionError("private-run-path")
+
+    monkeypatch.setattr(service, "get_run", unreadable)
+    with pytest.raises(PermissionError):
+        service.list_runs()
+
+
+def test_verify_stream_reports_sanitized_artifact_errors(tmp_path, monkeypatch):
+    from dashboard.api.services import verify_service
+
+    service = VerifyService(str(tmp_path))
+    run_id = "20261214-000000-" + "c" * 32
+    run = Path(service.runs_root) / run_id
+    run.mkdir(parents=True)
+    (run / "run.json").write_text(json.dumps({"owner": verify_service.RUN_OWNER, "run_id": run_id, "created_at": 1}), encoding="utf-8")
+    (run / "result.json").write_text(json.dumps({"returncode": 0, "finished_at": 2}), encoding="utf-8")
+    original_open = verify_service.open_artifact
+
+    @contextmanager
+    def unavailable_output(root, path, *args, **kwargs):
+        if str(path).endswith("output.log"):
+            raise PermissionError("private-path-secret")
+        with original_open(root, path, *args, **kwargs) as source:
+            yield source
+
+    monkeypatch.setattr(verify_service, "open_artifact", unavailable_output)
+    lines = list(service.stream_lines(run_id, max_seconds=1))
+    assert lines == ["[dashboard] verification artifacts unavailable; inspect this run before retry"]
+    assert "private-path-secret" not in "\n".join(lines)
 
 
 def test_latest_report_bounds_directories_even_without_report_candidates(tmp_path, monkeypatch):
