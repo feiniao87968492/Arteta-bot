@@ -235,13 +235,9 @@ def _legacy_entries(kind, group):
             if not isinstance(targets, dict):
                 continue
             for target, value in targets.items():
-                if target not in ALLOWED_TARGETS:
+                if target in {"policies", "targets"}:
                     continue
-                key = "render." + target
-                try:
-                    _normalize_value(key, value)
-                except (ValueError, TypeError, OverflowError):
-                    continue
+                key = "render." + str(target)
                 if target not in seen:
                     seen.add(target)
                     yield key, {"value": value, "source": "legacy_ui"}
@@ -356,6 +352,7 @@ def _migrate_source(conn, kind, path, identity):
             conn.execute("ROLLBACK")
         raise
     backup = store.preserve_legacy_backup(path, content)
+    backup_hash = hashlib.sha256(content).hexdigest()
     conn.execute("BEGIN IMMEDIATE")
     try:
         if _migration_complete(conn, identity, path):
@@ -370,6 +367,8 @@ def _migrate_source(conn, kind, path, identity):
         recorded = conn.execute("SELECT content_hash FROM behavior_policy_pending_sources WHERE source_path=?", (identity,)).fetchone()
         if recorded[0] != hashlib.sha256(content).hexdigest():
             raise OSError("legacy source conflicts with pending backup; reconcile source before cutover")
+        if hashlib.sha256(store.read_legacy_bytes(store.Path(backup))).hexdigest() != backup_hash:
+            raise OSError("legacy backup changed before migration marker; reconcile source before cutover")
         conn.execute("COMMIT")
     except BaseException:
         if conn.in_transaction:
@@ -388,6 +387,13 @@ def _migrate_source(conn, kind, path, identity):
         if not recovering and store.read_legacy_bytes(path) != content:
             conn.execute("ROLLBACK")
             return False
+        pending_backup = conn.execute(
+            "SELECT backup_path,content_hash FROM behavior_policy_pending_sources WHERE source_path=?",
+            (identity,),
+        ).fetchone()
+        if (not pending_backup or not pending_backup[0] or
+                hashlib.sha256(store.read_legacy_bytes(store.Path(pending_backup[0]))).hexdigest() != pending_backup[1]):
+            raise OSError("legacy backup changed before migration marker; reconcile source before cutover")
         conn.execute("DELETE FROM behavior_policy_pending_sources WHERE source_path=?", (identity,))
         conn.execute("COMMIT")
         if rejected:
@@ -528,7 +534,8 @@ def _policy_item_from_sqlite_row(row):
 
 
 def set_group_policy(group_id: str, key: str, value: Any, mode=None, ttl_turns=None,
-                     reason: str = "", source: str = "agent", merge=False, allow_hard_override=False, renew=False) -> Dict[str, Any]:
+                     reason: str = "", source: str = "agent", merge=False, allow_hard_override=False,
+                     renew=False, write_guard=None) -> Dict[str, Any]:
     renew = validate_policy_renewal(renew, ttl_turns)
     key = validate_policy_key(key)
     value = _normalize_value(key, value)
@@ -548,6 +555,8 @@ def set_group_policy(group_id: str, key: str, value: Any, mode=None, ttl_turns=N
             item["ttl_turns"] = rule["ttl_turns"]
         return item
     with _transaction() as conn:
+        if write_guard is not None:
+            write_guard(conn)
         canonical_names = conn.execute("""SELECT value_json, mode FROM behavior_policies WHERE group_id=? AND policy_key='render.reply_body.target_names'
             AND (remaining_turns IS NULL OR remaining_turns>0)""", (_group_id(group_id),)).fetchone() if key == "render.reply_body.name_highlight" else None
         if canonical_names and canonical_names[1] != "soft" and not allow_hard_override:
@@ -796,6 +805,8 @@ def _repair_stored_style(value_json, allow_metadata=False):
         return {}
     result = {}
     for name, field in current.items():
+        if allow_metadata and name not in {"phrase", "color", "bold", "font_size", "font_scale", "reason", "source", "mode"}:
+            continue
         try:
             result.update(normalize_style({name: field}, allow_metadata=allow_metadata))
         except (ValueError, TypeError, OverflowError):

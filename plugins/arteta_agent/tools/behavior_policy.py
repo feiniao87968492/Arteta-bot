@@ -44,6 +44,7 @@ def update_behavior_policy(
     reason: str = "",
     mode=None,
     renew: bool = False,
+    _write_guard=None,
 ) -> str:
     _require_policy_context(ctx)
     is_policy_admin = policy_admin_allowed(ctx)
@@ -63,6 +64,7 @@ def update_behavior_policy(
         merge=isinstance(parsed_value, dict) and key in {"render." + target for target in behavior_policy.ALLOWED_TARGETS} | {"render.reply_body.name_highlight"},
         allow_hard_override=is_policy_admin,
         renew=renew,
+        write_guard=_write_guard,
     )
     ttl = " ttl={0}".format(item["ttl_turns"]) if item.get("ttl_turns") else ""
     visible_value = item.get("value")

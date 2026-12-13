@@ -1960,7 +1960,7 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
     )
     try:
         initial_policy_snapshot = await read_policy(partial(snapshot_policy_state, group_id))
-    except (policy_store.sqlite3.Error, OSError, asyncio.TimeoutError) as error:
+    except (policy_store.sqlite3.Error, OSError, asyncio.TimeoutError, ValueError) as error:
         logger.warning("Policy snapshot unavailable ({}); chat stopped before execution", type(error).__name__)
         await bot.send(event, Message("行为策略暂时不可用，请稍后重试。此次未执行工具或生成回复。"))
         return

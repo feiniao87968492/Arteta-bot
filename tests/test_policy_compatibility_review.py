@@ -46,6 +46,50 @@ def test_compatibility_update_fails_closed_when_block_read_fails(monkeypatch):
     assert policy.get_render_preference("one", "reply_body") == {"color": "red"}
 
 
+def test_compatibility_update_rechecks_block_inside_policy_write(monkeypatch):
+    policy.set_render_preference("one", "reply_body", {"color": "red"})
+    canonical = __import__("plugins.arteta_agent.tools.behavior_policy", fromlist=["update_behavior_policy"])
+    original = canonical.update_behavior_policy
+
+    def block_then_write(ctx, **kwargs):
+        tool_policy.set_group_tool_block("one", "update_behavior_policy", turns=2)
+        return original(ctx, **kwargs)
+
+    monkeypatch.setattr("plugins.arteta_agent.tools.ui_preferences.update_behavior_policy", block_then_write)
+    with pytest.raises(PermissionError, match="ToolDisabled"):
+        update_ui_preference(context(), "reply_body", color="blue")
+    assert policy.get_render_preference("one", "reply_body") == {"color": "red"}
+
+
+def test_invalid_legacy_ui_target_is_counted_as_rejected(tmp_path, monkeypatch):
+    source = tmp_path / "legacy-ui.json"
+    source.write_text(json.dumps({"groups": {"one": {"targets": {"not-a-target": {"color": "red"}}}}}), encoding="utf-8")
+    monkeypatch.setenv("ARTETA_AGENT_UI_PREFS_PATH", str(source))
+    policy.list_group_policies("one")
+    with sqlite3.connect(str(store.sqlite_path())) as connection:
+        rejected = connection.execute(
+            "SELECT rejected_count FROM behavior_policy_migrations WHERE source_path LIKE 'ui:%legacy-ui.json'"
+        ).fetchone()
+    assert rejected == (1,)
+    assert policy.get_render_preference("one", "reply_body") == {}
+
+
+def test_nul_database_path_returns_bounded_executor_unavailable(monkeypatch):
+    from plugins.arteta_agent.executor import execute_tool_call_result
+    from plugins.arteta_agent.registry import clear_registry
+    from plugins.arteta_agent.tools import behavior_policy as canonical
+
+    clear_registry()
+    canonical.register_tools()
+    monkeypatch.setenv("ARTETA_AGENT_BEHAVIOR_POLICY_DB_PATH", "bad\x00policy.db")
+    result = __import__("asyncio").run(execute_tool_call_result(
+        {"function": {"name": "update_behavior_policy", "arguments": '{"key":"emoji.enabled","value_json":"false"}'}},
+        context(),
+    ))
+    assert result.status == "unavailable"
+    assert "no tool executed" in result.content
+
+
 def test_recursive_old_phrase_metadata_does_not_abort_store_upgrade():
     nested_json = "[" * 2000 + "0" + "]" * 2000
     with pytest.raises(RecursionError):

@@ -64,6 +64,22 @@ def test_soft_style_patches_repair_invalid_fields_and_validate_saved_result(stor
     assert policy.get_render_preference("two", "reply_body") == {}
 
 
+def test_phrase_patch_discards_unsupported_corrupt_field_and_remains_readable():
+    policy.list_group_policies("one")
+    with sqlite3.connect(str(store.sqlite_path())) as connection:
+        connection.execute(
+            "INSERT INTO behavior_phrase_styles (group_id,phrase,value_json) VALUES (?,?,?)",
+            ("one", "focus", '{"phrase":"focus","color":"red","unexpected":"x"}'),
+        )
+    policy.set_phrase_style("one", "focus", {"bold": True})
+    saved = policy.get_phrase_styles("one")
+    assert len(saved) == 1
+    assert saved[0]["phrase"] == "focus"
+    assert saved[0]["color"] == "red"
+    assert saved[0]["bold"] is True
+    assert "unexpected" not in saved[0]
+
+
 @pytest.mark.parametrize("stored", ["{malformed", '{"color":"invalid","mode":"hard"}'])
 @pytest.mark.parametrize("phrase", [False, True])
 def test_corrupt_style_data_cannot_remove_independent_hard_metadata(stored, phrase):

@@ -977,10 +977,26 @@ returns stored rows only. Alias expansion happens separately in
 the legacy row's actual reason and TTL and does not invent a canonical permanent
 row. A regression checks this separation, group isolation, countdown and expiry.
 
-Final verification: the original complete policy/adjacent selection plus nine
-new cases passed **1008 tests**. The focused compatibility and read-only-handler
-selection passed **49 tests**; isolated registry/permission/forced-style checks
-passed **3 cases**. All **50** complete-PR Python files passed the host parser's
-Python 3.8 grammar/annotation audit; no native Python 3.8 runtime was available.
-The first full run found the pre-denial IO ordering and recursive repair gaps;
-the final full selection includes both fixes and all previous tests.
+Prior verification at the previous review head covered the original complete
+policy/adjacent selection and 50 complete-PR Python files. This revision's
+focused policy/chat/Dashboard selection passed **132 tests**; the expanded
+policy/runtime/chat/Dashboard selection passed **719 tests**. All **50**
+complete-PR Python files parse with Python 3.8 grammar using the host Python AST;
+no native Python 3.8 runtime was available. `git diff --check` passed.
+
+The compatibility adapter also rechecks retired and canonical policy-tool
+blocks inside the canonical write transaction, closing the interval between
+its initial read and commit. Migration verifies the published backup's content
+hash again while holding the transaction that commits migration evidence; a
+changed backup rolls back both the marker and imported values. Invalid legacy
+UI targets are yielded to the shared importer so they are counted in
+`rejected_count` while remaining inactive. Phrase-style repair retains only
+supported style and metadata fields, without changing independent SQL hard-mode
+metadata.
+
+Policy-store `ValueError` failures, including embedded-NUL SQLite paths, are
+contained at the chat snapshot and executor boundaries. Dashboard exposes the
+bounded unavailable reply but skips favorability updates and memory persistence
+when the policy snapshot cannot be read. Phrase-style intent detection strips
+common polite leads such as “我想把” and “能不能把” before interpreting the
+target, while preserving existing question and nickname exclusions.

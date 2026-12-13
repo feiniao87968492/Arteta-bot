@@ -264,7 +264,7 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
 
     try:
         disabled = set() if is_context_free_public_read(ctx) else await read_policy(partial(get_disabled_tools, ctx.group_id))
-    except (policy_store.sqlite3.Error, OSError, asyncio.TimeoutError):
+    except (policy_store.sqlite3.Error, OSError, asyncio.TimeoutError, ValueError):
         result = _make_result(trace, name, spec.permission, {}, TOOL_STATUS_UNAVAILABLE,
                               "[ToolUnavailable] Policy store unavailable; no tool executed.", error_code="policy_store_unavailable")
         _record_executor_audit(ctx, name, result.status, "policy_store_unavailable", spec.permission, {})
@@ -373,7 +373,7 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
             allowed, reason = await read_policy(partial(check_permission, spec, ctx, args))
         else:
             allowed, reason = check_permission(spec, ctx, args)
-    except (policy_store.sqlite3.Error, OSError, asyncio.TimeoutError):
+    except (policy_store.sqlite3.Error, OSError, asyncio.TimeoutError, ValueError):
         result = _make_result(trace, name, spec.permission, args, TOOL_STATUS_UNAVAILABLE,
                               "[ToolUnavailable] Policy authorization unavailable; no update executed.", error_code="policy_store_unavailable")
         _record_executor_audit(ctx, name, result.status, "policy_store_unavailable", spec.permission, args)
@@ -441,7 +441,7 @@ async def _recheck_disabled_tool(ctx, spec, trace, name):
 
     try:
         disabled = set() if is_context_free_public_read(ctx) else await read_policy(partial(get_disabled_tools, ctx.group_id))
-    except (policy_store.sqlite3.Error, OSError, asyncio.TimeoutError):
+    except (policy_store.sqlite3.Error, OSError, asyncio.TimeoutError, ValueError):
         result = _make_result(trace, name, spec.permission, {}, TOOL_STATUS_UNAVAILABLE,
                               "[ToolUnavailable] Policy store unavailable; no tool executed.", error_code="policy_store_unavailable")
         _record_executor_audit(ctx, name, result.status, "policy_store_unavailable", spec.permission, {})

@@ -102,7 +102,11 @@ def detect_phrase_style_preference(text: str) -> dict:
         return {}
     phrase = phrase_match.group(1).strip()
     if not quoted_phrase:
-        phrase = re.sub(r"^(?:(?:请|麻烦|帮我|劳驾)\s*)*(?:把|将|让)\s*", "", phrase).strip()
+        phrase = re.sub(
+            r"^(?:(?:我想(?:要)?|能不能|可以(?:帮我)?|请|麻烦|帮我|劳驾)\s*)*(?:把|将|让)\s*",
+            "",
+            phrase,
+        ).strip()
     if not phrase:
         return {}
     style_text = value[phrase_match.end():]

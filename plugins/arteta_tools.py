@@ -320,6 +320,7 @@ async def run_tool_loop(user_messages: List[dict], ctx=None, policy_snapshot=Non
             raise OSError("legacy tools require server-bound conversation and user scope")
         snapshot = await load_request_policy_snapshot(ctx, policy_snapshot, policy_turn)
     except (store.sqlite3.Error, OSError, asyncio.TimeoutError, ValueError, TypeError, OverflowError, RecursionError):
+        ctx.extra["policy_store_status"] = "unavailable"
         return "行为策略暂时不可用，此次未执行工具或生成回复。"
     ctx.extra["policy_request_snapshot"] = snapshot
     prepared = prepare_agent_run(user_messages, ctx, None, policy_snapshot=snapshot)

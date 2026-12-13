@@ -87,6 +87,26 @@ def test_orphan_backup_after_publication_before_pending_commit_fails_closed(tmp_
     assert policy.list_group_policies("one") == {}
 
 
+def test_backup_changed_after_publication_is_not_certified_by_migration(tmp_path, monkeypatch):
+    source = tmp_path / "late-change.json"
+    write_json(source, {"groups": {"one": {"policies": {"emoji.enabled": {"value": False}}}}})
+    importer = policy._import_legacy_groups
+    backup_path = source.with_name(source.name + ".bak")
+
+    def corrupt_before_marker(connection, kind, groups):
+        result = importer(connection, kind, groups)
+        backup_path.write_bytes(b"changed after publication")
+        return result
+
+    monkeypatch.setattr(policy, "_import_legacy_groups", corrupt_before_marker)
+    monkeypatch.setattr(store, "legacy_paths", lambda: [("behavior", source)])
+    with pytest.raises(OSError, match="backup changed before migration marker"):
+        policy.list_group_policies("one")
+    with sqlite3.connect(str(store.sqlite_path())) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM behavior_policy_migrations").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM behavior_policies").fetchone()[0] == 0
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 def test_timed_out_or_cancelled_reads_hold_capacity_until_real_completion(monkeypatch, cancel):
     monkeypatch.setattr(io, "POLICY_IO_TIMEOUT_SECONDS", 0.04)

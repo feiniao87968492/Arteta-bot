@@ -65,6 +65,11 @@ def test_actual_style_requests_remain_supported(message):
     assert ui_preferences.detect_phrase_style_preference(message) == {"phrase": "飞鸟", "color": "#006400"}
 
 
+@pytest.mark.parametrize("message", ["我想把飞鸟这个名字改成深绿", "能不能把飞鸟这个名字改成深绿"])
+def test_polite_unquoted_style_requests_capture_only_target(message):
+    assert ui_preferences.detect_phrase_style_preference(message) == {"phrase": "飞鸟", "color": "#006400"}
+
+
 @pytest.mark.parametrize("error", [sqlite3.OperationalError("database is locked"), sqlite3.OperationalError("disk I/O error"), OSError("private-path")])
 def test_initial_storage_failure_stops_actual_agent_before_provider_or_tools(monkeypatch, caplog, error):
     ctx = context()
@@ -83,6 +88,20 @@ def test_initial_storage_failure_stops_actual_agent_before_provider_or_tools(mon
     assert "策略暂时不可用" in reply
     assert ctx.extra["policy_store_status"] == "unavailable"
     assert "private-path" not in caplog.text
+
+
+def test_legacy_tool_loop_marks_policy_store_unavailable(monkeypatch):
+    from plugins import arteta_tools
+
+    ctx = context()
+
+    def unavailable(*args, **kwargs):
+        raise ValueError("bad database path")
+
+    monkeypatch.setattr(service, "load_request_policy_snapshot", unavailable)
+    reply = asyncio.run(arteta_tools.run_tool_loop([], ctx=ctx))
+    assert "行为策略暂时不可用" in reply
+    assert ctx.extra["policy_store_status"] == "unavailable"
 
 
 @pytest.mark.parametrize("error", [sqlite3.OperationalError("attempt to write a readonly database"), OSError("private-path")])

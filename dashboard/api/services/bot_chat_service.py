@@ -386,6 +386,19 @@ class BotChatService:
         )
         answer = await run_tool_loop(messages, ctx=tool_context)
 
+        if tool_context.extra.get("policy_store_status") == "unavailable":
+            return {
+                "reply": answer,
+                "reply_format": "text",
+                "group_id": clean_group_id,
+                "user_id": clean_user_id,
+                "nickname": clean_nickname,
+                "favor_delta": 0,
+                "favor_level": level,
+                "favor": favor,
+                "verify_hints": ["chat"],
+            }
+
         answer, _legacy_marker = strip_legacy_favor_markers(answer)
         decision = evaluate_favorability(clean_message + (image_context or ""), answer)
         favor_delta = decision.delta
