@@ -109,6 +109,15 @@ def test_docs_disclose_confirmed_daily_and_refresh_boundaries():
     assert "不写入后续主聊天上下文" in features
 
 
+def test_docs_disclose_daily_duplicates_and_overlapping_weekly_write_risk():
+    commands = COMMANDS_PATH.read_text(encoding="utf-8")
+    features = (ROOT / "Docs/user/features.md").read_text(encoding="utf-8")
+    assert "多 bot 定时日报同群也会重复" in commands
+    assert "较早开始但较晚完成的生成可能覆盖较新的知识文件" in commands
+    assert "定时日报同群也可能重复" in features
+    assert "较早开始但较晚结束的报告覆盖较新知识文件" in features
+
+
 def test_docs_disclose_confirmed_mention_and_reporting_boundaries():
     commands = COMMANDS_PATH.read_text(encoding="utf-8")
     features = (ROOT / "Docs/user/features.md").read_text(encoding="utf-8")

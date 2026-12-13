@@ -1,6 +1,7 @@
 import ast
 import asyncio
 import importlib.util
+import re
 import sys
 import types
 import unittest
@@ -100,13 +101,29 @@ class BuildHelpTextTests(unittest.TestCase):
                             set(),
                         )
                         for alias in aliases:
-                            self.assertIn(alias, text, "{0}: {1}".format(path, alias))
+                            self.assertTrue(
+                                any(
+                                    self._has_menu_token(line, command_name)
+                                    and self._has_menu_token(line, alias)
+                                    for line in text.splitlines()
+                                ),
+                                "{0}: {1} alias {2} must appear with its command".format(path, command_name, alias),
+                            )
             self.assertIn("图生图 [修改要求]", text)
             self.assertIn("发誓 /CLEAR", text)
             for obsolete in ("画图-pro", "画图pro", "画图2", "IMAGE2_", "DEEPSEEK_API_KEY"):
                 self.assertNotIn(obsolete, text)
         finally:
             restore_modules(previous)
+
+    @staticmethod
+    def _has_menu_token(line, token):
+        return re.search(r"(?<![\w]){0}(?![\w])".format(re.escape(token)), line) is not None
+
+    def test_alias_token_does_not_match_substring(self):
+        self.assertFalse(self._has_menu_token("A/塔子/阿尔特塔 [内容]：算法 amath", "a"))
+        self.assertTrue(self._has_menu_token("A/a/塔子/阿尔特塔 [内容]：", "a"))
+        self.assertFalse(self._has_menu_token("help/menu：查看菜单", "a"))
 
     def test_help_explains_permissions_scope_and_enablement(self):
         arteta_help, previous = load_arteta_help_module()
@@ -159,13 +176,15 @@ class BuildHelpTextTests(unittest.TestCase):
         arteta_help, previous = load_arteta_help_module()
         try:
             arteta_help.needs_html_render = Mock(return_value=use_html)
+            html_error = "secret-browser-detail"
             arteta_help.html_to_image = AsyncMock(
                 return_value=b"html",
-                side_effect=RuntimeError("browser unavailable") if html_fails else None,
+                side_effect=RuntimeError(html_error) if html_fails else None,
             )
+            board_error = "secret-render-detail"
             arteta_help.text_to_tactical_board = Mock(
                 return_value=b"board",
-                side_effect=RuntimeError("font unavailable") if board_fails else None,
+                side_effect=RuntimeError(board_error) if board_fails else None,
             )
             arteta_help.help_cmd.finish = AsyncMock()
             arteta_help.logger = Mock()
@@ -189,8 +208,39 @@ class BuildHelpTextTests(unittest.TestCase):
                 self.assertIs(sent_message.get("data"), expected)
             self.assertEqual(arteta_help.html_to_image.await_count, html_calls)
             self.assertEqual(arteta_help.text_to_tactical_board.call_count, board_calls)
+            if html_fails or board_fails:
+                for warning_call in arteta_help.logger.warning.call_args_list:
+                    self.assertIn("RuntimeError", repr(warning_call))
+                    self.assertNotIn(board_error, repr(warning_call))
+                    self.assertNotIn(html_error, repr(warning_call))
         finally:
             restore_modules(previous)
+
+
+class ReferenceImageBehaviorTests(unittest.TestCase):
+    def test_landscape_reference_keeps_edges_and_adds_white_top_bottom_bars(self):
+        from PIL import Image
+        import io
+
+        image_path = Path(__file__).resolve().parents[1] / "plugins" / "arteta_image.py"
+        tree = ast.parse(image_path.read_text(encoding="utf-8"))
+        function = next(
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "preprocess_reference_image"
+        )
+        namespace = {"Image": Image, "io": io}
+        exec(compile(ast.Module(body=[function], type_ignores=[]), str(image_path), "exec"), namespace)
+        source = Image.new("RGB", (4, 2), (240, 20, 10))
+        payload = io.BytesIO()
+        source.save(payload, format="PNG")
+
+        result = Image.open(io.BytesIO(namespace["preprocess_reference_image"](payload.getvalue())))
+        self.assertEqual(result.size, (1024, 1024))
+        edge_pixel = result.getpixel((0, 512))
+        self.assertGreater(edge_pixel[0], 200)
+        self.assertLess(edge_pixel[1], 50)
+        self.assertLess(edge_pixel[2], 50)
+        self.assertEqual(result.getpixel((0, 0)), (255, 255, 255))
 
 
 if __name__ == "__main__":
