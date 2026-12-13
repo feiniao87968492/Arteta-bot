@@ -143,3 +143,81 @@ owns the full integrated documentation audit. No ECS deployment, live bot
 startup, runtime-data migration, branch merge or production validation occurs
 in this task. A fresh current-head Sourcery review is required before merging;
 a green security check or older-head review does not satisfy that gate.
+
+## PR14 review repairs (2026-12-13)
+
+The independent review fixes retain the shared Agent/capability design:
+
+- Document fetching disables automatic redirects, validates each next URL and
+  its resolved public addresses before requesting it, and bounds redirect hops.
+  This fixes redirect-to-private-host requests. It does **not** close DNS
+  validation-to-connect rebinding yet: task11 owns the shared connection-pinned
+  public-IP helper with original Host/TLS handling. Before final approval,
+  binary document fetching must reuse that helper rather than reconnect by
+  hostname. No parallel transport framework was introduced on this branch.
+- Image validation bounds encoded input before decoding. The route-specific
+  ASGI middleware bounds actual HTTP body bytes before JSON parsing even with
+  absent, chunked or misleading Content-Length. Four images, each at most
+  6 MiB decoded, remain supported; the body ceiling is four encoded image
+  allowances plus 256 KiB for message/quote/JSON overhead.
+- Image, render, document and link-snapshot publication uses UUID filenames and
+  exclusive creation. Production writers share an absolute repository artifact
+  root, independent of working directory. Delivery still requires matching
+  request/group/user registration and bounded PNG reads. The existing temporary
+  document fallback remains available when the primary directory is unavailable.
+- Alias reads precede model execution and favor mutation. Each favor transaction
+  reads old level and applies/readbacks its delta atomically; simultaneous
+  threshold-crossing turns report the transition only once. Optional rendering,
+  memory and audit failures retain the successful answer. Audit failure is
+  reported as `audit_status=failed` without retrying the Agent.
+- `MemoryStore.add_memory` returns an explicit bool. Dashboard sets
+  `memory_saved=true` only for literal True, including for injected adapters;
+  a None result is not success. Initialization/query/write outages are
+  best-effort, with sanitized operation/type warnings instead of exception
+  payloads. Original conversation text remains available when rendering fails.
+- Vision is isolated per image; accompanying text and other successful images
+  survive an individual failure. Image-only total failure returns a specific
+  503 before entering Agent or SQLite chat state. Optional bounded `quoted_text`
+  travels through the same pure context preparation as QQ.
+- Every source used by live group/member inventory excludes `dashboard:*`
+  scopes. Existing simulation records remain stored and numeric QQ groups stay
+  visible. Context parity tests compare every parsed shared field, including
+  image/quote; multi-tool tests inspect the actual analyze_image observation.
+
+The web client (`dashboard/web/src/api/client.ts` and `BotChatPage.tsx`) issues
+one POST per explicit submission and implements no automatic POST retry. An
+explicit duplicate submission is a new turn. There is no exactly-once delivery
+promise across network response loss; general durable replay/idempotency is
+outside this repair. The concrete post-commit alias/audit failures are fixed.
+
+Task06 policy concurrency, request-start snapshot TTL and lasting-preference
+routing remain integration dependencies. Their three review threads are left
+unresolved; this branch does not add another policy authority. Preserve task05
+search routing, task11 transport/render boundaries and task13 developer gates
+on integration, then rerun these Dashboard paths against the merged helpers.
+
+Current repair verification:
+
+```text
+python -m pytest tests/dashboard tests/test_arteta_agent_runtime.py tests/test_arteta_agent_registry.py tests/test_arteta_agent_science.py tests/test_arteta_agent_runtime_progress.py tests/test_arteta_favorability.py -q -rs --tb=short
+551 passed, 1 skipped (existing frontend dependency/esbuild check)
+
+python -m pytest tests/test_arteta_agent_routing.py tests/test_arteta_agent_planning.py -q
+40 passed
+
+python -m pytest tests/test_arteta_memory.py -k test_memory_add_reports_actual_persistence_success -q
+1 passed
+
+python artifacts/simplification-20261213/check-py38-07.py
+39 Python files passed grammar and annotation checks
+
+git -c core.whitespace=cr-at-eol diff --check
+passed
+```
+
+A separate memory/routing/planning run returned 45 passed and the two existing
+memory render-stub import failures in `test_recent_messages_match_alias_query`
+and `test_recent_messages_match_profile_alias_without_nickname_row`, both missing
+`text_to_reply_bubble`. Task11 owns those stubs. They are not attributed to the
+new memory persistence contract, whose unavailable/failure/success regression
+passes. No runtime data, real provider or QQ send was used for verification.

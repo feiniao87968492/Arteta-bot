@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import hashlib
+import logging
 import os
 import re
 import sqlite3
@@ -99,9 +100,14 @@ FAVOR_LEVEL_THRESHOLDS = [
 
 MAX_IMAGES_PER_REQUEST = 4
 MAX_IMAGE_DECODED_BYTES = 6 * 1024 * 1024  # 单张图片解码后体积上限
+MAX_IMAGE_ENCODED_BYTES = 4 * ((MAX_IMAGE_DECODED_BYTES + 2) // 3)
+MAX_BOT_CHAT_BODY_BYTES = MAX_IMAGES_PER_REQUEST * (MAX_IMAGE_ENCODED_BYTES + 128) + 256 * 1024
+LOGGER = logging.getLogger(__name__)
 
 
 def _validate_image_data_url(data_url: str) -> str:
+    if isinstance(data_url, str) and len(data_url) > MAX_IMAGE_ENCODED_BYTES + 128:
+        raise HTTPException(status_code=413, detail="image exceeds encoded size limit")
     if not isinstance(data_url, str) or not data_url.startswith("data:image/"):
         raise HTTPException(status_code=400, detail="image must be a data:image/* URL")
     try:
@@ -110,6 +116,8 @@ def _validate_image_data_url(data_url: str) -> str:
         raise HTTPException(status_code=400, detail="invalid image data url")
     if ";base64" not in header:
         raise HTTPException(status_code=400, detail="image data url must be base64 encoded")
+    if len(header) > 128 or len(payload) > MAX_IMAGE_ENCODED_BYTES:
+        raise HTTPException(status_code=413, detail="image exceeds encoded size limit")
     try:
         decoded = base64.b64decode(payload, validate=False)
     except Exception:
@@ -126,7 +134,18 @@ async def _describe_images(images: List[str]) -> List[str]:
     if len(cleaned) > MAX_IMAGES_PER_REQUEST:
         raise HTTPException(status_code=400, detail="too many images, max {}".format(MAX_IMAGES_PER_REQUEST))
     validated = [_validate_image_data_url(item) for item in cleaned]
-    return list(await asyncio.gather(*[_analyze_image_base64(item) for item in validated]))
+    results = await asyncio.gather(*[_analyze_image_base64(item) for item in validated], return_exceptions=True)
+    descriptions = []
+    for index, result in enumerate(results):
+        if isinstance(result, asyncio.CancelledError):
+            raise result
+        if isinstance(result, Exception):
+            LOGGER.warning("Vision unavailable: %s", type(result).__name__)
+            descriptions.append("[VisionUnavailable] 图片{0}识别失败，未获得内容。".format(index + 1))
+        else:
+            text = str(result or "").strip()
+            descriptions.append(text if text and not text.startswith(("[图片识别失败", "[图片识别异常")) else "[VisionUnavailable] 图片{0}未获得内容。".format(index + 1))
+    return descriptions
 
 
 async def call_algo_llm(system_prompt: str, user_text: str) -> str:
@@ -174,8 +193,15 @@ class BotChatService:
         self._configure_tools()
         register_all_tools()
         initializer = getattr(memory_store, "initialize", None)
+        self.memory_available = not self.settings.readonly
         if initializer and not self.settings.readonly:
-            initializer()
+            try:
+                self.memory_available = initializer() is not False
+            except Exception as exc:
+                LOGGER.warning("Memory initialization unavailable: %s", type(exc).__name__)
+                self.memory_available = False
+        if getattr(memory_store, "_ready", True) is False:
+            self.memory_available = False
 
     def _setting_value(self, values: Dict[str, str], name: str) -> str:
         return values.get(name, values.get(name.lower(), os.environ.get(name, os.environ.get(name.lower(), ""))))
@@ -252,9 +278,12 @@ class BotChatService:
             return "青训生", 0
         return str(row[0]), int(row[1])
 
-    def _apply_favor_change(self, user_id: str, group_id: str, nickname: str, inc: int) -> Tuple[str, int]:
+    def _apply_favor_change(self, user_id: str, group_id: str, nickname: str, inc: int) -> Tuple[str, str, int]:
         now = int(time.time())
         with sqlite3.connect(self.db_path) as db:
+            db.execute("BEGIN IMMEDIATE")
+            previous = db.execute("SELECT level FROM players WHERE user_id = ? AND group_id = ?", (user_id, group_id)).fetchone()
+            old_level = str(previous[0]) if previous else "青训生"
             db.execute(
                 "INSERT INTO players (user_id, group_id, nickname, favorability, level, last_seen) "
                 "VALUES (?, ?, ?, ?, '青训生', ?) "
@@ -274,7 +303,7 @@ class BotChatService:
                     break
             db.execute("UPDATE players SET level = ? WHERE user_id = ? AND group_id = ?", (level, user_id, group_id))
             db.commit()
-        return level, favor
+        return old_level, level, favor
 
     def _known_aliases(self, user_id: str, group_id: str, nickname: str) -> List[str]:
         with sqlite3.connect(self.db_path) as db:
@@ -302,7 +331,12 @@ class BotChatService:
         )
         messages = [{"role": "system", "content": STATIC_DASHBOARD_CHAT_SYSTEM_PROMPT}]
         _append_untrusted_context_message(messages, "Dashboard 对话上下文", runtime_context)
-        memory_contexts = memory_store.query_memories(group_id, message)
+        memory_contexts = []
+        if self.memory_available:
+            try:
+                memory_contexts = memory_store.query_memories(group_id, message)
+            except Exception as exc:
+                LOGGER.warning("Memory query unavailable: %s", type(exc).__name__)
         if memory_contexts:
             _append_untrusted_context_message(
                 messages,
@@ -358,7 +392,7 @@ class BotChatService:
                 continue
         return artifacts
 
-    async def reply(self, message: str, group_id: str, user_id: str, nickname: str, images: Optional[List[str]] = None) -> Dict[str, object]:
+    async def reply(self, message: str, group_id: str, user_id: str, nickname: str, images: Optional[List[str]] = None, quoted_text: str = "") -> Dict[str, object]:
         if self.settings.readonly:
             raise HTTPException(status_code=403, detail="readonly mode")
         clean_message = (message or "").strip()
@@ -366,16 +400,21 @@ class BotChatService:
         clean_user_id = (user_id or "dashboard-user").strip() or "dashboard-user"
         clean_nickname = (nickname or "Dashboard 球员").strip() or "Dashboard 球员"
         descriptions = await _describe_images(images or [])
+        successful_descriptions = [item for item in descriptions if not item.startswith("[VisionUnavailable]")]
+        if not clean_message and descriptions and not successful_descriptions:
+            raise HTTPException(status_code=503, detail="Image recognition unavailable; please retry or include a text question.")
         image_context = "\n\n【用户发送的图片内容】：" + "；".join(descriptions) if descriptions else ""
         if not clean_message and not image_context:
             raise HTTPException(status_code=400, detail="message or images required")
         scope = "dashboard:" + hashlib.sha256(clean_group_id.encode("utf-8")).hexdigest()
         level, favor = self._get_player_data(clean_user_id, scope, clean_nickname)
+        aliases = self._known_aliases(clean_user_id, scope, clean_nickname)
         messages = self._build_messages(clean_message, scope, clean_user_id, clean_nickname, level, favor, image_context=image_context)
         trace = new_trace("dashboard_simulation")
         ctx = ToolContext(
             bot=None, event=None, user_id=clean_user_id, group_id=scope,
             nickname=clean_nickname, raw_message=clean_message,
+            reply_text=str(quoted_text or ""),
             image_analysis=image_context, is_group=True, is_admin=False,
             request_id=os.urandom(16).hex(),
             capabilities=AgentCapabilities(SIMULATION_TOOLS),
@@ -394,16 +433,14 @@ class BotChatService:
         answer, _legacy_marker = strip_legacy_favor_markers(answer)
         decision = evaluate_favorability(clean_message + (image_context or ""), answer)
         favor_delta = decision.delta
-        old_level = level
-        level, favor = self._apply_favor_change(clean_user_id, scope, clean_nickname, favor_delta)
-        aliases = self._known_aliases(clean_user_id, scope, clean_nickname)
+        old_level, level, favor = self._apply_favor_change(clean_user_id, scope, clean_nickname, favor_delta)
         memory_message = clean_message + (image_context or "")
         memory_saved = False
         try:
-            memory_store.add_memory(scope, clean_user_id, memory_message, answer, nickname=clean_nickname, aliases=aliases)
-            memory_saved = True
-        except Exception:
-            pass
+            if self.memory_available:
+                memory_saved = memory_store.add_memory(scope, clean_user_id, memory_message, answer, nickname=clean_nickname, aliases=aliases) is True
+        except Exception as exc:
+            LOGGER.warning("Memory persistence unavailable: %s", type(exc).__name__)
         rendered_answer = answer
         favor_notice = format_favorability_notice(favor_delta, old_level, level, favor)
         if favor_notice:

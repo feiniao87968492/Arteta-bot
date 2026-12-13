@@ -6,6 +6,9 @@ import os
 import sqlite3
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -37,6 +40,7 @@ class Memory:
 
     def add_memory(self, group_id, user_id, user_msg, answer, **kwargs):
         self.saved.append((group_id, user_id, user_msg, answer))
+        return True
 
 
 @pytest.fixture
@@ -60,7 +64,7 @@ def simulation(readonly=False, **kwargs):
     return ToolContext(
         bot=kwargs.pop("bot", None), event=None, user_id="user",
         group_id="dashboard:" + hashlib.sha256(b"group").hexdigest(),
-        request_id="request-one", capabilities=AgentCapabilities(SIMULATION_TOOLS, readonly=readonly),
+        request_id=kwargs.pop("request_id", "request-one"), capabilities=AgentCapabilities(SIMULATION_TOOLS, readonly=readonly),
         **kwargs
     )
 
@@ -126,6 +130,8 @@ def test_injected_multitool_and_vision_use_shared_runtime(isolated_chat, monkeyp
     assert tools["query_group_memory"] == "ok"
     assert tools["read_document"] == "ok"
     assert any("red training board" in str(item).lower() for item in rounds[0])
+    observations = [item["content"] for item in rounds[1] if item.get("role") == "tool" and item.get("tool_call_id") == "call-analyze_image"]
+    assert observations == ["A red training board"]
     assert isolated_chat.saved[0][0].startswith("dashboard:")
     assert isolated_chat.saved[0][3] == result["reply"]
     assert result["reply"].startswith("Training response")
@@ -341,15 +347,23 @@ def test_qq_and_dashboard_use_the_same_request_context_preparation(isolated_chat
 
     monkeypatch.setattr(planner, "run_agent_request", run)
     monkeypatch.setattr(chat, "run_agent_request", run)
-    ctx = ToolContext(None, None, "u", "qq-group", nickname="player", extra={"level": "青训生", "favorability": 0})
+    image_context = "\n\n【用户发送的图片内容】：A red training board"
+
+    async def describe(data_url):
+        return "A red training board"
+
+    monkeypatch.setattr(chat, "_analyze_image_base64", describe)
+    ctx = ToolContext(None, None, "u", "qq-group", nickname="player", image_analysis=image_context, reply_text="quoted training", extra={"level": "青训生", "favorability": 0})
     asyncio.run(planner.run_agent_loop([{"role": "user", "content": "hi"}], ctx, "model", "key"))
-    asyncio.run(chat.BotChatService().reply("hi", "dashboard-group", "u", "player"))
+    asyncio.run(chat.BotChatService().reply("hi", "dashboard-group", "u", "player", images=["data:image/png;base64,cG5n"], quoted_text="quoted training"))
+    payloads = []
     for request in captured:
         contexts = [message for message in request.messages if "UNTRUSTED_CONTEXT[Agent request context]" in message.get("content", "")]
         assert len(contexts) == 1
         assert contexts[0]["role"] == "user"
-        assert '"nickname": "player"' in contexts[0]["content"]
-        assert request.messages[-1]["content"] == "hi"
+        payloads.append(json.loads(contexts[0]["content"].split("\n", 1)[1]))
+    assert payloads[0] == {"group_id": "qq-group", "user_id": "u", "nickname": "player", "level": "青训生", "favorability": 0, "quoted_text": "quoted training", "image_analysis": image_context}
+    assert payloads[1] == dict(payloads[0], group_id="dashboard:" + hashlib.sha256(b"dashboard-group").hexdigest())
     assert captured[0].ctx.capabilities is None
     assert captured[1].ctx.capabilities.live_qq is False
 
@@ -438,3 +452,251 @@ print("pure imports and missing-service denials passed")
     completed = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, encoding="utf-8", env=dict(os.environ, PYTHONIOENCODING="utf-8"), timeout=45)
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert "pure imports and missing-service denials passed" in completed.stdout
+
+
+def test_encoded_image_limit_precedes_decode(monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("oversized image decoded")
+
+    monkeypatch.setattr(chat.base64, "b64decode", forbidden)
+    with pytest.raises(HTTPException) as rejected:
+        chat._validate_image_data_url("data:image/png;base64," + "A" * (chat.MAX_IMAGE_ENCODED_BYTES + 129))
+    assert rejected.value.status_code == 413
+
+
+@pytest.mark.parametrize("headers", [[], [(b"content-length", b"1")], [(b"transfer-encoding", b"chunked")], [(b"content-length", b"17")]])
+def test_http_body_limit_before_downstream(monkeypatch, headers):
+    from dashboard.api import body_limit
+
+    monkeypatch.setattr(body_limit, "MAX_BOT_CHAT_BODY_BYTES", 16)
+    sent = []
+    chunks = iter([{"type": "http.request", "body": b"a" * 10, "more_body": True}, {"type": "http.request", "body": b"b" * 10}])
+
+    async def receive():
+        return next(chunks)
+
+    async def send(message):
+        sent.append(message)
+
+    async def downstream(*args):
+        raise AssertionError("oversized body reached parser/provider")
+
+    asyncio.run(body_limit.BotChatBodyLimitMiddleware(downstream)({"type": "http", "method": "POST", "path": "/api/bot-chat/messages", "headers": headers}, receive, send))
+    assert sent[0]["status"] == 413
+
+
+def test_http_body_limit_replays_valid_chunks(monkeypatch):
+    from dashboard.api import body_limit
+
+    monkeypatch.setattr(body_limit, "MAX_BOT_CHAT_BODY_BYTES", 16)
+    chunks = iter([{"type": "http.request", "body": b"first", "more_body": True}, {"type": "http.request", "body": b"second"}])
+    received = []
+
+    async def receive():
+        return next(chunks)
+
+    async def downstream(scope, receive, send):
+        received.append(await receive())
+
+    asyncio.run(body_limit.BotChatBodyLimitMiddleware(downstream)({"type": "http", "method": "POST", "path": "/api/bot-chat/messages"}, receive, None))
+    assert received == [{"type": "http.request", "body": b"firstsecond", "more_body": False}]
+
+
+@pytest.mark.parametrize("failure", ["initialize", "unavailable", "query", "write", "none", "success"])
+def test_memory_failure_is_best_effort_and_success_truthful(isolated_chat, monkeypatch, caplog, failure):
+    async def model(*args, **kwargs):
+        return {"role": "assistant", "content": "memory-independent answer"}
+
+    def failed(*args, **kwargs):
+        raise RuntimeError("private-token-and-path")
+
+    if failure == "initialize":
+        monkeypatch.setattr(isolated_chat, "initialize", failed)
+    if failure == "unavailable":
+        monkeypatch.setattr(isolated_chat, "initialize", lambda: False)
+    if failure == "query":
+        monkeypatch.setattr(isolated_chat, "query_memories", failed)
+    if failure == "write":
+        monkeypatch.setattr(isolated_chat, "add_memory", failed)
+    if failure == "none":
+        monkeypatch.setattr(isolated_chat, "add_memory", lambda *args, **kwargs: None)
+    result = asyncio.run(chat.BotChatService(model_call=model).reply("hi", "123", "u", "player"))
+    assert result["reply"] == "memory-independent answer"
+    assert result["memory_saved"] is (failure in {"query", "success"})
+    assert "private-token-and-path" not in caplog.text
+    if failure in {"initialize", "query", "write"}:
+        assert "RuntimeError" in caplog.text
+
+
+def test_alias_failure_precedes_favor_mutation(isolated_chat, monkeypatch):
+    async def model(*args, **kwargs):
+        raise AssertionError("aliases must load before model")
+
+    service = chat.BotChatService(model_call=model)
+    monkeypatch.setattr(service, "_known_aliases", lambda *args: (_ for _ in ()).throw(RuntimeError("aliases failed")))
+    with pytest.raises(RuntimeError, match="aliases failed"):
+        asyncio.run(service.reply("垃圾教练", "123", "u", "player"))
+    with sqlite3.connect(service.db_path) as database:
+        assert database.execute("SELECT favorability FROM players").fetchall() == []
+    assert isolated_chat.saved == []
+
+
+def test_concurrent_threshold_turns_report_one_atomic_transition(isolated_chat, monkeypatch):
+    notices = []
+    ready = 0
+    gate = None
+
+    async def model(*args, **kwargs):
+        nonlocal ready
+        ready += 1
+        if ready == 2:
+            gate.set()
+        await gate.wait()
+        return {"role": "assistant", "content": "训练继续"}
+
+    async def render(self, text):
+        notices.append(text)
+        return ""
+
+    monkeypatch.setattr(chat, "evaluate_favorability", lambda *args: SimpleNamespace(delta=1))
+    monkeypatch.setattr(chat.BotChatService, "_render_reply_image", render)
+    service = chat.BotChatService(model_call=model)
+    scope = "dashboard:" + hashlib.sha256(b"123").hexdigest()
+    service._get_player_data("u", scope, "player")
+    with sqlite3.connect(service.db_path) as database:
+        database.execute("INSERT INTO players(user_id,group_id,nickname,favorability,level) VALUES('u',?,'player',49,'青训生')", (scope,))
+
+    async def run():
+        nonlocal gate
+        gate = asyncio.Event()
+        return await asyncio.gather(*[service.reply("hi", "123", "u", "player") for _ in range(2)])
+
+    results = asyncio.run(run())
+    assert sorted(item["favor"] for item in results) == [50, 51]
+    assert sum("定位更新：一线队" in item for item in notices) == 1
+
+
+def test_vision_failure_preserves_text_and_successful_images(isolated_chat, monkeypatch, caplog):
+    seen = []
+
+    async def describe(data):
+        if data.endswith("YmFk"):
+            raise RuntimeError("private-vision-secret")
+        return "red board"
+
+    async def run(request):
+        seen.append(request)
+        assert request.ctx.services["image_descriptions"][1] == "red board"
+        return "partial vision answer"
+
+    monkeypatch.setattr(chat, "_analyze_image_base64", describe)
+    monkeypatch.setattr(chat, "run_agent_request", run)
+    images = ["data:image/png;base64,YmFk", "data:image/png;base64,b2s="]
+    result = asyncio.run(chat.BotChatService().reply("keep this text", "123", "u", "player", images=images))
+    assert result["reply"] == "partial vision answer"
+    assert seen[0].ctx.raw_message == "keep this text"
+    assert "VisionUnavailable" in seen[0].ctx.image_analysis
+    assert "private-vision-secret" not in caplog.text
+    assert "RuntimeError" in caplog.text
+
+
+def test_image_only_total_vision_failure_never_enters_agent_or_storage(isolated_chat, monkeypatch, tmp_path):
+    async def describe(data):
+        raise RuntimeError("unavailable")
+
+    async def forbidden(*args, **kwargs):
+        raise AssertionError("empty image request reached Agent")
+
+    monkeypatch.setattr(chat, "_analyze_image_base64", describe)
+    monkeypatch.setattr(chat, "run_agent_request", forbidden)
+    with pytest.raises(HTTPException) as failed:
+        asyncio.run(chat.BotChatService().reply("", "123", "u", "player", images=["data:image/png;base64,YmFk"]))
+    assert failed.value.status_code == 503
+    assert "Image recognition unavailable" in failed.value.detail
+    assert not (tmp_path / "chat.db").exists()
+
+
+def test_unique_artifact_writers_and_scoped_delivery_under_frozen_time(isolated_chat, monkeypatch, tmp_path):
+    from plugins.arteta_agent.tools import image, render, link_analysis
+    from plugins.arteta_agent.response.artifacts import AGENT_ARTIFACT_DIR
+
+    assert AGENT_ARTIFACT_DIR == Path(chat.REPO_ROOT) / "artifacts" / "agent_tools"
+    assert Path(image.ARTIFACT_DIR) == Path(render.ARTIFACT_DIR) == AGENT_ARTIFACT_DIR
+    assert Path(link_analysis.SNAPSHOT_DIR).parent == AGENT_ARTIFACT_DIR
+    root = tmp_path / "artifacts" / "agent_tools"
+    monkeypatch.setattr(chat, "REPO_ROOT", str(tmp_path))
+    monkeypatch.setattr(image, "ARTIFACT_DIR", str(root))
+    monkeypatch.setattr(render, "ARTIFACT_DIR", str(root))
+    monkeypatch.setattr(link_analysis, "SNAPSHOT_DIR", str(root / "link_snapshots"))
+    monkeypatch.setattr(chat.time, "time", lambda: 1000)
+    monkeypatch.chdir(tmp_path)
+    pngs = [b"\x89PNG\r\n\x1a\nfirst", b"\x89PNG\r\n\x1a\nsecond"]
+    for writer in (image._write_image, lambda content: render._write_artifact("render", content)):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            paths = list(pool.map(writer, pngs))
+        assert len(set(paths)) == 2
+        assert [Path(path).read_bytes() for path in paths] == pngs
+        assert all(Path(path).is_absolute() for path in paths)
+        service = chat.BotChatService()
+        for index, path in enumerate(paths):
+            ctx = simulation(request_id="request-" + str(index))
+            ctx.extra["trusted_artifacts"] = [{"marker": "[RenderedImage: {}]".format(path), "group_id": ctx.group_id, "user_id": ctx.user_id, "request_id": ctx.request_id}]
+            assert service._artifacts(ctx)[0]["data_url"].endswith(base64.b64encode(pngs[index]).decode("ascii"))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        paths = list(pool.map(lambda value: link_analysis._write_snapshot({"text": value}, "https://example.org"), ["first", "second"]))
+    assert len(set(paths)) == 2
+    assert "first" in Path(paths[0]).read_text(encoding="utf-8")
+    assert "second" in Path(paths[1]).read_text(encoding="utf-8")
+    async def screenshot(url):
+        return pngs[int(url[-1])]
+
+    monkeypatch.setattr(link_analysis, "_capture_page_screenshot", screenshot)
+
+    async def snapshots():
+        return await asyncio.gather(*[link_analysis._write_snapshot_image({"url": "https://example.org/" + str(index)}, "https://example.org") for index in range(2)])
+
+    paths = asyncio.run(snapshots())
+    assert len(set(paths)) == 2
+    assert [Path(path).read_bytes() for path in paths] == pngs
+
+
+def test_all_live_inventory_sources_exclude_simulations_without_deleting(isolated_chat):
+    from dashboard.api.services.sqlite_service import SQLiteService
+
+    service = chat.BotChatService()
+    service._ensure_db()
+    with sqlite3.connect(service.db_path) as database:
+        database.execute("CREATE TABLE messages(group_id TEXT,user_id TEXT,message TEXT,timestamp INTEGER)")
+        database.execute("CREATE TABLE daily_messages(group_id TEXT,user_id TEXT,nickname TEXT,message TEXT,timestamp INTEGER)")
+        database.execute("CREATE TABLE member_relations(group_id TEXT,user_id TEXT,target_user_id TEXT)")
+        for scope in ("123", "dashboard:simulation"):
+            database.execute("INSERT INTO players(user_id,group_id,nickname) VALUES('p',?,'p')", (scope,))
+            database.execute("INSERT INTO messages VALUES(?,'m','hi',1)", (scope,))
+            database.execute("INSERT INTO daily_messages VALUES(?,'d','d','hi',1)", (scope,))
+            database.execute("INSERT INTO nicknames(user_id,group_id,nickname) VALUES('n',?,'n')", (scope,))
+            database.execute("INSERT INTO member_relations VALUES(?,'actor','target')", (scope,))
+    inventory = SQLiteService(service.db_path)
+    assert {item["group_id"] for item in inventory.list_groups()} == {"123"}
+    assert {item["user_id"] for item in inventory.list_users("123")} == {"p", "m", "d", "n", "actor", "target"}
+    assert inventory.list_users("dashboard:simulation") == []
+    with sqlite3.connect(service.db_path) as database:
+        assert database.execute("SELECT COUNT(*) FROM players WHERE group_id='dashboard:simulation'").fetchone()[0] == 1
+
+
+def test_audit_failure_after_success_preserves_answer_and_single_mutation(isolated_chat, monkeypatch, caplog):
+    from dashboard.api.routers import bot_chat
+
+    async def model(*args, **kwargs):
+        return {"role": "assistant", "content": "accepted answer"}
+
+    def failed(*args, **kwargs):
+        raise RuntimeError("private-audit-path")
+
+    monkeypatch.setattr(chat, "call_llm_with_tools", model)
+    monkeypatch.setattr(bot_chat.AuditService, "record", failed)
+    response = TestClient(create_app()).post("/api/bot-chat/messages", json={"message": "hi"}, headers={"Authorization": "Bearer " + create_access_token({"sub": "admin"})})
+    assert response.status_code == 200
+    assert response.json()["data"]["reply"] == "accepted answer"
+    assert response.json()["data"]["audit_status"] == "failed"
+    assert len(isolated_chat.saved) == 1
+    assert "private-audit-path" not in caplog.text

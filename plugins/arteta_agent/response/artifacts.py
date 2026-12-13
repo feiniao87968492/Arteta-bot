@@ -1,5 +1,19 @@
 import re
+from pathlib import Path
 from typing import List
+from uuid import uuid4
+
+
+AGENT_ARTIFACT_DIR = Path(__file__).resolve().parents[3] / "artifacts" / "agent_tools"
+
+
+def publish_artifact(directory, prefix: str, content: bytes, suffix: str = ".png") -> str:
+    root = Path(directory)
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / (prefix + "_" + uuid4().hex + suffix)
+    with path.open("xb") as output:
+        output.write(content)
+    return str(path)
 
 
 ARTIFACT_MARKER_RE = re.compile(r"\[(?:RenderedImage|GeneratedImage|LinkSnapshotImage):\s*[^\]]+\]")

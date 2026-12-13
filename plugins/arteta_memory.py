@@ -112,15 +112,17 @@ class MemoryStore:
                 self.collection = self.client.create_collection(COLLECTION_NAME)
             self._ready = True
             logger.info(f"[MemoryStore] ChromaDB 初始化成功，数据目录: {CHROMA_DB_DIR}")
+            return True
         except Exception as e:
             self._ready = False
-            logger.error(f"[MemoryStore] ChromaDB 初始化失败: {e}")
+            logger.error("[MemoryStore] ChromaDB 初始化失败: %s", type(e).__name__)
+            return False
 
     def add_memory(self, group_id: str, user_id: str, user_msg: str, assistant_reply: str,
-                   nickname: str = "", aliases: list = None):
+                   nickname: str = "", aliases: list = None) -> bool:
         """将一轮对话存入 ChromaDB，确保 User 和 Assistant 两部分都被保留。"""
         if not self._ready:
-            return
+            return False
 
         content = build_bounded_memory_document(
             user_id, nickname or user_id, aliases or [], user_msg, assistant_reply,
@@ -140,8 +142,10 @@ class MemoryStore:
                 }],
                 ids=[doc_id],
             )
+            return True
         except Exception as e:
-            logger.warning(f"[MemoryStore] add_memory 失败: {e}")
+            logger.warning("[MemoryStore] add_memory 失败: %s", type(e).__name__)
+            return False
 
     def query_memories(self, group_id: str, query_text: str) -> list:
         """按语义检索本群相关历史对话，返回格式化字符串列表"""

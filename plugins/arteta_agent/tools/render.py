@@ -1,12 +1,11 @@
-import os
-import time
 
 from ..context import ToolContext
 from ..capabilities import simulation_write_allowed
 from ..registry import ToolSpec, ensure_tool
+from ..response.artifacts import AGENT_ARTIFACT_DIR, publish_artifact
 
 
-ARTIFACT_DIR = os.path.join("artifacts", "agent_tools")
+ARTIFACT_DIR = str(AGENT_ARTIFACT_DIR)
 
 
 def _get_arteta_render():
@@ -16,12 +15,7 @@ def _get_arteta_render():
 
 
 def _write_artifact(prefix: str, content: bytes) -> str:
-    os.makedirs(ARTIFACT_DIR, exist_ok=True)
-    filename = "{0}_{1}.png".format(prefix, int(time.time() * 1000))
-    path = os.path.join(ARTIFACT_DIR, filename)
-    with open(path, "wb") as fh:
-        fh.write(content)
-    return path
+    return publish_artifact(ARTIFACT_DIR, prefix, content)
 
 
 async def render_markdown_to_image(ctx: ToolContext, markdown: str) -> str:

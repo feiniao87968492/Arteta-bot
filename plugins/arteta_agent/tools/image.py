@@ -1,14 +1,13 @@
 import base64
-import os
-import time
 
 from ..context import ToolContext
 from ..capabilities import simulation_write_allowed
 from ..providers.http_client import get_shared_async_client
 from ..registry import ToolSpec, ensure_tool
+from ..response.artifacts import AGENT_ARTIFACT_DIR, publish_artifact
 
 
-ARTIFACT_DIR = os.path.join("artifacts", "agent_tools")
+ARTIFACT_DIR = str(AGENT_ARTIFACT_DIR)
 
 
 def _http_client():
@@ -53,11 +52,7 @@ async def _request_generated_image(prompt: str, size: str = "1024x1024", config=
 
 
 def _write_image(content: bytes) -> str:
-    os.makedirs(ARTIFACT_DIR, exist_ok=True)
-    path = os.path.join(ARTIFACT_DIR, "generated_image_{0}.png".format(int(time.time() * 1000)))
-    with open(path, "wb") as fh:
-        fh.write(content)
-    return path
+    return publish_artifact(ARTIFACT_DIR, "generated_image", content)
 
 
 async def generate_image(ctx: ToolContext, prompt: str, size: str = "1024x1024") -> str:

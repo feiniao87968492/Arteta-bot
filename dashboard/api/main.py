@@ -6,6 +6,7 @@ from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 from dashboard.api.config import get_settings
+from dashboard.api.body_limit import BotChatBodyLimitMiddleware
 from dashboard.api.routers import auth, bot_chat, bot_power, config, docs, groups, logs, memories, overview, prompts, verify
 from dashboard.api.schemas import ok
 
@@ -32,6 +33,7 @@ def _mount_frontend(app: FastAPI, web_dist: str) -> None:
 def create_app() -> FastAPI:
     settings = get_settings()
     app = FastAPI(title="Arteta Developer Mission Control")
+    app.add_middleware(BotChatBodyLimitMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.allowed_origins,

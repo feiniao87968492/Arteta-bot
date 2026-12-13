@@ -1,3 +1,4 @@
+import logging
 from typing import List
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -17,6 +18,7 @@ class BotChatRequest(BaseModel):
     group_id: str = Field("dashboard", max_length=128)
     user_id: str = Field("dashboard-user", max_length=128)
     nickname: str = Field("Dashboard 球员", max_length=128)
+    quoted_text: str = Field("", max_length=32000)
     images: List[str] = Field(default_factory=list, max_length=4)
 
     class Config:
@@ -33,6 +35,11 @@ async def send_message(request: BotChatRequest):
         request.user_id,
         request.nickname,
         images=request.images,
+        **({"quoted_text": request.quoted_text} if request.quoted_text else {}),
     )
-    AuditService(get_settings().audit_log_path).record("bot_chat.message", result["group_id"], "ok")
+    try:
+        AuditService(get_settings().audit_log_path).record("bot_chat.message", result["group_id"], "ok")
+    except Exception as exc:
+        logging.getLogger(__name__).warning("%s", type(exc).__name__)
+        result["audit_status"] = "failed"
     return ok(result)
