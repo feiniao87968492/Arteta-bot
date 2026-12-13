@@ -450,7 +450,9 @@ async def _search_news(q: str) -> str:
 async def _search_football_news(query: str, category=None, days: int = 14) -> str:
     """查询本地足球新闻向量库。"""
     try:
-        from plugins.arteta_football_news import FootballNewsChromaStore, FootballNewsSQLiteStore, CHROMA_DB_DIR, DB_PATH
+        from plugins.arteta_football_news import CHROMA_DB_DIR, DB_PATH
+        from plugins.arteta_football_intelligence.storage import FootballNewsSQLiteStore
+        from plugins.arteta_football_intelligence.vector_index import FootballNewsChromaStore
         from plugins.arteta_football_intelligence.models import FootballKnowledgeQuery
         from plugins.arteta_football_intelligence.query import query_current_football_knowledge
         try:

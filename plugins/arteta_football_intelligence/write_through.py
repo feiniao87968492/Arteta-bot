@@ -12,9 +12,13 @@ from .entities import load_entity_catalog
 from .ingestion import FootballIngestionService, candidate_to_item
 from .normalize import normalize_url
 from .sources.base import RawFootballCandidate
+from .run_lease import SyncRunLease
+from .storage import DuplicateIdentityConflict
 
 
 LOGGER = logging.getLogger(__name__)
+WRITE_LEASE_ATTEMPTS = 21
+WRITE_LEASE_RETRY_SECONDS = 0.05
 
 WRITE_THROUGH_TOOLS = set([
     "grok_search",
@@ -171,9 +175,58 @@ async def ingest_tool_observation(
         settings = load_settings()
         entity_catalog = load_entity_catalog(settings.entity_config_path)
 
+    items = [candidate_to_item(candidate, source_config, entity_catalog, fetched_at=current) for candidate in candidates]
+    for attempt in range(WRITE_LEASE_ATTEMPTS):
+        completed = await asyncio.get_running_loop().run_in_executor(None, _ingest_under_lease, sqlite_store, chroma_store, items, current)
+        if completed is not None:
+            completed.rejected += result.rejected
+            for reason in result.reason_codes:
+                _add_reason(completed, reason)
+            return completed
+        if attempt + 1 < WRITE_LEASE_ATTEMPTS:
+            await asyncio.sleep(WRITE_LEASE_RETRY_SECONDS)
+    result.rejected += len(items)
+    _add_reason(result, "sync_busy")
+    return result
+
+
+def _ingest_under_lease(sqlite_store, chroma_store, items, current):
+    lease = SyncRunLease(sqlite_store.db_path)
+    if not lease.acquire():
+        return None
+    result = WriteThroughResult()
+    try:
+        if sqlite_store.has_unknown_running_sync_runs():
+            result.rejected = len(items)
+            _add_reason(result, "legacy_sync_running")
+            return result
+        sqlite_store.ensure_repair_identities()
+        return _ingest_locked_items(sqlite_store, chroma_store, items, current, result)
+    finally:
+        lease.release()
+
+
+def _ingest_locked_items(sqlite_store, chroma_store, items, current, result):
     ingestion = FootballIngestionService(sqlite_store, chroma_store)
-    for candidate in candidates:
-        item = candidate_to_item(candidate, source_config, entity_catalog, fetched_at=current)
+    days = int(sqlite_store.retention_days)
+    cutoff = current - days * 86400
+    for item in items:
+        try:
+            existing = sqlite_store.find_existing_item(item)
+        except DuplicateIdentityConflict:
+            existing = None
+        if existing and int(existing["fetched_at"]) < cutoff:
+            try:
+                old_id = str(existing["chroma_id"])
+                sqlite_store.mark_indexes_for_cleanup([old_id])
+                chroma_store.delete_ids([old_id])
+                if old_id not in sqlite_store.delete_older_than(days, now=current, chroma_ids=[old_id]):
+                    raise RuntimeError("expired duplicate cleanup was not confirmed")
+            except Exception:
+                result.rejected += 1
+                result.index_failed += 1
+                _add_reason(result, "cleanup_failed")
+                continue
         ingest_result = ingestion.ingest_item(item)
         if ingest_result.index_status == "conflict":
             result.rejected += 1
@@ -231,7 +284,9 @@ class FootballWriteThroughQueue(object):
             item = await self.queue.get()
             try:
                 tool_name, tool_result, query_context = item
-                await self.processor(tool_name, tool_result, query_context)
+                outcome = await self.processor(tool_name, tool_result, query_context)
+                if getattr(outcome, "rejected", 0) or getattr(outcome, "index_failed", 0):
+                    LOGGER.warning("football_write_through_incomplete rejected=%s index_failed=%s reasons=%s", outcome.rejected, outcome.index_failed, outcome.reason_codes)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -299,9 +354,15 @@ def _domain_from_url(url: str) -> str:
 
 
 def _default_stores():
-    from plugins.arteta_football_news import get_default_stores
+    from plugins.arteta_football_news import DB_PATH, CHROMA_DB_DIR
+    from .storage import FootballNewsSQLiteStore
+    from .vector_index import FootballNewsChromaStore
 
-    return get_default_stores()
+    sqlite_store = FootballNewsSQLiteStore(DB_PATH)
+    sqlite_store.initialize()
+    chroma_store = FootballNewsChromaStore(CHROMA_DB_DIR)
+    chroma_store.initialize()
+    return sqlite_store, chroma_store
 
 
 def _reject(result: WriteThroughResult, reason_code: str) -> WriteThroughResult:

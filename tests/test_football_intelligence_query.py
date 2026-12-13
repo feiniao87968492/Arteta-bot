@@ -108,6 +108,7 @@ def test_query_enforces_retention_even_for_ready_rows_and_wide_requested_window(
     now = 1780000000
     fetched_at = now - age_seconds
     store = _store_with_item(tmp_path, fetched_at=fetched_at)
+    store.retention_days = FOOTBALL_NEWS_RETENTION_DAYS
     before = store.list_recent_items(3650, now=now)
     result = query_current_football_knowledge(
         store,

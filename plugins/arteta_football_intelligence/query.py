@@ -2,7 +2,7 @@ import json
 import time
 from typing import List
 
-from .config import FOOTBALL_NEWS_RETENTION_DAYS
+from .config import load_settings
 from .freshness_policy import max_age_for_event_type
 from .models import FootballKnowledgeQuery, FootballKnowledgeResult, FootballNewsItem
 from .source_ranking import compare_source_level
@@ -18,7 +18,10 @@ def query_current_football_knowledge(
 ) -> FootballKnowledgeResult:
     current = int(now or time.time())
     max_age = int(query.max_age_seconds or _default_query_max_age(query))
-    rows = sqlite_store.list_recent_items(days=FOOTBALL_NEWS_RETENTION_DAYS, now=current)
+    retention_days = getattr(sqlite_store, "retention_days", None)
+    if retention_days is None:
+        retention_days = load_settings().retention_days
+    rows = sqlite_store.list_recent_items(days=int(retention_days), now=current)
     candidates = [_row_to_item(row) for row in rows if row.get("index_status") != "cleanup_pending"]
     candidates = [_item for _item in candidates if _matches_query(_item, query)]
     if not candidates:

@@ -41,6 +41,9 @@ class FootballSyncService(object):
         self.discover = discover
         self.select_items = select_items
         self.retention_days = retention_days
+        if retention_days is not None:
+            self.sqlite_store.retention_days = int(retention_days)
+            self.chroma_store.retention_days = int(retention_days)
         self.write_digest = write_digest
         self.max_candidates = max(1, int(max_candidates))
         self._lock = asyncio.Lock()
@@ -55,11 +58,19 @@ class FootballSyncService(object):
             if not lease.acquire():
                 return None
             try:
+                self.sqlite_store.recover_interrupted_sync_runs()
+                if self.sqlite_store.has_unknown_running_sync_runs():
+                    return None
                 self._initialize_index()
+                self.sqlite_store.ensure_repair_identities()
                 if self.retention_days is not None:
                     self._cleanup_expired(int(time.time()))
                 if action == "retry":
-                    return repair_pending_indexes(self.sqlite_store, self.chroma_store)
+                    result = repair_pending_indexes(self.sqlite_store, self.chroma_store)
+                    cutoff = int(time.time()) - int(self.retention_days) * 86400 if self.retention_days is not None else None
+                    digests = write_pending_digests(self.sqlite_store, self.chroma_store, min_fetched_at=cutoff)
+                    result["failed"] += digests["failed"]
+                    return result
                 return rebuild_index_from_sqlite(
                     self.sqlite_store, self.chroma_store,
                     days=self.retention_days if self.retention_days is not None else 3650,
@@ -84,8 +95,14 @@ class FootballSyncService(object):
                 ))
             try:
                 self.sqlite_store.recover_interrupted_sync_runs()
+                if self.sqlite_store.has_unknown_running_sync_runs():
+                    lease.release()
+                    return SyncResult(run=FootballSyncRun(
+                        run_id="", job_type=job_type, started_at=started_at, finished_at=started_at,
+                        status="skipped", error_summary="legacy sync running: drain old workers and reconcile legacy audit before cutover",
+                    ))
                 run = self.sqlite_store.start_sync_run(
-                    job_type, "%s_%s" % (job_type, uuid.uuid4().hex), now=started_at,
+                    job_type, "%s_%s" % (job_type, uuid.uuid4().hex), now=started_at, lease_owned=True,
                 )
             except BaseException:
                 lease.release()
@@ -97,6 +114,7 @@ class FootballSyncService(object):
                     run.status = "success"
                     return result
                 self._initialize_index()
+                self.sqlite_store.ensure_repair_identities()
                 if self.retention_days is not None:
                     try:
                         result.cleanup_deleted = self._cleanup_expired(started_at)

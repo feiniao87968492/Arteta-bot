@@ -24,6 +24,7 @@ FOOTBALL_NEWS_NEW_COLUMNS = [
     ("updated_at", "INTEGER DEFAULT 0"),
     ("index_status", "TEXT DEFAULT 'pending'"),
     ("digest_status", "TEXT DEFAULT 'pending'"),
+    ("digest_attempted_at", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 
@@ -113,6 +114,8 @@ def _create_sync_tables(conn: sqlite3.Connection) -> None:
         )
         """
     )
+    if "lease_owner" not in _table_columns(conn, "football_sync_runs"):
+        conn.execute("ALTER TABLE football_sync_runs ADD COLUMN lease_owner TEXT NOT NULL DEFAULT ''")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS football_ingestion_failures (
@@ -156,10 +159,15 @@ def _ensure_digest_status(conn: sqlite3.Connection) -> None:
 
 def _create_indexes(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_football_news_fetched_at ON football_news_items(fetched_at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_football_news_chroma_identity ON football_news_items(chroma_id, id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_football_news_category ON football_news_items(category)")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_football_news_pending_digest "
         "ON football_news_items(digest_status, index_status, fetched_at, id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_football_news_digest_retry "
+        "ON football_news_items(digest_status, index_status, digest_attempted_at, fetched_at, id)"
     )
     indexes = conn.execute("PRAGMA index_list(football_news_items)").fetchall()
     if any(row[1] == "idx_football_news_content_hash" and row[2] for row in indexes):

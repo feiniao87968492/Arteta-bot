@@ -123,7 +123,7 @@ def test_failed_digest_batch_does_not_starve_later_batches_beyond_default_page(t
     service.chroma_store.add_digest = fail_old_batch
     first = asyncio.run(service.run_sync(now=NOW))
     assert first.run.status == "partial" and first.digest_warning and first.digest_written
-    assert attempted_times == [old_time, NOW - 1, NOW]
+    assert attempted_times == [old_time] * 4 + [NOW - 1, NOW]
     assert len(service.sqlite_store.list_pending_digest_items(limit=None)) == 101
     digests = [
         item for item in service.chroma_store.collection.added
@@ -135,11 +135,12 @@ def test_failed_digest_batch_does_not_starve_later_batches_beyond_default_page(t
     second = asyncio.run(service.run_sync(now=NOW + 60))
     assert second.run.status == "success" and second.digest_written
     assert service.sqlite_store.list_pending_digest_items(limit=None) == []
-    old_digest = next(
+    old_digests = [
         item for item in service.chroma_store.collection.added
         if item["metadata"]["kind"] == "daily_digest" and item["metadata"]["fetched_at"] == old_time
-    )
-    assert "older-0" in old_digest["document"] and "older-100" in old_digest["document"]
+    ]
+    assert len(old_digests) == 4
+    assert all(sum(("older-%s｜" % index) in item["document"] for item in old_digests) == 1 for index in range(101))
     assert service.sqlite_store.count_news_items() == 103
 
 

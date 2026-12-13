@@ -23,7 +23,8 @@ async def query_current_football_knowledge(
     min_source_level: str = "",
     max_results: int = 6,
 ) -> str:
-    from plugins.arteta_football_news import DB_PATH, FootballNewsSQLiteStore
+    from plugins.arteta_football_news import DB_PATH
+    from plugins.arteta_football_intelligence.storage import FootballNewsSQLiteStore
     from plugins.arteta_football_intelligence.models import FootballKnowledgeQuery
     from plugins.arteta_football_intelligence.query import query_current_football_knowledge as query_service
     from plugins.arteta_football_intelligence.query import result_to_json

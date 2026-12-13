@@ -300,3 +300,97 @@ python -m pytest tests -q -k "football_intelligence or football_sync_service or 
 仅使用隔离 SQLite、模拟 Chroma/来源及独立导入子进程；没有访问生产数据、
 抓取真实门户、向 QQ 发消息或部署。最终 SHA、Python 3.8 检查及 review 状态
 记录在 ignored result-04.json；当前轮新代码须由 Sourcery 审查后交协调器决定合并。
+
+## 第七轮当前 head 复审（七项）
+
+本节替代第六轮“读取完整待处理集合”的摘要实现及第四轮关于任意遗留 running
+任务均可恢复的描述。同步命令、别名、固定特权账号、参数校验、定时入口、门户空
+HTML 失败和结构化合法空结果的契约均保持不变。
+
+### 有界摘要与修复义务
+
+- 摘要每页选择最多 32 个 pending 行，每次最多 8 页。SQLite 新列
+  `digest_attempted_at` 保存单调尝试水位，失败也推进水位；同一次调用仅处理
+  启动快照水位以内的工作，后续调用优先处理未尝试/较早尝试的行。不会为了
+  绕开第一页失败而把整个积压队列载入内存。新增队列索引保留已有摘要查询索引。
+- 每个摘要按原 fetched_at 和固定 SQLite 行号区间组成最多 32 行的确定性批次；
+  同区间已 written 的 ready 行也参与重建，避免仅剩 pending 子集时改写成残缺批次。
+  标题、来源、分类和摘要展示字段有界，单个向量 document 最多 24000 字符，
+  SQLite 原文不裁剪。大历史时间批次可能拆成多个摘要，原有向量仍按原保留期清理；
+  不删除无关向量。超出本次预算的工作继续保留 pending，后续同步/维护继续处理。
+- `add_digest` 对已存在的确定性 ID 使用 update，从 SQLite 重新生成 document
+  和 metadata，不将 contains_item 当作内容正确的证明。向量写入后 SQLite ack
+  失败仍可按同一批次重试。
+- rebuild 在任何新闻向量写入前，用一个事务将全部参与行标为索引/摘要 pending；
+  中断时连尚未访问的行都有恢复凭据。新闻 retry 同样先标记摘要 pending，恢复
+  新闻后统一 retry 入口立即运行有界摘要写入，不必等待下一次偶然同步。
+  retry 保留 attempted/repaired/failed 返回字段，failed 计入摘要批次失败。
+
+### 写入串行化与历史身份
+
+- Agent write-through 与同步、清理、维护共用数据库旁的同一个 SyncRunLease。
+  每次获取非阻塞；忙时最多 21 次尝试、间隔 50ms。获取和持锁期间 SQLite/Chroma
+  工作在线程池中执行，等待不阻塞事件循环。取消等待不能强杀已开始的线程；
+  线程 finally 会释放租约。达到等待预算返回 rejected + sync_busy，队列记录
+  rejected/index_failed 与原因码，不能冒充 accepted 或静默忽略失败。
+- write-through 先得到租约时，也不会把已过期重复项视为成功 duplicate：先标记
+  cleanup_pending、确认对应向量删除、再删除该过期 SQLite 恢复行，最后写入新观察。
+  删除失败保持旧事实/恢复行并明确 cleanup_failed，不能删除证据后声称写入成功。
+  同步先得到租约时，write-through 等待清理结束后再判断重复身份。
+- 旧库的不同事实若拥有有效且不同的 chroma_id，继续保留，即使 hash 和 fetched_at
+  相同。空白/碰撞 ID 仅修复必要的行：碰撞组最早行保留原 ID，其余用行号、原 URL、
+  hash、时间生成确定性 repair ID，并避开 SQLite 已占用 ID。修复幂等，所有事实行、
+  URL、原文、hash、原始时间保留；不以相同内容哈希合并或删除历史事实。
+
+### 保留期与升级边界
+
+- 领域 SQLite/Chroma 存储默认读取已有 structured 配置 retention_days（默认 120）；
+  service 将自己的保留期传递给注入存储，查询和向量 cutoff 使用对应存储的保留期。
+  门户兼容存储仍显式默认 90 天。Agent knowledge-first、旧搜索适配器和默认
+  write-through 使用 structured 领域存储，避免实际入口仍偷偷使用门户的 90 天限制。
+  max_age_seconds 与既有事件 freshness 规则不放宽；仍在保留期的旧事实返回 stale，
+  不能因为允许读取更久就当成 fresh。原时间字段不刷新。
+- 新审计列 lease_owner 默认空，只有真正持有新租约的 canonical service 将运行标为
+  football-sync-v1。status/新同步仅自动恢复该版本归属的遗留 running；无归属或
+  未知归属的 running 保持原记录，新同步、维护、write-through 保守拒绝继续写入。
+  **上线切换必须先排空旧版本 worker。** 新文件租约不能约束旧代码；没有新租约
+  不能证明旧 worker 已死。旧 running 须在确认旧 worker 全部停止后，由认证运维
+  核对并处理其审计状态，或等待旧 worker 正常完成；不提供模型可调用的绕过开关。
+  对旧版本尚未创建审计的进程同样不能承诺滚动升级互斥。
+
+新增 `test_football_sync_review_fixes.py` 验证 400 条持续坏的大时间批次后新批次实际
+推进、单摘要上限、损坏摘要同 ID 内容恢复、失败及中断重建仅靠 retry 恢复、未访问
+行的整批恢复义务、有效/空白/碰撞 legacy ID、旧版本 running 归属边界、3/120/150
+天读取与 stale/过期判断、真实 Agent 入口，以及清理已标记但尚未删除时的跨线程
+真实交错。另测 busy 等待期间事件循环持续推进、清理失败保留旧行并报告拒绝。
+原有 166 项回归继续保留；仅更新摘要拆批、摘要尝试元数据、retry 恢复摘要及明确
+租约归属所需的断言。测试全部使用临时数据库、fake Chroma 和本机短生命周期进程，
+不抓真实新闻、不访问用户运行时数据、不发送 QQ 消息、不部署 ECS。
+
+共享耦合：`plugins/arteta_agent/tools/football_news.py` 和 `plugins/arteta_tools.py`
+只调整存储 import，Task05 合并搜索工具时需保留 structured 保留期与 metadata、
+write-through 工具名集合；本轮不改注册、schema、路由或权限。旧用户/帮助文档的
+Task01 整合事项仍由协调器处理。最终实际测试、Python 3.8 静态检查、SHA 和
+当前 head 的 Sourcery 状态记录在 result-04.json；绿安全检查不是代码批准。
+
+第七轮最终本地证据：
+
+```text
+python -m pytest tests -q -k "football_intelligence or football_sync_service or football_sync_recovery or football_sync_review_fixes or arteta_football_news" --tb=short
+187 passed in 29.58s
+
+python -m pytest tests/test_arteta_tools.py tests/test_arteta_agent_registry.py tests/test_arteta_help.py -q --tb=short
+205 passed in 4.07s
+
+python artifacts/task04-python38-review.py
+Python 3.8 grammar/annotation checks: 51 files PASS
+
+git -c core.whitespace=cr-at-eol diff --check
+passed
+```
+
+51 个文件包括本 PR 的变更 Python、整个 football 包和足球测试；检查同时拒绝
+新版本内置容器泛型/联合注解。此为主机 Python 的静态 3.8 检查，不是原生
+Python 3.8/Linux 运行证明。真实旧搜索适配器的 SQLite 与 Chroma 两条读取路径
+均验证超过 90 天但尚在 structured 保留期内的事实仍可返回。新 SQLite helper
+显式关闭连接，历史 chroma_id 查找有索引；无用户运行时文件改动。

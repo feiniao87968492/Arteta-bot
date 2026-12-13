@@ -5,11 +5,13 @@ import os
 import re
 import sqlite3
 import time
+from contextlib import closing
 from typing import Dict, List, Optional
 
 from .models import FootballSyncRun
 from .schema import ensure_football_intelligence_schema
 from .run_lease import SyncRunLease
+from .config import load_settings
 
 
 PENDING_DIGEST_SQL = (
@@ -50,8 +52,9 @@ def _with_hash(item):
 
 
 class FootballNewsSQLiteStore(object):
-    def __init__(self, db_path: str):
+    def __init__(self, db_path: str, retention_days: Optional[int] = None):
         self.db_path = db_path
+        self.retention_days = int(retention_days if retention_days is not None else load_settings().retention_days)
 
     def initialize(self) -> None:
         parent = os.path.dirname(self.db_path)
@@ -168,18 +171,63 @@ class FootballNewsSQLiteStore(object):
         finally:
             conn.close()
 
-    def list_pending_digest_items(self, limit: Optional[int] = 100, min_fetched_at: Optional[int] = None) -> List[Dict[str, object]]:
+    def list_pending_digest_items(self, limit: Optional[int] = 100, min_fetched_at: Optional[int] = None, max_attempted_at: Optional[int] = None) -> List[Dict[str, object]]:
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         try:
-            rows = conn.execute(
-                PENDING_DIGEST_SQL,
-                (int(min_fetched_at) if min_fetched_at is not None else -9223372036854775808,
-                 max(1, int(limit)) if limit is not None else -1),
-            ).fetchall()
+            cutoff = int(min_fetched_at) if min_fetched_at is not None else -9223372036854775808
+            if max_attempted_at is None:
+                rows = conn.execute(PENDING_DIGEST_SQL, (cutoff, max(1, int(limit)) if limit is not None else -1)).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM football_news_items WHERE digest_status = 'pending' AND index_status = 'ready' "
+                    "AND fetched_at >= ? AND digest_attempted_at <= ? ORDER BY digest_attempted_at, fetched_at, id LIMIT ?",
+                    (cutoff, int(max_attempted_at), max(1, min(int(limit or 32), 100))),
+                ).fetchall()
             return [dict(row) for row in rows]
         finally:
             conn.close()
+
+    def digest_retry_watermark(self) -> int:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            return int(conn.execute("SELECT COALESCE(MAX(digest_attempted_at), 0) FROM football_news_items").fetchone()[0])
+
+    def list_digest_batch(self, row_id: int, fetched_at: int, batch_size: int) -> List[Dict[str, object]]:
+        first = ((int(row_id) - 1) // batch_size) * batch_size + 1
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.row_factory = sqlite3.Row
+            return [dict(row) for row in conn.execute(
+                "SELECT * FROM football_news_items WHERE id >= ? AND id < ? AND fetched_at = ? "
+                "AND index_status = 'ready' ORDER BY id LIMIT ?",
+                (first, first + batch_size, int(fetched_at), batch_size),
+            ).fetchall()]
+
+    def mark_digest_attempted(self, row_ids: List[int]) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            attempt = int(conn.execute("SELECT COALESCE(MAX(digest_attempted_at), 0) + 1 FROM football_news_items").fetchone()[0])
+            conn.executemany("UPDATE football_news_items SET digest_attempted_at = ? WHERE id = ?", [(attempt, int(row_id)) for row_id in row_ids])
+
+    def ensure_repair_identities(self) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                "SELECT id, chroma_id, url, content_hash, fetched_at FROM football_news_items AS item "
+                "WHERE trim(chroma_id) = '' OR id != (SELECT MIN(id) FROM football_news_items WHERE chroma_id = item.chroma_id) ORDER BY id"
+            ).fetchall()
+            for row_id, old_id, url, content_hash, fetched_at in rows:
+                identity = hashlib.sha1(("%s|%s|%s|%s" % (row_id, url, content_hash, fetched_at)).encode("utf-8")).hexdigest()[:16]
+                base = "football_news_repair_%s_%s" % (row_id, identity)
+                candidate = base
+                suffix = 0
+                while conn.execute("SELECT 1 FROM football_news_items WHERE chroma_id = ? AND id != ?", (candidate, row_id)).fetchone():
+                    suffix += 1
+                    candidate = "%s_%s" % (base, suffix)
+                conn.execute(
+                    "UPDATE football_news_items SET chroma_id = ?, digest_status = 'pending', "
+                    "index_status = CASE WHEN index_status = 'cleanup_pending' THEN index_status ELSE 'pending' END WHERE id = ?",
+                    (candidate, row_id),
+                )
 
     def mark_digest_written(self, chroma_ids: List[str]) -> None:
         conn = sqlite3.connect(self.db_path)
@@ -202,6 +250,14 @@ class FootballNewsSQLiteStore(object):
             conn.commit()
         finally:
             conn.close()
+
+    def mark_indexes_for_rebuild(self, chroma_ids: List[str]) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.executemany(
+                "UPDATE football_news_items SET index_status = 'pending', digest_status = 'pending' "
+                "WHERE chroma_id = ? AND index_status != 'cleanup_pending'",
+                [(str(chroma_id),) for chroma_id in chroma_ids],
+            )
 
     def list_index_repair_items(self, limit: int = 100) -> List[Dict[str, object]]:
         conn = sqlite3.connect(self.db_path)
@@ -292,17 +348,17 @@ class FootballNewsSQLiteStore(object):
         finally:
             conn.close()
 
-    def start_sync_run(self, job_type: str, run_id: str, now: Optional[int] = None) -> FootballSyncRun:
+    def start_sync_run(self, job_type: str, run_id: str, now: Optional[int] = None, lease_owned: bool = False) -> FootballSyncRun:
         started_at = int(now or time.time())
         conn = sqlite3.connect(self.db_path)
         try:
             conn.execute(
                 """
                 INSERT INTO football_sync_runs
-                (run_id, job_type, started_at, finished_at, status)
-                VALUES (?, ?, ?, 0, 'running')
+                (run_id, job_type, started_at, finished_at, status, lease_owner)
+                VALUES (?, ?, ?, 0, 'running', ?)
                 """,
-                (run_id, job_type, started_at),
+                (run_id, job_type, started_at, "football-sync-v1" if lease_owned else ""),
             )
             conn.commit()
         finally:
@@ -374,12 +430,18 @@ class FootballNewsSQLiteStore(object):
             conn.execute(
                 "UPDATE football_sync_runs SET status = 'failed', finished_at = ?, "
                 "error_summary = substr(error_summary || '; sync interrupted before audit completion', 1, 300) "
-                "WHERE status = 'running'",
+                "WHERE status = 'running' AND lease_owner = 'football-sync-v1'",
                 (int(time.time()),),
             )
             conn.commit()
         finally:
             conn.close()
+
+    def has_unknown_running_sync_runs(self) -> bool:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            return conn.execute(
+                "SELECT 1 FROM football_sync_runs WHERE status = 'running' AND lease_owner != 'football-sync-v1' LIMIT 1"
+            ).fetchone() is not None
 
     def latest_successful_sync_run(self) -> Dict[str, object]:
         conn = sqlite3.connect(self.db_path)

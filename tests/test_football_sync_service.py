@@ -587,7 +587,7 @@ def test_retry_reconciles_partial_vector_persistence_without_duplicate_add(tmp_p
     assert row["index_status"] == "failed"
     calls = collection.add_calls
     assert asyncio.run(service.maintain_index("retry")) == {"attempted": 1, "repaired": 1, "failed": 0}
-    assert collection.add_calls == calls
+    assert collection.add_calls == calls + 1
     assert service.sqlite_store.list_recent_items(90, now=NOW)[0]["index_status"] == "ready"
     assert chroma.contains_item(row["chroma_id"])
     expected = dict(collection.added[0], metadata=dict(collection.added[0]["metadata"]))
@@ -664,8 +664,8 @@ def test_url_hash_identity_conflict_does_not_hide_either_row_index_failure(tmp_p
     assert result.failed_index_items == 1 and result.duplicate_items == 1
     assert "distinct stored rows" in result.run.error_summary
     after = service.sqlite_store.list_recent_items(90, now=NOW + 60)
-    assert [{key: value for key, value in row.items() if key != "digest_status"} for row in after] == [
-        {key: value for key, value in row.items() if key != "digest_status"} for row in before
+    assert [{key: value for key, value in row.items() if key not in {"digest_status", "digest_attempted_at"}} for row in after] == [
+        {key: value for key, value in row.items() if key not in {"digest_status", "digest_attempted_at"}} for row in before
     ]
 
 
@@ -767,7 +767,7 @@ def test_status_recovers_crashed_run_but_does_not_misclassify_other_process(tmp_
         "from plugins.arteta_football_intelligence.run_lease import SyncRunLease; "
         "store=FootballNewsSQLiteStore(sys.argv[1]); "
         "lease=SyncRunLease(store.db_path); assert lease.acquire(); "
-        "store.start_sync_run('manual','crashed-worker'); "
+        "store.start_sync_run('manual','crashed-worker',lease_owned=True); "
         "print('ready',flush=True); input(); os._exit(0)"
     )
     child = subprocess.Popen(

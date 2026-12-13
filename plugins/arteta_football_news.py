@@ -320,7 +320,8 @@ def build_digest_document(items: List[NewsItem], fetched_at: int) -> str:
 
 
 class FootballNewsSQLiteStore(BaseFootballNewsSQLiteStore):
-    pass
+    def __init__(self, db_path: str):
+        super(FootballNewsSQLiteStore, self).__init__(db_path, retention_days=RETENTION_DAYS)
 
 
 class FootballNewsChromaStore(BaseFootballNewsChromaStore):
@@ -329,6 +330,7 @@ class FootballNewsChromaStore(BaseFootballNewsChromaStore):
             chroma_dir=chroma_dir,
             collection=collection,
             collection_name=COLLECTION_NAME,
+            retention_days=RETENTION_DAYS,
         )
 
 
