@@ -90,6 +90,16 @@ def test_privileged_rows_do_not_grant_management_to_regular_group_admins():
     assert "普通用户" in rows["刷新情报"][1]
 
 
+def test_docs_disclose_confirmed_mention_and_reporting_boundaries():
+    commands = COMMANDS_PATH.read_text(encoding="utf-8")
+    features = (ROOT / "Docs/user/features.md").read_text(encoding="utf-8")
+    assert "必须 @ 一位成员" in commands
+    assert "多 bot 时可能重复" in commands
+    assert "夏令时切换日可能错分边界消息" in commands
+    assert "任务 10 跟进" in commands
+    assert "夏令时切换日可能错分消息" in features
+
+
 def weekly_function(name, namespace):
     path = ROOT / "plugins/arteta_weekly.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))

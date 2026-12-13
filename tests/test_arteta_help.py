@@ -93,7 +93,14 @@ class BuildHelpTextTests(unittest.TestCase):
             for path in HELP_MODULE_PATH.parent.glob("*.py"):
                 for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
                     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "on_command":
-                        self.assertIn(ast.literal_eval(node.args[0]), text, str(path))
+                        command_name = ast.literal_eval(node.args[0])
+                        self.assertIn(command_name, text, str(path))
+                        aliases = next(
+                            (ast.literal_eval(keyword.value) for keyword in node.keywords if keyword.arg == "aliases"),
+                            set(),
+                        )
+                        for alias in aliases:
+                            self.assertIn(alias, text, "{0}: {1}".format(path, alias))
             self.assertIn("图生图 [修改要求]", text)
             self.assertIn("发誓 /CLEAR", text)
             for obsolete in ("画图-pro", "画图pro", "画图2", "IMAGE2_", "DEEPSEEK_API_KEY"):
@@ -106,13 +113,13 @@ class BuildHelpTextTests(unittest.TestCase):
         try:
             text = arteta_help.build_help_text()
             self.assertIn("仅固定特权账号，非任意群管理员", text)
-            self.assertIn("手动生成并只发布到当前群", text)
+            self.assertIn("手动目标为当前群；多个 bot 同在该群时可能重复发布", text)
             self.assertIn("周报每周一 09:00 目标为机器人加入的所有群", text)
             self.assertIn("已实现不代表当前已启用", text)
             self.assertIn("任意群成员可切换当前群主聊天命令", text)
             self.assertIn("Cream PIL", text)
             self.assertIn("确定性规则", text)
-            self.assertIn("完整命令、别名与权限条件见 Docs/user/commands.md", text)
+            self.assertIn("https://github.com/feiniao87968492/Arteta-bot/blob/main/Docs/user/commands.md", text)
             self.assertIn("weeklynews", text)
             self.assertIn("like_me", text)
             self.assertIn("写入失败仍可能提示成功", text)

@@ -18,8 +18,9 @@
 | Cream 回复 | `arteta_chat.send_agent_answer_message` | 短句也先 HTML；失败用 Cream PIL；专用命令不作同样承诺。 |
 | 信任度 | `response/favorability.py`、`apply_favor_change` | 确定性 0/+2/+3/-1/-3/-8；旧 marker 不评分；特权账号例外，新成员首写保护。 |
 | 指令清单 | 顶层 `plugins/*.py` 的 `on_command` 与 `arteta_image.img2img_cmd` | 完整命令/别名；图生图不是斜杠命令；积分榜只经对话查询。 |
-| 手动周报 | `handle_weekly_manual`、`_generate_and_save` | 固定特权账号，`group_ids=[event.group_id]`，只发当前群；共享知识文件写入失败被忽略，仍可能发布并提示成功。 |
-| 定时周报 | `weekly_news_job`、`publish_to_groups` | 开关、电源及可用 bot 决定能否发送；多 bot 时群列表会被覆盖，最终 targets 再由每个 bot 遍历，存在漏发和重复发送风险。任务 10 跟进修复。 |
+| 手动周报 | `handle_weekly_manual`、`_generate_and_save` | 固定特权账号，`group_ids=[event.group_id]`，目标当前群；`publish_to_groups` 仍遍历所有 bot，同群多 bot 会重复投递。知识文件写入失败也被忽略，仍可能发布并提示成功。 |
+| 定时周报 | `weekly_news_job`、`publish_to_groups` | 开关、电源及可用 bot 决定能否发送；多 bot 时群列表会被覆盖，最终 targets 再由每个 bot 遍历，存在漏发和重复发送风险。手动/定时投递与写入失败由任务 10 跟进修复。 |
+| 日报日期 | `daily_summary_job`、`handle_manual_summary` | 用本地午夜时间戳加固定 86400 秒算当天结束；夏令时切换日边界不等于下个本地午夜，可能错分消息。任务 10 跟进修复。 |
 | 日报 | `arteta_daily.py` | 手动当前群；定时当天有记录的群；定时开关不拦截手动入口。 |
 | 足球资料 | `arteta_football_news.py`、`arteta_football_intelligence/config.py` | 普通缓存刷新与全局新闻同步不同；新情报链路有独立启用条件。 |
 | 群/全局开关 | `arteta_mute.py`、`arteta_chat.py`、`arteta_power.py` | 主聊天处理读取群静音状态；它不是统一阻止所有命令/入口的硬开关。任务 09 跟进静音及电源在其他触发路径的完整边界。 |
@@ -32,7 +33,7 @@ Registry 缺省关闭；自主唤醒配置在当前源码缺省为 true，但还
 
 已读取主协调器的 `artifacts/simplification-20261213/architecture-contract.md`。其中未来统一策略键、默认关闭的订阅/娱乐、管理员控制的群发布等是后续任务约束，当前分支尚无对应实现，不能预先宣传已完成。其他任务改动合并后应重新核对用户文档与命令清单。
 
-本轮不改用户提供的 `AGENTS.md` / `CLAUDE.md` 历史架构约定；其中旧 marker-based favorability 描述与当前 `plugins/arteta_agent/response/favorability.py` 确定性评分实现不一致。面向用户的 README/指令表/功能概览和本说明以当前实现为准，不将该历史约定当作运行时行为。旧 `Docs/dev/favorability.md` 等历史说明仍可能漂移，需另行校准。
+本轮不改用户提供的 `AGENTS.md` / `CLAUDE.md` 历史架构约定；其中旧 marker-based favorability 描述与当前 `plugins/arteta_agent/response/favorability.py` 确定性评分实现不一致。面向用户的 README/指令表/功能概览和本说明以当前实现为准，不将该历史约定当作运行时行为。`Docs/dev/favorability.md` 已标注为被替代的历史说明，并提供当前 runtime 行为说明。
 
 本轮除用户追加指定的 `Docs/dev/refactor-evidence.md` witness 台账及对应说明外，不修改其他任务的职责文件。保留传统命令、数据和现有权限，无数据库迁移、无新依赖、无 ECS 部署、无实际 QQ 发送。帮助菜单渲染失败时纯文本会清理颜色/强调标签，失败日志只记录异常类型，不包含异常正文或帮助内容；消息图片测试用结构不同的 image segment 哨兵，不能让裸 bytes 通过。
 
@@ -60,13 +61,13 @@ python -c "from plugins.arteta_agent.response import contract; import pytest; ra
 
 ```text
 python -m pytest tests/test_arteta_help.py tests/test_accurate_docs.py tests/test_arteta_favorability.py tests/test_chat_historical_properties.py tests/test_historical_properties.py::test_default_qq_reply_always_uses_cream_and_sends_exactly_one_image tests/test_refactor_witnesses.py::test_historical_fix_ledger_names_real_checks_for_every_baseline_fix -q
-40 passed in 49.47s
+41 passed in 49.01s
 
 python tools/verify_features.py --suite commands
 2 passed: plugin_imports (16 modules), local_feature_health
 
-python -c "import ast, pathlib; paths=[pathlib.Path('plugins/arteta_help.py'), pathlib.Path('tests/test_arteta_help.py')]; [ast.parse(p.read_text(encoding='utf-8'), filename=str(p), feature_version=(3, 8)) for p in paths]; print('Python 3.8 AST: 2 files passed')"
-Python 3.8 AST: 2 files passed
+python -c "import ast, pathlib; paths=[pathlib.Path('plugins/arteta_help.py'), pathlib.Path('tests/test_arteta_help.py'), pathlib.Path('tests/test_accurate_docs.py')]; [ast.parse(p.read_text(encoding='utf-8'), filename=str(p), feature_version=(3, 8)) for p in paths]; print('Python 3.8 AST: 3 files passed')"
+Python 3.8 AST: 3 files passed
 ```
 
 首次扩大回归发现既有聊天测试的隔离 stub 缺少 `get_group_policy`，单跑 `python -m pytest tests/test_arteta_chat_commands.py -q --maxfail=1` 同样在导入 `response.contract` 时失败。预先导入真实 `response.contract` 后 27 项通过，证明存在收集顺序依赖；本轮不修改该文件或把这次失败算成普通 pytest 通过。历史 witness 首轮还指向已改名的 Cream 测试，修正后上面的 ledger 全量名称校验通过。已知 memory 渲染 stub 基线问题不在本轮修复范围，未用全量测试覆盖本轮失败。
