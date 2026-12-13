@@ -58,7 +58,7 @@ python3 -m venv "$BOT_DIR/venv"
 source "$BOT_DIR/venv/bin/activate"
 
 pip install --upgrade pip
-pip install nonebot2 nonebot-adapter-onebot nonebot-plugin-apscheduler 'httpx>=0.27,<0.29' 'httpcore>=1.0,<1.1' aiosqlite pillow pilmoji duckduckgo_search loguru fastapi uvicorn 'python-jose[cryptography]' python-multipart chromadb pysqlite3-binary
+pip install nonebot2 nonebot-adapter-onebot nonebot-plugin-apscheduler 'httpx>=0.27,<0.29' 'httpcore>=1.0,<1.1' aiosqlite pillow 'matplotlib>=3.7,<3.8' pilmoji duckduckgo_search loguru fastapi uvicorn 'python-jose[cryptography]' python-multipart chromadb pysqlite3-binary
 
 if [[ -d "$BOT_DIR/dashboard/web" ]]; then
     info ">>> 构建 Dashboard 前端..."

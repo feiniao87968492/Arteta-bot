@@ -80,6 +80,7 @@ def test_post_fetch_failure_preserves_other_link_results_and_registered_artifact
 
 
 def test_concurrent_calls_keep_artifacts_local_to_each_result(monkeypatch, tmp_path):
+    monkeypatch.setattr(link_analysis, "SNAPSHOT_DIR", str(tmp_path))
     ctx = ToolContext(None, None, "user", "group")
     monkeypatch.setattr(link_analysis.web_access, "_fetch_url", AsyncMock(side_effect=lambda url: {"text": "body", "final_url": url}))
     monkeypatch.setattr(link_analysis.web_access, "_parse_page", lambda url, text: {"url": url, "text": text})
@@ -147,10 +148,13 @@ def test_absolute_producer_snapshot_survives_actual_chat_extraction_and_resoluti
             "_AGENT_IMAGE_ARTIFACT_RE": re.compile(r"\[(?:RenderedImage|GeneratedImage|LinkSnapshotImage):\s*([^\]]+)\]"),
         })
     output = compose_final_response("reply", ["[LinkSnapshotImage: %s]" % snapshot, "[RenderedImage: %s]" % outside])
-    extracted = namespace["extract_agent_image_artifacts"](output)
+    from plugins.arteta_agent.response.artifacts import register_image_artifact
+    ctx = ToolContext(None, None, "user", "group", request_id="current")
+    register_image_artifact(ctx, snapshot, root)
+    extracted = namespace["extract_agent_image_artifacts"](output, ctx)
     assert extracted == [str(snapshot)]
-    assert namespace["_resolve_agent_image_artifact"](extracted[0]) == snapshot
-    assert namespace["_resolve_agent_image_artifact"](str(outside)) is None
+    assert namespace["_resolve_agent_image_artifact"](extracted[0], ctx) == snapshot
+    assert namespace["_resolve_agent_image_artifact"](str(outside), ctx) is None
 
 
 @pytest.mark.parametrize("command", ["refresh", "box", "fav", "profile", "help"])

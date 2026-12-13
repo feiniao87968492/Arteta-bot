@@ -11,6 +11,7 @@ dependencies = [
     "httpcore>=1.0,<1.1",
     "aiosqlite",
     "pillow",
+    "matplotlib>=3.7,<3.8",
     "pilmoji",
     "duckduckgo_search",
     "loguru",

@@ -250,6 +250,7 @@ def test_agent_render_markdown_converts_style_tags_before_html(monkeypatch, tmp_
         return str(tmp_path / (prefix + ".png"))
 
     monkeypatch.setattr(agent_render._get_arteta_render(), "html_to_image", fake_html_to_image)
+    monkeypatch.setattr(agent_render, "ARTIFACT_DIR", str(tmp_path))
     monkeypatch.setattr(agent_render, "_write_artifact", fake_write_artifact)
 
     ctx = ToolContext(bot=None, event=None, user_id="u", group_id="g")

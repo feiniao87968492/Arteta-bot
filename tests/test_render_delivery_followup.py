@@ -311,7 +311,8 @@ def test_link_artifacts_resolve_from_stable_root_when_cwd_differs(monkeypatch, t
     text_path = artifacts.write_render_text_artifact(ctx, "continuation", link_root,
                                                       name=image_path.name + ".txt")
 
-    assert chat["_resolve_agent_image_artifact"](str(image_path)) == image_path.resolve()
+    artifacts.register_image_artifact(ctx, image_path, link_root)
+    assert chat["_resolve_agent_image_artifact"](str(image_path), ctx) == image_path.resolve()
     assert artifacts.resolve_render_text_artifact(ctx, text_path) == Path(text_path).resolve()
 
 

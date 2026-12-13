@@ -116,6 +116,24 @@
     <script>
         var raw = {{ text | tojson }};
         var content = document.getElementById('content');
+        if (window.marked) {
+            marked.use({
+                renderer: {
+                    html: function(token) {
+                        var value = token.text;
+                        if (/^<span class="arsenal-(?:red|blue|bold|large)">$/.test(value) ||
+                            /^<span class="arsenal-custom-color" style="color: (?:#[0-9a-f]{3}(?:[0-9a-f]{3})?|black|white|red|blue|green|gold|yellow|orange|purple|pink|inherit)">$/.test(value) ||
+                            /^<span class="arsenal-scale" style="font-size: (?:[0-4](?:\.\d+)?|5)em">$/.test(value) ||
+                            value === '</span>') return value;
+                        return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+                    }
+                },
+                walkTokens: function(token) {
+                    if ((token.type === 'link' || token.type === 'image') &&
+                        !/^(?:https?:\/\/|mailto:|#|\/[^/])/i.test(token.href || '')) token.href = '';
+                }
+            });
+        }
         if (!window.marked) {
             content.textContent = raw;
             content.style.whiteSpace = 'pre-wrap';

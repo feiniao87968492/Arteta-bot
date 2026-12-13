@@ -1,9 +1,10 @@
+import asyncio
 import os
 import uuid
 
 from ..context import ToolContext
 from ..registry import ToolSpec, ensure_tool
-from ..response.artifacts import validate_render_continuation, write_render_text_artifact
+from ..response.artifacts import register_image_artifact, validate_render_continuation, write_render_text_artifact
 
 
 ARTIFACT_DIR = os.path.join("artifacts", "agent_tools")
@@ -47,6 +48,7 @@ def _artifact_result(ctx, image_path, continuation):
             os.remove(image_path)
             return "[RenderContinuationUnavailable] 完整续篇未保存，未返回预览；请拆分文本或稍后重试。"
         result += "\n完整文本续篇：[TextArtifact: {0}]".format(text_path)
+    register_image_artifact(ctx, image_path, ARTIFACT_DIR)
     return result
 
 
@@ -61,6 +63,10 @@ def render_text_to_tactical_board(ctx: ToolContext, text: str) -> str:
     image_bytes, continuation = _get_arteta_render().render_reply_bubble_fallback(body)
     path = _write_artifact("tactical_board", image_bytes)
     return _artifact_result(ctx, path, continuation)
+
+
+async def _render_text_to_tactical_board_async(ctx: ToolContext, text: str) -> str:
+    return await asyncio.get_running_loop().run_in_executor(None, render_text_to_tactical_board, ctx, text)
 
 
 def register_tools() -> None:
@@ -85,7 +91,7 @@ def register_tools() -> None:
             "properties": {"text": {"type": "string", "description": "要渲染的文本"}},
             "required": ["text"],
         },
-        handler=render_text_to_tactical_board,
+        handler=_render_text_to_tactical_board_async,
         permission="safe_write",
         category="render",
         timeout_seconds=20.0,

@@ -114,6 +114,33 @@ def register_render_text_artifact(ctx, path, root):
     )
 
 
+def register_image_artifact(ctx, path, root):
+    if ctx is None:
+        raise ValueError("image artifacts require a request context")
+    resolved = Path(path).resolve()
+    resolved.relative_to(Path(root).resolve())
+    ctx.extra.setdefault("image_artifacts", {})[str(resolved)] = (
+        str(ctx.group_id), str(ctx.user_id), str(ctx.request_id), str(Path(root).resolve()),
+    )
+
+
+def resolve_image_artifact(ctx, path):
+    if ctx is None:
+        return None
+    try:
+        candidate = Path(path).resolve()
+        registration = ctx.extra.get("image_artifacts", {}).get(str(candidate))
+        scope = (str(ctx.group_id), str(ctx.user_id), str(ctx.request_id))
+        if not isinstance(registration, (tuple, list)) or len(registration) != 4 or tuple(registration[:3]) != scope:
+            return None
+        candidate.relative_to(Path(registration[3]).resolve())
+        if candidate.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"} or not candidate.is_file():
+            return None
+        return candidate
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
 def resolve_render_text_artifact(ctx, path):
     if ctx is None:
         return None

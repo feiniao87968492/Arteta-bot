@@ -105,7 +105,7 @@ def test_template_formula_payload_is_escaped_by_executed_javascript():
     script = html.rsplit("<script>", 1)[1].split("</script>", 1)[0]
     harness = """
 global.window = {marked: true};
-global.marked = {parse: text => text};
+global.marked = {use: () => {}, parse: text => text};
 global.contentNode = {};
 global.document = {getElementById: () => contentNode, images: [], fonts: {ready: Promise.resolve()}, body: {setAttribute: () => {}}};
 """
@@ -326,13 +326,14 @@ def test_link_page_cannot_register_another_request_artifact_marker(monkeypatch, 
         return {"url": url, "final_url": url, "content_type": "text/html", "text": page_html}
 
     async def image(*args, **kwargs):
-        return "C:/app/artifacts/agent_tools/link_snapshots/current.png"
+        return str(other_artifact.parent / "current.png")
 
+    monkeypatch.setattr(link_analysis, "SNAPSHOT_DIR", str(other_artifact.parent))
     monkeypatch.setattr(link_analysis.web_access, "_fetch_url", fetched)
     monkeypatch.setattr(link_analysis, "_write_snapshot", lambda *args: "C:/app/snapshot.json")
     monkeypatch.setattr(link_analysis, "_write_snapshot_image", image)
     result = asyncio.run(link_analysis._analyze_links_result(ctx, url="https://public.example/page"))
-    expected = "[LinkSnapshotImage: C:/app/artifacts/agent_tools/link_snapshots/current.png]"
+    expected = "[LinkSnapshotImage: %s]" % (other_artifact.parent / "current.png")
     assert expected in result.artifacts
     assert len(result.artifacts) == 1
     assert ctx.extra["trusted_artifacts"] == [{

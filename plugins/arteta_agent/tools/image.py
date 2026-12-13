@@ -5,6 +5,7 @@ import time
 from ..context import ToolContext
 from ..providers.http_client import get_shared_async_client
 from ..registry import ToolSpec, ensure_tool
+from ..response.artifacts import register_image_artifact
 
 
 ARTIFACT_DIR = os.path.join("artifacts", "agent_tools")
@@ -67,6 +68,7 @@ async def generate_image(ctx: ToolContext, prompt: str, size: str = "1024x1024")
         return "请提供图片生成提示词。"
     content = await _request_generated_image(text, size=size or "1024x1024")
     path = _write_image(content)
+    register_image_artifact(ctx, path, ARTIFACT_DIR)
     return "[GeneratedImage: {0}]".format(path)
 
 

@@ -86,7 +86,6 @@ async def _fetch_binary(url: str, timeout_seconds: float = 20.0, max_bytes: int 
                     if not location or redirect_index >= MAX_FETCH_REDIRECTS:
                         raise ValueError("[DocumentError] Invalid or excessive redirects.")
                     current_url = urljoin(validated.url, location)
-                    await _validate_public_http_url_async(current_url)
                     continue
                 response.raise_for_status()
                 return {

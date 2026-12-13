@@ -385,7 +385,8 @@ def collect_document_refs_from_segments(segments) -> list:
     return documents
 
 
-def extract_agent_image_artifacts(text: str) -> list:
+def extract_agent_image_artifacts(text: str, ctx=None) -> list:
+    from plugins.arteta_agent.response.artifacts import resolve_image_artifact
     paths = []
     seen = set()
     for match in _AGENT_IMAGE_ARTIFACT_RE.finditer(str(text or "")):
@@ -405,6 +406,7 @@ def extract_agent_image_artifacts(text: str) -> list:
             and normalized.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))
             and ".." not in Path(normalized).parts
             and normalized not in seen
+            and resolve_image_artifact(ctx, path) is not None
         ):
             paths.append(path)
             seen.add(normalized)
@@ -415,7 +417,11 @@ def strip_agent_image_artifact_markers(text: str) -> str:
     return _AGENT_IMAGE_ARTIFACT_RE.sub("", str(text or "")).strip()
 
 
-def _resolve_agent_image_artifact(path: str) -> Optional[Path]:
+def _resolve_agent_image_artifact(path: str, ctx=None) -> Optional[Path]:
+    from plugins.arteta_agent.response.artifacts import resolve_image_artifact
+    registered = resolve_image_artifact(ctx, path)
+    if registered is None:
+        return None
     normalized = str(path or "").strip()
     if not normalized:
         return None
@@ -2217,7 +2223,7 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                     answer += "\n\n" + favor_notice
 
                 answer = apply_text_preferences(answer, group_id)
-                agent_image_artifacts = extract_agent_image_artifacts(answer)
+                agent_image_artifacts = extract_agent_image_artifacts(answer, tool_context)
                 agent_text_artifacts = extract_render_text_artifacts(answer)
                 answer = strip_render_text_artifacts(answer)
                 if agent_image_artifacts:
@@ -2254,7 +2260,8 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                     tool_context, context_answer, agent_image_artifacts, agent_text_artifacts,
                     send_main, lambda image: bot.send(event, MessageSegment.image(image)),
                     lambda text: bot.send(event, MessageSegment.text(text)),
-                    _resolve_agent_image_artifact, can_send, record_history, record_memory, log=print,
+                    lambda path: _resolve_agent_image_artifact(path, tool_context), can_send, record_history, record_memory, log=print,
+                    visible_answer=answer,
                 )
                 if not delivered:
                     return

@@ -506,3 +506,53 @@ regressions passed before the full run. Offline render verifier **2/2**, report
 asyncio-API audit **33 complete-PR Python files passed** on Python3.10, not an
 actual Python3.8 runtime run. No browser, real network/QQ calls, deployment,
 production data changes or merge was used for verification.
+
+## Review repair on 6dc0af1
+
+Image delivery now requires producer registration in the existing request
+context, matching group, user and request ID plus its producer root. Markdown,
+tactical compatibility, image generation and link snapshots register the actual
+path they created; no registration is derived from external page text or model
+markers. Chat extraction filters unregistered images, then resolution checks
+registration again before reading. A known PNG from another request cannot be
+sent by emitting its marker. Task07 integration must preserve these registrations
+alongside its existing simulation capabilities and Dashboard artifact scopes.
+
+The Cream template configures the packaged marked renderer to escape raw HTML,
+except the exact bounded span forms produced by the existing style converter.
+Markdown links/images reject executable URL schemes. Formula placeholders remain
+escaped, and normal tables, fenced code and approved color/scale styles remain.
+The JavaScript regression executes the actual packaged marked implementation in
+Node without launching a browser, including malicious HTML with and without
+formula content. This is a source rendering boundary, not a general HTML editor.
+
+Ranking charts retain lazy Figure/Agg imports and now explicitly declare the
+Python3.8-compatible `matplotlib>=3.7,<3.8` range in pyproject and all three
+explicit installers. Installer source was changed only; no deployment/package
+installation was performed. The registered tactical compatibility handler runs
+PIL rendering and local artifact writes off the event loop, retaining its direct
+synchronous API for callers that explicitly use that API.
+
+Accepted main history uses the complete user-visible answer, including any
+actually delivered visual trace. Long-term memory still uses only the accepted
+prefix of the pre-trace answer; trace and undelivered suffixes are excluded.
+Manual daily delivery holds one existing group scope across summary and bounded
+incomplete-delivery notice, so a concurrent same-group reply cannot interleave
+between them. Actual denial/power/mute checks remain per part; failed report
+chunks are never replayed as notices. Redirect fetch/document loops resolve and
+validate each hop once immediately before the pinned connection; removing the
+redundant pre-continue lookup does not permit connecting a private target.
+
+Final validation: full prior selection plus current/recent-context regressions
+**548 passed in127.94s**; actual current boundary and corrected existing render
+fixture **23 passed in1.85s**; web modules/search/verification **25 passed**;
+offline render verifier **2 passed**, report
+`artifacts/verify/20261213-224618/report.json`; **36** complete-PR Python files
+passed Python3.8 grammar/annotation/asyncio-API checks on host Python3.10.
+This is not a Python3.8 runtime execution. Initial full545/1 failure was the
+old render fixture writing outside its unchanged mocked artifact root; the
+fixture now supplies its actual temporary root. Earlier focused failures used
+a nonexistent validation DTO name or snapshot paths outside their producer
+roots; corrected fixtures preserve the enforced boundary. No production guard
+was weakened. The actual trace caller fixture also now supplies new_trace when
+enabling that previously untested path. No live/browser/deployment operations.

@@ -159,7 +159,6 @@ async def _fetch_url(
                 if redirect_index >= max_redirects:
                     raise ValueError("[WebFetchError] too many redirects")
                 current_url = urljoin(validated.url, location)
-                await _validate_public_http_url_async(current_url)
                 continue
 
             response.raise_for_status()

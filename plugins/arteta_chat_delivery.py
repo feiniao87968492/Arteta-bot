@@ -18,9 +18,10 @@ def conversation_delivery_key(ctx):
 
 
 class AcceptedReplyReceipt:
-    def __init__(self, ctx, answer, record_memory, record_history=None, log=None):
+    def __init__(self, ctx, answer, record_memory, record_history=None, log=None, memory_answer=None):
         self.group_id = ctx.group_id
         self.answer = answer
+        self.memory_answer = answer if memory_answer is None else memory_answer
         self.record_memory = record_memory
         self.record_history = record_history
         self.log = log or logger.warning
@@ -71,7 +72,7 @@ class AcceptedReplyReceipt:
                 self.parts.clear()
         if history_saved and self.main_chars:
             try:
-                await self.record_memory(self.answer[:self.main_chars])
+                await self.record_memory(self.memory_answer[:self.main_chars])
             except Exception as error:
                 self.result.recording_failures += 1
                 self.log("[Memory] delivered reply storage failed group={0}: {1}".format(self.group_id, type(error).__name__))
@@ -80,9 +81,11 @@ class AcceptedReplyReceipt:
 async def deliver_chat_reply(
     ctx, context_answer, image_artifacts, text_artifacts, send_main,
     send_image, send_text, resolve_image, can_send, record_history, record_memory, log=None,
+    visible_answer=None,
 ):
     async with reply_delivery_scope(conversation_delivery_key(ctx)):
-        receipt = AcceptedReplyReceipt(ctx, context_answer, record_memory, record_history, log)
+        receipt = AcceptedReplyReceipt(ctx, context_answer if visible_answer is None else visible_answer,
+                                       record_memory, record_history, log, memory_answer=context_answer)
         try:
             decision = await send_main(receipt.record_main)
             receipt.include(decision.delivery)

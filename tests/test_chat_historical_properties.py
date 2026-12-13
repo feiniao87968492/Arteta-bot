@@ -96,7 +96,7 @@ def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_
         "should_update_profile": dont_update, "get_known_aliases": aliases,
         "memory_store": SimpleNamespace(add_memory=lambda *args, **kwargs: None),
         "format_favorability_notice": notice, "apply_text_preferences": lambda text, group: text,
-        "extract_agent_image_artifacts": lambda text: [], "send_agent_answer_message": send_answer,
+        "extract_agent_image_artifacts": lambda text, ctx=None: [], "send_agent_answer_message": send_answer,
         "extract_render_text_artifacts": extract_render_text_artifacts, "strip_render_text_artifacts": strip_render_text_artifacts,
         "send_render_text_artifacts": no_op,
         "save_bot_reply_to_daily_messages": no_op, "send_pending_mood_emojis": no_op,
@@ -149,10 +149,11 @@ def test_actual_delayed_chat_persists_only_delivered_main_and_scoped_text(
 def run_delayed_chat_case(tmp_path, monkeypatch, stop_after=100, transport_failure=False,
                           image_failure=None, history_error=False, cancel_after=None,
                           main_body=None, history_writer=None, artifact_body=None, history_reader=None,
-                          fail_once=False):
+                          fail_once=False, trace_text=""):
     from plugins import arteta_reply_delivery
     from plugins.arteta_agent.response.artifacts import register_render_text_artifact
     from plugins.arteta_agent.response.transport import ReplyTransportDecision, choose_reply_transport
+    from plugins.arteta_agent.trace import new_trace
 
     monkeypatch.chdir(tmp_path)
     artifact_root = tmp_path / "artifacts" / "agent_tools"
@@ -223,7 +224,8 @@ def run_delayed_chat_case(tmp_path, monkeypatch, stop_after=100, transport_failu
         "prompt": "hello", "user_message": "hello", "messages": [],
         "event": None, "bot": SimpleNamespace(send=send, self_id="bot"), "tool_context": ctx,
         "ADMIN_QQ": "admin", "USE_AGENT_REGISTRY": True,
-        "agent_visual_trace_enabled": lambda group: False,
+        "agent_visual_trace_enabled": lambda group: bool(trace_text),
+        "new_trace": new_trace,
         "agent_progress_enabled": lambda group: False,
         "Message": str, "direct_football_news_answer": "", "run_agent_loop": model,
         "DEEPSEEK_MODEL": "model", "DEEPSEEK_API_KEY": "", "DEEPSEEK_API_URL": "",
@@ -233,14 +235,15 @@ def run_delayed_chat_case(tmp_path, monkeypatch, stop_after=100, transport_failu
         "should_update_profile": dont_update, "get_known_aliases": aliases,
         "memory_store": SimpleNamespace(add_memory=lambda *args, **kwargs: memories.append(args[3])),
         "format_favorability_notice": lambda *args: "", "apply_text_preferences": lambda text, group: text,
-        "extract_agent_image_artifacts": lambda text: ["image-artifact"] if image_failure else [],
+        "extract_agent_image_artifacts": lambda text, ctx=None: ["image-artifact"] if image_failure else [],
         "strip_agent_image_artifact_markers": lambda text: text,
-        "_resolve_agent_image_artifact": lambda path: SimpleNamespace(read_bytes=lambda: b"artifact"),
+        "_resolve_agent_image_artifact": lambda path, ctx=None: SimpleNamespace(read_bytes=lambda: b"artifact"),
         "extract_render_text_artifacts": extract_render_text_artifacts, "strip_render_text_artifacts": strip_render_text_artifacts,
         "send_render_text_artifacts": arteta_reply_delivery.send_render_text_artifacts,
         "save_bot_reply_to_daily_messages": save, "send_pending_mood_emojis": no_op,
         "is_bot_enabled": lambda: transport_failure or len(sent) < stop_after,
-        "is_muted": lambda group: False, "format_trace_block": lambda trace: "",
+        "is_muted": lambda group: False, "format_trace_block": lambda trace: trace_text,
+        "append_agent_visual_trace": lambda text, trace: text + trace_text,
         "choose_reply_transport": choose_reply_transport, "ReplyTransportDecision": ReplyTransportDecision,
         "html_to_image": unavailable, "style_tags_to_html": lambda text: text,
         "render_reply_bubble_fallback": lambda text: (b"preview", text),

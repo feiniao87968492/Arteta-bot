@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 from ..context import ToolContext
 from ..registry import ToolSpec, ensure_tool
 from ..result import ToolResult, TOOL_STATUS_OK, TOOL_STATUS_ERROR, TOOL_STATUS_TIMEOUT
-from ..response.artifacts import agent_artifact_root, write_render_text_artifact
+from ..response.artifacts import agent_artifact_root, register_image_artifact, write_render_text_artifact
 from . import web_access
 
 
@@ -221,6 +221,7 @@ async def _analyze_one(url: str, index: int, total: int, ctx=None):
         artifacts.append(marker)
         result += "\n" + marker
     if ctx is not None:
+        register_image_artifact(ctx, snapshot_image_path, SNAPSHOT_DIR)
         ctx.extra.setdefault("trusted_artifacts", []).append({
             "marker": artifacts[0],
             "group_id": str(ctx.group_id),

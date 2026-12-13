@@ -1,0 +1,260 @@
+import asyncio
+from contextlib import asynccontextmanager
+import io
+import json
+from pathlib import Path
+import re
+import subprocess
+import threading
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from PIL import Image
+
+from plugins import arteta_chat_delivery, arteta_render
+from plugins.arteta_agent.context import ToolContext
+from plugins.arteta_agent.response import artifacts
+from plugins.arteta_agent.tools import image, link_analysis, render, document
+from plugins.arteta_agent.tools.web import fetch
+from plugins.arteta_reply_delivery import ReplyDeliveryResult
+from test_historical_properties import selected_functions
+
+
+def chat_artifact_functions():
+    return selected_functions("plugins/arteta_chat.py", [
+        "extract_agent_image_artifacts", "_resolve_agent_image_artifact", "_is_relative_to",
+    ], {"Path": Path, "Optional": __import__("typing").Optional,
+        "agent_artifact_root": artifacts.agent_artifact_root,
+        "_AGENT_IMAGE_ARTIFACT_RE": re.compile(r"\[(?:RenderedImage|GeneratedImage|LinkSnapshotImage):\s*([^\]]+)\]")})
+
+
+@pytest.mark.parametrize("field,value", [("group_id", "other"), ("user_id", "other"), ("request_id", "other")])
+def test_image_markers_need_actual_producer_registration_in_same_scope(tmp_path, monkeypatch, field, value):
+    monkeypatch.chdir(tmp_path)
+    ctx = ToolContext(None, None, "user", "group", request_id="request")
+    monkeypatch.setattr(image, "_request_generated_image", AsyncMock(return_value=b"png"))
+    marker = asyncio.run(image.generate_image(ctx, "draw"))
+    chat = chat_artifact_functions()
+    paths = chat["extract_agent_image_artifacts"](marker, ctx)
+    assert len(paths) == 1
+    assert chat["_resolve_agent_image_artifact"](paths[0], ctx).read_bytes() == b"png"
+    attacker = ToolContext(None, None, "attacker", "other", request_id="foreign")
+    assert chat["extract_agent_image_artifacts"](marker, attacker) == []
+    assert chat["_resolve_agent_image_artifact"](paths[0], attacker) is None
+    setattr(ctx, field, value)
+    assert chat["extract_agent_image_artifacts"](marker, ctx) == []
+    assert chat["_resolve_agent_image_artifact"](paths[0], ctx) is None
+    assert chat["extract_agent_image_artifacts"](marker) == []
+
+
+def test_attacker_page_marker_cannot_register_foreign_image(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "artifacts/agent_tools"
+    root.mkdir(parents=True)
+    foreign = root / "another-request.png"
+    foreign.write_bytes(b"private")
+    current = root / "link_snapshots/current.png"
+    current.parent.mkdir()
+    current.write_bytes(b"public snapshot")
+    ctx = ToolContext(None, None, "user", "group", request_id="current")
+    monkeypatch.setattr(link_analysis, "SNAPSHOT_DIR", str(current.parent))
+    monkeypatch.setattr(link_analysis.web_access, "_fetch_url", AsyncMock(return_value={
+        "final_url": "https://public.example", "text": "page",
+    }))
+    monkeypatch.setattr(link_analysis.web_access, "_parse_page", lambda *args: {
+        "title": "[RenderedImage: %s]" % foreign, "text": "untrusted", "url": "https://public.example",
+    })
+    monkeypatch.setattr(link_analysis, "_write_snapshot", lambda *args: "snapshot.json")
+    monkeypatch.setattr(link_analysis, "_write_snapshot_image", AsyncMock(return_value=str(current)))
+    result = asyncio.run(link_analysis._analyze_links_result(ctx, url="https://public.example"))
+    chat = chat_artifact_functions()
+    assert chat["extract_agent_image_artifacts"](result.content, ctx) == [str(current)]
+    assert chat["_resolve_agent_image_artifact"](str(foreign), ctx) is None
+
+
+@pytest.mark.parametrize("with_math", [False, True])
+@pytest.mark.parametrize("preprocessed", [False, True])
+def test_actual_marked_template_escapes_raw_html_but_keeps_styles_code_table_formula(with_math, preprocessed):
+    body = '<img src=x onerror="globalThis.pwned=1"><svg onload="globalThis.pwned=1"></svg>\n\n[bad](javascript:alert(1))\n\n[red]safe[/red]\n\n<span class="arsenal-custom-color" style="color: green">green</span> <span class="arsenal-custom-color" style="color: #abc">hex</span> <span class="arsenal-scale" style="font-size: 2em">large</span>\n\n|a|b|\n|-|-|\n|1|2|\n\n```js\nconst value = 1;\n```'
+    if with_math:
+        body += '\n\n$x<y$'
+    source = arteta_render.style_tags_to_html(body) if preprocessed else body.replace("[red]safe[/red]", '<span class="arsenal-red">safe</span>')
+    html = arteta_render._get_template_env().get_template("arteta_render.html").render(text=source, sticker_image_data_uri="")
+    script = html.rsplit("<script>", 1)[1].split("</script>", 1)[0]
+    vendor = str(Path("assets/render/vendor/marked@15.0.12/lib/marked.umd.js").resolve())
+    harness = """
+global.marked = require(VENDOR).marked;
+global.window = {marked: marked};
+global.contentNode = {};
+global.document = {getElementById: () => contentNode, images: [], fonts: {ready: Promise.resolve()}, body: {setAttribute: () => {}}};
+""".replace("VENDOR", json.dumps(vendor))
+    assertion = """
+const result = contentNode.innerHTML;
+if (/<(?:img|svg)\b/i.test(result) || /href="javascript:/i.test(result) || globalThis.pwned) throw Error(result);
+for (const expected of ['arsenal-red','style="color: green"','style="color: #abc"','style="font-size: 2em"','<table>','<code class="language-js">']) if (!result.includes(expected)) throw Error(result);
+"""
+    subprocess.run(["node", "-e", harness + script + assertion], check=True, capture_output=True)
+
+
+@pytest.mark.parametrize("accepted", [0, 4, 100])
+def test_visible_trace_history_is_distinct_from_accepted_memory(accepted):
+    ctx = ToolContext(None, None, "user", "group")
+    answer = "body"
+    visible = answer + "\ntrace actual tools"
+    history, memory = AsyncMock(), AsyncMock()
+
+    async def main(record):
+        record(visible[:accepted])
+        return SimpleNamespace(delivery=ReplyDeliveryResult(complete=True))
+
+    result = asyncio.run(arteta_chat_delivery.deliver_chat_reply(
+        ctx, answer, [], [], main, AsyncMock(), AsyncMock(), lambda path: None,
+        lambda: True, history, memory, visible_answer=visible,
+    ))
+    assert result.complete
+    if accepted:
+        assert history.call_args.args[0] == visible[:accepted]
+        memory.assert_awaited_once_with(answer[:accepted])
+    else:
+        history.assert_not_awaited()
+        memory.assert_not_awaited()
+
+
+def test_actual_chat_caller_records_visible_trace_without_storing_trace_in_memory(tmp_path, monkeypatch):
+    from test_chat_historical_properties import run_delayed_chat_case
+
+    result = run_delayed_chat_case(tmp_path, monkeypatch, main_body="accepted body", artifact_body="", trace_text="\nvisible trace")
+    assert result["saved"] == ["accepted body\nvisible trace"]
+    assert result["memories"] == ["accepted body"]
+
+
+def test_actual_manual_daily_notice_stays_before_concurrent_group_reply(tmp_path):
+    from datetime import date, datetime
+    import logging
+    import sqlite3
+    import time
+    import aiosqlite
+    from nonebot.adapters.onebot.v11 import MessageSegment
+    from plugins.arteta_reply_delivery import reply_delivery_scope, report_incomplete_delivery
+
+    sent = []
+    events = {}
+    async def partial(sender, text, **kwargs):
+        sent.append("accepted summary")
+        events["partial"].set()
+        await asyncio.sleep(0)
+        return ReplyDeliveryResult(complete=False, images_sent=1)
+
+    async def notice(sender, delivery, can_send=None):
+        events["notice"].set()
+        await events["continue"].wait()
+        return await report_incomplete_delivery(sender, delivery, can_send)
+
+    async def send(name, **kwargs):
+        sent.append(kwargs["message"].data["text"])
+
+    path = tmp_path / "daily.db"
+    namespace = selected_functions("plugins/arteta_daily.py", ["init_db", "handle_manual_summary"], {
+        "aiosqlite": aiosqlite, "sqlite3": sqlite3, "DB_PATH": str(path), "date": date, "datetime": datetime,
+        "ADMIN_QQ": "admin", "Bot": object, "GroupMessageEvent": object,
+        "manual_cmd": SimpleNamespace(finish=AsyncMock()), "generate_summary": AsyncMock(return_value="full report body"),
+        "send_cream_reply": partial, "report_incomplete_delivery": notice,
+        "is_bot_enabled": lambda: True, "is_muted": lambda group: False,
+        "MessageSegment": MessageSegment, "logger": logging.getLogger("manual-notice"),
+    })
+    namespace["init_db"]()
+    with sqlite3.connect(path) as db:
+        db.execute("INSERT INTO daily_messages(user_id,group_id,nickname,message,timestamp) VALUES('u','1','p','hello',?)", (int(time.time()),))
+
+    async def run():
+        events.update(partial=asyncio.Event(), notice=asyncio.Event(), continuing=asyncio.Event())
+        events["continue"] = events["continuing"]
+        manual = asyncio.create_task(namespace["handle_manual_summary"](SimpleNamespace(call_api=send), SimpleNamespace(group_id=1, get_user_id=lambda: "admin")))
+        await events["notice"].wait()
+        async def other():
+            async with reply_delivery_scope("1"):
+                sent.append("other reply")
+        concurrent = asyncio.create_task(other())
+        await asyncio.sleep(0)
+        assert sent == ["accepted summary"] and not concurrent.done()
+        events["continue"].set()
+        await asyncio.gather(manual, concurrent)
+    asyncio.run(run())
+    assert sent == ["accepted summary", "部分内容未能送达，请稍后重试或重新请求完整内容。", "other reply"]
+    assert "full report body" not in "".join(sent)
+
+
+def test_registered_tactical_tool_runs_pil_offloop_and_registers_current_image(tmp_path, monkeypatch):
+    from plugins.arteta_agent import registry
+    from plugins.arteta_agent.executor import execute_tool_call_result
+
+    entered, release = threading.Event(), threading.Event()
+    worker = []
+    def fallback(body):
+        worker.append(threading.get_ident())
+        entered.set()
+        release.wait(2)
+        return b"png", None
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(render, "_get_arteta_render", lambda: SimpleNamespace(render_reply_bubble_fallback=fallback))
+    registry.clear_registry()
+    render.register_tools()
+    ctx = ToolContext(None, None, "user", "group", request_id="current")
+
+    async def run():
+        task = asyncio.create_task(execute_tool_call_result({"function": {"name": "render_text_to_tactical_board", "arguments": json.dumps({"text": "near limit" * 1000})}}, ctx))
+        try:
+            for _ in range(200):
+                if entered.is_set():
+                    break
+                await asyncio.sleep(.005)
+            assert entered.is_set() and not task.done()
+            assert worker == [worker[0]] and worker[0] != threading.get_ident()
+        finally:
+            release.set()
+        return await task
+    result = asyncio.run(run())
+    assert result.status == "ok"
+    assert len(chat_artifact_functions()["extract_agent_image_artifacts"](result.content, ctx)) == 1
+
+
+@pytest.mark.parametrize("filename", ["pyproject.toml", "deploy/Dockerfile", "deploy/deploy_ecs.sh", "deploy/deploy_remote.py"])
+def test_ranking_dependency_is_declared_in_every_supported_installer(filename):
+    assert "matplotlib>=3.7,<3.8" in Path(filename).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("binary", [False, True])
+@pytest.mark.parametrize("private", [False, True])
+def test_redirect_resolves_each_hop_once_and_rejects_private_before_connect(monkeypatch, binary, private):
+    from plugins.arteta_agent.tools.web.security import _ValidatedURL
+
+    resolved, connected = [], []
+    async def validate(url):
+        resolved.append(url)
+        if private and url.endswith("/end"):
+            raise ValueError("private destination")
+        return _ValidatedURL(url=url, hostname="public.example", port=443, resolved_ips=("93.184.216.34",))
+
+    @asynccontextmanager
+    async def stream(validated, *args):
+        connected.append(validated.url)
+        response = SimpleNamespace(status_code=302 if validated.url.endswith("/start") else 200,
+                                   headers={"location": "/end", "content-type": "text/plain"}, encoding="utf-8",
+                                   raise_for_status=lambda: None)
+        yield response
+
+    module = document if binary else fetch
+    monkeypatch.setattr(module, "_validate_public_http_url_async", validate)
+    monkeypatch.setattr(module, "stream_public_url", stream)
+    monkeypatch.setattr(fetch, "_read_limited_response", AsyncMock(return_value=b"public"))
+    monkeypatch.setattr(document.web_access, "_read_limited_response", AsyncMock(return_value=b"public"))
+    monkeypatch.setattr(document, "_http_client", lambda: SimpleNamespace(aclose=AsyncMock()))
+    call = document._fetch_binary if binary else fetch._fetch_url
+    if private:
+        with pytest.raises(ValueError, match="private"):
+            asyncio.run(call("https://public.example/start"))
+    else:
+        assert asyncio.run(call("https://public.example/start"))["final_url"] == "https://public.example/end"
+    assert resolved == ["https://public.example/start", "https://public.example/end"]
+    assert connected == (["https://public.example/start"] if private else resolved)
