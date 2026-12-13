@@ -246,6 +246,15 @@ def validate_policy_key(key: str) -> str:
     return value
 
 
+def validate_policy_value(key: str, value):
+    if key.lower() == "reply.autonomous_activation.enabled":
+        if key != "reply.autonomous_activation.enabled":
+            raise ValueError("reply.autonomous_activation.enabled key is case-sensitive")
+        if not isinstance(value, bool):
+            raise ValueError("reply.autonomous_activation.enabled must be boolean")
+    return value
+
+
 def _normalize_mode(mode: str) -> str:
     value = str(mode or "soft").strip().lower()
     if value not in ("soft", "hard"):
@@ -269,6 +278,7 @@ def set_group_policy(
     source: str = "agent",
 ) -> Dict[str, Any]:
     safe_key = validate_policy_key(key)
+    value = validate_policy_value(safe_key, value)
     ttl = _normalize_ttl(ttl_turns)
     item = {
         "key": safe_key,

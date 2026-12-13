@@ -56,7 +56,11 @@ from plugins.arteta_vision import (
     detect_image_format as _detect_image_format,
 )
 from plugins.arteta_agent.context import ToolContext
-from plugins.arteta_agent.activation import decide_activation_with_agent, is_activation_candidate
+from plugins.arteta_agent.activation import (
+    decide_activation_with_agent,
+    is_activation_candidate,
+    is_autonomous_activation_enabled,
+)
 from plugins.arteta_agent.planner import run_agent_loop
 from plugins.arteta_agent.prompts import ARTETA_DEFAULT_PROMPT
 from plugins.arteta_agent.response.style import (
@@ -168,9 +172,6 @@ AGENT_RESPONSE_TIMEOUT = float(
 )
 AGENT_MODEL_CALL_TIMEOUT = float(
     _read_runtime_setting("ARTETA_AGENT_MODEL_CALL_TIMEOUT", "arteta_agent_model_call_timeout", "60")
-)
-AGENT_AUTONOMOUS_ACTIVATION = _setting_enabled(
-    _read_runtime_setting("ARTETA_AGENT_AUTONOMOUS_ACTIVATION", "arteta_agent_autonomous_activation", "true")
 )
 AGENT_ACTIVATION_TIMEOUT = float(
     _read_runtime_setting("ARTETA_AGENT_ACTIVATION_TIMEOUT", "arteta_agent_activation_timeout", "4")
@@ -474,18 +475,27 @@ def should_consider_agent_response(event, raw_text: str = "", has_image=None) ->
     return False
 
 
+def is_chat_entry_allowed(event) -> bool:
+    if not is_bot_enabled():
+        return False
+    group_id = str(getattr(event, "group_id", "") or "")
+    return not group_id or not is_muted(group_id)
+
+
 async def _message_should_trigger_agent(event) -> bool:
+    if not is_chat_entry_allowed(event):
+        return False
     if await _message_mentions_bot(event):
         return True
     raw_text = event.get_message().extract_plain_text().strip()
     has_image = _message_has_image(event)
     if should_consider_agent_response(event, raw_text=raw_text, has_image=has_image):
         return True
-    if not (USE_AGENT_REGISTRY and AGENT_AUTONOMOUS_ACTIVATION):
+    group_id = str(getattr(event, "group_id", "") or "")
+    if not group_id or not USE_AGENT_REGISTRY or not is_autonomous_activation_enabled(group_id):
         return False
     if not is_activation_candidate(raw_text, has_image=has_image):
         return False
-    group_id = str(getattr(event, "group_id", ""))
     decision = await decide_activation_with_agent(
         raw_text,
         has_image=has_image,
@@ -1788,6 +1798,8 @@ async def fetch_quoted_chain(
 
 # --- 7. 核心引擎与路由 ---
 async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None, allow_no_reply: bool = False):
+    if not is_chat_entry_allowed(event):
+        return
     import json
     with open("/tmp/debug.log", "a") as df:
         df.write(f"process_chat called, custom_prompt={custom_prompt}\n")
@@ -2046,6 +2058,8 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
     # 立即发送提示消息（不阻塞心跳）
     async def delayed_response():
         nonlocal lvl, fav
+        if not is_chat_entry_allowed(event):
+            return
         print(f"[delayed_response] 后台任务开始 group={group_id} user={user_id}")
         trace = None
         show_trace = agent_visual_trace_enabled(group_id)
@@ -2085,8 +2099,10 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
             return await asyncio.wait_for(run_tool_loop(active_messages), timeout=AGENT_RESPONSE_TIMEOUT)
 
         try:
+            if not is_chat_entry_allowed(event):
+                return
             answer = await call_answer_model(messages)
-            if should_skip_agent_reply(answer) and not allow_no_reply:
+            if should_skip_agent_reply(answer) and not allow_no_reply and is_chat_entry_allowed(event):
                 print(f"[AgentActivation] retry explicit no_reply group={group_id} user={user_id}")
                 retry_messages = list(messages)
                 retry_messages.append({
@@ -2097,17 +2113,27 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                         "Provide a concise normal answer now."
                     ),
                 })
+                if not is_chat_entry_allowed(event):
+                    return
                 answer = await call_answer_model(retry_messages)
+            if not is_chat_entry_allowed(event):
+                return
         except asyncio.TimeoutError:
+            if not is_chat_entry_allowed(event):
+                return
             print(f"[delayed_response] timeout group={group_id} user={user_id}")
             await bot.send(event, Message("连接中断：LLM 通道响应超时，请稍后再试。"))
             return
         except Exception as e:
+            if not is_chat_entry_allowed(event):
+                return
             print(f"[delayed_response] 异常: {e} group={group_id} user={user_id}")
             await bot.send(event, Message(format_user_facing_exception(e)))
             return
 
         if should_skip_agent_reply(answer):
+            if not is_chat_entry_allowed(event):
+                return
             if allow_no_reply:
                 await send_pending_mood_emojis(tool_context)
                 print(f"[AgentActivation] skipped reply group={group_id} user={user_id}")
@@ -2116,6 +2142,8 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
             print(f"[AgentActivation] explicit no_reply fallback group={group_id} user={user_id}")
             return
 
+        if not is_chat_entry_allowed(event):
+            return
         if answer:
             try:
                 print(f"[delayed_response] LLM 返回 answer (len={len(answer)}) group={group_id}")
@@ -2167,6 +2195,8 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                     if trace_block:
                         answer = append_agent_visual_trace(answer, trace)
 
+                if not is_chat_entry_allowed(event):
+                    return
                 transport_decision = await send_agent_answer_message(
                     bot,
                     event,
@@ -2207,6 +2237,8 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
             except Exception as e:
                 print(f"[delayed_response] 回复处理出错: {e}")
                 try:
+                    if not is_chat_entry_allowed(event):
+                        return
                     await bot.send(event, Message(f"回复处理出错：{str(e)}"))
                 except Exception as e2:
                     print(f"[delayed_response] 连错误提示都发不出去: {e2}")
@@ -2446,15 +2478,13 @@ async def handle_clear_memory(event: MessageEvent):
 
 @chat_cmd.handle()
 async def handle_chat_cmd(bot: Bot, event: MessageEvent):
-    if not is_bot_enabled():
-        return
-    if isinstance(event, GroupMessageEvent) and is_muted(str(event.group_id)):
+    if not is_chat_entry_allowed(event):
         return
     await process_chat(bot, event, allow_no_reply=False)
 
 @at_cmd.handle()
 async def handle_at_msg(bot: Bot, event: MessageEvent):
-    if not is_bot_enabled():
+    if not is_chat_entry_allowed(event):
         return
     raw = event.get_message().extract_plain_text().strip()
     # 如果消息以命令前缀开头（A/a等），说明已被 chat_cmd 处理，跳过

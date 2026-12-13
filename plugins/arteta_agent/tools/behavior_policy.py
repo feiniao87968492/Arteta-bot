@@ -3,6 +3,20 @@ from ..context import ToolContext
 from ..registry import ToolSpec, ensure_tool
 
 
+AUTONOMOUS_ACTIVATION_POLICY_KEY = "reply.autonomous_activation.enabled"
+
+
+def _is_group_admin(ctx: ToolContext) -> bool:
+    if ctx.is_admin:
+        return True
+    if not ctx.is_group or ctx.event is None:
+        return False
+    sender = getattr(ctx.event, "sender", None)
+    sender_id = str(getattr(sender, "user_id", ""))
+    role = str(getattr(sender, "role", "")).lower()
+    return sender_id == str(ctx.user_id) and role in ("admin", "owner")
+
+
 def show_behavior_policy(ctx: ToolContext) -> str:
     return behavior_policy.format_group_policies(ctx.group_id)
 
@@ -17,6 +31,8 @@ def update_behavior_policy(
     mode: str = "soft",
 ) -> str:
     parsed_value = behavior_policy.parse_policy_value(value=value, value_json=value_json)
+    if str(key or "").strip().lower() == AUTONOMOUS_ACTIVATION_POLICY_KEY and not _is_group_admin(ctx):
+        return "自主参与开关仅限本群管理员或群主修改。"
     item = behavior_policy.set_group_policy(
         ctx.group_id,
         key,
