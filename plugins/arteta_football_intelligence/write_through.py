@@ -184,6 +184,10 @@ async def ingest_tool_observation(
     items = trusted_items
     if not items:
         return result
+    if (sqlite_store is None) != (chroma_store is None):
+        result.rejected += len(items)
+        _add_reason(result, "partial_store_configuration")
+        return result
     def report_completion(done):
         if not done.cancelled():
             error = done.exception()
@@ -290,6 +294,7 @@ def _ingest_locked_items(sqlite_store, chroma_store, items, current, result):
             if replacing_chroma_id:
                 try:
                     chroma_store.delete_ids([replacing_chroma_id])
+                    sqlite_store.clear_pending_chroma_cleanup([replacing_chroma_id])
                 except Exception:
                     result.index_failed += 1
                     _add_reason(result, "old_vector_cleanup_failed")

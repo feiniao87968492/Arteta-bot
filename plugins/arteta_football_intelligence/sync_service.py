@@ -350,6 +350,10 @@ class FootballSyncService(object):
         deleted = 0
         digests_checked = False
         while True:
+            orphaned_ids = self.sqlite_store.list_pending_chroma_cleanup(DIGEST_CLEANUP_PAGE_SIZE)
+            if orphaned_ids:
+                self.chroma_store.delete_ids(orphaned_ids)
+                self.sqlite_store.clear_pending_chroma_cleanup(orphaned_ids)
             expired_ids = self.sqlite_store.list_expired_chroma_ids(
                 FOOTBALL_NEWS_RETENTION_DAYS, now=started_at,
                 structured_days=self.structured_retention_days,

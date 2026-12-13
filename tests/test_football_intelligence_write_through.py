@@ -178,12 +178,13 @@ def test_write_through_rejects_untrusted_public_source_before_shared_persistence
 
     sqlite_store = FootballNewsSQLiteStore(str(Path(tmp_path) / "news.db"))
     sqlite_store.initialize()
+    chroma_store = RecordingChromaStore()
     result = asyncio.run(ingest_tool_observation(
         "web_search",
         source_result(url="https://attacker.example/news/injected"),
         {"is_football": True, "query": "Saka injury", "is_group": True},
         sqlite_store=sqlite_store,
-        chroma_store=RecordingChromaStore(),
+        chroma_store=chroma_store,
         now=1780000000,
     ))
 
@@ -191,6 +192,30 @@ def test_write_through_rejects_untrusted_public_source_before_shared_persistence
     assert result.rejected == 1
     assert result.reason_codes == ["source_below_trust_threshold"]
     assert sqlite_store.list_recent_items(days=120, now=1780000100) == []
+    assert chroma_store.items == []
+
+
+@pytest.mark.parametrize("missing_store", ["sqlite", "chroma"])
+def test_write_through_rejects_partial_store_injection_before_defaults(tmp_path, monkeypatch, missing_store):
+    from plugins.arteta_football_intelligence import write_through
+    from plugins.arteta_football_intelligence.write_through import ingest_tool_observation
+
+    sqlite_store = FootballNewsSQLiteStore(str(Path(tmp_path) / "news.db"))
+    sqlite_store.initialize()
+    chroma_store = RecordingChromaStore()
+    monkeypatch.setattr(write_through, "_default_stores", lambda: pytest.fail("partial injection must fail closed"))
+    options = {"sqlite_store": sqlite_store, "chroma_store": chroma_store}
+    options[missing_store + "_store"] = None
+
+    result = asyncio.run(ingest_tool_observation(
+        "web_search", source_result(), {"is_football": True, "query": "Saka injury"},
+        now=1780000000, **options
+    ))
+
+    assert result.accepted == 0 and result.rejected == 1
+    assert result.reason_codes == ["partial_store_configuration"]
+    assert sqlite_store.count_news_items() == 0
+    assert chroma_store.items == []
 
 
 @pytest.mark.parametrize("status", ["ready", "pending", "failed"])

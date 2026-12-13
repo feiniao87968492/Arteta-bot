@@ -542,7 +542,7 @@ def remove_fixture_column(conn, table, missing):
     if table == "football_news_items":
         definitions.append("UNIQUE(url)")
     objects = conn.execute(
-        "SELECT sql FROM sqlite_master WHERE tbl_name = ? AND type IN ('index', 'trigger') AND sql IS NOT NULL",
+        "SELECT name, sql FROM sqlite_master WHERE tbl_name = ? AND type IN ('index', 'trigger') AND sql IS NOT NULL",
         (table,),
     ).fetchall()
     conn.execute("CREATE TABLE old_fixture (%s)" % ", ".join(definitions))
@@ -550,7 +550,9 @@ def remove_fixture_column(conn, table, missing):
     conn.execute("INSERT INTO old_fixture (%s) SELECT %s FROM %s" % (names, names, table))
     conn.execute("DROP TABLE " + table)
     conn.execute("ALTER TABLE old_fixture RENAME TO " + table)
-    for statement, in objects:
+    for name, statement in objects:
+        if missing == "digest_attempted_at" and name == "idx_football_news_digest_retry_cursor":
+            continue
         conn.execute(statement)
 
 

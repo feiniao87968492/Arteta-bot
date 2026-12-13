@@ -965,3 +965,32 @@ The repository-root path calculation in `config.storage_paths()` was checked:
 three `dirname` operations from `plugins/arteta_football_intelligence/config.py`
 resolve to the repository root; no path change is warranted. SQL scanner
 warnings still concern only trusted module constants and bound SQL parameters.
+## Current-head review follow-up: durable vector cleanup and bounded discovery
+
+An expired duplicate replacement now records the superseded Chroma ID in the
+SQLite-owned `football_chroma_cleanup` table in the same transaction that
+switches the fact row to its replacement. If deleting that old vector fails,
+or the process stops before cleanup completes, the next canonical sync/retry
+cleanup reads a bounded page of pending IDs, retries deletion, and removes the
+tombstone only after Chroma confirms deletion. This keeps the retry record
+durable without changing the replacement fact or introducing a separate job
+system.
+
+Write-through rejects a caller that supplies only one of its SQLite/Chroma
+stores before starting its worker; it will not silently discard the injected
+store and write to defaults. The structured orchestrator returns a lazy bounded
+candidate conversion to `FootballSyncService`, whose existing worker consumes
+the iterator within the source deadline while retaining the sync lease.
+
+Digest retry queries with an ID cursor now have a matching
+`(digest_status, index_status, id, digest_attempted_at, fetched_at)` index.
+The test runs `EXPLAIN QUERY PLAN` on both actual cursor SQL branches and checks
+that SQLite uses this index without a temporary sort. Source trust rejection
+also asserts that no Chroma vector was written.
+
+Focused verification for this follow-up:
+
+```text
+python -m pytest tests/test_football_intelligence_storage.py tests/test_football_intelligence_write_through.py tests/test_football_intelligence_orchestrator.py tests/test_football_sync_review_fixes.py -q --tb=short
+64 passed
+```

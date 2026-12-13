@@ -47,6 +47,7 @@ FOOTBALL_SCHEMA_INDEX_NAMES = {
     "idx_football_news_category",
     "idx_football_news_pending_digest",
     "idx_football_news_digest_retry",
+    "idx_football_news_digest_retry_cursor",
     "idx_football_news_digest_watermark",
     "idx_football_news_content_hash",
     "idx_football_news_event_time",
@@ -191,6 +192,14 @@ def _create_sync_tables(conn: sqlite3.Connection) -> None:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS football_chroma_cleanup (
+            chroma_id TEXT PRIMARY KEY,
+            created_at INTEGER NOT NULL
+        )
+        """
+    )
 
 
 def _add_missing_columns(conn: sqlite3.Connection, columns: Iterable[Tuple[str, str]]) -> None:
@@ -253,6 +262,10 @@ def _create_indexes(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_football_news_digest_retry "
         "ON football_news_items(digest_status, index_status, digest_attempted_at, fetched_at, id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_football_news_digest_retry_cursor "
+        "ON football_news_items(digest_status, index_status, id, digest_attempted_at, fetched_at)"
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_football_news_digest_watermark ON football_news_items(digest_attempted_at)")
     indexes = conn.execute("PRAGMA index_list(football_news_items)").fetchall()

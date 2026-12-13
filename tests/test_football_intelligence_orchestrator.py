@@ -101,7 +101,7 @@ def test_direct_structured_discovery_with_null_limit_uses_service_cap(tmp_path):
     orchestrator, _store = _orchestrator(tmp_path, [source])
     orchestrator.service.max_candidates = 2
     request = SimpleNamespace(query="Arsenal", event_types=[], max_candidates=None)
-    items = asyncio.run(orchestrator._discover_items(source, request, 1780000000))
+    items = list(asyncio.run(orchestrator._discover_items(source, request, 1780000000)))
     assert len(items) == 2 and request.max_candidates is None
 
 
@@ -125,6 +125,37 @@ def test_legacy_source_receives_remaining_cap_before_materializing_candidates(tm
     assert result.status == "success" and result.inserted_count == 3
     assert store.count_news_items() == 3
     assert vars(request) == dict(query="Arsenal", event_types=[], **limit_fields)
+
+
+def test_structured_lazy_candidate_conversion_does_not_block_event_loop(tmp_path):
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class LazySource:
+        async def discover(self, request):
+            def candidates():
+                entered.set()
+                assert release.wait(timeout=3)
+                yield _candidate()
+            return candidates()
+
+    orchestrator, store = _orchestrator(tmp_path, [LazySource()])
+    orchestrator.service.max_candidates = 1
+
+    async def exercise():
+        task = asyncio.create_task(orchestrator.run_sync("manual", [SimpleNamespace(query="Arsenal")], now=1780000000))
+        while not entered.is_set():
+            await asyncio.sleep(0.001)
+        await asyncio.sleep(0.02)
+        assert not task.done()
+        release.set()
+        return await asyncio.wait_for(task, 2)
+
+    result = asyncio.run(exercise())
+    assert result.status == "success" and result.inserted_count == 1
+    assert store.count_news_items() == 1
 
 
 def test_orchestrator_rejects_concurrent_sync_run(tmp_path):

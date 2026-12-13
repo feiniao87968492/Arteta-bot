@@ -44,10 +44,10 @@ class FootballSyncOrchestrator(object):
     async def _discover_items(self, source, request, fetched_at):
         bounded_request = self._source_request(request)
         candidates = await source.discover(bounded_request)
-        return [
+        return (
             candidate_to_item(candidate, self.source_config, self.entity_catalog, fetched_at)
             for candidate in islice(candidates if candidates is not None else (), bounded_request.max_candidates)
-        ]
+        )
 
     async def run_sync(
         self,

@@ -19,6 +19,7 @@ from plugins.arteta_football_intelligence.ingestion import candidate_to_item
 from plugins.arteta_football_intelligence.models import FootballKnowledgeQuery
 from plugins.arteta_football_intelligence.query import query_current_football_knowledge
 from plugins.arteta_football_intelligence.run_lease import SyncRunLease
+from plugins.arteta_football_intelligence.sources.base import FootballSourceRequest
 from plugins.arteta_football_intelligence.storage import FootballNewsSQLiteStore
 from plugins.arteta_football_intelligence.vector_index import (
     DIGEST_BATCH_SIZE, DIGEST_MAX_PAGES, MAX_DIGEST_DOCUMENT_CHARS,
@@ -354,6 +355,8 @@ def test_write_through_failed_old_vector_delete_keeps_durable_replacement(tmp_pa
     assert asyncio.run(ingest_tool_observation("web_search", observation, context, now=NOW - (service.structured_retention_days + 1) * 86400, **options)).accepted == 1
     before = service.sqlite_store.list_recent_items(3650, now=NOW)[0]
 
+    delete_ids = service.chroma_store.delete_ids
+
     def cannot_delete(ids):
         raise RuntimeError("offline")
 
@@ -367,6 +370,17 @@ def test_write_through_failed_old_vector_delete_keeps_durable_replacement(tmp_pa
     assert row["chroma_id"] != before["chroma_id"]
     assert service.chroma_store.contains_item(row["chroma_id"])
     assert service.chroma_store.contains_item(before["chroma_id"])
+    assert service.sqlite_store.list_pending_chroma_cleanup(10) == [before["chroma_id"]]
+
+    monkeypatch.setattr(service.chroma_store, "delete_ids", delete_ids)
+    async def empty_discovery(source, request, now):
+        return []
+
+    service.discover = empty_discovery
+    cleanup = asyncio.run(service.run_sync(requests=[FootballSourceRequest(query="Arsenal")], now=NOW + 1))
+    assert cleanup.run.status == "success"
+    assert not service.chroma_store.contains_item(before["chroma_id"])
+    assert service.sqlite_store.list_pending_chroma_cleanup(10) == []
 
 
 def test_write_through_busy_is_bounded_reported_and_does_not_block_event_loop(tmp_path, monkeypatch):

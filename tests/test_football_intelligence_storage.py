@@ -6,7 +6,12 @@ from pathlib import Path
 
 import pytest
 
-from plugins.arteta_football_intelligence.storage import FootballNewsSQLiteStore, PENDING_DIGEST_SQL
+from plugins.arteta_football_intelligence.storage import (
+    DIGEST_RETRY_AFTER_ID_SQL,
+    DIGEST_RETRY_AT_OR_BEFORE_ID_SQL,
+    FootballNewsSQLiteStore,
+    PENDING_DIGEST_SQL,
+)
 from plugins.arteta_football_intelligence.ingestion import FootballIngestionService
 from plugins.arteta_football_intelligence.vector_index import build_item_chroma_id, repair_pending_indexes
 
@@ -129,6 +134,17 @@ def test_pending_digest_query_uses_bounded_ordered_index(tmp_path):
         index_rows = conn.execute("PRAGMA index_list(football_news_items)").fetchall()
         assert any(row[1] == "idx_football_news_content_hash" and row[2] == 0 for row in index_rows)
     assert store.list_pending_digest_items(limit=1)[0]["chroma_id"] == "legacy-id"
+
+
+def test_digest_retry_cursor_queries_use_ordered_cursor_index(tmp_path):
+    store = FootballNewsSQLiteStore(str(tmp_path / "digest-retry-plan.db"))
+    store.initialize()
+    with sqlite3.connect(store.db_path) as conn:
+        for sql in (DIGEST_RETRY_AFTER_ID_SQL, DIGEST_RETRY_AT_OR_BEFORE_ID_SQL):
+            plan = conn.execute("EXPLAIN QUERY PLAN " + sql, (0, 10, 0, 100)).fetchall()
+            details = " ".join(str(row[-1]) for row in plan).upper()
+            assert "IDX_FOOTBALL_NEWS_DIGEST_RETRY_CURSOR" in details
+            assert "TEMP B-TREE" not in details
 
 
 def test_retention_queries_use_fetched_at_range_index_for_each_source(tmp_path):

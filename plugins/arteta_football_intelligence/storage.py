@@ -19,6 +19,16 @@ PENDING_DIGEST_SQL = (
     "SELECT * FROM football_news_items WHERE digest_status = 'pending' AND index_status = 'ready' "
     "AND fetched_at >= ? ORDER BY fetched_at, id LIMIT ?"
 )
+DIGEST_RETRY_AFTER_ID_SQL = (
+    "SELECT * FROM football_news_items WHERE digest_status = 'pending' "
+    "AND index_status = 'ready' AND fetched_at >= ? AND digest_attempted_at <= ? "
+    "AND id > ? ORDER BY id LIMIT ?"
+)
+DIGEST_RETRY_AT_OR_BEFORE_ID_SQL = (
+    "SELECT * FROM football_news_items WHERE digest_status = 'pending' "
+    "AND index_status = 'ready' AND fetched_at >= ? AND digest_attempted_at <= ? "
+    "AND id <= ? ORDER BY id LIMIT ?"
+)
 
 
 class DuplicateIdentityConflict(ValueError):
@@ -124,6 +134,10 @@ class FootballNewsSQLiteStore(object):
                     if updated.rowcount != 1:
                         conn.rollback()
                         return False
+                    conn.execute(
+                        "INSERT OR IGNORE INTO football_chroma_cleanup(chroma_id, created_at) VALUES (?, ?)",
+                        (str(replacing["chroma_id"]), int(time.time())),
+                    )
                     conn.commit()
                     return True
                 conn.execute(
@@ -223,6 +237,23 @@ class FootballNewsSQLiteStore(object):
         finally:
             conn.close()
 
+    def list_pending_chroma_cleanup(self, limit: int = 100) -> List[str]:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            return [row[0] for row in conn.execute(
+                "SELECT chroma_id FROM football_chroma_cleanup ORDER BY created_at, chroma_id LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()]
+
+    def clear_pending_chroma_cleanup(self, chroma_ids: List[str]) -> None:
+        identities = list(dict.fromkeys(str(value) for value in chroma_ids if value))
+        if not identities:
+            return
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.executemany(
+                "DELETE FROM football_chroma_cleanup WHERE chroma_id = ?",
+                [(identity,) for identity in identities],
+            )
+
     def list_pending_digest_items(
         self, limit: Optional[int] = 100, min_fetched_at: Optional[int] = None,
         max_attempted_at: Optional[int] = None, after_id: Optional[int] = None,
@@ -236,16 +267,12 @@ class FootballNewsSQLiteStore(object):
                 row_limit = max(1, min(int(limit or 32), 100))
                 if after_id is not None:
                     rows = conn.execute(
-                        "SELECT * FROM football_news_items WHERE digest_status = 'pending' "
-                        "AND index_status = 'ready' AND fetched_at >= ? AND digest_attempted_at <= ? "
-                        "AND id > ? ORDER BY id LIMIT ?",
+                        DIGEST_RETRY_AFTER_ID_SQL,
                         (cutoff, int(max_attempted_at), int(after_id), row_limit),
                     ).fetchall()
                 else:
                     rows = conn.execute(
-                        "SELECT * FROM football_news_items WHERE digest_status = 'pending' "
-                        "AND index_status = 'ready' AND fetched_at >= ? AND digest_attempted_at <= ? "
-                        "AND id <= ? ORDER BY id LIMIT ?",
+                        DIGEST_RETRY_AT_OR_BEFORE_ID_SQL,
                         (cutoff, int(max_attempted_at), int(at_or_before_id), row_limit),
                     ).fetchall()
             elif max_attempted_at is None:
