@@ -433,10 +433,7 @@ class FootballNewsSQLiteStore(object):
             cursor = conn.execute(
                 "SELECT continuation_token FROM football_sync_cursors WHERE source_key = 'canonical_sync_pairs'",
             ).fetchone()
-            if cursor and request_count:
-                return int(cursor[0]) % request_count
-            row = conn.execute("SELECT rowid FROM football_sync_runs WHERE run_id = ?", (run_id,)).fetchone()
-        return (int(row[0]) - 1) % request_count if row and request_count else 0
+        return int(cursor[0]) % request_count if cursor and request_count else 0
 
     def advance_discovery_cursor(self, next_pair: int, now: int) -> None:
         with closing(sqlite3.connect(self.db_path)) as conn, conn:

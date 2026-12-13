@@ -85,7 +85,11 @@ def _category_metadata_values(category):
     for key in category_search_keys(category):
         display = key.replace("_", " ")
         values.update((key, display, display.title(), key.replace("_", "-")))
-    return sorted(value for value in values if value)
+    variants = set()
+    for value in values:
+        if value:
+            variants.update((value, value.lower(), value.upper(), value.title()))
+    return sorted(variants)
 
 
 def build_item_document(item) -> str:
@@ -307,6 +311,12 @@ class FootballNewsChromaStore(object):
         current = int(now or time.time())
         cutoff = current - safe_days * 86400
         category_keys = set(category_search_keys(category)) if category else None
+        try:
+            available_count = int(self.collection.count())
+        except Exception:
+            return "瓒崇悆鏂伴椈妫€绱㈠け璐ャ€?"
+        if available_count <= 0:
+            return "娌℃湁鎵惧埌绗﹀悎鏃堕棿鑼冨洿鐨勮冻鐞冩柊闂汇€?"
         where = {"$and": [{"fetched_at": {"$gte": cutoff}}, {"$or": [
             {"$and": [{"source_type": "legacy_portal"}, {"fetched_at": {"$gte": current - FOOTBALL_NEWS_RETENTION_DAYS * 86400}}]},
             {"$and": [{"source_type": "mixed"}, {"fetched_at": {"$gte": current - min(FOOTBALL_NEWS_RETENTION_DAYS, self.structured_retention_days) * 86400}}]},
@@ -323,7 +333,7 @@ class FootballNewsChromaStore(object):
             legacy_where = {"$and": [legacy_where, {"$or": [
                 {"category": value} for value in _category_metadata_values(category)
             ]}]}
-        candidate_limit = n_results
+        candidate_limit = min(max(1, int(n_results)), available_count)
         try:
             results = self.collection.query(
                 query_texts=[query],
@@ -332,7 +342,7 @@ class FootballNewsChromaStore(object):
             )
             legacy_results = self.collection.query(
                 query_texts=[query],
-                n_results=max(candidate_limit, SEARCH_COMPATIBILITY_CANDIDATES),
+                n_results=min(max(candidate_limit, SEARCH_COMPATIBILITY_CANDIDATES), available_count),
                 where=legacy_where,
             )
         except Exception:

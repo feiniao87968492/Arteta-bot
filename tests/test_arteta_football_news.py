@@ -209,6 +209,9 @@ class FakeFootballNewsCollection(object):
         self.added = []
         self.deleted_ids = []
 
+    def count(self):
+        return len(self.added)
+
     def add(self, documents, metadatas, ids):
         for doc, meta, doc_id in zip(documents, metadatas, ids):
             self.added.append({"document": doc, "metadata": meta, "id": doc_id})
@@ -253,6 +256,8 @@ class FakeFootballNewsCollection(object):
             matching[0].update(document=document, metadata=metadata)
 
     def query(self, query_texts, n_results, where=None):
+        if n_results > len(self.added):
+            raise ValueError("n_results exceeds collection size")
         docs = []
         metas = []
         ids = []
@@ -291,6 +296,36 @@ class FootballNewsChromaTests(unittest.TestCase):
         self.assertIn("英超新闻", result)
         self.assertIn("新浪体育", result)
         self.assertIn("https://example.com/pl", result)
+
+    def test_chroma_search_caps_compatibility_query_to_small_collection(self):
+        module = load_module()
+        now = 1716400000
+        collection = FakeFootballNewsCollection()
+        store = module.FootballNewsChromaStore(collection=collection)
+        item = module.NewsItem(
+            "small collection result", "https://example.com/small", "source",
+            "premier_league", "summary", now, now,
+        ).with_hash()
+        store.add_item(item)
+
+        result = store.search("match", now=now, n_results=8)
+
+        self.assertIn("small collection result", result)
+
+    def test_chroma_search_category_filter_includes_uppercase_legacy_value(self):
+        module = load_module()
+        now = 1716400000
+        collection = FakeFootballNewsCollection()
+        collection.add(
+            ["Title: uppercase league item\nSummary: summary"],
+            [{"kind": "item", "category": "PREMIER LEAGUE", "fetched_at": now}],
+            ["legacy-uppercase-category"],
+        )
+        store = module.FootballNewsChromaStore(collection=collection)
+
+        result = store.search("league", category="premier_league", now=now)
+
+        self.assertIn("uppercase league item", result)
 
     def test_chroma_store_delete_ids(self):
         module = load_module()

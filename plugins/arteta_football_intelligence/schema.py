@@ -28,10 +28,70 @@ FOOTBALL_NEWS_NEW_COLUMNS = [
     ("digest_status", "TEXT DEFAULT 'pending'"),
     ("digest_attempted_at", "INTEGER NOT NULL DEFAULT 0"),
 ]
+FOOTBALL_NEWS_BASE_COLUMNS = {
+    "id", "chroma_id", "url", "title", "source", "category", "summary",
+    "published_at", "fetched_at", "content_hash",
+}
+FOOTBALL_SCHEMA_TRIGGER_NAMES = {
+    "football_news_digest_status_insert",
+    "football_news_digest_status_update",
+    "football_news_dedupe_content",
+    "football_news_dedupe_content_update",
+    "football_news_index_status_insert",
+    "football_news_index_status_update",
+}
+FOOTBALL_SCHEMA_INDEX_NAMES = {
+    "idx_football_news_index_repair",
+    "idx_football_news_fetched_at",
+    "idx_football_news_chroma_identity",
+    "idx_football_news_category",
+    "idx_football_news_pending_digest",
+    "idx_football_news_digest_retry",
+    "idx_football_news_digest_watermark",
+    "idx_football_news_content_hash",
+    "idx_football_news_event_time",
+    "idx_football_news_story",
+    "idx_football_news_verified",
+    "idx_football_news_source_level",
+}
 
 
 def _table_columns(conn: sqlite3.Connection, table_name: str) -> Set[str]:
     return set(row[1] for row in conn.execute("PRAGMA table_info(%s)" % table_name).fetchall())
+
+
+def _has_current_schema_shape(conn: sqlite3.Connection) -> bool:
+    tables = {
+        row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'",
+        ).fetchall()
+    }
+    required_tables = {
+        "football_news_items", "football_story_clusters", "football_sync_runs",
+        "football_sync_cursors", "football_ingestion_failures",
+    }
+    if not required_tables.issubset(tables):
+        return False
+    required_news_columns = FOOTBALL_NEWS_BASE_COLUMNS | {
+        name for name, _ddl in FOOTBALL_NEWS_NEW_COLUMNS
+    }
+    if not required_news_columns.issubset(_table_columns(conn, "football_news_items")):
+        return False
+    if "lease_owner" not in _table_columns(conn, "football_sync_runs"):
+        return False
+    trigger_names = {
+        row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger'",
+        ).fetchall()
+    }
+    if not FOOTBALL_SCHEMA_TRIGGER_NAMES.issubset(trigger_names):
+        return False
+    index_names = {
+        row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index'",
+        ).fetchall()
+    }
+    return FOOTBALL_SCHEMA_INDEX_NAMES.issubset(index_names)
 
 
 def _create_base_news_table(conn: sqlite3.Connection) -> None:
@@ -232,14 +292,17 @@ def ensure_football_intelligence_schema(conn: sqlite3.Connection) -> None:
     if migration_table and conn.execute(
         "SELECT 1 FROM football_schema_migrations WHERE version = ?", (MIGRATION_VERSION,),
     ).fetchone():
-        triggers = conn.execute(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name IN "
-            "('football_news_digest_status_insert', 'football_news_digest_status_update', "
-            "'football_news_dedupe_content', 'football_news_dedupe_content_update', "
-            "'football_news_index_status_insert', 'football_news_index_status_update')",
-        ).fetchone()[0]
-        if triggers == 6:
+        if _has_current_schema_shape(conn):
             return
+    existing_triggers = {
+        row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger'",
+        ).fetchall()
+    }
+    digest_triggers = {
+        "football_news_digest_status_insert", "football_news_digest_status_update",
+    }
+    normalize_digest_status = not digest_triggers.issubset(existing_triggers)
     if not conn.in_transaction:
         conn.execute("BEGIN IMMEDIATE")
     _create_base_news_table(conn)
@@ -248,7 +311,7 @@ def ensure_football_intelligence_schema(conn: sqlite3.Connection) -> None:
         "SELECT 1 FROM football_schema_migrations WHERE version = ?", (MIGRATION_VERSION,),
     ).fetchone() is not None
     _add_missing_columns(conn, FOOTBALL_NEWS_NEW_COLUMNS)
-    _ensure_digest_status(conn, normalize_existing=not migrated)
+    _ensure_digest_status(conn, normalize_existing=not migrated or normalize_digest_status)
     _ensure_index_status(conn)
     _create_story_table(conn)
     _create_sync_tables(conn)

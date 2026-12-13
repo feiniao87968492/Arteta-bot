@@ -173,6 +173,7 @@ class FootballSyncService(object):
                 pair_offset = await _run_sync_storage(self.sqlite_store.discovery_request_offset, run.run_id, pair_count)
                 await _run_sync_storage(self._prepare_sync, result, started_at)
                 items = []
+                next_pair = pair_offset
                 queried = set()
                 for step in range(len(source_requests) * len(self.sources)):
                     remaining = self.max_candidates - len(items)
@@ -210,11 +211,13 @@ class FootballSyncService(object):
                         run.failed_source_count += 1
                         source_id = _safe_source_identity(source, source_index + 1)
                         self._record_error(run, "source[%s]" % source_id, type(exc).__name__)
-                    await _run_sync_storage(self.sqlite_store.advance_discovery_cursor, (pair_index + 1) % pair_count, started_at)
+                    next_pair = (pair_index + 1) % pair_count
                 run.fetched_count = len(items)
                 selected = await _run_sync_storage(self.select_items, items) if self.select_items else items
                 result.fetched_items = len(selected)
                 await _run_sync_storage(self._ingest_sync_items, selected, result)
+                if result.sources_attempted:
+                    await _run_sync_storage(self.sqlite_store.advance_discovery_cursor, next_pair, started_at)
                 if self.write_digest:
                     try:
                         await _run_sync_storage(self._write_pending_digests, result, started_at)

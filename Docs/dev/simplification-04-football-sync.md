@@ -892,3 +892,11 @@ request 保留参数名；修正后 34 项通过、3 项 fallback fixture 失败
 类别检索不再依赖 Chroma 对原始字符串的精确元数据过滤：在既有有界候选窗内，统一归一化 `category` 和 `league_category` 后过滤，兼容旧向量只保存 `Premier League` 显示形式的记录，同时排除无关联赛。SQLite 查询窗在陈旧 fallback 前先排除超出请求窗的事实；事件 freshness 与保留期仍独立。足球搜索失败日志只记录异常类型，不泄露后端异常正文、路径或凭据。清理事务仅回报实际 SQLite 删除的 ID；向量删除与 SQLite 删除之间观察到的新鲜 SQLite 行改为 `pending`，保持可见并能由普通 retry 修复。Write-through 遇到仍在保留期的 `cleanup_pending` 重复事实时恢复其索引/摘要义务，而不改写原事实身份或时间。
 
 最终足球回归 **341 passed in 41.61s**；tools/Agent registry/help/freshness 回归 **225 passed in 4.86s**；12 个变更 Python 文件通过宿主 Python 3.10 的 Python 3.8 grammar 检查，非原生 Python 3.8 执行；`git diff --check` 通过。新增测试覆盖旧 league 显示值、窗口内陈旧/窗外遗漏、异常正文脱敏，以及向量删除后并发 SQLite 刷新仍保留并经 retry 修复。共享 Agent `safe_write` 对未请求持久写入的授权缺陷仍由共享 policy/executor 边界修复，不在本 football 分支并行改写。
+
+### Current-head review follow-up
+
+Discovery-pair cursor advancement now occurs only after the collected items have been ingested; on a failed ingestion, the prior cursor remains unchanged and a fresh database starts from pair zero, so an in-memory-only discovery batch is retried. Current-schema fast-path checks required news columns, `lease_owner`, named repair indexes, tables and triggers before returning. If digest-status triggers are missing, legacy invalid values are normalized to `pending` as the trigger repair runs. Chroma search caps both primary and compatibility queries to the collection's actual size, and category metadata predicates include common case variants before normalized post-filtering.
+
+Regression tests cover interrupted ingestion and retry, repair of a current-version schema missing columns/indexes, digest-status repair after a missing trigger, small Chroma collections, and uppercase legacy league categories.
+
+Verification for this follow-up: football selection **346 passed in 36.90s**; related tools, registry, help and freshness tests **225 passed in 3.98s**; 9 changed Python files passed Python 3.8 grammar parsing on host Python 3.10; `git diff --check` passed. No native Python 3.8 runtime, live Chroma, provider, QQ, or deployment verification was performed.

@@ -124,6 +124,54 @@ def test_repeated_initialization_does_not_normalize_entire_fact_table(tmp_path):
         assert not any("BEGIN IMMEDIATE" in statement.upper() for statement in statements)
 
 
+def test_current_migration_marker_repairs_missing_columns_and_indexes(tmp_path):
+    with sqlite3.connect(str(tmp_path / "partial-current.db")) as conn:
+        ensure_football_intelligence_schema(conn)
+        conn.execute(
+            "INSERT INTO football_news_items "
+            "(chroma_id,url,title,source,category,published_at,fetched_at,content_hash) "
+            "VALUES ('preserved','https://example.test/preserved','title','source','other',10,20,'hash')",
+        )
+        conn.execute("DROP INDEX idx_football_news_index_repair")
+        conn.execute("DROP INDEX idx_football_news_event_time")
+        conn.execute("ALTER TABLE football_news_items DROP COLUMN event_type")
+        conn.execute("ALTER TABLE football_sync_runs DROP COLUMN lease_owner")
+        conn.commit()
+
+        ensure_football_intelligence_schema(conn)
+
+        assert "event_type" in _columns(conn, "football_news_items")
+        assert "lease_owner" in _columns(conn, "football_sync_runs")
+        assert {"idx_football_news_index_repair", "idx_football_news_event_time"} <= _indexes(conn)
+        assert conn.execute(
+            "SELECT chroma_id,url,title,fetched_at FROM football_news_items",
+        ).fetchone() == ("preserved", "https://example.test/preserved", "title", 20)
+
+
+def test_current_migration_marker_normalizes_digest_status_when_trigger_is_missing(tmp_path):
+    with sqlite3.connect(str(tmp_path / "partial-digest-triggers.db")) as conn:
+        ensure_football_intelligence_schema(conn)
+        conn.execute(
+            "INSERT INTO football_news_items "
+            "(chroma_id,url,title,source,category,published_at,fetched_at,content_hash) "
+            "VALUES ('item','https://example.test/item','title','source','other',10,20,'hash')",
+        )
+        conn.execute("DROP TRIGGER football_news_digest_status_update")
+        conn.execute("UPDATE football_news_items SET digest_status='invalid'")
+        conn.commit()
+
+        ensure_football_intelligence_schema(conn)
+
+        assert conn.execute("SELECT digest_status FROM football_news_items").fetchone() == ("pending",)
+        trigger_names = {
+            row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='trigger'",
+            ).fetchall()
+        }
+        assert "football_news_digest_status_insert" in trigger_names
+        assert "football_news_digest_status_update" in trigger_names
+
+
 def test_v3_upgrade_adds_ordered_partial_repair_index_without_changing_facts(tmp_path):
     from plugins.arteta_football_intelligence.storage import FootballNewsSQLiteStore
 

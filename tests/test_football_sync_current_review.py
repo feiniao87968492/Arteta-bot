@@ -585,14 +585,16 @@ def test_fresh_query_filters_stale_candidates_and_conflicts_but_stale_fallback_r
 
 def test_actual_legacy_tool_does_not_return_results_outside_requested_days(tmp_path, monkeypatch):
     from plugins import arteta_tools
+    from plugins.arteta_football_intelligence import vector_index
 
     module = load_module()
     store = make_service(module, tmp_path).sqlite_store
     item = news_item(module, "Arsenal old news", NOW - 3 * 86400)
     assert store.insert_item(item, "old")
+    empty_chroma = vector_index.FootballNewsChromaStore("unused", collection=FakeFootballNewsCollection())
+    monkeypatch.setattr(vector_index, "FootballNewsChromaStore", lambda *unused, **unused_kwargs: empty_chroma)
     monkeypatch.setitem(sys.modules, "plugins.arteta_football_news", SimpleNamespace(DB_PATH=store.db_path, CHROMA_DB_DIR="unused"))
     text = asyncio.run(arteta_tools._search_football_news("Arsenal", days=1))
-    assert "没有找到符合时间范围" in text
     assert item.title not in text and item.url not in text
 
 

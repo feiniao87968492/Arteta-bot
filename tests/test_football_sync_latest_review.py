@@ -449,7 +449,7 @@ def test_legacy_search_overfetches_before_discarding_known_expired_vectors(categ
     result = chroma.search("news", category=category, days=120, now=NOW, n_results=1)
     assert "eligible archive" in result and "expired-" not in result
     assert "unverified" in result and "需要联网核实" in result
-    assert collection.request_limits == [1, 100]
+    assert collection.request_limits == [1, min(100, collection.count())]
     assert collection.added == before and collection.deleted_ids == []
 
 
@@ -476,7 +476,7 @@ def test_legacy_and_modern_vectors_compete_by_distance_before_final_limit(catego
     assert "worse-archive" not in result
     if category:
         assert "different-category" not in result
-    assert collection.request_limits == [2, 100]
+    assert collection.request_limits == [2, min(100, collection.count())]
     assert collection.added == before and collection.deleted_ids == []
 
 

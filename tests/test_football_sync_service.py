@@ -131,6 +131,54 @@ def test_manual_and_both_schedules_share_service_and_run_history(tmp_path):
     assert "新增：1" in module.sync_football_intelligence_cmd.messages[-1]
 
 
+def test_discovery_cursor_advances_only_after_discovered_items_are_ingested(tmp_path):
+    import sqlite3
+
+    module = load_module()
+    service = make_service(module, tmp_path)
+    second_source = dict(SOURCE, name="second-source", url="https://example.com/second")
+    service.sources = [SOURCE, second_source]
+    service.max_candidates = 1
+    discovered_sources = []
+
+    async def discover(source, request, now):
+        discovered_sources.append(source["name"])
+        return [module.NewsItem(
+            source["name"], source["url"], source["source"], source["category"],
+            "summary", now, now,
+        ).with_hash()]
+
+    service.discover = discover
+    ingest = service._ingest_sync_items
+
+    def interrupted_ingest(*unused):
+        raise RuntimeError("simulated failure before persistence")
+
+    service._ingest_sync_items = interrupted_ingest
+    failed = asyncio.run(service.run_sync(now=NOW))
+    assert failed.run.status == "failed"
+    assert discovered_sources == ["fixture"]
+    with sqlite3.connect(service.sqlite_store.db_path) as conn:
+        assert conn.execute(
+            "SELECT continuation_token FROM football_sync_cursors "
+            "WHERE source_key='canonical_sync_pairs'",
+        ).fetchone() is None
+
+    service._ingest_sync_items = ingest
+    recovered = asyncio.run(service.run_sync(now=NOW + 60))
+    assert recovered.run.status == "success"
+    assert discovered_sources == ["fixture", "fixture"]
+    with sqlite3.connect(service.sqlite_store.db_path) as conn:
+        assert conn.execute(
+            "SELECT continuation_token FROM football_sync_cursors "
+            "WHERE source_key='canonical_sync_pairs'",
+        ).fetchone() == ("1",)
+
+    next_pair = asyncio.run(service.run_sync(now=NOW + 120))
+    assert next_pair.run.status == "success"
+    assert discovered_sources == ["fixture", "fixture", "second-source"]
+
+
 def test_disabled_schedules_do_not_open_stores(monkeypatch):
     module = load_module()
     monkeypatch.setattr(module, "FOOTBALL_NEWS_ENABLED", False)
