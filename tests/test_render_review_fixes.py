@@ -573,16 +573,19 @@ with Image.open(io.BytesIO(image)) as png:
 
 
 @pytest.mark.parametrize("revoked", [False, True])
-def test_manual_daily_partial_notice_rechecks_current_permission(tmp_path, revoked):
+@pytest.mark.parametrize("muted", [False, True])
+def test_manual_daily_partial_notice_rechecks_current_permission(tmp_path, revoked, muted):
     from datetime import date, datetime
     from nonebot.adapters.onebot.v11 import MessageSegment
     from plugins.arteta_reply_delivery import ReplyDeliveryResult, report_incomplete_delivery
 
     enabled = [True]
     sent = []
+    muted_groups = []
+    partial_calls = []
 
     async def partial(sender, text, can_send=None, group_id=None):
-        assert can_send()
+        partial_calls.append((group_id, can_send()))
         enabled[0] = not revoked
         return ReplyDeliveryResult(complete=False, text_chars=10, error=OSError())
 
@@ -601,7 +604,8 @@ def test_manual_daily_partial_notice_rechecks_current_permission(tmp_path, revok
         "ADMIN_QQ": "admin", "Bot": object, "GroupMessageEvent": object,
         "manual_cmd": SimpleNamespace(finish=finish), "generate_summary": generate,
         "send_cream_reply": partial, "report_incomplete_delivery": report_incomplete_delivery,
-        "is_bot_enabled": lambda: enabled[0], "is_muted": lambda group: False,
+        "is_bot_enabled": lambda: enabled[0],
+        "is_muted": lambda group: muted_groups.append(group) or muted,
         "MessageSegment": MessageSegment, "logger": logging.getLogger("manual-daily-notice"),
     })
     namespace["init_db"]()
@@ -610,6 +614,8 @@ def test_manual_daily_partial_notice_rechecks_current_permission(tmp_path, revok
                    (int(time.time()),))
     asyncio.run(namespace["handle_manual_summary"](SimpleNamespace(call_api=send),
                 SimpleNamespace(group_id=1, get_user_id=lambda: "admin")))
-    assert len(sent) == int(not revoked)
+    assert muted_groups and all(group == "1" for group in muted_groups)
+    assert partial_calls == [("1", not muted)]
+    assert len(sent) == int(not revoked and not muted)
     if sent:
         assert "未能送达" in sent[0].data["text"] and "summary original" not in sent[0].data["text"]
