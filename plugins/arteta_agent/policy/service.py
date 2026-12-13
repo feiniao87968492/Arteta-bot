@@ -2,10 +2,7 @@ from .. import behavior_policy
 
 
 def has_expiring_behavior_policies(group_id: str) -> bool:
-    return any(
-        "ttl_turns" in item
-        for item in behavior_policy.list_group_policies(group_id).values()
-    )
+    return behavior_policy.has_expiring_policies(group_id)
 
 
 def should_consume_policy_turn(group_id: str, disabled_tools) -> bool:

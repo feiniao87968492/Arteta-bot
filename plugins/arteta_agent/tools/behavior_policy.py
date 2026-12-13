@@ -1,5 +1,6 @@
 from .. import behavior_policy
 from ..context import ToolContext
+from ..permissions import policy_admin_allowed
 from ..registry import ToolSpec, ensure_tool
 
 
@@ -16,7 +17,11 @@ def update_behavior_policy(
     reason: str = "",
     mode: str = "soft",
 ) -> str:
-    parsed_value = behavior_policy.parse_policy_value(value=value, value_json=value_json)
+    is_policy_admin = policy_admin_allowed(ctx)
+    if behavior_policy.policy_requires_admin(key, mode=mode) and not is_policy_admin:
+        raise PermissionError("operational and hard policies require administrator permission")
+    key = behavior_policy.validate_policy_key(key)
+    parsed_value = behavior_policy.parse_policy_value(value=value, value_json=value_json, key=key)
     item = behavior_policy.set_group_policy(
         ctx.group_id,
         key,
@@ -25,6 +30,8 @@ def update_behavior_policy(
         ttl_turns=ttl_turns,
         reason=reason,
         source="agent_tool",
+        merge=key in {"render." + target for target in behavior_policy.ALLOWED_TARGETS},
+        allow_hard_override=is_policy_admin,
     )
     ttl = " ttl={0}".format(item["ttl_turns"]) if item.get("ttl_turns") else ""
     return "已更新本群行为策略：{0}={1}{2}".format(
@@ -49,14 +56,15 @@ def register_tools() -> None:
         description=(
             "更新当前群的可持久化行为策略。只用于软行为偏好，不用于绕过权限。"
             "例如 emoji.enabled=false、progress.enabled=true、reply.default_detail_mode=expanded、"
-            "tool.send_mood_emoji.disabled=true、render.reply_body={...}。"
+            "tool.send_mood_emoji.disabled=true、render.reply_body={...}、"
+            "render.phrase_style={phrase,color,bold,font_scale}。运营开关和 hard 模式仅管理员可改。"
         ),
         parameters={
             "type": "object",
             "properties": {
                 "key": {
                     "type": "string",
-                    "description": "策略键；允许 emoji.*、progress.*、render.*、reply.*、trace.*、tool.* 这类软行为策略",
+                    "description": "策略键；UI 使用 render.reply_body、render.agent_trace_title、render.agent_trace_tool_label、render.agent_trace_detail；短语使用 render.phrase_style；运营键需要管理员。",
                 },
                 "value": {
                     "type": "string",

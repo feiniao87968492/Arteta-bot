@@ -52,6 +52,8 @@ def get_disabled_tools(group_id: str) -> Set[str]:
     disabled = set(behavior_policy.get_disabled_tools(group_id))
     if disabled & RETIRED_SCIENCE_TOOLS:
         disabled.add("solve_science_question")
+    if "update_ui_preference" in disabled:
+        disabled.add("update_behavior_policy")
     return disabled
 
 

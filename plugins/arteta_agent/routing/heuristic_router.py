@@ -10,6 +10,7 @@ from .contextual_tools import science_subject_for_text
 from .freshness import detect_current_information
 from .models import Intent, PlannedToolCall, RouteDecision
 from ..tool_policy import parse_tool_block_instruction
+from ..ui_preferences import detect_phrase_style_preference
 
 
 LOCAL_MEMORY_MARKERS = ("之前", "刚才", "上次", "昨天", "你之前", "你刚才")
@@ -272,14 +273,21 @@ def route_message(messages, ctx: ToolContext = None) -> RouteDecision:
         ))
         return decision
 
-    ui_args = detect_ui_preference_args(messages)
+    phrase_style = detect_phrase_style_preference(text)
+    ui_args = detect_ui_preference_args(messages) if not phrase_style else {}
+    if phrase_style:
+        ui_args = {"target": "phrase_style", **phrase_style}
     if ui_args:
         decision.intents.append(Intent("ui_preference", 0.9, "explicit UI preference request"))
         decision.constraints["execute_single_required_tool"] = True
         decision.constraints["direct_tool_response"] = True
         _append_tool_once(decision.required_tools, PlannedToolCall(
-            name="update_ui_preference",
-            arguments=ui_args,
+            name="update_behavior_policy",
+            arguments={
+                "key": "render." + ui_args["target"],
+                "value_json": json.dumps({key: value for key, value in ui_args.items() if key != "target"}, ensure_ascii=False),
+                "reason": text,
+            },
             reason="update controlled UI preference",
             forced=True,
         ))

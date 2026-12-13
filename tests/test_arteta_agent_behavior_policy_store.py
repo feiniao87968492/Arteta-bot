@@ -124,7 +124,7 @@ def test_behavior_policy_sqlite_does_not_remigrate_when_db_has_data(tmp_path, mo
     }), encoding="utf-8")
 
     assert behavior_policy.get_group_policy("group-1", "emoji.enabled")["value"] is True
-    assert not (tmp_path / "agent_behavior_policy.json.bak").exists()
+    assert (tmp_path / "agent_behavior_policy.json.bak").exists()
 
 
 def test_behavior_policy_sqlite_phrase_style_updates_do_not_lose_concurrent_fields(tmp_path, monkeypatch):

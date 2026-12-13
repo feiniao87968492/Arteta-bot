@@ -1,31 +1,7 @@
-import json
-import os
 import re
-from pathlib import Path
 
 from . import behavior_policy
-
-
-ALLOWED_TARGETS = {
-    # Whole rendered reply body; used for requests like "把回复文字放大五倍".
-    "reply_body",
-    "agent_trace_title",
-    "agent_trace_tool_label",
-    "agent_trace_detail",
-}
-
-NAMED_COLORS = {
-    "black": "#111827",
-    "white": "#ffffff",
-    "red": "#db0007",
-    "blue": "#0284c7",
-    "green": "#16a34a",
-    "gold": "#d7bf6a",
-    "yellow": "#ca8a04",
-    "orange": "#ea580c",
-    "purple": "#9333ea",
-    "pink": "#db2777",
-}
+from .policy.styles import ALLOWED_TARGETS, NAMED_COLORS, normalize_color, normalize_font_scale, normalize_font_size
 
 COLOR_MARKERS = {
     "blue": ("[blue]", "[/blue]"),
@@ -53,46 +29,6 @@ CHINESE_NUMBERS = {
 }
 
 
-def normalize_color(color: str) -> str:
-    value = str(color or "").strip().lower()
-    if not value:
-        return ""
-    if value == "none":
-        return "none"
-    if value in NAMED_COLORS:
-        return value
-    if len(value) in (3, 6) and all(ch in "0123456789abcdef" for ch in value):
-        return "#{0}".format(value)
-    if value.startswith("#"):
-        raw = value[1:]
-        if len(raw) in (3, 6) and all(ch in "0123456789abcdef" for ch in raw):
-            return value
-    raise ValueError("unsupported ui color: {0}".format(color))
-
-
-def normalize_font_scale(font_scale) -> float:
-    value = str(font_scale or "").strip().lower()
-    if not value:
-        return 0.0
-    if value.endswith("x"):
-        value = value[:-1]
-    elif value.endswith("%"):
-        value = str(float(value[:-1]) / 100.0)
-    scale = float(value)
-    if scale <= 0:
-        raise ValueError("unsupported ui font_scale: {0}".format(font_scale))
-    return scale
-
-
-def normalize_font_size(font_size: str):
-    value = str(font_size or "").strip().lower()
-    if not value:
-        return "", 0.0
-    if value in FONT_SIZE_MARKERS:
-        return value, 0.0
-    return "", normalize_font_scale(value)
-
-
 def extract_font_scale_from_text(text: str) -> float:
     value = str(text or "")
     compact = value.replace(" ", "").lower()
@@ -108,35 +44,6 @@ def extract_font_scale_from_text(text: str) -> float:
     return 0.0
 
 
-def _preferences_path() -> Path:
-    configured = os.environ.get("ARTETA_AGENT_UI_PREFS_PATH")
-    if configured:
-        return Path(configured)
-    return Path(os.getcwd()) / "config" / "agent_ui_preferences.json"
-
-
-def _load_preferences() -> dict:
-    path = _preferences_path()
-    if not path.exists():
-        return {"groups": {}}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return {"groups": {}}
-    if not isinstance(data, dict):
-        return {"groups": {}}
-    data.setdefault("groups", {})
-    return data
-
-
-def _save_preferences(data: dict) -> None:
-    path = _preferences_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
-
-
 def set_group_preference(group_id: str, target: str, color: str = "", bold=None, font_size: str = "", font_scale=None) -> dict:
     target = str(target or "").strip()
     color = normalize_color(color)
@@ -145,19 +52,18 @@ def set_group_preference(group_id: str, target: str, color: str = "", bold=None,
     scale = explicit_scale or parsed_scale
     if target not in ALLOWED_TARGETS:
         raise ValueError("unsupported ui target: {0}".format(target))
-    current = behavior_policy.get_render_preference(group_id, target)
+    current = {}
     if color:
         current["color"] = color
     if bold is not None:
-        current["bold"] = bool(bold)
+        current["bold"] = bold
     if font_size:
         current["font_size"] = font_size
         current.pop("font_scale", None)
     if scale:
         current["font_scale"] = scale
         current.pop("font_size", None)
-    behavior_policy.set_render_preference(group_id, target, current)
-    return current
+    return behavior_policy.set_render_preference(group_id, target, current)["value"]
 
 
 def set_phrase_preference(group_id: str, phrase: str, color: str = "", bold=None, font_size: str = "", font_scale=None) -> dict:
@@ -168,19 +74,18 @@ def set_phrase_preference(group_id: str, phrase: str, color: str = "", bold=None
     font_size, parsed_scale = normalize_font_size(font_size)
     explicit_scale = normalize_font_scale(font_scale)
     scale = explicit_scale or parsed_scale
-    rule = dict(behavior_policy.set_phrase_style(group_id, phrase, {}))
+    rule = {}
     if color:
         rule["color"] = color
     if bold is not None:
-        rule["bold"] = bool(bold)
+        rule["bold"] = bold
     if font_size:
         rule["font_size"] = font_size
         rule.pop("font_scale", None)
     if scale:
         rule["font_scale"] = scale
         rule.pop("font_size", None)
-    behavior_policy.set_phrase_style(group_id, phrase, rule)
-    return rule
+    return behavior_policy.set_phrase_style(group_id, phrase, rule)
 
 
 def detect_phrase_style_preference(text: str) -> dict:

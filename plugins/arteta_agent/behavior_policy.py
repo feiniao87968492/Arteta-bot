@@ -1,231 +1,29 @@
 import json
-import os
+import logging
 import re
-import sqlite3
-from pathlib import Path
+from contextlib import contextmanager
 from typing import Any, Dict, Set
 
+from .policy import store
+from .policy.styles import ALLOWED_TARGETS, merge_style, normalize_color, normalize_style
 
+
+logger = logging.getLogger(__name__)
 POLICY_KEY_RE = re.compile(r"^[a-z][a-z0-9_]*(?:\.[a-zA-Z0-9_]+)+$")
-ALLOWED_PREFIXES = (
-    "emoji.",
-    "progress.",
-    "render.",
-    "reply.",
-    "trace.",
-    "tool.",
-    "route.",
-)
-FORBIDDEN_KEY_PARTS = (
-    "api_key",
-    "apikey",
-    "secret",
-    "token",
-    "cookie",
-    "password",
-    "permission",
-    "admin",
-)
-
-CHINESE_NUMBERS = {
-    "一": 1,
-    "两": 2,
-    "二": 2,
-    "三": 3,
-    "四": 4,
-    "五": 5,
-    "六": 6,
-    "七": 7,
-    "八": 8,
-    "九": 9,
-    "十": 10,
+ALLOWED_PREFIXES = ("emoji.", "progress.", "render.", "reply.", "trace.", "tool.", "route.", "reports.", "entertainment.")
+FORBIDDEN_KEY_PARTS = ("api_key", "apikey", "secret", "token", "cookie", "password", "permission", "admin", "developer")
+PROFILE_REFRESH_POLICY_BOUNDS = {
+    "reply.profile_refresh.interval_seconds": (3600, 2592000),
+    "reply.profile_refresh.cooldown_seconds": (60, 86400),
 }
-
-
-def _policy_path() -> Path:
-    configured = os.environ.get("ARTETA_AGENT_BEHAVIOR_POLICY_PATH")
-    if configured:
-        return Path(configured)
-    # Compatibility for tests and deployments that already configured one of
-    # the older single-purpose policy files. New installs use the unified path.
-    legacy_ui = os.environ.get("ARTETA_AGENT_UI_PREFS_PATH")
-    if legacy_ui:
-        return Path(legacy_ui)
-    legacy_tool = os.environ.get("ARTETA_AGENT_TOOL_POLICY_PATH")
-    if legacy_tool:
-        return Path(legacy_tool)
-    return Path(os.getcwd()) / "config" / "agent_behavior_policy.json"
-
-
-def _empty_policy() -> Dict[str, Any]:
-    return {"groups": {}}
-
-
-def _load_policy() -> Dict[str, Any]:
-    path = _policy_path()
-    if not path.exists():
-        return _empty_policy()
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return _empty_policy()
-    if not isinstance(data, dict):
-        return _empty_policy()
-    data.setdefault("groups", {})
-    return data
-
-
-def _save_policy(data: Dict[str, Any]) -> None:
-    path = _policy_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
-
-
-def _sqlite_path() -> Path:
-    configured = os.environ.get("ARTETA_AGENT_BEHAVIOR_POLICY_DB_PATH")
-    if configured:
-        return Path(configured)
-    return Path("")
-
-
-def _use_sqlite_store() -> bool:
-    return bool(os.environ.get("ARTETA_AGENT_BEHAVIOR_POLICY_DB_PATH"))
-
-
-def _connect_sqlite():
-    path = _sqlite_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), timeout=30.0, isolation_level=None)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=30000")
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS behavior_policies (
-            group_id TEXT NOT NULL,
-            policy_key TEXT NOT NULL,
-            value_json TEXT NOT NULL,
-            mode TEXT NOT NULL,
-            reason TEXT NOT NULL,
-            source TEXT NOT NULL,
-            remaining_turns INTEGER NULL,
-            PRIMARY KEY (group_id, policy_key)
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS behavior_phrase_styles (
-            group_id TEXT NOT NULL,
-            phrase TEXT NOT NULL,
-            value_json TEXT NOT NULL,
-            PRIMARY KEY (group_id, phrase)
-        )
-        """
-    )
-    return conn
-
-
-def _sqlite_has_data(conn) -> bool:
-    policy_count = conn.execute("SELECT COUNT(*) FROM behavior_policies").fetchone()[0]
-    phrase_count = conn.execute("SELECT COUNT(*) FROM behavior_phrase_styles").fetchone()[0]
-    return bool(policy_count or phrase_count)
-
-
-def _backup_legacy_policy_file(path: Path) -> None:
-    backup = path.with_name(path.name + ".bak")
-    if not backup.exists():
-        backup.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
-
-
-def _migrate_json_to_sqlite_if_needed(conn) -> None:
-    path = _policy_path()
-    if not path.exists() or _sqlite_has_data(conn):
-        return
-    data = _load_policy()
-    groups = data.get("groups", {})
-    if not isinstance(groups, dict):
-        return
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        if _sqlite_has_data(conn):
-            conn.execute("COMMIT")
-            return
-        for group_id, group in groups.items():
-            if not isinstance(group, dict):
-                continue
-            policies = group.get("policies", {})
-            if isinstance(policies, dict):
-                for key, item in policies.items():
-                    if not isinstance(item, dict):
-                        continue
-                    value_json = json.dumps(item.get("value"), ensure_ascii=False, sort_keys=True)
-                    remaining = item.get("ttl_turns")
-                    conn.execute(
-                        """
-                        INSERT OR REPLACE INTO behavior_policies
-                        (group_id, policy_key, value_json, mode, reason, source, remaining_turns)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            _group_id(group_id),
-                            str(key),
-                            value_json,
-                            str(item.get("mode") or "soft"),
-                            str(item.get("reason") or ""),
-                            str(item.get("source") or "agent"),
-                            int(remaining) if remaining is not None else None,
-                        ),
-                    )
-            phrase_styles = group.get("phrase_styles", [])
-            if isinstance(phrase_styles, list):
-                for rule in phrase_styles:
-                    if not isinstance(rule, dict) or not rule.get("phrase"):
-                        continue
-                    conn.execute(
-                        """
-                        INSERT OR REPLACE INTO behavior_phrase_styles
-                        (group_id, phrase, value_json)
-                        VALUES (?, ?, ?)
-                        """,
-                        (
-                            _group_id(group_id),
-                            str(rule.get("phrase")),
-                            json.dumps(rule, ensure_ascii=False, sort_keys=True),
-                        ),
-                    )
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
-    _backup_legacy_policy_file(path)
-
-
-def _with_sqlite():
-    conn = _connect_sqlite()
-    _migrate_json_to_sqlite_if_needed(conn)
-    return conn
-
-
-def _policy_item_from_sqlite_row(row) -> Dict[str, Any]:
-    if not row:
-        return {}
-    key, value_json, mode, reason, source, remaining_turns = row
-    try:
-        value = json.loads(value_json)
-    except Exception:
-        value = None
-    item = {
-        "key": str(key),
-        "value": value,
-        "mode": str(mode or "soft"),
-        "reason": str(reason or ""),
-        "source": str(source or "agent"),
-    }
-    if remaining_turns is not None:
-        item["ttl_turns"] = int(remaining_turns)
-    return item
+PROFILE_REFRESH_POLICY_KEYS = frozenset(PROFILE_REFRESH_POLICY_BOUNDS)
+OPERATIONAL_KEYS = {
+    "reply.autonomous_activation.enabled", "reply.profile_refresh.interval_seconds",
+    "reply.profile_refresh.cooldown_seconds", "reports.daily.subscribed", "reports.weekly.subscribed",
+    "reports.daily.draft_only", "reports.weekly.draft_only", "entertainment.enabled",
+    "entertainment.oaths.enabled", "entertainment.likes.enabled", "entertainment.poke.enabled",
+}
+CHINESE_NUMBERS = {"一": 1, "两": 2, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
 
 
 def _group_id(group_id: str) -> str:
@@ -234,377 +32,384 @@ def _group_id(group_id: str) -> str:
 
 def validate_policy_key(key: str) -> str:
     value = str(key or "").strip()
-    if not value:
-        raise ValueError("policy key is required")
-    if not POLICY_KEY_RE.match(value):
-        raise ValueError("unsupported behavior policy key: {0}".format(key))
     lowered = value.lower()
-    if not lowered.startswith(ALLOWED_PREFIXES):
-        raise ValueError("unsupported behavior policy prefix: {0}".format(key))
+    if not POLICY_KEY_RE.fullmatch(value) or not lowered.startswith(ALLOWED_PREFIXES):
+        raise ValueError("unsupported behavior policy key")
     if any(part in lowered for part in FORBIDDEN_KEY_PARTS):
-        raise ValueError("unsafe behavior policy key: {0}".format(key))
+        raise ValueError("unsafe behavior policy key")
+    if lowered.startswith(("reports.", "entertainment.", "reply.autonomous_activation.", "reply.profile_refresh.")) and value not in OPERATIONAL_KEYS:
+        raise ValueError("unsupported operational policy key")
+    if lowered.startswith("tool.") and not re.fullmatch(r"tool\.[A-Za-z_][A-Za-z0-9_]*\.disabled", value):
+        raise ValueError("tools only support disabling preferences")
+    if lowered.startswith("render.") and value not in {
+        "render." + target for target in ALLOWED_TARGETS
+    } | {"render.reply_body.name_highlight", "render.reply_body.target_names", "render.phrase_style"}:
+        raise ValueError("unsupported render target")
     return value
+
+
+def policy_requires_admin(key: str, mode: str = "soft") -> bool:
+    value = str(key or "").strip().lower()
+    return str(mode or "soft").strip().lower() == "hard" or value in OPERATIONAL_KEYS or value.startswith(("reports.", "entertainment.", "reply.autonomous_activation.", "reply.profile_refresh."))
 
 
 def _normalize_mode(mode: str) -> str:
     value = str(mode or "soft").strip().lower()
     if value not in ("soft", "hard"):
-        raise ValueError("unsupported behavior policy mode: {0}".format(mode))
+        raise ValueError("unsupported behavior policy mode")
     return value
 
 
 def _normalize_ttl(ttl_turns) -> int:
-    if ttl_turns in (None, "", 0):
+    if isinstance(ttl_turns, bool):
+        raise ValueError("ttl_turns must be an integer")
+    if ttl_turns is None or ttl_turns == "" or ttl_turns == 0:
         return 0
-    return max(1, min(int(ttl_turns), 100))
+    if not isinstance(ttl_turns, int):
+        raise ValueError("ttl_turns must be an integer")
+    return max(1, min(ttl_turns, 100))
 
 
-def set_group_policy(
-    group_id: str,
-    key: str,
-    value: Any,
-    mode: str = "soft",
-    ttl_turns=None,
-    reason: str = "",
-    source: str = "agent",
-) -> Dict[str, Any]:
-    safe_key = validate_policy_key(key)
-    ttl = _normalize_ttl(ttl_turns)
-    item = {
-        "key": safe_key,
-        "value": value,
-        "mode": _normalize_mode(mode),
-        "reason": str(reason or ""),
-        "source": str(source or "agent"),
-    }
-    if ttl:
-        item["ttl_turns"] = ttl
+def _normalize_value(key, value):
+    if key in {"render." + target for target in ALLOWED_TARGETS}:
+        return normalize_style(value)
+    if key == "render.phrase_style":
+        if not isinstance(value, dict) or not str(value.get("phrase") or "").strip():
+            raise ValueError("phrase style requires a phrase")
+        result = normalize_style({name: field for name, field in value.items() if name != "phrase"})
+        result["phrase"] = str(value["phrase"]).strip()
+        return result
+    if key == "render.reply_body.name_highlight":
+        if isinstance(value, dict):
+            result = normalize_style({name: field for name, field in value.items() if name != "target_names"})
+            if "target_names" in value:
+                result["target_names"] = _normalize_value("render.reply_body.target_names", value["target_names"])
+            return result
+        return normalize_color(value)
+    if key == "render.reply_body.target_names" and not isinstance(value, (str, list)):
+        raise ValueError("target_names must be text or a list")
+    if key.startswith("tool.") or (key in OPERATIONAL_KEYS and not key.endswith("_seconds")):
+        if not isinstance(value, bool):
+            raise ValueError("policy value must be boolean")
+    if key in PROFILE_REFRESH_POLICY_BOUNDS:
+        minimum, maximum = PROFILE_REFRESH_POLICY_BOUNDS[key]
+        if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
+            raise ValueError("policy interval must be an integer between {0} and {1}".format(minimum, maximum))
+    return value
 
-    if _use_sqlite_store():
-        conn = _with_sqlite()
+
+def validate_policy_value(key: str, value):
+    return _normalize_value(validate_policy_key(key), value)
+
+
+def _insert_policy(conn, group_id, key, value, mode, reason, source, ttl, replace=True):
+    statement = "INSERT OR REPLACE" if replace else "INSERT OR IGNORE"
+    conn.execute(statement + """ INTO behavior_policies
+        (group_id, policy_key, value_json, mode, reason, source, remaining_turns)
+        VALUES (?, ?, ?, ?, ?, ?, ?)""", (
+            _group_id(group_id), key, json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False),
+            mode, str(reason or ""), str(source or "agent"), ttl or None,
+        ))
+
+
+def _legacy_entries(kind, group):
+    policies = group.get("policies", {})
+    if isinstance(policies, dict):
+        for key, item in policies.items():
+            yield key, item
+    if kind == "ui":
+        targets = group.get("targets", group)
+        if isinstance(targets, dict):
+            for target, value in targets.items():
+                if target in ALLOWED_TARGETS:
+                    yield "render." + target, {"value": value, "source": "legacy_ui"}
+    if kind == "tool":
+        blocks = group.get("tools", group)
+        if isinstance(blocks, dict):
+            for name, item in blocks.items():
+                if isinstance(item, dict) and "remaining_turns" in item:
+                    yield "tool." + name + ".disabled", {
+                        "value": True, "ttl_turns": item["remaining_turns"],
+                        "reason": item.get("reason", ""), "source": "legacy_tool",
+                    }
+
+
+def _migrate_json_to_sqlite_if_needed(conn):
+    for kind, path in store.legacy_paths():
+        if not path.exists():
+            continue
+        identity = str(path.resolve())
+        conn.execute("BEGIN IMMEDIATE")
         try:
-            conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO behavior_policies
-                (group_id, policy_key, value_json, mode, reason, source, remaining_turns)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    _group_id(group_id),
-                    safe_key,
-                    json.dumps(value, ensure_ascii=False, sort_keys=True),
-                    item["mode"],
-                    item["reason"],
-                    item["source"],
-                    ttl if ttl else None,
-                ),
-            )
+            if conn.execute("SELECT 1 FROM behavior_policy_migrations WHERE source_path=?", (identity,)).fetchone():
+                conn.execute("COMMIT")
+                continue
+            try:
+                content = path.read_bytes()
+                data = json.loads(content.decode("utf-8-sig"))
+                if not isinstance(data, dict) or not isinstance(data.get("groups"), dict):
+                    raise ValueError("invalid legacy policy document")
+            except (OSError, UnicodeError, ValueError):
+                conn.execute("ROLLBACK")
+                logger.warning("Legacy policy source unavailable or malformed; SQLite retained, migration will retry")
+                continue
+            rejected = 0
+            for group_id, group in data["groups"].items():
+                if not isinstance(group, dict):
+                    rejected += 1
+                    continue
+                for key, item in _legacy_entries(kind, group):
+                    try:
+                        if not isinstance(item, dict):
+                            raise ValueError("invalid legacy policy record")
+                        safe_key = validate_policy_key(key)
+                        value = _normalize_value(safe_key, item.get("value"))
+                        remaining = item.get("ttl_turns")
+                        if remaining is not None and (isinstance(remaining, bool) or not isinstance(remaining, int)):
+                            raise ValueError("invalid legacy expiry")
+                        if remaining is not None and remaining <= 0:
+                            continue
+                        ttl = _normalize_ttl(remaining)
+                        mode = _normalize_mode(item.get("mode"))
+                        if safe_key == "render.phrase_style":
+                            value.update(mode=mode, source=item.get("source") or "legacy_" + kind)
+                            conn.execute("""INSERT OR IGNORE INTO behavior_phrase_styles
+                                (group_id, phrase, value_json, remaining_turns) VALUES (?, ?, ?, ?)""",
+                                (_group_id(group_id), value["phrase"], json.dumps(value, ensure_ascii=False, allow_nan=False), ttl or None))
+                            continue
+                        _insert_policy(conn, group_id, safe_key, value, mode,
+                                       item.get("reason"), item.get("source") or "legacy_" + kind, ttl, replace=False)
+                    except (ValueError, TypeError, OverflowError):
+                        rejected += 1
+                rules = group.get("phrase_styles", [])
+                if isinstance(rules, list):
+                    for rule in rules:
+                        try:
+                            if not isinstance(rule, dict):
+                                raise ValueError("invalid legacy phrase style")
+                            value = _normalize_value("render.phrase_style", {
+                                name: field for name, field in rule.items() if name not in ("source", "mode", "reason", "ttl_turns")
+                            })
+                            for name in ("source", "reason"):
+                                if name in rule:
+                                    value[name] = str(rule[name])
+                            if "mode" in rule:
+                                value["mode"] = _normalize_mode(rule["mode"])
+                            remaining = rule.get("ttl_turns")
+                            if remaining is not None and (isinstance(remaining, bool) or not isinstance(remaining, int)):
+                                raise ValueError("invalid legacy expiry")
+                            if remaining is not None and remaining <= 0:
+                                continue
+                            ttl = _normalize_ttl(remaining)
+                            conn.execute("""INSERT OR IGNORE INTO behavior_phrase_styles
+                                (group_id, phrase, value_json, remaining_turns) VALUES (?, ?, ?, ?)""",
+                                (_group_id(group_id), value["phrase"], json.dumps(value, ensure_ascii=False, allow_nan=False), ttl or None))
+                        except (ValueError, TypeError, OverflowError):
+                            rejected += 1
+            backup = path.with_name(path.name + ".bak")
+            try:
+                with backup.open("xb") as stream:
+                    stream.write(content)
+            except FileExistsError:
+                pass
+            conn.execute("INSERT INTO behavior_policy_migrations (source_path, rejected_count) VALUES (?, ?)", (identity, rejected))
             conn.execute("COMMIT")
-        except Exception:
+            if rejected:
+                logger.warning("Legacy policy migration preserved %d rejected entries in its source/backup", rejected)
+        except BaseException:
             conn.execute("ROLLBACK")
             raise
-        finally:
-            conn.close()
-        return dict(item)
-
-    data = _load_policy()
-    group = data.setdefault("groups", {}).setdefault(_group_id(group_id), {})
-    group.setdefault("policies", {})[safe_key] = item
-    _save_policy(data)
-    return dict(item)
 
 
-def get_group_policy(group_id: str, key: str) -> Dict[str, Any]:
-    if _use_sqlite_store():
-        conn = _with_sqlite()
-        try:
-            row = conn.execute(
-                """
-                SELECT policy_key, value_json, mode, reason, source, remaining_turns
-                FROM behavior_policies
-                WHERE group_id=? AND policy_key=? AND (remaining_turns IS NULL OR remaining_turns > 0)
-                """,
-                (_group_id(group_id), str(key or "")),
-            ).fetchone()
-            return _policy_item_from_sqlite_row(row)
-        finally:
-            conn.close()
+def _connect_sqlite():
+    return store.connect()
 
-    data = _load_policy()
-    item = (
-        data.get("groups", {})
-        .get(_group_id(group_id), {})
-        .get("policies", {})
-        .get(str(key or ""), {})
-    )
-    if not isinstance(item, dict):
+
+def _with_sqlite():
+    conn = _connect_sqlite()
+    try:
+        _migrate_json_to_sqlite_if_needed(conn)
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
+@contextmanager
+def _transaction():
+    conn = _with_sqlite()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        yield conn
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
+def _policy_item_from_sqlite_row(row):
+    if not row:
         return {}
-    if int(item.get("ttl_turns") or 1) <= 0:
+    key, value_json, mode, reason, source, remaining = row
+    try:
+        value = validate_policy_value(key, json.loads(value_json))
+        mode = _normalize_mode(mode)
+    except (ValueError, TypeError, OverflowError):
         return {}
-    return dict(item)
+    item = {"key": key, "value": value, "mode": mode, "reason": reason, "source": source}
+    if remaining is not None:
+        item["ttl_turns"] = remaining
+    return item
+
+
+def set_group_policy(group_id: str, key: str, value: Any, mode: str = "soft", ttl_turns=None,
+                     reason: str = "", source: str = "agent", merge=False, allow_hard_override=True) -> Dict[str, Any]:
+    key = validate_policy_key(key)
+    value = _normalize_value(key, value)
+    mode = _normalize_mode(mode)
+    ttl = _normalize_ttl(ttl_turns)
+    if key == "render.phrase_style":
+        rule = set_phrase_style(group_id, value["phrase"], dict(value, source=source, mode=mode), reason=reason,
+                               ttl_turns=ttl_turns, allow_hard_override=allow_hard_override)
+        item = {"key": key, "value": rule, "mode": mode, "reason": reason, "source": source}
+        if ttl:
+            item["ttl_turns"] = ttl
+        return item
+    with _transaction() as conn:
+        existing = conn.execute("SELECT mode FROM behavior_policies WHERE group_id=? AND policy_key=? AND (remaining_turns IS NULL OR remaining_turns>0)", (_group_id(group_id), key)).fetchone()
+        if existing and existing[0] == "hard" and not allow_hard_override:
+            raise PermissionError("hard policy requires administrator permission")
+        if merge:
+            row = conn.execute("SELECT value_json FROM behavior_policies WHERE group_id=? AND policy_key=? AND (remaining_turns IS NULL OR remaining_turns>0)", (_group_id(group_id), key)).fetchone()
+            current = json.loads(row[0]) if row else {}
+            value = merge_style(current if isinstance(current, dict) else {}, value)
+        _insert_policy(conn, group_id, key, value, mode, reason, source, ttl)
+    item = {"key": key, "value": value, "mode": mode, "reason": reason, "source": source}
+    if ttl:
+        item["ttl_turns"] = ttl
+    return item
 
 
 def list_group_policies(group_id: str) -> Dict[str, Dict[str, Any]]:
-    if _use_sqlite_store():
-        conn = _with_sqlite()
-        try:
-            rows = conn.execute(
-                """
-                SELECT policy_key, value_json, mode, reason, source, remaining_turns
-                FROM behavior_policies
-                WHERE group_id=? AND (remaining_turns IS NULL OR remaining_turns > 0)
-                ORDER BY policy_key
-                """,
-                (_group_id(group_id),),
-            ).fetchall()
-            result = {}
-            for row in rows:
-                item = _policy_item_from_sqlite_row(row)
-                if item:
-                    result[item["key"]] = item
-            return result
-        finally:
-            conn.close()
+    conn = _with_sqlite()
+    try:
+        rows = conn.execute("""SELECT policy_key, value_json, mode, reason, source, remaining_turns
+            FROM behavior_policies WHERE group_id=? AND (remaining_turns IS NULL OR remaining_turns>0)
+            ORDER BY policy_key""", (_group_id(group_id),)).fetchall()
+        result = {}
+        for row in rows:
+            item = _policy_item_from_sqlite_row(row)
+            if item:
+                result[row[0]] = item
+        return result
+    finally:
+        conn.close()
 
-    data = _load_policy()
-    policies = data.get("groups", {}).get(_group_id(group_id), {}).get("policies", {})
-    if not isinstance(policies, dict):
-        return {}
-    result = {}
-    for key, item in policies.items():
-        if isinstance(item, dict) and int(item.get("ttl_turns") or 1) > 0:
-            result[str(key)] = dict(item)
-    return result
+
+def get_group_policy(group_id: str, key: str) -> Dict[str, Any]:
+    conn = _with_sqlite()
+    try:
+        row = conn.execute("""SELECT policy_key, value_json, mode, reason, source, remaining_turns
+            FROM behavior_policies WHERE group_id=? AND policy_key=?
+            AND (remaining_turns IS NULL OR remaining_turns>0)""", (_group_id(group_id), str(key or ""))).fetchone()
+        return _policy_item_from_sqlite_row(row)
+    finally:
+        conn.close()
 
 
 def delete_group_policy(group_id: str, key: str) -> bool:
-    if _use_sqlite_store():
-        conn = _with_sqlite()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            cur = conn.execute(
-                "DELETE FROM behavior_policies WHERE group_id=? AND policy_key=?",
-                (_group_id(group_id), str(key or "")),
-            )
-            conn.execute("COMMIT")
-            return bool(cur.rowcount)
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
-        finally:
-            conn.close()
-
-    data = _load_policy()
-    group = data.get("groups", {}).get(_group_id(group_id), {})
-    policies = group.get("policies", {})
-    if not isinstance(policies, dict) or key not in policies:
-        return False
-    policies.pop(key, None)
-    _save_policy(data)
-    return True
+    with _transaction() as conn:
+        cursor = conn.execute("DELETE FROM behavior_policies WHERE group_id=? AND policy_key=?", (_group_id(group_id), key))
+        return bool(cursor.rowcount)
 
 
 def consume_group_policy_turn(group_id: str) -> None:
-    if _use_sqlite_store():
-        conn = _with_sqlite()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
-                """
-                DELETE FROM behavior_policies
-                WHERE group_id=? AND remaining_turns IS NOT NULL AND remaining_turns <= 1
-                """,
-                (_group_id(group_id),),
-            )
-            conn.execute(
-                """
-                UPDATE behavior_policies
-                SET remaining_turns = remaining_turns - 1
-                WHERE group_id=? AND remaining_turns IS NOT NULL AND remaining_turns > 1
-                """,
-                (_group_id(group_id),),
-            )
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
-        finally:
-            conn.close()
-        return
+    with _transaction() as conn:
+        for table in ("behavior_policies", "behavior_phrase_styles"):
+            conn.execute("DELETE FROM " + table + " WHERE group_id=? AND remaining_turns IS NOT NULL AND remaining_turns<=1", (_group_id(group_id),))
+            conn.execute("UPDATE " + table + " SET remaining_turns=remaining_turns-1 WHERE group_id=? AND remaining_turns>1", (_group_id(group_id),))
 
-    data = _load_policy()
-    group = data.get("groups", {}).get(_group_id(group_id), {})
-    policies = group.get("policies", {})
-    if not isinstance(policies, dict) or not policies:
-        return
-    changed = False
-    for key in list(policies.keys()):
-        item = policies.get(key) or {}
-        if "ttl_turns" not in item:
-            continue
-        remaining = max(0, int(item.get("ttl_turns") or 0) - 1)
-        if remaining <= 0:
-            policies.pop(key, None)
-        else:
-            item["ttl_turns"] = remaining
-        changed = True
-    if changed:
-        _save_policy(data)
+
+def has_expiring_policies(group_id: str) -> bool:
+    conn = _with_sqlite()
+    try:
+        return any(conn.execute("SELECT 1 FROM " + table + " WHERE group_id=? AND remaining_turns>0 LIMIT 1", (_group_id(group_id),)).fetchone()
+                   for table in ("behavior_policies", "behavior_phrase_styles"))
+    finally:
+        conn.close()
 
 
 def set_render_preference(group_id: str, target: str, value: Dict[str, Any], reason: str = "") -> Dict[str, Any]:
-    return set_group_policy(
-        group_id,
-        "render.{0}".format(str(target or "").strip()),
-        dict(value or {}),
-        mode="soft",
-        reason=reason,
-        source="ui_preferences",
-    )
+    return set_group_policy(group_id, "render." + str(target or "").strip(), value,
+                            reason=reason, source="ui_preferences", merge=True)
 
 
 def get_render_preference(group_id: str, target: str) -> Dict[str, Any]:
-    item = get_group_policy(group_id, "render.{0}".format(str(target or "").strip()))
-    value = item.get("value")
+    value = get_group_policy(group_id, "render." + str(target or "").strip()).get("value")
     return dict(value) if isinstance(value, dict) else {}
 
 
-def set_phrase_style(group_id: str, phrase: str, value: Dict[str, Any], reason: str = "") -> Dict[str, Any]:
+def set_phrase_style(group_id: str, phrase: str, value: Dict[str, Any], reason: str = "", ttl_turns=None,
+                     allow_hard_override=True) -> Dict[str, Any]:
     phrase = str(phrase or "").strip()
     if not phrase:
         raise ValueError("empty behavior policy phrase")
-    if _use_sqlite_store():
-        conn = _with_sqlite()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                """
-                SELECT value_json FROM behavior_phrase_styles
-                WHERE group_id=? AND phrase=?
-                """,
-                (_group_id(group_id), phrase),
-            ).fetchone()
-            if row:
-                try:
-                    rule = json.loads(row[0])
-                except Exception:
-                    rule = {}
-            else:
-                rule = {}
-            if not isinstance(rule, dict):
-                rule = {}
-            rule["phrase"] = phrase
-            rule.update(dict(value or {}))
-            if reason:
-                rule["reason"] = str(reason)
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO behavior_phrase_styles
-                (group_id, phrase, value_json)
-                VALUES (?, ?, ?)
-                """,
-                (
-                    _group_id(group_id),
-                    phrase,
-                    json.dumps(rule, ensure_ascii=False, sort_keys=True),
-                ),
-            )
-            conn.execute("COMMIT")
-            return dict(rule)
-        except Exception:
-            try:
-                conn.execute("ROLLBACK")
-            except Exception:
-                pass
-            raise
-        finally:
-            conn.close()
-
-    data = _load_policy()
-    group = data.setdefault("groups", {}).setdefault(_group_id(group_id), {})
-    rules = group.setdefault("phrase_styles", [])
-    if not isinstance(rules, list):
-        rules = []
-        group["phrase_styles"] = rules
-    rule = next((item for item in rules if isinstance(item, dict) and item.get("phrase") == phrase), None)
-    if rule is None:
-        rule = {"phrase": phrase}
-        rules.append(rule)
-    rule.update(dict(value or {}))
-    if reason:
-        rule["reason"] = str(reason)
-    _save_policy(data)
-    return dict(rule)
+    patch = normalize_style(value, allow_metadata=True)
+    ttl = _normalize_ttl(ttl_turns)
+    with _transaction() as conn:
+        row = conn.execute("SELECT value_json FROM behavior_phrase_styles WHERE group_id=? AND phrase=? AND (remaining_turns IS NULL OR remaining_turns>0)", (_group_id(group_id), phrase)).fetchone()
+        current = json.loads(row[0]) if row else {}
+        if current.get("mode") == "hard" and not allow_hard_override:
+            raise PermissionError("hard phrase style requires administrator permission")
+        rule = merge_style(current, patch)
+        rule["phrase"] = phrase
+        if reason:
+            rule["reason"] = str(reason)
+        conn.execute("""INSERT OR REPLACE INTO behavior_phrase_styles (group_id, phrase, value_json, remaining_turns)
+            VALUES (?, ?, ?, ?)""", (_group_id(group_id), phrase, json.dumps(rule, ensure_ascii=False, allow_nan=False), ttl or None))
+        return dict(rule)
 
 
 def get_phrase_styles(group_id: str):
-    if _use_sqlite_store():
-        conn = _with_sqlite()
-        try:
-            rows = conn.execute(
-                """
-                SELECT value_json FROM behavior_phrase_styles
-                WHERE group_id=?
-                ORDER BY phrase
-                """,
-                (_group_id(group_id),),
-            ).fetchall()
-            result = []
-            for row in rows:
-                try:
-                    value = json.loads(row[0])
-                except Exception:
-                    value = {}
-                if isinstance(value, dict):
-                    result.append(value)
-            return result
-        finally:
-            conn.close()
-
-    data = _load_policy()
-    rules = data.get("groups", {}).get(_group_id(group_id), {}).get("phrase_styles", [])
-    return list(rules) if isinstance(rules, list) else []
+    conn = _with_sqlite()
+    try:
+        result = []
+        for value_json, remaining in conn.execute("SELECT value_json, remaining_turns FROM behavior_phrase_styles WHERE group_id=? AND (remaining_turns IS NULL OR remaining_turns>0) ORDER BY phrase", (_group_id(group_id),)):
+            try:
+                rule = normalize_style(json.loads(value_json), allow_metadata=True)
+                if not isinstance(rule.get("phrase"), str) or not rule["phrase"].strip():
+                    continue
+                if "mode" in rule:
+                    rule["mode"] = _normalize_mode(rule["mode"])
+            except (ValueError, TypeError, OverflowError):
+                continue
+            if remaining is not None:
+                rule["ttl_turns"] = remaining
+            result.append(rule)
+        return result
+    finally:
+        conn.close()
 
 
 def set_tool_disabled(group_id: str, tool_name: str, turns: int = 10, reason: str = "") -> Dict[str, Any]:
-    name = str(tool_name or "").strip()
-    if not name:
-        raise ValueError("tool_name is required")
-    return set_group_policy(
-        group_id,
-        "tool.{0}.disabled".format(name),
-        True,
-        mode="soft",
-        ttl_turns=turns,
-        reason=reason,
-        source="tool_policy",
-    )
+    return set_group_policy(group_id, "tool.{0}.disabled".format(str(tool_name or "").strip()), True,
+                            ttl_turns=turns, reason=reason, source="tool_policy")
 
 
 def get_disabled_tools(group_id: str) -> Set[str]:
-    disabled = set()
-    for key, item in list_group_policies(group_id).items():
-        if not key.startswith("tool.") or not key.endswith(".disabled"):
-            continue
-        if item.get("value") is True:
-            disabled.add(key[len("tool."):-len(".disabled")])
-    return disabled
+    return {key[len("tool."):-len(".disabled")] for key, item in list_group_policies(group_id).items()
+            if key.startswith("tool.") and key.endswith(".disabled") and item.get("value") is True}
 
 
-def parse_policy_value(value: str = "", value_json: str = ""):
-    raw_json = str(value_json or "").strip()
-    if raw_json:
-        return json.loads(raw_json)
+def parse_policy_value(value: str = "", value_json: str = "", key: str = ""):
+    if str(value_json or "").strip():
+        return json.loads(value_json)
     raw = str(value or "").strip()
-    lowered = raw.lower()
-    if lowered == "true":
-        return True
-    if lowered == "false":
-        return False
-    if lowered == "null":
-        return None
-    return raw
+    if key in PROFILE_REFRESH_POLICY_KEYS and raw.isascii() and raw.isdigit():
+        return int(raw)
+    return {"true": True, "false": False, "null": None}.get(raw.lower(), raw)
 
 
 def format_policy_value(value) -> str:
@@ -619,15 +424,13 @@ def format_policy_value(value) -> str:
 
 def format_group_policies(group_id: str) -> str:
     policies = list_group_policies(group_id)
-    if not policies:
-        return "当前群没有行为策略。"
-    lines = ["当前群行为策略："]
-    for key in sorted(policies.keys()):
-        item = policies[key]
+    lines = []
+    for key, item in sorted(policies.items()):
         ttl = " ttl={0}".format(item["ttl_turns"]) if item.get("ttl_turns") else ""
-        reason = " 原因：{0}".format(item.get("reason")) if item.get("reason") else ""
-        lines.append("- {0}={1}{2}{3}".format(key, format_policy_value(item.get("value")), ttl, reason))
-    return "\n".join(lines)
+        reason = " 原因：{0}".format(item["reason"]) if item.get("reason") else ""
+        lines.append("- {0}={1}{2}{3}".format(key, format_policy_value(item["value"]), ttl, reason))
+    lines.extend("- render.phrase_style=" + format_policy_value(rule) for rule in get_phrase_styles(group_id))
+    return "当前群行为策略：\n" + "\n".join(lines) if lines else "当前群没有行为策略。"
 
 
 def _parse_turns(text: str, default: int = 10) -> int:
@@ -641,50 +444,19 @@ def _parse_turns(text: str, default: int = 10) -> int:
 
 
 def parse_behavior_policy_instruction(text: str) -> Dict[str, Any]:
-    # Keep natural-language policy detection centralized. This is intentionally
-    # narrow: it catches explicit behavior-policy requests and writes them via
-    # update_behavior_policy instead of scattering one-off state flags.
     value = str(text or "").strip()
     if not value:
         return {}
     compact = value.replace(" ", "").lower()
-
-    route_scope_markers = ("实事性", "实时", "当前事实", "最新", "新闻", "转会", "伤病", "官宣")
-    route_persist_markers = ("以后", "以后类似", "统一", "默认", "优先")
-    if (
-        any(marker in value for marker in route_scope_markers)
-        and any(marker in value for marker in route_persist_markers)
-        and (
-            "grok" in compact
-            or "grokresearch" in compact
-            or "grok-research" in compact
-            or "grok_search" in compact
-        )
-    ):
-        return {
-            "key": "route.public_current_fact.preferred_tool",
-            "value_json": json.dumps("grok_search"),
-            "reason": value,
-        }
-
+    if (any(marker in value for marker in ("实事性", "实时", "当前事实", "最新", "新闻", "转会", "伤病", "官宣"))
+            and any(marker in value for marker in ("以后", "以后类似", "统一", "默认", "优先"))
+            and "grok" in compact):
+        return {"key": "route.public_current_fact.preferred_tool", "value_json": json.dumps("grok_search"), "reason": value}
     if ("tool" in compact or "工具" in value or "调用" in value) and re.search(r"[A-Za-z_][A-Za-z0-9_]*", value):
         return {}
-
-    emoji_markers = ("表情", "emoji", "发图", "发表情")
-    disable_markers = ("不要", "别", "禁止", "禁用", "不许", "停止")
-    enable_markers = ("恢复", "可以", "允许", "继续")
-    if any(marker in compact for marker in emoji_markers):
-        if any(marker in compact for marker in disable_markers):
-            return {
-                "key": "emoji.enabled",
-                "value_json": "false",
-                "ttl_turns": _parse_turns(value),
-                "reason": value,
-            }
-        if any(marker in compact for marker in enable_markers):
-            return {
-                "key": "emoji.enabled",
-                "value_json": "true",
-                "reason": value,
-            }
+    if any(marker in compact for marker in ("表情", "emoji", "发图", "发表情")):
+        if any(marker in compact for marker in ("不要", "别", "禁止", "禁用", "不许", "停止")):
+            return {"key": "emoji.enabled", "value_json": "false", "ttl_turns": _parse_turns(value), "reason": value}
+        if any(marker in compact for marker in ("恢复", "可以", "允许", "继续")):
+            return {"key": "emoji.enabled", "value_json": "true", "reason": value}
     return {}
