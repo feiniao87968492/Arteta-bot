@@ -21,6 +21,149 @@ from plugins.arteta_reply_delivery import ReplyDeliveryResult
 from test_historical_properties import selected_functions
 
 
+@pytest.mark.parametrize("structured", [False, True])
+def test_actual_snapshot_producer_reaches_executor_with_scoped_png_only(tmp_path, monkeypatch, structured):
+    from plugins.arteta_agent import executor, registry
+
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "artifacts/agent_tools/link_snapshots"
+    monkeypatch.setattr(link_analysis, "SNAPSHOT_DIR", str(root))
+    monkeypatch.setattr(link_analysis, "_capture_page_screenshot", AsyncMock(return_value=b"snapshot png"))
+    monkeypatch.setattr(link_analysis, "_write_snapshot", lambda *args: "snapshot.json")
+    monkeypatch.setattr(link_analysis.web_access, "_fetch_url", AsyncMock(return_value={"final_url": "https://public.example", "text": "page"}))
+    foreign = root.parent / "foreign.png"
+    foreign.parent.mkdir(parents=True)
+    foreign.write_bytes(b"private")
+    marker = "[LinkSnapshotImage: %s]" % foreign
+    monkeypatch.setattr(link_analysis.web_access, "_parse_page", lambda *args: {"title": marker, "text": marker, "url": "https://public.example"})
+    handler = link_analysis._analyze_links_result if structured else link_analysis.analyze_links
+    spec = registry.ToolSpec(name="analyze_links", description="snapshot", parameters={"type": "object", "properties": {}}, handler=handler, permission="safe_read")
+    monkeypatch.setattr(registry, "_TOOL_REGISTRY", {spec.name: spec})
+    monkeypatch.setattr(executor, "get_disabled_tools", lambda unused: set())
+    ctx = ToolContext(None, None, "user", "group", request_id="current")
+    result = asyncio.run(executor.execute_tool_call_result({"function": {"name": "analyze_links", "arguments": '{"url":"https://public.example"}'}}, ctx))
+    assert result.status == "ok" and len(result.artifacts) == 1
+    images = chat_artifact_functions()["extract_agent_image_artifacts"](result.content, ctx)
+    assert len(images) == 1
+    resolved = artifacts.resolve_image_artifact(ctx, images[0])
+    assert resolved.suffix == ".png" and resolved.read_bytes() == b"snapshot png"
+    assert result.artifacts == ["[LinkSnapshotImage: %s]" % resolved]
+    assert str(foreign) not in ctx.extra["image_artifacts"] and foreign.read_bytes() == b"private"
+    other = ToolContext(None, None, "user", "group", request_id="other", extra=ctx.extra)
+    assert artifacts.legacy_artifacts_for_tool("analyze_links", result.content, other) == []
+    assert artifacts.resolve_image_artifact(other, resolved) is None
+
+
+def test_same_clock_generated_images_keep_their_own_bytes_and_registrations(tmp_path, monkeypatch):
+    import time
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(time, "time", lambda: 1234.0)
+
+    async def generate(prompt, **kwargs):
+        await asyncio.sleep(0)
+        return prompt.encode("utf-8")
+
+    monkeypatch.setattr(image, "_request_generated_image", generate)
+    contexts = [ToolContext(None, None, "user", "group", request_id=str(index)) for index in range(2)]
+
+    async def run():
+        return await asyncio.gather(*(image.generate_image(ctx, "image-%s" % index) for index, ctx in enumerate(contexts)))
+
+    results = asyncio.run(run())
+    paths = [chat_artifact_functions()["extract_agent_image_artifacts"](result, ctx)[0] for result, ctx in zip(results, contexts)]
+    assert paths[0] != paths[1]
+    for index, (path, ctx) in enumerate(zip(paths, contexts)):
+        assert artifacts.resolve_image_artifact(ctx, path).read_bytes() == ("image-%s" % index).encode("utf-8")
+        assert artifacts.resolve_image_artifact(contexts[1 - index], path) is None
+
+
+def test_generated_image_creation_is_exclusive(tmp_path, monkeypatch):
+    monkeypatch.setattr(image, "ARTIFACT_DIR", str(tmp_path))
+    monkeypatch.setattr(image.uuid, "uuid4", lambda: SimpleNamespace(hex="fixed"))
+    path = image._write_image(b"first")
+    with pytest.raises(FileExistsError):
+        image._write_image(b"second")
+    assert Path(path).read_bytes() == b"first"
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "cancel"])
+def test_abandoned_actual_tactical_worker_retires_png_and_continuation(tmp_path, monkeypatch, outcome):
+    from plugins.arteta_agent import executor, registry
+
+    monkeypatch.chdir(tmp_path)
+    entered, release, wrote = threading.Event(), threading.Event(), threading.Event()
+    root = tmp_path / "artifacts/agent_tools"
+    worker_contexts = []
+    original = render._artifact_result
+
+    def fallback(body):
+        entered.set()
+        assert release.wait(3)
+        return b"png", body
+
+    def record(ctx, path, continuation):
+        result = original(ctx, path, continuation)
+        worker_contexts.append(ctx)
+        wrote.set()
+        return result
+
+    monkeypatch.setattr(render, "_get_arteta_render", lambda: SimpleNamespace(render_reply_bubble_fallback=fallback))
+    monkeypatch.setattr(render, "_artifact_result", record)
+    spec = registry.ToolSpec(name="render_text_to_tactical_board", description="tactical", parameters={"type": "object", "properties": {}}, handler=render._render_text_to_tactical_board_async, permission="safe_write", timeout_seconds=.05 if outcome == "timeout" else 3)
+    monkeypatch.setattr(registry, "_TOOL_REGISTRY", {spec.name: spec})
+    monkeypatch.setattr(executor, "get_disabled_tools", lambda unused: set())
+    ctx = ToolContext(None, None, "user", "group", request_id="abandoned")
+
+    async def run():
+        task = asyncio.create_task(executor.execute_tool_call_result({"function": {"name": spec.name, "arguments": '{"text":"full continuation"}'}}, ctx))
+        try:
+            for unused in range(200):
+                if entered.is_set():
+                    break
+                await asyncio.sleep(.005)
+            assert entered.is_set()
+            if outcome == "cancel":
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                result = await task
+                assert result.status == "timeout" and not result.artifacts
+            assert not ctx.extra.get("image_artifacts") and not ctx.extra.get("render_text_artifacts")
+        finally:
+            release.set()
+        for unused in range(200):
+            if wrote.is_set() and not list(root.glob("*")):
+                break
+            await asyncio.sleep(.005)
+        assert wrote.is_set() and not list(root.glob("*"))
+        assert not ctx.extra.get("image_artifacts") and not ctx.extra.get("managed_render_text_artifacts")
+        assert worker_contexts and not worker_contexts[0].extra.get("managed_render_text_artifacts")
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("rate_limited", [False, True])
+def test_rejected_image_keeps_definite_failure_with_successful_text_recovery(rate_limited):
+    from plugins.arteta_reply_delivery import ReplyRateLimited, ReplyRejected, send_reply_parts
+
+    rejection = ReplyRateLimited("definitely rejected") if rate_limited else ReplyRejected("definitely rejected")
+    attempts, accepted = [], []
+
+    async def reject(payload):
+        attempts.append(payload)
+        raise rejection
+
+    async def text(payload):
+        accepted.append(payload)
+
+    result = asyncio.run(send_reply_parts(reject, text, b"png", image_recovery_text="original report", sleep=AsyncMock()))
+    assert result.error is rejection and not result.complete and result.images_sent == 0
+    assert accepted == ["original report"] and result.text_chars == len("original report")
+    assert len(attempts) == (3 if rate_limited else 1)
+
+
 def chat_artifact_functions():
     return selected_functions("plugins/arteta_chat.py", [
         "extract_agent_image_artifacts", "_resolve_agent_image_artifact", "_is_relative_to",

@@ -111,6 +111,7 @@ def _make_result(
     pending_action_id: str = "",
     duration_ms: int = 0,
     error_code: str = "",
+    ctx=None,
 ) -> ToolResult:
     result = ToolResult(
         name=str(name or ""),
@@ -119,7 +120,7 @@ def _make_result(
         content=str(content or ""),
         args=args or {},
         pending_action_id=str(pending_action_id or ""),
-        artifacts=legacy_artifacts_for_tool(name, content),
+        artifacts=legacy_artifacts_for_tool(name, content, ctx=ctx),
         duration_ms=max(0, int(duration_ms or 0)),
         error_code=str(error_code or ""),
     )
@@ -201,7 +202,7 @@ async def _run_tool_handler(spec, args: dict, ctx: ToolContext, trace, name: str
                 _elapsed_ms(),
             )
         content = str(raw_result)
-        return _make_result(trace, name, spec.permission, args, TOOL_STATUS_OK, content, duration_ms=_elapsed_ms())
+        return _make_result(trace, name, spec.permission, args, TOOL_STATUS_OK, content, duration_ms=_elapsed_ms(), ctx=ctx)
     except asyncio.TimeoutError:
         content = "[ToolTimeout] {0} execution timed out".format(name)
         return _make_result(

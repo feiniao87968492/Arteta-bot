@@ -1,5 +1,56 @@
 # Task 11: Cream rendering with one safe fallback
 
+## Review repair on ca0c48a
+
+Generated images now use UUID names and exclusive creation. Two requests sharing
+one clock tick retain distinct bytes and request registrations; an actual name
+collision fails without replacing the first image. The screenshot producer on
+the reviewed head already writes `.png`; an added actual producer/executor test
+confirms the saved successful screenshot resolves for delivery with that suffix.
+No duplicate suffix fix was needed.
+
+The string-result compatibility path for analyze_links now receives ToolContext
+at the successful executor result boundary. It exposes only producer-recorded
+snapshot markers with matching group/user/request and a resolvable registered
+image; a registered continuation is checked independently. The structured
+ToolResult path remains unchanged. Arbitrary markers in page text still confer
+no artifact authority, and the old protocol expectation accepting a context-free
+fake marker is intentionally corrected. Both actual string and structured
+executors are tested with a foreign PNG marker in page title/body; only the
+newly captured current-request PNG is returned and resolvable. Task07 must retain
+its simulation capabilities and this scoped compatibility argument on merge.
+
+The async tactical compatibility adapter gives its offloop worker an isolated
+registration context. Only successful await completion publishes those records
+to the caller. Cancellation/timeout keeps the worker future shielded and retires
+its owned image and managed continuation when the underlying thread finishes;
+there is no thread termination or claim that cancellation stopped rendering.
+Actual executor timeout and cancellation tests block the worker, return the
+caller outcome, then release it and verify files and continuation quota are gone
+without registering them in the abandoned request. Filesystem deletion failure
+is logged by exception type; this is best-effort cleanup after completion, not a
+durable garbage-collection service.
+
+Definite image rejection and exhausted typed rate limiting remain in
+ReplyDeliveryResult.error while permitted original-text recovery runs. Successful
+recovery does not reclassify the rejected image as accepted; tests check error
+identity, exact accepted text and bounded retry counts. The weekly fixture now
+asserts the actual decorated title/date/report argument and returns that body;
+the final text reconstruction must equal it. Remote-proxy validation fixture now
+patches the actual async validation API, preserving the rejection/no-proxy call
+assertion.
+
+Validation for this round: complete prior548 selection plus current cases,
+protocol and adjacent web suites **592 passed in126.96s**; focused current/
+protocol/delivery **89 passed in3.36s**; Python3.8 grammar/annotation/API static
+audit **37 complete-PR Python files passed** on host Python3.10, not native3.8
+runtime evidence. Offline render verifier **2 passed**, report
+`artifacts/verify/20261213-231101/report.json`. Initial collection failed because
+the context argument was patched into the wrong function signature; corrected
+before execution. Next focused run **87 passed/2 failed** exposed the two fixture
+contract mismatches described above; both are fixed and included in592. No live
+browser/network/QQ/deployment or production data operations were used.
+
 ## Design review and scope
 
 - Neighboring features: normal chat, `/算法` replies, existing tactical-board compatibility callers, Agent render tool, help/daily/weekly images, and player ranking charts all reach the render module. Keep each public function callable while converging duplicate reply layouts.

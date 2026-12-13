@@ -1,6 +1,6 @@
 import base64
 import os
-import time
+import uuid
 
 from ..context import ToolContext
 from ..providers.http_client import get_shared_async_client
@@ -54,8 +54,8 @@ async def _request_generated_image(prompt: str, size: str = "1024x1024") -> byte
 
 def _write_image(content: bytes) -> str:
     os.makedirs(ARTIFACT_DIR, exist_ok=True)
-    path = os.path.join(ARTIFACT_DIR, "generated_image_{0}.png".format(int(time.time() * 1000)))
-    with open(path, "wb") as fh:
+    path = os.path.join(ARTIFACT_DIR, "generated_image_{0}.png".format(uuid.uuid4().hex))
+    with open(path, "xb") as fh:
         fh.write(content)
     return path
 

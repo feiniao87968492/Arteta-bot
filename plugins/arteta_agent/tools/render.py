@@ -1,13 +1,19 @@
 import asyncio
+import logging
 import os
 import uuid
+from dataclasses import replace
 
 from ..context import ToolContext
 from ..registry import ToolSpec, ensure_tool
-from ..response.artifacts import register_image_artifact, validate_render_continuation, write_render_text_artifact
+from ..response.artifacts import (
+    register_image_artifact, release_render_text_artifact, resolve_image_artifact,
+    validate_render_continuation, write_render_text_artifact,
+)
 
 
 ARTIFACT_DIR = os.path.join("artifacts", "agent_tools")
+logger = logging.getLogger(__name__)
 
 
 def _get_arteta_render():
@@ -66,7 +72,32 @@ def render_text_to_tactical_board(ctx: ToolContext, text: str) -> str:
 
 
 async def _render_text_to_tactical_board_async(ctx: ToolContext, text: str) -> str:
-    return await asyncio.get_running_loop().run_in_executor(None, render_text_to_tactical_board, ctx, text)
+    worker_ctx = replace(ctx, extra={})
+    worker = asyncio.get_running_loop().run_in_executor(None, render_text_to_tactical_board, worker_ctx, text)
+
+    def retire(done):
+        try:
+            done.result()
+        except Exception:
+            pass
+        try:
+            for path in list(worker_ctx.extra.get("managed_render_text_artifacts", {})):
+                release_render_text_artifact(worker_ctx, path)
+            for path in list(worker_ctx.extra.get("image_artifacts", {})):
+                resolved = resolve_image_artifact(worker_ctx, path)
+                if resolved is not None:
+                    resolved.unlink()
+        except OSError as error:
+            logger.warning("Abandoned tactical artifact cleanup failed: %s", type(error).__name__)
+
+    try:
+        result = await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        worker.add_done_callback(retire)
+        raise
+    for key in ("image_artifacts", "render_text_artifacts", "managed_render_text_artifacts"):
+        ctx.extra.setdefault(key, {}).update(worker_ctx.extra.get(key, {}))
+    return result
 
 
 def register_tools() -> None:

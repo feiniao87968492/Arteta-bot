@@ -137,10 +137,14 @@ def test_weekly_report_delivers_complete_long_continuation_in_separate_messages(
     from test_historical_properties import selected_functions
 
     text = "报告🚀" * 3000 + "REPORT_END"
+    today = date.today()
+    day_name = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"][today.weekday()]
+    expected = "[red]阿尔特塔的更衣室周报[/red]\n[blue]%s %s[/blue]\n\n%s" % (today.strftime("%Y年%m月%d日"), day_name, text)
     sent = []
 
     async def render(body):
-        return b"png", text
+        assert body == expected
+        return b"png", body
 
     async def call_api(name, **kwargs):
         assert name == "send_group_msg"
@@ -160,7 +164,7 @@ def test_weekly_report_delivers_complete_long_continuation_in_separate_messages(
     asyncio.run(namespace["publish_to_groups"](text, group_ids=[123]))
     assert sent[0] == ("image", b"png")
     assert len(sent) > 2
-    assert "".join(message[1] for message in sent[1:]) == text
+    assert "".join(message[1] for message in sent[1:]) == expected
 
 
 @pytest.mark.parametrize("stop_after", [0, 1, 2, 100])

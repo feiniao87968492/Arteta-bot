@@ -190,13 +190,14 @@ async def send_reply_parts(
             rejected = False
             try:
                 accepted = await deliver(send_image, image_bytes)
-            except (ReplyRejected, ReplyRateLimited):
+            except (ReplyRejected, ReplyRateLimited) as exc:
                 if continuation is None and image_recovery_text is None:
                     raise
                 if continuation is None:
                     continuation = image_recovery_text
                 accepted = False
                 rejected = True
+                result.error = exc
             if accepted:
                 result.images_sent += 1
                 await record(on_image_sent)

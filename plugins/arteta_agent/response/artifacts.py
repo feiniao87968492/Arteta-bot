@@ -98,7 +98,23 @@ def extract_artifact_markers(text: str) -> List[str]:
     return markers
 
 
-def legacy_artifacts_for_tool(tool_name: str, content: str) -> List[str]:
+def legacy_artifacts_for_tool(tool_name: str, content: str, ctx=None) -> List[str]:
+    if tool_name == "analyze_links":
+        if ctx is None:
+            return []
+        scope = (str(ctx.group_id), str(ctx.user_id), str(ctx.request_id))
+        produced = []
+        for record in ctx.extra.get("trusted_artifacts", []):
+            if (record.get("group_id"), record.get("user_id"), record.get("request_id")) != scope:
+                continue
+            marker = record.get("marker", "")
+            match = re.fullmatch(r"\[LinkSnapshotImage:\s*([^\]]+)\]", marker)
+            if match and marker in content and resolve_image_artifact(ctx, match.group(1).strip()) is not None:
+                produced.append(marker)
+        for path in extract_render_text_artifacts(content):
+            if resolve_render_text_artifact(ctx, path) is not None:
+                produced.append("[TextArtifact: {0}]".format(path))
+        return list(dict.fromkeys(produced))
     if tool_name not in LEGACY_ARTIFACT_TOOL_NAMES:
         return []
     return extract_artifact_markers(content)
