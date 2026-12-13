@@ -843,3 +843,11 @@ outcomes are never replayed as text. Render PNGs use the same private directory
 and exclusive private-file helpers as other artifacts. Manual daily summaries
 exclude every currently connected bot ID, and date-sensitive report tests use
 fixed local dates and matching in-day database timestamps.
+
+Timed-out startup tasks are tracked until cancellation or their late-result
+cleanup actually completes; another browser launch fails closed during that
+interval rather than spawning a concurrent Chromium process. Tactical-worker
+retirement attempts every image cleanup even if one continuation release fails.
+Inline formula spans are preserved through the HTML style converter and escaped
+once at the template's safe placeholder reinsertion boundary, so entities such
+as `&`, `<`, and `>` remain valid TeX input without exposing markup.

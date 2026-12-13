@@ -32,6 +32,7 @@ _playwright = None
 _playwright_browser = None
 _browser_lock = None
 _browser_cleanup_task = None
+_browser_start_pending = False
 _BROWSER_CLEANUP_TIMEOUT_SECONDS = 5.0
 _BROWSER_STARTUP_TIMEOUT_SECONDS = 15.0
 
@@ -64,38 +65,62 @@ def _consume_async_task(task):
 
 
 async def _bounded_browser_start(awaitable, label, late_cleanup=None):
+    global _browser_start_pending
     task = asyncio.ensure_future(awaitable)
     try:
         done, _ = await asyncio.wait({task}, timeout=_BROWSER_STARTUP_TIMEOUT_SECONDS)
         if not done:
+            _browser_start_pending = True
             task.cancel()
-            if late_cleanup is not None:
-                task.add_done_callback(
-                    lambda completed: _schedule_late_browser_cleanup(completed, late_cleanup)
-                )
-            else:
-                task.add_done_callback(_consume_async_task)
+            task.add_done_callback(lambda completed: _schedule_late_browser_cleanup(completed, late_cleanup))
             raise TimeoutError("{} exceeded startup deadline".format(label))
         return task.result()
     except asyncio.CancelledError:
+        _browser_start_pending = True
         task.cancel()
-        if late_cleanup is not None:
-            task.add_done_callback(
-                lambda completed: _schedule_late_browser_cleanup(completed, late_cleanup)
-            )
-        else:
-            task.add_done_callback(_consume_async_task)
+        task.add_done_callback(lambda completed: _schedule_late_browser_cleanup(completed, late_cleanup))
         raise
 
 
 def _schedule_late_browser_cleanup(task, cleanup):
+    global _browser_start_pending
     if task.cancelled():
+        _browser_start_pending = False
         return
     try:
         value = task.result()
     except Exception:
+        _browser_start_pending = False
         return
-    asyncio.create_task(_bounded_browser_cleanup(cleanup(value)))
+    if cleanup is None:
+        _browser_start_pending = False
+        return
+    try:
+        cleanup_task = asyncio.ensure_future(cleanup(value))
+    except Exception:
+        logger.exception("Late browser startup cleanup could not be started")
+        return
+
+    def cleanup_finished(done):
+        global _browser_start_pending
+        if done.cancelled():
+            return
+        try:
+            done.result()
+        except Exception:
+            logger.exception("Late browser startup cleanup failed")
+            return
+        _browser_start_pending = False
+
+    cleanup_task.add_done_callback(cleanup_finished)
+
+    async def cancel_slow_cleanup():
+        done, _ = await asyncio.wait({cleanup_task}, timeout=_BROWSER_CLEANUP_TIMEOUT_SECONDS)
+        if not done:
+            cleanup_task.cancel()
+
+    deadline_task = asyncio.create_task(cancel_slow_cleanup())
+    deadline_task.add_done_callback(_consume_async_task)
 
 
 async def _bounded_browser_cleanup(awaitable):
@@ -118,6 +143,8 @@ async def _bounded_browser_cleanup(awaitable):
 async def _get_browser():
     global _playwright, _playwright_browser
     async with _get_browser_lock():
+        if _browser_start_pending:
+            raise RuntimeError("previous browser startup is still pending cleanup")
         if _playwright_browser is not None and _playwright_browser.is_connected():
             return _playwright_browser
         await _close_browser_locked()
@@ -199,6 +226,7 @@ async def _close_browser_locked():
 
 STYLE_TAG_RE = re.compile(r'\[(/?)(blue|red|bold|large|color|scale)(?:=([^\]]+))?\]')
 CODE_RE = re.compile(r'(```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`\n]*`)')
+MATH_BLOCK_RE = re.compile(r'\$\$[\s\S]+?\$\$|\$[\s\S]+?\$')
 DEFAULT_TEXT_COLOR = (30, 41, 59)
 MAX_FALLBACK_INPUT_CHARS = 12000
 MAX_FALLBACK_IMAGE_HEIGHT = 4096
@@ -362,7 +390,16 @@ def style_tags_to_html(text: str) -> str:
 
 
 def _style_tags_to_html(text: str) -> str:
-    normalized = html.escape(text, quote=False)
+    prefix = "ARTETA_MATH_BLOCK"
+    while prefix in text:
+        prefix = "_" + prefix
+    math_blocks = []
+
+    def preserve_math(match):
+        math_blocks.append(match.group(0))
+        return "{0}{1}END".format(prefix, len(math_blocks) - 1)
+
+    normalized = html.escape(MATH_BLOCK_RE.sub(preserve_math, text), quote=False)
     normalized = normalized.replace("[red]", '<span class="arsenal-red">')
     normalized = normalized.replace("[/red]", '</span>')
     normalized = normalized.replace("[blue]", '<span class="arsenal-blue">')
@@ -383,6 +420,8 @@ def _style_tags_to_html(text: str) -> str:
         normalized,
     )
     normalized = normalized.replace("[/scale]", '</span>')
+    for index, formula in enumerate(math_blocks):
+        normalized = normalized.replace("{0}{1}END".format(prefix, index), formula)
     return normalized
 
 

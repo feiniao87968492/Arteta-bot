@@ -496,6 +496,83 @@ def test_hung_browser_startup_is_bounded_and_releases_lock(monkeypatch, stage):
     asyncio.run(exercise())
 
 
+def test_cancel_resistant_browser_start_blocks_retries_until_late_cleanup(monkeypatch):
+    import sys
+    import types
+
+    started = asyncio.Event()
+    cancel_received = asyncio.Event()
+    release = asyncio.Event()
+    stopped = asyncio.Event()
+    starts = []
+    launches = []
+
+    class Browser:
+        def is_connected(self):
+            return True
+
+        async def close(self):
+            return None
+
+    browser = Browser()
+
+    class Playwright:
+        chromium = None
+
+        async def stop(self):
+            stopped.set()
+
+    playwright = Playwright()
+
+    async def launch(**kwargs):
+        launches.append(kwargs)
+        return browser
+
+    playwright.chromium = types.SimpleNamespace(launch=launch)
+
+    async def start():
+        starts.append(True)
+        if len(starts) == 1:
+            started.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancel_received.set()
+                await release.wait()
+        return playwright
+
+    monkeypatch.setattr(arteta_render, "_playwright", None)
+    monkeypatch.setattr(arteta_render, "_playwright_browser", None)
+    monkeypatch.setattr(arteta_render, "_browser_lock", None)
+    monkeypatch.setattr(arteta_render, "_browser_cleanup_task", None)
+    monkeypatch.setattr(arteta_render, "_browser_start_pending", False)
+    monkeypatch.setattr(arteta_render, "_BROWSER_STARTUP_TIMEOUT_SECONDS", 0.01)
+    api = types.ModuleType("playwright.async_api")
+    api.async_playwright = lambda: types.SimpleNamespace(start=start)
+    monkeypatch.setitem(sys.modules, "playwright", types.ModuleType("playwright"))
+    monkeypatch.setitem(sys.modules, "playwright.async_api", api)
+
+    async def exercise():
+        with pytest.raises(TimeoutError, match="startup deadline"):
+            await arteta_render._get_browser()
+        await cancel_received.wait()
+        with pytest.raises(RuntimeError, match="pending cleanup"):
+            await arteta_render._get_browser()
+        assert starts == [True]
+        release.set()
+        await asyncio.wait_for(stopped.wait(), timeout=1)
+        for unused in range(10):
+            if not arteta_render._browser_start_pending:
+                break
+            await asyncio.sleep(0)
+        assert not arteta_render._browser_start_pending
+        assert await arteta_render._get_browser() is browser
+        assert len(starts) == 2 and len(launches) == 1
+        await arteta_render.close_browser()
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("cancel_close", [False, True])
 def test_browser_close_overlaps_acquire_and_preserves_cleanup_on_cancellation(monkeypatch, cancel_close):
     import sys

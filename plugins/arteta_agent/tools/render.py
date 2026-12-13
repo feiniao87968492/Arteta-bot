@@ -85,15 +85,18 @@ async def _render_text_to_tactical_board_async(ctx: ToolContext, text: str) -> s
             done.result()
         except Exception:
             pass
-        try:
-            for path in list(worker_ctx.extra.get("managed_render_text_artifacts", {})):
+        for path in list(worker_ctx.extra.get("managed_render_text_artifacts", {})):
+            try:
                 release_render_text_artifact(worker_ctx, path)
-            for path in list(worker_ctx.extra.get("image_artifacts", {})):
+            except OSError as error:
+                logger.warning("Abandoned tactical continuation cleanup failed: %s", type(error).__name__)
+        for path in list(worker_ctx.extra.get("image_artifacts", {})):
+            try:
                 resolved = resolve_image_artifact(worker_ctx, path)
                 if resolved is not None:
                     resolved.unlink()
-        except OSError as error:
-            logger.warning("Abandoned tactical artifact cleanup failed: %s", type(error).__name__)
+            except OSError as error:
+                logger.warning("Abandoned tactical image cleanup failed: %s", type(error).__name__)
 
     try:
         result = await asyncio.shield(worker)

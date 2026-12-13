@@ -122,6 +122,30 @@ if (contentNode.innerHTML.includes('<img') || !contentNode.innerHTML.includes('&
     subprocess.run([node, "-e", harness + script + assertion], check=True, capture_output=True)
 
 
+def test_style_conversion_escapes_formula_payload_once_in_template():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node is optional for executing the packaged JavaScript regression")
+    formula = "$x & y < z > 0$"
+    converted = arteta_render.style_tags_to_html(formula)
+    assert formula in converted
+    html = arteta_render._get_template_env().get_template("arteta_render.html").render(
+        text=converted, sticker_image_data_uri="",
+    )
+    script = html.rsplit("<script>", 1)[1].split("</script>", 1)[0]
+    harness = """
+global.window = {marked: true};
+global.marked = {use: () => {}, parse: text => text};
+global.contentNode = {};
+global.document = {getElementById: () => contentNode, images: [], fonts: {ready: Promise.resolve()}, body: {setAttribute: () => {}}};
+"""
+    assertion = """
+if (!contentNode.innerHTML.includes('$x &amp; y &lt; z &gt; 0$') ||
+    contentNode.innerHTML.includes('&amp;amp;') || contentNode.innerHTML.includes('<img')) process.exit(1);
+"""
+    subprocess.run([node, "-e", harness + script + assertion], check=True, capture_output=True)
+
+
 @pytest.mark.parametrize("width,height,byte_count", [(1281, 100, 3), (640, 4097, 3), (640, 100, 512001)])
 def test_html_image_limits_reject_before_delivery_and_close_page(monkeypatch, width, height, byte_count):
     page = AsyncMock()

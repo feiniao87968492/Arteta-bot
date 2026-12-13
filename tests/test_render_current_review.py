@@ -490,7 +490,7 @@ if (/<(?:img|svg)\b/i.test(result) || /href="javascript:/i.test(result) || globa
 for (const expected of ['arsenal-red','style="color: green"','style="color: #abc"','style="font-size: 2em"','<table>','<code class="language-js">']) if (!result.includes(expected)) throw Error(result);
 if (result.includes(FORMULA_HTML) !== WITH_MATH) throw Error(result);
 """.replace("WITH_MATH", json.dumps(with_math)).replace(
-        "FORMULA_HTML", json.dumps("$formula729&amp;lt;rhs314$" if preprocessed else "$formula729&lt;rhs314$"))
+        "FORMULA_HTML", json.dumps("$formula729&lt;rhs314$"))
     subprocess.run([node, "-e", harness + script + assertion], check=True, capture_output=True)
 
 
@@ -683,6 +683,57 @@ def test_agent_render_image_rejection_recovers_source_once_without_duplicate_sid
     assert saved == [source]
     if text_path:
         assert artifacts.resolve_render_text_artifact(ctx, text_path) is None
+
+
+def test_abandoned_tactical_image_cleanup_continues_after_sidecar_release_failure(monkeypatch, tmp_path):
+    entered, release, written = threading.Event(), threading.Event(), threading.Event()
+    worker_contexts = []
+    original = render._artifact_result
+
+    def fallback(body):
+        entered.set()
+        assert release.wait(2)
+        return b"png", body
+
+    def record(ctx, path, continuation, recovery_text):
+        result = original(ctx, path, continuation, recovery_text)
+        worker_contexts.append(ctx)
+        written.set()
+        return result
+
+    def fail_sidecar_release(_ctx, _path):
+        raise OSError("sidecar cleanup unavailable")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(render, "_get_arteta_render", lambda: SimpleNamespace(render_reply_bubble_fallback=fallback))
+    monkeypatch.setattr(render, "_artifact_result", record)
+    monkeypatch.setattr(render, "release_render_text_artifact", fail_sidecar_release)
+    ctx = ToolContext(None, None, "user", "group", request_id="cancelled")
+
+    async def exercise():
+        task = asyncio.create_task(render._render_text_to_tactical_board_async(ctx, "abandoned source"))
+        for unused in range(100):
+            if entered.is_set():
+                break
+            await asyncio.sleep(0.005)
+        assert entered.is_set()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release.set()
+        for unused in range(100):
+            if written.is_set() and worker_contexts:
+                image_paths = list(worker_contexts[0].extra.get("image_artifacts", {}))
+                if image_paths and not Path(image_paths[0]).exists():
+                    break
+            await asyncio.sleep(0.005)
+
+    asyncio.run(exercise())
+    worker_ctx = worker_contexts[0]
+    image_path = next(iter(worker_ctx.extra["image_artifacts"]))
+    text_path = next(iter(worker_ctx.extra["managed_render_text_artifacts"]))
+    assert not Path(image_path).exists()
+    assert Path(text_path).exists()
 
 
 @pytest.mark.parametrize("filename", ["pyproject.toml", "deploy/Dockerfile", "deploy/deploy_ecs.sh", "deploy/deploy_remote.py"])
