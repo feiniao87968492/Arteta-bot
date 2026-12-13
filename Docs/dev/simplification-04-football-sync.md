@@ -927,3 +927,38 @@ Validation for this round: football-related selection **350 passed in 36.91s**; 
   are fixed trusted SQL structure: status values come from the module constant,
   and placeholder count comes from the number of IDs while values remain bound
   parameters. No request/source text is interpolated into those statements.
+
+### Trust, replacement, and search follow-up
+
+- Write-through now persists only observations whose configured source rank is
+  at least `trusted_reporter`; unknown/public sources are rejected before
+  SQLite or Chroma mutation. This narrows shared-cache ingestion without
+  changing the independent Agent `safe_write` permission boundary, which
+  remains a coordinated shared-executor blocker.
+- An expired observation is durably replaced in SQLite before its old vector
+  is deleted. If indexing the replacement fails, the new pending/failed SQLite
+  row remains repairable and the old vector is no longer the only surviving
+  copy. If deletion of the old vector itself fails, the fresh SQLite row and
+  new vector remain authoritative; the leftover vector is expired by its own
+  metadata and is eligible for normal bounded retention cleanup. Tests cover
+  interrupted SQL replacement, failed vector write, failed old-vector deletion,
+  and maintenance retry.
+- Lazy source iteration shares the configured discovery deadline. A timeout
+  records a failed source and returns without waiting for a blocked iterator;
+  the worker retains the shared lease until it actually exits, because Python
+  cannot safely stop a thread that may still be running.
+- Chroma count now preserves a genuine zero (no query is issued) and returns
+  `None` on count failure. When count is unavailable, both search attempts use
+  bounded requested/compatibility limits rather than fabricating a one-item
+  collection size.
+
+Validation for this follow-up: focused current-review selection **156 passed**;
+the complete football selection passed **347 tests**, and related tools/help/
+registry/freshness selection passed **209 tests**. The six changed Python files
+passed Python 3.8 grammar parsing on host Python 3.10; this is not native Python
+3.8 execution. `git diff --check` passed. All tests use temporary SQLite/fake
+Chroma and local workers; no real source, QQ runtime, or deployment was used.
+The repository-root path calculation in `config.storage_paths()` was checked:
+three `dirname` operations from `plugins/arteta_football_intelligence/config.py`
+resolve to the repository root; no path change is warranted. SQL scanner
+warnings still concern only trusted module constants and bound SQL parameters.

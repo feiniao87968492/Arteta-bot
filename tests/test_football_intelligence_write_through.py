@@ -173,6 +173,26 @@ def test_write_through_ingests_structured_football_web_source(tmp_path):
     assert chroma_store.items[0].title == "Arsenal confirm Saka injury update"
 
 
+def test_write_through_rejects_untrusted_public_source_before_shared_persistence(tmp_path):
+    from plugins.arteta_football_intelligence.write_through import ingest_tool_observation
+
+    sqlite_store = FootballNewsSQLiteStore(str(Path(tmp_path) / "news.db"))
+    sqlite_store.initialize()
+    result = asyncio.run(ingest_tool_observation(
+        "web_search",
+        source_result(url="https://attacker.example/news/injected"),
+        {"is_football": True, "query": "Saka injury", "is_group": True},
+        sqlite_store=sqlite_store,
+        chroma_store=RecordingChromaStore(),
+        now=1780000000,
+    ))
+
+    assert result.accepted == 0
+    assert result.rejected == 1
+    assert result.reason_codes == ["source_below_trust_threshold"]
+    assert sqlite_store.list_recent_items(days=120, now=1780000100) == []
+
+
 @pytest.mark.parametrize("status", ["ready", "pending", "failed"])
 def test_write_through_duplicate_reports_unready_index_without_mutating_original_fact(tmp_path, status):
     from plugins.arteta_football_intelligence.write_through import ingest_tool_observation

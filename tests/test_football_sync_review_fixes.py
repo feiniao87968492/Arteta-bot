@@ -345,7 +345,7 @@ def test_write_through_before_sync_replaces_only_confirmed_expired_duplicate(tmp
     assert any(row["canonical_url"] == observation.metadata["sources"][0]["url"] and row["fetched_at"] == NOW for row in service.sqlite_store.list_recent_items(90, now=NOW))
 
 
-def test_write_through_failed_expired_cleanup_keeps_recovery_row_and_reports_rejection(tmp_path, monkeypatch):
+def test_write_through_failed_old_vector_delete_keeps_durable_replacement(tmp_path, monkeypatch):
     module = load_module()
     service = make_service(module, tmp_path)
     observation = source_result()
@@ -359,13 +359,14 @@ def test_write_through_failed_expired_cleanup_keeps_recovery_row_and_reports_rej
 
     monkeypatch.setattr(service.chroma_store, "delete_ids", cannot_delete)
     result = asyncio.run(ingest_tool_observation("web_search", observation, context, now=NOW, **options))
-    assert result.rejected == 1 and result.index_failed == 1 and result.accepted == 0
-    assert result.reason_codes == ["cleanup_failed"]
+    assert result.rejected == 0 and result.index_failed == 1 and result.accepted == 1
+    assert result.reason_codes == ["old_vector_cleanup_failed"]
     row = service.sqlite_store.list_recent_items(3650, now=NOW)[0]
-    assert row["index_status"] == "cleanup_pending"
-    for key in ("chroma_id", "url", "fetched_at", "published_at", "content_hash", "title"):
-        assert row[key] == before[key]
+    assert row["index_status"] == "ready"
+    assert row["fetched_at"] == NOW and row["fetched_at"] > before["fetched_at"]
+    assert row["chroma_id"] != before["chroma_id"]
     assert service.chroma_store.contains_item(row["chroma_id"])
+    assert service.chroma_store.contains_item(before["chroma_id"])
 
 
 def test_write_through_busy_is_bounded_reported_and_does_not_block_event_loop(tmp_path, monkeypatch):

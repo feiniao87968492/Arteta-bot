@@ -68,14 +68,23 @@ store.replace_expired_pending_item(item, build_item_chroma_id(item), store.find_
     assert service.chroma_store.contains_item(build_item_chroma_id(incoming))
 
 
-def test_replacement_insert_failure_rolls_back_old_row(tmp_path):
+def test_replacement_insert_failure_rolls_back_old_row(tmp_path, monkeypatch):
     service, unused, context, options, incoming = replacement_setup(tmp_path)
     store = service.sqlite_store
     old = store.find_existing_item(incoming)
     store.mark_indexes_for_cleanup([old["chroma_id"]])
+    calls = []
+    replace = store.replace_expired_pending_item
+
+    def tracked_replace(*args, **kwargs):
+        calls.append((args, kwargs))
+        return replace(*args, **kwargs)
+
+    monkeypatch.setattr(store, "replace_expired_pending_item", tracked_replace)
     with sqlite3.connect(store.db_path) as conn:
         conn.execute("CREATE TRIGGER reject_replacement BEFORE UPDATE OF chroma_id ON football_news_items BEGIN SELECT RAISE(ABORT, 'fixture'); END")
     assert not store.replace_expired_pending_item(incoming, build_item_chroma_id(incoming), old)
+    assert len(calls) == 1
     assert store.find_existing_item(incoming)["id"] == old["id"]
     assert store.find_existing_item(incoming)["fetched_at"] == old["fetched_at"]
 

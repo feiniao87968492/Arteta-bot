@@ -44,6 +44,19 @@ async def _run_sync_storage(callback, *args, **kwargs):
         raise
 
 
+class _LazyDiscoveryTimeout(Exception):
+    pass
+
+
+def _release_lease_after_worker(worker, lease):
+    def release(done):
+        if not done.cancelled():
+            done.exception()
+        lease.release()
+
+    worker.add_done_callback(release)
+
+
 @dataclass
 class SyncResult:
     sources_attempted: int = 0
@@ -155,6 +168,7 @@ class FootballSyncService(object):
                     finished_at=started_at, status="skipped", error_summary="sync already running",
                 ))
             result = SyncResult()
+            defer_lease_release = False
             try:
                 await _run_sync_storage(self._begin_sync, result, job_type, started_at)
                 if result.run is None:
@@ -203,12 +217,33 @@ class FootballSyncService(object):
                         timeout = float(timeout)
                         if not math.isfinite(timeout) or timeout <= 0:
                             raise ValueError("source discovery deadline must be positive and finite")
+                        deadline = asyncio.get_running_loop().time() + timeout
                         discovered = await asyncio.wait_for(self.discover(source, bounded_request, started_at), timeout=timeout)
                         request_limit = self._request_candidate_limit(bounded_request)
                         if discovered is not None and not isinstance(discovered, (list, tuple)):
-                            discovered = await _run_sync_storage(list, islice(discovered, min(remaining, request_limit)))
+                            worker = asyncio.get_running_loop().run_in_executor(
+                                None, list, islice(discovered, min(remaining, request_limit)),
+                            )
+                            try:
+                                discovered = await asyncio.wait_for(
+                                    asyncio.shield(worker), timeout=max(0.0, deadline - asyncio.get_running_loop().time()),
+                                )
+                            except asyncio.TimeoutError as exc:
+                                defer_lease_release = True
+                                _release_lease_after_worker(worker, lease)
+                                raise _LazyDiscoveryTimeout("lazy source discovery timed out") from exc
+                            except asyncio.CancelledError:
+                                defer_lease_release = True
+                                _release_lease_after_worker(worker, lease)
+                                raise
                         items.extend(islice(discovered if discovered is not None else (), min(remaining, request_limit)))
                         result.sources_succeeded += 1
+                    except _LazyDiscoveryTimeout as exc:
+                        run.failed_source_count += 1
+                        source_id = _safe_source_identity(source, source_index + 1)
+                        self._record_error(run, "source[%s]" % source_id, type(exc).__name__)
+                        run.status = "partial" if result.sources_succeeded else "failed"
+                        break
                     except Exception as exc:
                         run.failed_source_count += 1
                         source_id = _safe_source_identity(source, source_index + 1)
@@ -251,7 +286,8 @@ class FootballSyncService(object):
                             result.run.status = "failed"
                             self._record_error(result.run, "audit", "final run status could not be persisted")
                 finally:
-                    lease.release()
+                    if not defer_lease_release:
+                        lease.release()
             return result
 
     def _begin_sync(self, result, job_type, started_at):

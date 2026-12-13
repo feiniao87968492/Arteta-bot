@@ -128,14 +128,27 @@ def test_chroma_search_empty_and_count_failure_messages_are_readable(failure):
     from plugins.arteta_football_intelligence.vector_index import FootballNewsChromaStore
 
     collection = FakeFootballNewsCollection()
-    collection.query = lambda **kwargs: {"distances": [[]], "documents": [[]], "metadatas": [[]]}
+    query_calls = []
+
+    def empty_query(**kwargs):
+        query_calls.append(kwargs)
+        return {"distances": [[]], "documents": [[]], "metadatas": [[]]}
+
+    collection.query = empty_query
     if failure:
         collection.count = lambda: (_ for _ in ()).throw(RuntimeError("count failed"))
     store = FootballNewsChromaStore("unused", collection=collection)
 
     result = store.search("Arsenal", now=NOW)
 
-    assert result == "没有找到符合时间范围的足球新闻。"
+    if failure:
+        assert result == "没有找到符合时间范围的足球新闻。"
+        assert len(query_calls) == 2
+        assert query_calls[0]["n_results"] == 8
+        assert query_calls[1]["n_results"] > query_calls[0]["n_results"]
+    else:
+        assert result == "足球新闻库暂无可用内容。"
+        assert query_calls == []
 
 
 def test_football_search_logs_only_sanitized_exception_category(monkeypatch, caplog, tmp_path):
@@ -280,6 +293,46 @@ def test_sync_consumes_lazy_source_iterables_off_event_loop(tmp_path):
     assert result.run.status == "success"
     assert result.run.failed_source_count == 0
     assert iterator_threads
+
+
+def test_lazy_source_timeout_keeps_worker_lease_until_iterator_finishes(tmp_path):
+    module = load_module()
+    service = make_service(module, tmp_path)
+    entered, release = threading.Event(), threading.Event()
+
+    async def discover(source, request, now):
+        def candidates():
+            entered.set()
+            release.wait(5)
+            yield news_item(module, "timed-out lazy candidate", now)
+        return candidates()
+
+    service.discover = discover
+    service.sources = [type("LazySource", (), {"timeout_seconds": 0.02})()]
+
+    async def invoke():
+        task = asyncio.create_task(service.run_sync(now=NOW))
+        try:
+            await asyncio.wait_for(
+                asyncio.get_running_loop().run_in_executor(None, entered.wait, 2),
+                2,
+            )
+            result = await asyncio.wait_for(task, 1)
+            assert result.run.status == "failed"
+            assert result.run.failed_source_count == 1
+            lease = SyncRunLease(service.sqlite_store.db_path)
+            assert not lease.acquire()
+        finally:
+            release.set()
+        for _ in range(200):
+            lease = SyncRunLease(service.sqlite_store.db_path)
+            if lease.acquire():
+                lease.release()
+                return
+            await asyncio.sleep(0.001)
+        pytest.fail("lazy discovery worker did not release its lease")
+
+    asyncio.run(invoke())
 
 
 def test_item_cleanup_deletes_expired_backlog_in_bounded_vector_batches(tmp_path, monkeypatch):

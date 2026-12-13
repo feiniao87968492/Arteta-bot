@@ -16,6 +16,7 @@ from .normalize import normalize_url
 from .sources.base import RawFootballCandidate
 from .run_lease import SyncRunLease
 from .storage import DuplicateIdentityConflict
+from .source_ranking import compare_source_level
 
 
 LOGGER = logging.getLogger(__name__)
@@ -176,6 +177,13 @@ async def ingest_tool_observation(
         entity_catalog = load_entity_catalog(settings.entity_config_path)
 
     items = [candidate_to_item(candidate, source_config, entity_catalog, fetched_at=current) for candidate in candidates]
+    trusted_items = [item for item in items if compare_source_level(item.source_level, "trusted_reporter") >= 0]
+    result.rejected += len(items) - len(trusted_items)
+    if len(trusted_items) != len(items):
+        _add_reason(result, "source_below_trust_threshold")
+    items = trusted_items
+    if not items:
+        return result
     def report_completion(done):
         if not done.cancelled():
             error = done.exception()
@@ -254,12 +262,13 @@ def _ingest_locked_items(sqlite_store, chroma_store, items, current, result):
                     _add_reason(result, "index_failed")
                 continue
         replacing = None
+        replacing_chroma_id = ""
         if existing and int(existing["fetched_at"]) < cutoff:
             try:
                 old_id = str(existing["chroma_id"])
                 sqlite_store.mark_indexes_for_cleanup([old_id])
-                chroma_store.delete_ids([old_id])
                 replacing = existing
+                replacing_chroma_id = old_id
             except Exception:
                 result.rejected += 1
                 result.index_failed += 1
@@ -278,6 +287,12 @@ def _ingest_locked_items(sqlite_store, chroma_store, items, current, result):
             continue
         if ingest_result.inserted:
             result.accepted += 1
+            if replacing_chroma_id:
+                try:
+                    chroma_store.delete_ids([replacing_chroma_id])
+                except Exception:
+                    result.index_failed += 1
+                    _add_reason(result, "old_vector_cleanup_failed")
     return result
 
 

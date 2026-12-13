@@ -315,7 +315,8 @@ class FootballNewsChromaStore(object):
             available_count = _search_candidate_count(self.collection)
         except Exception:
             return "瓒崇悆鏂伴椈妫€绱㈠け璐ャ€?"
-        if available_count <= 0:
+        if available_count == 0:
+            return "足球新闻库暂无可用内容。"
             return "娌℃湁鎵惧埌绗﹀悎鏃堕棿鑼冨洿鐨勮冻鐞冩柊闂汇€?"
         where = {"$and": [{"fetched_at": {"$gte": cutoff}}, {"$or": [
             {"$and": [{"source_type": "legacy_portal"}, {"fetched_at": {"$gte": current - FOOTBALL_NEWS_RETENTION_DAYS * 86400}}]},
@@ -333,7 +334,16 @@ class FootballNewsChromaStore(object):
             legacy_where = {"$and": [legacy_where, {"$or": [
                 {"category": value} for value in _category_metadata_values(category)
             ]}]}
-        candidate_limit = min(max(1, int(n_results)), available_count)
+        candidate_limit = (
+            max(1, int(n_results))
+            if available_count is None
+            else min(max(1, int(n_results)), available_count)
+        )
+        legacy_limit = (
+            max(candidate_limit, SEARCH_COMPATIBILITY_CANDIDATES)
+            if available_count is None
+            else min(max(candidate_limit, SEARCH_COMPATIBILITY_CANDIDATES), available_count)
+        )
         try:
             results = self.collection.query(
                 query_texts=[query],
@@ -342,7 +352,7 @@ class FootballNewsChromaStore(object):
             )
             legacy_results = self.collection.query(
                 query_texts=[query],
-                n_results=min(max(candidate_limit, SEARCH_COMPATIBILITY_CANDIDATES), available_count),
+                n_results=legacy_limit,
                 where=legacy_where,
             )
         except Exception:
@@ -387,11 +397,11 @@ class FootballNewsChromaStore(object):
         return wrap_evidence("[足球情报状态：unverified；向量检索未经 SQLite 新鲜度/冲突核验，需要联网核实。]\n" + "\n".join(lines)) if lines else "没有找到符合时间范围的足球新闻。"
 
 
-def _search_candidate_count(collection) -> int:
+def _search_candidate_count(collection) -> Optional[int]:
     try:
-        return max(1, int(collection.count()))
+        return max(0, int(collection.count()))
     except Exception:
-        return 1
+        return None
 
 
 def repair_pending_indexes(sqlite_store, chroma_store, limit: int = 100) -> dict:
