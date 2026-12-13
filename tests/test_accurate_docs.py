@@ -167,6 +167,19 @@ def test_docs_disclose_confirmed_mention_and_reporting_boundaries():
     assert "夏令时切换日可能错分消息" in features
 
 
+@pytest.mark.parametrize("configured,expected", [(None, True), ("false", False), ("true", True)])
+def test_daily_summary_setting_controls_runtime_gate(configured, expected):
+    path = ROOT / "plugins/arteta_daily.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    assignment = next(
+        node for node in tree.body if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "SUMMARY_ENABLED" for target in node.targets)
+    )
+    namespace = {"config": {} if configured is None else {"daily_summary_enabled": configured}}
+    exec(compile(ast.Module(body=[assignment], type_ignores=[]), str(path), "exec"), namespace)
+    assert namespace["SUMMARY_ENABLED"] is expected
+
+
 def weekly_function(name, namespace):
     path = ROOT / "plugins/arteta_weekly.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))

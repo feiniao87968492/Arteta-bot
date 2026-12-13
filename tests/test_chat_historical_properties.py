@@ -41,6 +41,7 @@ def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_
     events = []
     notices = []
     applied_deltas = []
+    delivered_answers = []
 
     class Reporter:
         def __init__(self, *args, **kwargs):
@@ -64,6 +65,7 @@ def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_
         return new_level, favor
 
     async def send_answer(*args, **kwargs):
+        delivered_answers.append(args[2])
         events.append("final")
         return SimpleNamespace(mode="image", reason="default_ui_image")
 
@@ -115,6 +117,8 @@ def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_
     assert applied_deltas == [expected_delta]
     assert notices == [(old_level, new_level, favor)]
     assert events == ["final"]
+    assert delivered_answers == [clean_body]
+    assert "【好感度" not in delivered_answers[0]
 
 
 @given(html=st.booleans(), fallback=st.booleans(), answer=st.text(min_size=1))
