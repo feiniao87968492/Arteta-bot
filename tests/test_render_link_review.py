@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 import re
+import shlex
 import sqlite3
 import threading
 from types import SimpleNamespace
@@ -26,15 +27,17 @@ def test_installers_apply_same_transport_constraints_as_project(filename):
     source = Path(filename).read_text(encoding="utf-8")
     if filename.endswith(".py"):
         tree = ast.parse(source)
-        installers = [node.value for node in ast.walk(tree) if isinstance(node, ast.Constant)
-                      and isinstance(node.value, str) and "./venv/bin/pip install nonebot2" in node.value]
+        installer_commands = [node.value for node in ast.walk(tree) if isinstance(node, ast.Constant)
+                              and isinstance(node.value, str) and "./venv/bin/pip install nonebot2" in node.value]
     else:
-        installers = [line for line in source.splitlines() if "pip install" in line and "nonebot2" in line]
-    assert len(installers) == 1
+        installer_commands = [line for line in source.splitlines()
+                              if "pip install" in line and "nonebot2" in line]
+    assert len(installer_commands) == 1
+    installer_args = shlex.split(installer_commands[0], comments=not filename.endswith(".py"))
     project = Path("pyproject.toml").read_text(encoding="utf-8")
     for dependency in ("httpx>=0.27,<0.29", "httpcore>=1.0,<1.1"):
         assert '"' + dependency + '"' in project
-        assert "'" + dependency + "'" in installers[0]
+        assert dependency in installer_args
 
 
 def test_compatibility_validator_export_still_rejects_private_dns(monkeypatch):

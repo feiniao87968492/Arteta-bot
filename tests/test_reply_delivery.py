@@ -1,4 +1,5 @@
 import asyncio
+import ast
 import re
 from pathlib import Path
 from types import SimpleNamespace
@@ -135,11 +136,16 @@ def test_render_artifacts_preserve_full_omitted_text_as_utf8_sidecar(monkeypatch
 
 
 def test_live_qq_senders_do_not_use_preview_only_compatibility_api():
-    import ast
-
     for filename in ("arteta_chat.py", "arteta_help.py", "arteta_daily.py", "arteta_weekly.py"):
         tree = ast.parse((Path("plugins") / filename).read_text(encoding="utf-8"))
-        calls = [node.func.id for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)]
+        calls = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            if isinstance(node.func, ast.Name):
+                calls.append(node.func.id)
+            elif isinstance(node.func, ast.Attribute):
+                calls.append(node.func.attr)
         assert not {"text_to_tactical_board", "text_to_reply_bubble"}.intersection(calls), filename
         assert {"send_reply_parts", "send_cream_reply", "finish_cream_reply"}.intersection(calls), filename
 
