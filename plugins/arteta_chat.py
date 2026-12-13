@@ -84,6 +84,8 @@ from plugins.arteta_agent.profile_refresh import (
     ProfileRefreshService,
     ProfileRefreshPolicy,
     has_displayable_profile,
+    normalize_profile_nicknames,
+    parse_profile,
     resolve_profile_refresh_policy,
 )
 try:
@@ -1012,11 +1014,8 @@ def find_recent_messages_by_alias(group_id: str, query_text: str, limit: int = 3
             profile_json = row["profile_json"]
             if profile_json and profile_json != '{}':
                 try:
-                    profile = json.loads(profile_json)
-                    for alias in profile.get("nicknames", []):
-                        alias_text = str(alias or "").strip()
-                        if alias_text:
-                            aliases_by_user[user_id].append(alias_text)
+                    profile = parse_profile(profile_json)
+                    aliases_by_user[user_id].extend(normalize_profile_nicknames(profile.get("nicknames")))
                 except Exception:
                     pass
 
@@ -1183,13 +1182,13 @@ async def get_profile_section(user_id: str, group_id: str) -> str:
     if not row or not row[0] or row[0] == '{}':
         return ""
 
-    profile = json.loads(row[0])
+    profile = parse_profile(row[0])
 
     if not has_displayable_profile(profile):
         return ""
 
     # 处理外号列表
-    nicknames = profile.get('nicknames', [])
+    nicknames = normalize_profile_nicknames(profile.get('nicknames'))
     nicknames_str = "、".join(nicknames) if nicknames else "暂无"
 
     return f"""
@@ -2105,11 +2104,6 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                 with open("/tmp/debug.log", "a") as df:
                     df.write(f"[FAV] user={user_id} nick={nickname} inc={inc} reason={reason}\n")
 
-                # 检查是否需要更新画像
-                asyncio.create_task(
-                    refresh_profile_if_eligible(user_id, group_id, nickname, lvl, fav)
-                )
-
                 known_aliases = await get_known_aliases(user_id, group_id, nickname)
                 memory_store.add_memory(
                     group_id,
@@ -2141,6 +2135,9 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                     event,
                     answer,
                     agent_image_artifacts,
+                )
+                asyncio.create_task(
+                    refresh_profile_if_eligible(user_id, group_id, nickname, lvl, fav)
                 )
                 print(
                     "[delayed_response] 发送回复成功 "
@@ -2555,7 +2552,7 @@ async def handle_profile(bot: Bot, event: MessageEvent):
     pp = profile.get("personality_profile", {})
     if has_displayable_profile(pp):
         # 处理外号列表
-        nicknames = pp.get('nicknames', [])
+        nicknames = normalize_profile_nicknames(pp.get('nicknames'))
         nicknames_str = "、".join(nicknames) if nicknames else "暂无"
 
         personality_section = (
@@ -2600,7 +2597,7 @@ async def handle_update_profile(bot: Bot, event: MessageEvent):
         )
     except Exception as exc:
         logger.warning("[Profile] explicit refresh failed: %s", type(exc).__name__)
-        await update_profile_cmd.finish("妗ｆ鏇存柊澶辫触锛岃绋嶅悗閲嶈瘯銆?")
+        await update_profile_cmd.finish("档案更新失败，请稍后重试。")
     if updated:
         await update_profile_cmd.finish("个人档案已更新，后续对话会采用新的画像。")
     await update_profile_cmd.finish("档案暂未更新：冷却中，或暂时没有可用发言/有效分析结果。")

@@ -14,6 +14,7 @@ router = APIRouter(prefix="/api/groups", tags=["groups"], dependencies=[Depends(
 
 class UpdateProfileRequest(BaseModel):
     profile: Dict[str, Any]
+    base_profile: Optional[Dict[str, Any]] = None
     password: str = ""
 
 
@@ -111,7 +112,12 @@ def update_user_profile(group_id: str, user_id: str, request: UpdateProfileReque
     if settings.readonly:
         raise HTTPException(status_code=403, detail="readonly mode")
     _require_group_access(group_id, request.password)
-    result = _service().update_user_profile(group_id, user_id, request.profile)
+    try:
+        result = _service().update_user_profile(
+            group_id, user_id, request.profile, base_profile=request.base_profile,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     AuditService(settings.audit_log_path).record("profile.update", f"{group_id}/{user_id}", "ok")
     return ok(result)
 

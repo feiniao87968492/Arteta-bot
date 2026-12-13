@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS profile_refresh_state (
     group_id TEXT NOT NULL,
     observed_at INTEGER NOT NULL,
     last_attempt_at INTEGER NOT NULL DEFAULT 0,
+    last_explicit_attempt_at INTEGER NOT NULL DEFAULT 0,
     last_success_at INTEGER NOT NULL DEFAULT 0,
     fact_hashes_json TEXT NOT NULL DEFAULT '[]',
     lease_until INTEGER NOT NULL DEFAULT 0,
@@ -55,9 +56,9 @@ def resolve_profile_refresh_policy(group_id, reader=None):
             value = reader(group_id, POLICY_PREFIX + key).get("value", default)
         except Exception:
             value = default
-        if isinstance(value, bool) or not isinstance(value, int):
+        if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
             return default
-        return max(minimum, min(value, maximum))
+        return value
 
     return ProfileRefreshPolicy(
         interval_seconds=seconds("interval_seconds", 86400, 3600, 2592000),
@@ -70,7 +71,11 @@ def parse_profile(raw):
         value = json.loads(raw or "{}")
     except (TypeError, ValueError):
         return {}
-    return value if isinstance(value, dict) else {}
+    if not isinstance(value, dict):
+        return {}
+    if "nicknames" in value:
+        value["nicknames"] = normalize_profile_nicknames(value.get("nicknames"))
+    return value
 
 
 def _normalized(value):
@@ -82,9 +87,45 @@ FACT_PATTERNS = (
     ("background", r"^我(?:今年)?\s*(\d{1,3}岁)(?:了)?$"),
     ("background", r"^我(?:现在|目前|已经|最近)?(?:是|住在|搬到|就读于|毕业于|入职了|从事)\s*(.{2,80})$"),
     ("background", r"^我(?:现在|目前)?在\s*(.{2,60}(?:工作|上学|读书|上班))$"),
-    ("interests", r"^我(?:的爱好是|平时喜欢|一直喜欢|最喜欢|喜欢)\s*(.{2,60})$"),
     ("favorite_team", r"^我(?:一直|现在)?(?:支持|喜欢的球队是)\s*(.{2,30})$"),
+    ("interests", r"^我(?:的爱好是|平时喜欢|一直喜欢|最喜欢|喜欢)\s*(.{2,60})$"),
 )
+
+
+def _profile_values(value):
+    if isinstance(value, list):
+        candidates = value
+    elif isinstance(value, str):
+        candidates = re.split(r"[，,、;；|/和与及\s]+", value)
+    else:
+        candidates = []
+    result = []
+    for item in candidates:
+        normalized = _normalized(item) if isinstance(item, str) else ""
+        if normalized and normalized not in result:
+            result.append(normalized)
+    return result
+
+
+def _profile_items(value):
+    return set(_profile_values(value))
+
+
+def normalize_profile_nicknames(value, limit=32):
+    if not isinstance(value, list):
+        return []
+    result = []
+    seen = set()
+    for item in value:
+        if not isinstance(item, str):
+            continue
+        nickname = item.strip()[:80]
+        if nickname and nickname not in seen:
+            result.append(nickname)
+            seen.add(nickname)
+            if len(result) >= limit:
+                break
+    return result
 
 
 def _meaningful_fact_details(messages, profile, policy):
@@ -105,14 +146,18 @@ def _meaningful_fact_details(messages, profile, policy):
                 match = re.fullmatch(pattern, clause, flags=re.I)
                 if not match:
                     continue
-                value = _normalized(match.group(1))
-                if not value or value in _normalized(profile.get(field, "")):
-                    continue
-                fingerprint = field + ":" + hashlib.sha256((field + ":" + value).encode("utf-8")).hexdigest()
-                if fingerprint not in [item[0] for item in details]:
-                    details.append((fingerprint, field, value))
-                if len(details) >= policy.max_fact_hashes:
-                    return details
+                known_values = _profile_items(profile.get(field, ""))
+                if field in SINGLE_VALUE_PROFILE_FIELDS:
+                    known_values = {_normalized(profile.get(field, ""))}
+                fact_values = _profile_values(match.group(1)) if field == "interests" else [_normalized(match.group(1))]
+                for value in fact_values:
+                    if not value or value in known_values:
+                        continue
+                    fingerprint = field + ":" + hashlib.sha256((field + ":" + value).encode("utf-8")).hexdigest()
+                    if fingerprint not in [item[0] for item in details]:
+                        details.append((fingerprint, field, value))
+                    if len(details) >= policy.max_fact_hashes:
+                        return details
                 break
     return details
 
@@ -132,7 +177,8 @@ def refresh_reason(snapshot, policy, now, explicit=False):
     if not snapshot["rows"] or state["lease_until"] > now:
         return ""
     cooldown = policy.explicit_cooldown_seconds if explicit else policy.cooldown_seconds
-    if state["last_attempt_at"] and now - state["last_attempt_at"] < cooldown:
+    attempt_at = state.get("last_explicit_attempt_at", 0) if explicit else state["last_attempt_at"]
+    if attempt_at and now - attempt_at < cooldown:
         return ""
     if explicit:
         return "explicit"
@@ -148,17 +194,17 @@ def merge_profile(current, generated, now, message_count):
     if not isinstance(generated, dict):
         raise ValueError("profile response must be an object")
     updated = dict(current)
+    if "nicknames" in current:
+        updated["nicknames"] = normalize_profile_nicknames(current.get("nicknames"))
     accepted = False
     for key in PROFILE_FIELDS:
         value = generated.get(key)
         if key == "nicknames":
             if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
                 continue
-            existing = list(dict.fromkeys(
-                item.strip() for item in current.get(key, []) if isinstance(item, str) and item.strip()
-            ))
-            incoming = [item[:80].strip() for item in value[:32] if item.strip()]
-            value = existing + list(item for item in incoming if item not in existing)[:max(0, 32 - len(existing))]
+            existing = normalize_profile_nicknames(current.get(key))
+            incoming = normalize_profile_nicknames(value)
+            value = existing + [item for item in incoming if item not in existing][:max(0, 32 - len(existing))]
         elif not isinstance(value, str):
             continue
         else:
@@ -193,31 +239,22 @@ def _has_generated_update(current, generated):
         value = generated.get(key)
         existing = current.get(key)
         if key == "nicknames":
-            prior = set(item.strip() for item in existing if isinstance(item, str)) if isinstance(existing, list) else set()
-            if isinstance(value, list) and any(
-                isinstance(item, str) and item.strip() and item.strip() not in prior
-                for item in value
-            ):
+            prior = normalize_profile_nicknames(existing)
+            merged = normalize_profile_nicknames(prior + normalize_profile_nicknames(value))
+            if merged != prior:
                 return True
         elif isinstance(value, str) and value.strip():
             incoming = value.strip()
             prior = existing.strip() if isinstance(existing, str) else ""
-            if key in SINGLE_VALUE_PROFILE_FIELDS:
-                if incoming != prior:
-                    return True
-            elif not prior or (incoming not in prior and prior not in incoming):
+            if _normalized(incoming) != _normalized(prior):
                 return True
     return False
 
 
 def _confirms_fact(generated_value, fact_value):
-    if isinstance(generated_value, list):
-        candidates = generated_value
-    elif isinstance(generated_value, str):
-        candidates = re.split(r"[，,、;；|/和与及]+", generated_value)
-    else:
-        return False
-    return any(_normalized(candidate) == fact_value for candidate in candidates)
+    if isinstance(generated_value, str) and _normalized(generated_value) == fact_value:
+        return True
+    return fact_value in _profile_items(generated_value)
 
 
 def _failure_category(exc):
@@ -234,6 +271,8 @@ def _safe_failure_detail(exc):
     detail = str(exc).replace("\r", " ").replace("\n", " ")[:240]
     detail = re.sub(r"(?i)(bearer\s+)[^\s,;]+", r"\1<redacted>", detail)
     detail = re.sub(r"(?i)(api[_-]?key|token|secret|password)(\s*[:=]\s*)[^\s,;]+", r"\1\2<redacted>", detail)
+    detail = re.sub(r"(?i)\bsk-[A-Za-z0-9_-]{8,}", "<redacted>", detail)
+    detail = re.sub(r"https?://[^\s]+", "<url>", detail)
     return detail
 
 
@@ -273,9 +312,12 @@ def _bounded_profile_json(profile, max_chars):
 
 
 def has_displayable_profile(profile):
+    if not isinstance(profile, dict):
+        return False
     return any(
-        (isinstance(profile.get(key), list) and any(item for item in profile[key]))
-        or (isinstance(profile.get(key), str) and profile[key].strip())
+        (key == "nicknames" and bool(normalize_profile_nicknames(profile.get(key))))
+        or (key != "nicknames" and isinstance(profile.get(key), list) and any(isinstance(item, str) and item.strip() for item in profile[key]))
+        or (key != "nicknames" and isinstance(profile.get(key), str) and profile[key].strip())
         for key in PROFILE_FIELDS
     )
 
@@ -314,12 +356,12 @@ class ProfileRefreshService(object):
             (user_id, group_id, now),
         )
         async with db.execute(
-            "SELECT observed_at, last_attempt_at, last_success_at, fact_hashes_json, lease_until "
+            "SELECT observed_at, last_attempt_at, last_explicit_attempt_at, last_success_at, fact_hashes_json, lease_until "
             "FROM profile_refresh_state WHERE user_id = ? AND group_id = ?", (user_id, group_id),
         ) as cursor:
             state = await cursor.fetchone()
         bounded_rows = []
-        budget = self.policy.max_context_chars
+        budget = max(0, self.policy.max_context_chars - 2)
         for message, timestamp in rows:
             message_budget = budget - 32
             if message_budget <= 0:
@@ -329,7 +371,7 @@ class ProfileRefreshService(object):
             budget -= len(message) + 32
         profile = parse_profile(player[0])
         try:
-            stored_hashes = json.loads(state[3])
+            stored_hashes = json.loads(state[4])
         except (TypeError, ValueError):
             stored_hashes = []
         hashes = [item for item in stored_hashes if isinstance(item, str)] if isinstance(stored_hashes, list) else []
@@ -340,8 +382,8 @@ class ProfileRefreshService(object):
             "nickname": player[1], "level": player[2], "favorability": player[3],
             "prompt_profile": _bounded_profile_json(profile, profile_budget),
             "state": dict(zip(
-                ("observed_at", "last_attempt_at", "last_success_at", "fact_hashes", "lease_until"),
-                (state[0], state[1], state[2], hashes[-self.policy.max_fact_hashes:], state[4]),
+                ("observed_at", "last_attempt_at", "last_explicit_attempt_at", "last_success_at", "fact_hashes", "lease_until"),
+                (state[0], state[1], state[2], state[3], hashes[-self.policy.max_fact_hashes:], state[5]),
             )),
             "facts": meaningful_fact_hashes([row[0] for row in bounded_rows], profile, self.policy),
             "fact_details": _meaningful_fact_details(
@@ -350,12 +392,19 @@ class ProfileRefreshService(object):
         }
 
     async def eligible(self, user_id, group_id, explicit=False):
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute("CREATE INDEX IF NOT EXISTS idx_messages_user_group_id ON messages(user_id, group_id, id)")
-            await db.execute(SCHEMA)
-            snapshot = await self._snapshot(db, user_id, group_id, int(self.clock()))
-            await db.commit()
-        return bool(snapshot and refresh_reason(snapshot, self.policy, int(self.clock()), explicit))
+        try:
+            async with aiosqlite.connect(self.db_path) as db:
+                await self._ensure_schema(db)
+                await db.execute("CREATE INDEX IF NOT EXISTS idx_messages_user_group_id ON messages(user_id, group_id, id)")
+                snapshot = await self._snapshot(db, user_id, group_id, int(self.clock()))
+                await db.commit()
+            return bool(snapshot and refresh_reason(snapshot, self.policy, int(self.clock()), explicit))
+        except Exception as exc:
+            logger.warning(
+                "[Profile] eligibility failed category=%s error_type=%s detail=%s",
+                _failure_category(exc), type(exc).__name__, _safe_failure_detail(exc),
+            )
+            return False
 
     async def refresh(self, user_id, group_id, generate, explicit=False, nickname=""):
         now = int(self.clock())
@@ -363,8 +412,8 @@ class ProfileRefreshService(object):
         lease_claimed = False
         try:
             async with aiosqlite.connect(self.db_path) as db:
+                await self._ensure_schema(db)
                 await db.execute("CREATE INDEX IF NOT EXISTS idx_messages_user_group_id ON messages(user_id, group_id, id)")
-                await db.execute(SCHEMA)
                 await db.execute("BEGIN IMMEDIATE")
                 snapshot = await self._snapshot(
                     db, user_id, group_id, now, create_missing=explicit, nickname=nickname,
@@ -373,9 +422,11 @@ class ProfileRefreshService(object):
                     await db.commit()
                     return False
                 await db.execute(
-                    "UPDATE profile_refresh_state SET last_attempt_at = ?, lease_until = ?, attempt_token = ? "
+                    "UPDATE profile_refresh_state SET last_attempt_at = CASE WHEN ? THEN last_attempt_at ELSE ? END, "
+                    "last_explicit_attempt_at = CASE WHEN ? THEN ? ELSE last_explicit_attempt_at END, "
+                    "lease_until = ?, attempt_token = ? "
                     "WHERE user_id = ? AND group_id = ?",
-                    (now, now + self.policy.lease_seconds, token, user_id, group_id),
+                    (int(bool(explicit)), now, int(bool(explicit)), now, now + self.policy.lease_seconds, token, user_id, group_id),
                 )
                 lease_claimed = True
                 async with db.execute(
@@ -388,22 +439,13 @@ class ProfileRefreshService(object):
             if not _has_generated_update(snapshot["profile"], generated):
                 return False
             updated = merge_profile(snapshot["profile"], generated, finished_at, snapshot["message_count"])
+            if not any(updated.get(key) != snapshot["profile"].get(key) for key in PROFILE_FIELDS):
+                return False
             serialized = json.dumps(updated, ensure_ascii=False)
-            generated_fields = set()
-            if isinstance(generated, dict):
-                for key in PROFILE_FIELDS:
-                    value = generated.get(key)
-                    if key == "nicknames":
-                        if isinstance(value, list) and any(isinstance(item, str) and item.strip() for item in value):
-                            generated_fields.add(key)
-                    elif isinstance(value, str) and value.strip():
-                        generated_fields.add(key)
             accepted_facts = []
             for fingerprint, field, fact_value in snapshot["fact_details"]:
                 updated_value = updated.get(field, "")
-                if isinstance(updated_value, list):
-                    updated_value = " ".join(updated_value)
-                if field in generated_fields and _confirms_fact(generated.get(field), fact_value):
+                if _confirms_fact(generated.get(field), fact_value) and _confirms_fact(updated_value, fact_value):
                     accepted_facts.append(fingerprint)
             hashes = list(dict.fromkeys(
                 snapshot["state"]["fact_hashes"] + accepted_facts
@@ -456,3 +498,12 @@ class ProfileRefreshService(object):
                         "[Profile] refresh lease cleanup failed category=%s error_type=%s detail=%s",
                         _failure_category(exc), type(exc).__name__, _safe_failure_detail(exc),
                     )
+
+    async def _ensure_schema(self, db):
+        await db.execute(SCHEMA)
+        async with db.execute("PRAGMA table_info(profile_refresh_state)") as cursor:
+            columns = {row[1] for row in await cursor.fetchall()}
+        if "last_explicit_attempt_at" not in columns:
+            await db.execute(
+                "ALTER TABLE profile_refresh_state ADD COLUMN last_explicit_attempt_at INTEGER NOT NULL DEFAULT 0"
+            )

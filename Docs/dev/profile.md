@@ -12,7 +12,7 @@
 
 ### 2.1 数据库表
 
-个人档案系统依赖三张核心数据库表，均在 `plugins/arteta_chat.py` 的 `init_db()` 中创建：
+个人档案系统的基础表由 `plugins/arteta_chat.py::init_db()` 创建；画像历史和刷新状态分别由画像初始化及 `ProfileRefreshService` 幂等创建。所有表都位于既有 SQLite 数据库：
 
 **`players` 表（原有，为基础表）**
 
@@ -174,6 +174,20 @@ CREATE TABLE IF NOT EXISTS profile_updates (
 );
 ```
 
+**`profile_refresh_state` 表（画像刷新元数据）**
+
+由 `plugins/arteta_agent/profile_refresh.py` 按需幂等创建；旧表会补充 `last_explicit_attempt_at` 列。
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `user_id`, `group_id` | TEXT | 用户与群的复合主键 |
+| `observed_at` | INTEGER | 首次观察到该档案的时间 |
+| `last_attempt_at` | INTEGER | 最近一次自动刷新尝试 |
+| `last_explicit_attempt_at` | INTEGER | 最近一次用户显式刷新尝试 |
+| `last_success_at` | INTEGER | 最近成功提交画像与历史的时间 |
+| `fact_hashes_json` | TEXT | 已并入画像的事实指纹 |
+| `lease_until`, `attempt_token` | INTEGER / TEXT | 刷新租约和所有权令牌 |
+
 ### 3.2 JSON 结构
 
 每次调用 LLM 分析后，会生成并存储如下结构的 JSON：
@@ -224,6 +238,12 @@ CREATE TABLE IF NOT EXISTS profile_updates (
 - 统一 Behavior Policy：`reply.profile_refresh.interval_seconds` 默认 86400、允许 3600–2592000；`reply.profile_refresh.cooldown_seconds` 默认 600、允许 60–86400。只接受整数，不增加孤立开关；这两个影响全群成本的设置仅管理员可修改。
 - 分析上下文限制为最多 20 条、单条 1000 字符、总计 12000 字符；LLM 输出最多 600 tokens，只合并已知字段，成功时间由本地程序设置。
 - SQLite 短 lease 避免并发刷新；条件更新避免覆盖并发写入的新档案。模型、JSON 或事务失败不会标记成功。
+
+刷新元数据保存在同一 SQLite 数据库的 `profile_refresh_state` 表，不另建画像数据库：
+
+| 表 | 主要字段 | 用途 |
+|------|------|------|
+| `profile_refresh_state` | `user_id`, `group_id`, `observed_at`, `last_attempt_at`, `last_explicit_attempt_at`, `last_success_at`, `fact_hashes_json`, `lease_until`, `attempt_token` | 按用户与群记录自动/显式冷却、已并入事实指纹和并发租约；服务启动时幂等建表并为旧表补显式尝试时间列 |
 
 自动检查在有主回复的对话链路中异步执行；明确命令等待结果。只读 `档案` 命令不隐式请求模型更新。
 

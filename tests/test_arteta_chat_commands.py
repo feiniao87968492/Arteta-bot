@@ -455,6 +455,53 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
         finally:
             restore_modules(previous)
 
+    def test_malformed_profile_aliases_render_in_context_and_profile_command(self):
+        import json
+        import sqlite3
+        import tempfile
+        import aiosqlite
+
+        real_aiosqlite = aiosqlite
+        arteta_chat, previous = load_arteta_chat_module()
+        try:
+            arteta_chat.aiosqlite = real_aiosqlite
+            captured = []
+            arteta_chat.text_to_tactical_board = lambda text: captured.append(text) or b"image"
+            arteta_chat.MessageSegment = types.SimpleNamespace(image=lambda image: image)
+            event = arteta_chat.GroupMessageEvent()
+            event.group_id = "g1"
+            event.get_user_id = lambda: "u1"
+            event.get_message = lambda: []
+            with tempfile.TemporaryDirectory() as temp_dir:
+                arteta_chat.DB_PATH = str(Path(temp_dir) / "profiles.db")
+                with sqlite3.connect(arteta_chat.DB_PATH) as connection:
+                    connection.execute("CREATE TABLE players(user_id TEXT, group_id TEXT, profile_json TEXT)")
+                    connection.execute("INSERT INTO players VALUES ('u1', 'g1', '{}')")
+                connection.close()
+                for malformed in (None, 123, "not-a-list", [None, {}, 7, "有效别名"]):
+                    legacy = {"real_name": "张三", "nicknames": malformed}
+                    with sqlite3.connect(arteta_chat.DB_PATH) as connection:
+                        connection.execute("UPDATE players SET profile_json=?", (json.dumps(legacy),))
+                    connection.close()
+
+                    context = asyncio.run(arteta_chat.get_profile_section("u1", "g1"))
+                    self.assertIn("张三", context)
+                    self.assertNotIn("not-a-list", context)
+
+                    async def fake_profile(*args):
+                        return {
+                            "current_nickname": "球员", "nicknames": [], "recent_messages": [],
+                            "last_seen": 0, "personality_profile": legacy, "level": "青训生",
+                            "favorability": 0, "message_count": 1,
+                        }
+
+                    arteta_chat.get_user_profile = fake_profile
+                    asyncio.run(arteta_chat.handle_profile(None, event))
+                    self.assertIn("张三", captured[-1])
+                    self.assertNotIn("not-a-list", captured[-1])
+        finally:
+            restore_modules(previous)
+
     def test_profile_policy_store_failure_falls_back_to_defaults(self):
         arteta_chat, previous = load_arteta_chat_module()
         try:

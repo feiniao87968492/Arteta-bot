@@ -11,7 +11,7 @@ def _get_arteta_chat():
 async def update_user_profile_by_llm(ctx: ToolContext, user_id: str = "", group_id: str = "", nickname: str = "") -> str:
     target_user = str(user_id or ctx.user_id)
     target_group = str(group_id or ctx.group_id)
-    if target_group != str(ctx.group_id) and not ctx.is_admin:
+    if target_group != str(ctx.group_id):
         return "只能更新当前群的个人档案。"
     if target_user != str(ctx.user_id) and not ctx.is_admin:
         return "只能更新自己的个人档案。"
@@ -26,9 +26,9 @@ async def update_user_profile_by_llm(ctx: ToolContext, user_id: str = "", group_
                 target_user, target_group, nickname,
             )
         except Exception:
-            return "鏃犳硶璇诲彇鐩爣鐢ㄦ埛璧勬枡锛岃绋嶅悗閲嶈瘯銆?"
+            return "无法读取目标用户资料，请稍后重试。"
     else:
-        return "鏃犳硶瀹夊叏鑾峰彇鐩爣鐢ㄦ埛璧勬枡銆?"
+        return "无法安全读取目标用户资料。"
     try:
         updated = await chat.update_user_profile(
             target_user, target_group, target_nick, level, favorability, explicit=True,
@@ -50,7 +50,7 @@ def register_tools() -> None:
             "type": "object",
             "properties": {
                 "user_id": {"type": "string", "description": "目标 QQ 号；普通用户仅能填写本人，默认当前用户"},
-                "group_id": {"type": "string", "description": "目标群号；普通用户仅能填写当前群，默认当前群"},
+                "group_id": {"type": "string", "description": "目标群号；所有用户（包括管理员）仅能填写当前群，默认当前群"},
                 "nickname": {"type": "string", "description": "可选目标显示昵称覆盖"},
             },
             "required": [],

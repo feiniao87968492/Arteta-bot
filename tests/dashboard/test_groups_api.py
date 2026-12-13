@@ -35,7 +35,7 @@ def test_update_user_profile_endpoint(monkeypatch, tmp_path):
     response = client.post(
         "/api/groups/g1/users/u1/profile",
         headers=headers,
-        json={"profile": {"personality": "更衣室领袖", "interests": "战术板"}},
+        json={"profile": {"personality": "更衣室领袖", "interests": "战术板"}, "base_profile": {"personality": "冷静"}},
     )
 
     assert response.status_code == 200
@@ -63,6 +63,31 @@ def test_delete_user_profile_endpoint_clears_profile_json(monkeypatch, tmp_path)
     stored = conn.execute("SELECT profile_json FROM players WHERE group_id = ? AND user_id = ?", ("g1", "u1")).fetchone()[0]
     conn.close()
     assert stored == "{}"
+
+
+def test_profile_edit_rejects_missing_baseline_or_conflicting_refresh(monkeypatch, tmp_path):
+    client, headers, db_path = _client(monkeypatch, tmp_path)
+    conn = sqlite3.connect(str(db_path))
+    current = {"personality": "刷新后的画像"}
+    conn.execute("UPDATE players SET profile_json = ?", (json.dumps(current, ensure_ascii=False),))
+    conn.commit()
+    conn.close()
+
+    missing = client.post(
+        "/api/groups/g1/users/u1/profile", headers=headers,
+        json={"profile": {"personality": "旧表单编辑"}},
+    )
+    conflict = client.post(
+        "/api/groups/g1/users/u1/profile", headers=headers,
+        json={"profile": {"personality": "旧表单编辑"}, "base_profile": {"personality": "冷静"}},
+    )
+
+    assert missing.status_code == 409
+    assert conflict.status_code == 409
+    conn = sqlite3.connect(str(db_path))
+    assert json.loads(conn.execute("SELECT profile_json FROM players").fetchone()[0]) == current
+    assert conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE name='profile_updates'").fetchone()[0] == 0
+    conn.close()
 
 
 def test_profile_write_endpoints_respect_readonly(monkeypatch, tmp_path):
@@ -175,7 +200,7 @@ def test_protected_group_profile_writes_require_password(monkeypatch, tmp_path):
 
     missing_update = client.post("/api/groups/g1/users/u1/profile", headers=headers, json={"profile": {"personality": "x"}})
     wrong_update = client.post("/api/groups/g1/users/u1/profile", headers=headers, json={"profile": {"personality": "x"}, "password": "wrong"})
-    ok_update = client.post("/api/groups/g1/users/u1/profile", headers=headers, json={"profile": {"personality": "x"}, "password": "team-secret"})
+    ok_update = client.post("/api/groups/g1/users/u1/profile", headers=headers, json={"profile": {"personality": "x"}, "base_profile": {"personality": "冷静"}, "password": "team-secret"})
     missing_delete = client.request("DELETE", "/api/groups/g1/users/u1/profile", headers=headers, json={"password": "wrong"})
     ok_delete = client.request("DELETE", "/api/groups/g1/users/u1/profile", headers=headers, json={"password": "team-secret"})
 

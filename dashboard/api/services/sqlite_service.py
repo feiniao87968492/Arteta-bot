@@ -348,23 +348,72 @@ class SQLiteService:
         candidate = self._hash_password(password, row["password_salt"])
         return hmac.compare_digest(candidate, row["password_hash"])
 
-    def update_user_profile(self, group_id: str, user_id: str, profile: Dict[str, Any]) -> Dict[str, Any]:
-        serialized = json.dumps(profile, ensure_ascii=False)
+    @staticmethod
+    def _merge_profile_update(current: Dict[str, Any], submitted: Dict[str, Any], base: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        merged = dict(current)
+        if base is None:
+            raise ValueError("档案版本缺失，请重新加载后保存。")
+        missing = object()
+        for key in set(base) | set(submitted):
+            base_value = base.get(key, missing)
+            submitted_value = submitted.get(key, missing)
+            if submitted_value == base_value:
+                continue
+            if merged.get(key, missing) != base_value and merged.get(key, missing) != submitted_value:
+                raise ValueError("档案已被更新，请重新加载后保存。")
+            if submitted_value is missing:
+                merged.pop(key, None)
+            else:
+                merged[key] = submitted_value
+        return merged
+
+    def update_user_profile(
+        self,
+        group_id: str,
+        user_id: str,
+        profile: Dict[str, Any],
+        base_profile: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
-                "SELECT user_id FROM players WHERE group_id = ? AND user_id = ?",
+                "SELECT user_id, profile_json FROM players WHERE group_id = ? AND user_id = ?",
                 (group_id, user_id),
             ).fetchone()
+            raw_profile = existing["profile_json"] if existing else None
+            old_profile = raw_profile or "{}"
+            try:
+                current_profile = json.loads(old_profile)
+            except (TypeError, ValueError):
+                current_profile = {}
+            if not isinstance(current_profile, dict):
+                current_profile = {}
+            merged_profile = self._merge_profile_update(
+                current_profile,
+                profile if isinstance(profile, dict) else {},
+                base_profile if isinstance(base_profile, dict) else None,
+            )
+            serialized = json.dumps(merged_profile, ensure_ascii=False)
             if existing:
                 conn.execute(
-                    "UPDATE players SET profile_json = ? WHERE group_id = ? AND user_id = ?",
-                    (serialized, group_id, user_id),
+                    "UPDATE players SET profile_json = ? WHERE group_id = ? AND user_id = ? AND profile_json IS ?",
+                    (serialized, group_id, user_id, raw_profile),
                 )
             else:
                 conn.execute(
                     "INSERT INTO players (user_id, group_id, nickname, level, favorability, last_seen, profile_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (user_id, group_id, user_id, "青训生", 0, 0, serialized),
                 )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS profile_updates ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL, group_id TEXT NOT NULL, "
+                "old_profile TEXT, new_profile TEXT, trigger_message TEXT, timestamp INTEGER NOT NULL)"
+            )
+            conn.execute(
+                "INSERT INTO profile_updates (user_id, group_id, old_profile, new_profile, trigger_message, timestamp) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (user_id, group_id, old_profile, serialized, "dashboard_edit", int(time.time())),
+            )
             conn.commit()
         return self.get_user_detail(group_id, user_id)
 

@@ -159,3 +159,33 @@ def test_clear_group_password_disables_protection(tmp_path):
     assert settings == {"group_id": "g1", "memory_password_enabled": False}
     assert service.group_requires_password("g1") is False
     assert service.verify_group_password("g1", "team-secret") is False
+
+
+def test_dashboard_profile_edit_merges_refresh_that_committed_after_form_load(tmp_path):
+    db_path = tmp_path / "arsenal_data.db"
+    _make_db(str(db_path))
+    conn = sqlite3.connect(str(db_path))
+    refreshed = {"style": "refreshed", "interests": "摄影"}
+    conn.execute(
+        "UPDATE players SET profile_json = ? WHERE group_id = ? AND user_id = ?",
+        (json.dumps(refreshed, ensure_ascii=False), "g1", "u1"),
+    )
+    conn.commit()
+    conn.close()
+
+    result = SQLiteService(str(db_path)).update_user_profile(
+        "g1",
+        "u1",
+        {"style": "style", "background": "manual detail"},
+        base_profile={"style": "style"},
+    )
+
+    assert result["personality_profile"] == {"style": "refreshed", "interests": "摄影", "background": "manual detail"}
+    conn = sqlite3.connect(str(db_path))
+    history = conn.execute(
+        "SELECT old_profile, new_profile, trigger_message FROM profile_updates ORDER BY rowid DESC LIMIT 1"
+    ).fetchone()
+    conn.close()
+    assert json.loads(history[0]) == refreshed
+    assert json.loads(history[1]) == result["personality_profile"]
+    assert history[2] == "dashboard_edit"

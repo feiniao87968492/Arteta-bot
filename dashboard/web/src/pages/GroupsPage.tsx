@@ -28,6 +28,7 @@ export function GroupsPage() {
   const [selectedUser, setSelectedUser] = useState('');
   const [detail, setDetail] = useState<UserDetail | null>(null);
   const [profileEntries, setProfileEntries] = useState<ProfileEntry[]>([]);
+  const [baseProfile, setBaseProfile] = useState<Record<string, unknown>>({});
   const [groupPassword, setGroupPassword] = useState('');
   const [groupPasswords, setGroupPasswords] = useState<Record<string, string>>({});
   const [accessPassword, setAccessPassword] = useState('');
@@ -172,6 +173,7 @@ export function GroupsPage() {
     setSelectedUser(userId);
     setDetail(data);
     setProfileEntries(profileRecordToEntries(data.personality_profile || {}));
+    setBaseProfile(data.personality_profile || {});
     setFavorDraft(String(data.favorability ?? 0));
     setFavorDelta('');
     setMessage('');
@@ -181,15 +183,22 @@ export function GroupsPage() {
     if (!selectedGroup || !selectedUser) return;
     const profile = profileEntriesToRecord();
     setError('');
-    const data = await apiPost<UserDetail>(`/api/groups/${selectedGroup}/users/${selectedUser}/profile`, { profile, password: groupPasswords[selectedGroup] || '' });
-    setDetail(data);
-    setProfileEntries(profileRecordToEntries(data.personality_profile || {}));
-    setMessage('档案已保存');
+    try {
+      const data = await apiPost<UserDetail>(`/api/groups/${selectedGroup}/users/${selectedUser}/profile`, { profile, base_profile: baseProfile, password: groupPasswords[selectedGroup] || '' });
+      setDetail(data);
+      setProfileEntries(profileRecordToEntries(data.personality_profile || {}));
+      setBaseProfile(data.personality_profile || {});
+      setMessage('档案已保存');
+    } catch (error) {
+      setMessage('');
+      setError(String(error));
+    }
   }
 
   function applyDetailUpdate(data: UserDetail) {
     setDetail(data);
     setProfileEntries(profileRecordToEntries(data.personality_profile || {}));
+    setBaseProfile(data.personality_profile || {});
     setFavorDraft(String(data.favorability ?? 0));
     setFavorDelta('');
     setUsers(current => current.map(item => (
@@ -300,6 +309,7 @@ export function GroupsPage() {
     const data = body.data as UserDetail;
     setDetail(data);
     setProfileEntries(profileRecordToEntries(data.personality_profile || {}));
+    setBaseProfile(data.personality_profile || {});
     setPendingDelete(false);
     setMessage('档案已清空');
   }

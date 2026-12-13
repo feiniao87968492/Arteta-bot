@@ -612,7 +612,7 @@ def get_disabled_tools(group_id: str) -> Set[str]:
     return disabled
 
 
-def parse_policy_value(value: str = "", value_json: str = ""):
+def parse_policy_value(value: str = "", value_json: str = "", key: str = ""):
     raw_json = str(value_json or "").strip()
     if raw_json:
         parsed = json.loads(raw_json)
@@ -625,7 +625,10 @@ def parse_policy_value(value: str = "", value_json: str = ""):
         return False
     if lowered == "null":
         return None
-    if raw.isdigit():
+    if raw.isdigit() and key in (
+        "reply.profile_refresh.interval_seconds",
+        "reply.profile_refresh.cooldown_seconds",
+    ):
         return int(raw)
     return raw
 
