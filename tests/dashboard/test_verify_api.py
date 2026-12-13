@@ -3,7 +3,7 @@ from dataclasses import replace
 import pytest
 from fastapi.testclient import TestClient
 
-from dashboard.api.config import get_settings
+from dashboard.api.config import DEV_SECRET_KEY, get_settings
 from dashboard.api.main import create_app
 from dashboard.api.routers import verify as verify_router
 
@@ -109,3 +109,44 @@ def test_started_run_survives_route_audit_failure(verify_client, tmp_path, monke
     assert [record.getMessage() for record in caplog.records if record.name == verify_router.__name__] == ["OSError"]
     fresh = VerifyService(str(tmp_path))
     assert list(fresh.stream_lines(data["run_id"], max_seconds=10)) == ["route injected start", "[dashboard] verification exited with code 0"]
+
+
+@pytest.mark.parametrize("secret", ["", DEV_SECRET_KEY])
+@pytest.mark.parametrize("method,path", [
+    ("POST", "/api/verify/runs"),
+    ("GET", "/api/verify/runs/injected-run/events"),
+    ("GET", "/api/verify/latest-report"),
+])
+def test_sensitive_verify_routes_reject_development_signing_key_even_when_not_public(verify_client, monkeypatch, secret, method, path):
+    from jose import jwt
+    from dashboard.api.security import ALGORITHM
+
+    client, _, calls = verify_client
+    monkeypatch.setenv("DASHBOARD_SECRET_KEY", secret)
+    forged = jwt.encode({"sub": "admin"}, DEV_SECRET_KEY, algorithm=ALGORITHM)
+    response = client.request(method, path, headers={"Authorization": "Bearer " + forged}, json={} if method == "POST" else None)
+    assert response.status_code == 503
+    assert "non-default DASHBOARD_SECRET_KEY" in response.json()["detail"]
+    assert calls == []
+    assert client.get("/api/health").status_code == 200
+    login = client.post("/api/auth/login", json={"password": "verify-test-password"})
+    assert login.status_code == 200
+    response = client.request(method, path, headers={"Authorization": "Bearer " + login.json()["data"]["token"]}, json={} if method == "POST" else None)
+    assert response.status_code == 503
+    assert calls == []
+
+
+@pytest.mark.parametrize("method,path", [
+    ("POST", "/api/verify/runs"),
+    ("GET", "/api/verify/runs/injected-run/events"),
+    ("GET", "/api/verify/latest-report"),
+])
+def test_default_key_forgery_fails_against_explicit_ops_secret(verify_client, method, path):
+    from jose import jwt
+    from dashboard.api.security import ALGORITHM
+
+    client, _, calls = verify_client
+    forged = jwt.encode({"sub": "admin"}, DEV_SECRET_KEY, algorithm=ALGORITHM)
+    response = client.request(method, path, headers={"Authorization": "Bearer " + forged}, json={} if method == "POST" else None)
+    assert response.status_code == 401
+    assert calls == []

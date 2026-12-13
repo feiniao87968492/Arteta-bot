@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -69,8 +70,16 @@ class VerifyService:
         if len(metadata) > 65536:
             raise ValueError("verification metadata exceeds limits")
         os.makedirs(run_dir)
-        with open(os.path.join(run_dir, "run.json"), "x", encoding="utf-8") as output:
-            output.write(metadata)
+        created = os.lstat(run_dir)
+        try:
+            with open(os.path.join(run_dir, "run.json"), "x", encoding="utf-8") as output:
+                output.write(metadata)
+        except Exception:
+            try:
+                self._remove_incomplete_run(run_dir, created)
+            except (OSError, ValueError) as cleanup_error:
+                logging.getLogger(__name__).warning("%s", type(cleanup_error).__name__)
+            raise
         runner = os.path.join(os.path.dirname(__file__), "verify_runner.py")
         started = False
         try:
@@ -96,6 +105,25 @@ class VerifyService:
             raise
         return run_id
 
+    def _remove_incomplete_run(self, run_dir, created) -> None:
+        root = os.path.realpath(self.runs_root)
+        resolved = os.path.realpath(run_dir)
+        current = os.lstat(run_dir)
+        if (os.path.dirname(resolved) != root or resolved == root
+                or not stat.S_ISDIR(current.st_mode) or not os.path.samestat(current, created)
+                or os.path.islink(run_dir) or getattr(current, "st_file_attributes", 0) & 0x400):
+            raise ValueError("incomplete verification artifact path not allowed")
+        entries = os.listdir(run_dir)
+        if any(name != "run.json" for name in entries):
+            raise ValueError("incomplete verification artifact has unexpected data")
+        for name in entries:
+            path = os.path.join(run_dir, name)
+            info = os.lstat(path)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or getattr(info, "st_file_attributes", 0) & 0x400:
+                raise ValueError("incomplete verification artifact file not allowed")
+            os.unlink(path)
+        os.rmdir(run_dir)
+
     def _prune_finished_runs(self) -> None:
         candidates = []
         for path in glob(os.path.join(self.runs_root, "*")):
@@ -119,12 +147,15 @@ class VerifyService:
             resolved = os.path.realpath(path)
             if os.path.dirname(resolved) != root or resolved == root:
                 raise ValueError("verification artifact path not allowed")
-            for directory, subdirs, files in os.walk(path, followlinks=False):
-                for name in [directory] + [os.path.join(directory, entry) for entry in subdirs + files]:
-                    info = os.lstat(name)
-                    if os.path.islink(name) or getattr(info, "st_file_attributes", 0) & 0x400:
-                        raise ValueError("verification artifact link not allowed")
-            shutil.rmtree(resolved)
+            try:
+                for directory, subdirs, files in os.walk(path, followlinks=False):
+                    for name in [directory] + [os.path.join(directory, entry) for entry in subdirs + files]:
+                        info = os.lstat(name)
+                        if os.path.islink(name) or getattr(info, "st_file_attributes", 0) & 0x400:
+                            raise ValueError("verification artifact link not allowed")
+                shutil.rmtree(resolved)
+            except FileNotFoundError:
+                continue
 
     def _check_capacity(self) -> None:
         if not os.path.isdir(self.runs_root):

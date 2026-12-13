@@ -7,11 +7,11 @@ from pydantic import BaseModel
 
 from dashboard.api.config import REPO_ROOT, get_settings
 from dashboard.api.schemas import ok
-from dashboard.api.security import require_verified_auth
+from dashboard.api.security import require_verified_ops_auth
 from dashboard.api.services.audit_service import AuditService
 from dashboard.api.services.verify_service import VerifyService
 
-router = APIRouter(prefix="/api/verify", tags=["verify"], dependencies=[Depends(require_verified_auth)])
+router = APIRouter(prefix="/api/verify", tags=["verify"], dependencies=[Depends(require_verified_ops_auth)])
 service = VerifyService(REPO_ROOT)
 
 

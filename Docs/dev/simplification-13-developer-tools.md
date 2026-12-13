@@ -41,7 +41,13 @@ python bot.py
 
 `latest_report` 按新任务的 `created_at` 元数据或旧目录时间戳排序，不按完成写入 mtime；逐个有界读取最多 16 MiB，跳过仍写入、格式无效或过大的报告并回退有效旧报告，原文件保留供诊断。日志目录校验从文件系统根（Windows 驱动器/UNC anchor，Unix `/`）逐组件验证到配置目录：Unix 使用 nofollow/dirfd，Windows 持有每一级无共享删除权限的普通目录句柄，拒绝任一 symlink/reparse 祖先，而非只检查最后一级。文件系统根及操作系统命名空间由主机管理员控制。
 
-本轮涉及的 `/api/verify` 路由统一使用现有 `require_verified_auth` 验证真实登录 Bearer token，拒绝缺失、无效或错误认证方案，读取产物也不能绕过验证。启动任务先检查 `DASHBOARD_READONLY`，只读时在调用服务、创建子进程或写审计前返回 403；持有效 token 的只读用户仍可查看报告及输出。未改写全局认证框架或其他路由。API 测试实际调用 login 获取 token，注入临时输出和假启动服务，验证认证拒绝与只读拒绝均没有服务调用。
+`/api/verify` 的启动、事件流和报告路由使用窄范围的 `require_verified_ops_auth`：复用 `require_verified_auth` 验证真实登录 Bearer token，并要求进程已显式配置非默认 `DASHBOARD_SECRET_KEY`。即使 `DASHBOARD_PUBLIC=false`，缺失密钥或使用内置开发密钥的有效 token 也会返回 503，且不访问服务或创建子进程；缺失/伪造/无效认证仍拒绝。普通本地开发的其他路由和登录的既有 fallback 不变。启动任务另先检查 `DASHBOARD_READONLY`，只读时在调用服务、创建子进程或写审计前返回 403；显式密钥下持有效 token 的只读用户仍可查看报告及输出。测试实际调用 login 并签发内置密钥伪造 token，证明 PUBLIC=false 也不能访问敏感接口。
+
+本地验证运维也需在启动 API 的同一 PowerShell 中设置 `$env:DASHBOARD_ADMIN_PASSWORD='<strong-admin-password>'` 和 `$env:DASHBOARD_SECRET_KEY='<long-random-secret>'`，然后启动 uvicorn；生产服务在其进程环境中配置同名值。仅把值写进未被加载的 `.env` 文件不会设置 `os.environ`。不提交真实密码/密钥。`/api/overview` 保留 `latest_report: null` 字段但完全不加载验证报告；报告只通过受上述边界保护的 Verify Center 获取，不扩大为全局认证重构。真实缺失、内置密钥伪造和有效登录请求均验证 Overview 不读取/返回报告。
+
+`check_config` 在序列化前保留每一项的键名作脱敏上下文，COOKIE、CREDENTIAL、AUTHORIZATION 以及既有 KEY/TOKEN/SECRET/PASSWORD/DATABASE_URL 字段均完整替换为 `<masked>`，空值仍为空。非敏感字段的 URL userinfo 和已知运行时秘密继续使用现有脱敏器处理，返回 JSON 保持可解析，不回写源文件。
+
+`run.json` 打开、写入或关闭发生已知的子进程创建前失败时，只清理本次新建的不完整目录：验证其绝对路径是 runs root 的直接子目录、与创建时目录身份一致、非链接/reparse，且仅允许单链接普通 `run.json`。意外文件、身份不符或无法验证时保留证据并记录异常类型，不递归清理不确定数据。重复注入元数据失败不会占满任务容量或产生子进程。已启动任务或未知启动结果继续保留原有收据语义。完成任务回收中的 `FileNotFoundError` 单独容忍，允许另一个进程已删除同一完成候选；其余链接/所有权验证不放宽，不新增分布式锁。
 
 元数据读取限制为 64 KiB，suite/case 数量和 case 长度也有限制。事件流单次最多持续 300 秒，输出行按最多 64 Ki 字符分段；超时只提示重新连接，不终止任务、不伪造完成。VerifyPage 保留原 run ID 并提供“重新连接输出”，重连先清空旧视图，再从同一文件开头读取，避免界面重复堆积；不再次 POST。实际 apiPost/VerifyPage 没有自动重试启动请求；显式再次点击“开始验证”表示一个新任务，不新增持久化幂等平台。尚未写入完成结果的状态是 `uncompleted`，并不证明进程仍存活；宿主/runner 被强制终止时可能保持此状态。正常非零退出和子程序启动失败分别保留真实退出码或异常类型。产物属于原有运维验证文件，不修改用户数据库或新建偏好存储。
 
@@ -64,3 +70,7 @@ node --test dashboard/web/tests/verify-page.test.cjs
 本轮前端异步流程测试 2 passed，Vite production build 和 VerifyPage 单文件及依赖的 TypeScript 检查通过，实际两组 verifier 仍为 14 passed、0 failed。全站 TypeScript 检查在未改且与 origin/main 相同的 `DocsPage.tsx:56` 遇到既有 TS2345（marked 返回 string 或 Promise<string>），不扩散修复。聚焦 pytest 保留前轮全部 365 项并新增 17 项；最终命令及结果写入 result-13.json。runner 已启动子进程后若遇到无法判定完成的输出读取/等待异常，只记录异常类型并保留未完成状态，不伪造 `failed_to_start` 或重试启动。
 
 完整命令、Python 3.8 静态检查及本机证据路径记录于协调器的 result-13.json；前轮聚焦基线为 339 passed。Python 3.8 检查采用主机 Python 的 `ast.parse(..., feature_version=(3, 8))` 及注解检查，不等于原生 Python 3.8 或 Linux 运行验证。Windows 文件句柄路径在本机执行，Unix 分支依赖系统 O_NOFOLLOW/dirfd；不支持时拒绝。`git -c core.whitespace=cr-at-eol diff --check` 检查行尾。完整 NoneBot/NapCat 启动和 Dashboard 浏览器联调不在此离线回归中；未部署 ECS。与 Task06 的恢复路由及 Task07 capability 分支合并时，保留这三个工具的硬开关和每次执行检查；共享 verifier 的变更仅限本任务 phase5 case。
+
+ad0bd155 后本轮六条评审处理的最终回归为 **429 passed in 17.56s**：保留此前 382 项，加上 PUBLIC=false 内置密钥伪造与真实登录拒绝、显式签名密钥下伪造拒绝、Overview 缺失/伪造/有效认证均不读取报告、七类不在进程环境中的不透明凭据键脱敏、三类重复元数据失败零子进程/零容量占用、安全清理拒绝及已完成候选并发消失测试，并扩展认证/配置/Overview/电源相关回归。首次聚焦运行的 137 passed/1 failed 是既有测试仍断言部分星号脱敏；已改为解析 JSON 后断言整个敏感值为 `<masked>`，再运行上述完整选择通过。
+
+实际 verifier 两组共 **14 passed、0 failed**，报告为 `artifacts/task13-verifier/results/20261213-183401/report.json`；真实组件异步重连测试 **2 passed**；完整 PR 的 **21 个 Python 文件**通过 Python 3.8 AST/注解检查。前端组件本轮未改，不重复安装依赖。动态 subprocess 审计仍以实际 argv 来源和字面量测试答复：服务使用固定 Python/仓库 verifier、允许的 suite、有界 case 和服务器产物目录，内部 runner 使用 shell=False；不做会破坏 Python/Windows argv 的 shlex 转义，不全局关闭扫描，也不将审计回复/线程解决宣称为机器人批准。

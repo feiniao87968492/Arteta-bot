@@ -377,3 +377,99 @@ def test_runner_does_not_label_started_process_as_failed_to_start(tmp_path, monk
     assert len(starts) == 1
     assert not (tmp_path / "result.json").exists()
     assert capsys.readouterr().err == "OSError\n"
+
+
+@pytest.mark.parametrize("failure", ["open", "write", "close"])
+def test_metadata_failure_cleans_only_new_incomplete_directory_without_consuming_capacity(tmp_path, monkeypatch, failure):
+    import builtins
+    from contextlib import contextmanager
+    from dashboard.api.services import verify_service
+
+    service = VerifyService(str(tmp_path))
+    original_open = builtins.open
+    monkeypatch.setattr(verify_service, "MAX_STORED_RUNS", 1)
+
+    @contextmanager
+    def broken_metadata(path, *args, **kwargs):
+        if failure == "open":
+            raise OSError("private-metadata-open")
+        with original_open(path, *args, **kwargs) as output:
+            if failure == "write":
+                class BrokenWriter:
+                    def write(self, value):
+                        output.write(value[:10])
+                        raise OSError("private-metadata-write")
+
+                yield BrokenWriter()
+            else:
+                yield output
+        if failure == "close":
+            raise OSError("private-metadata-close")
+
+    def open_file(path, mode="r", *args, **kwargs):
+        if str(path).endswith("run.json") and mode == "x":
+            return broken_metadata(path, mode, *args, **kwargs)
+        return original_open(path, mode, *args, **kwargs)
+
+    def no_spawn(*args, **kwargs):
+        pytest.fail("metadata failure must not create any child")
+
+    outside = tmp_path / "unowned"
+    outside.mkdir()
+    (outside / "original.txt").write_text("preserved", encoding="utf-8")
+    monkeypatch.setattr(builtins, "open", open_file)
+    monkeypatch.setattr(verify_service.subprocess, "Popen", no_spawn)
+    for unused in range(3):
+        with pytest.raises(OSError, match="private-metadata"):
+            service.start_run(["core"], [], False, False)
+        assert list(Path(service.runs_root).iterdir()) == []
+        service._check_capacity()
+    assert (outside / "original.txt").read_text(encoding="utf-8") == "preserved"
+
+
+def test_incomplete_cleanup_refuses_outside_directory_and_unexpected_evidence(tmp_path):
+    service = VerifyService(str(tmp_path))
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "run.json").write_text("keep", encoding="utf-8")
+    with pytest.raises(ValueError, match="path"):
+        service._remove_incomplete_run(str(outside), os.lstat(outside))
+    assert (outside / "run.json").read_text(encoding="utf-8") == "keep"
+    run = Path(service.runs_root) / ("20261213-000000-" + "a" * 32)
+    run.mkdir(parents=True)
+    (run / "run.json").write_text("partial", encoding="utf-8")
+    (run / "unknown.txt").write_text("keep evidence", encoding="utf-8")
+    with pytest.raises(ValueError, match="unexpected"):
+        service._remove_incomplete_run(str(run), os.lstat(run))
+    assert (run / "unknown.txt").read_text(encoding="utf-8") == "keep evidence"
+    assert (run / "run.json").read_text(encoding="utf-8") == "partial"
+
+
+def test_prune_disappearing_finished_candidate_does_not_block_requested_start(tmp_path, monkeypatch):
+    from dashboard.api.services import verify_service
+
+    service = VerifyService(str(tmp_path))
+    run_id = "20261213-000000-" + "a" * 32
+    previous = Path(service.runs_root) / run_id
+    previous.mkdir(parents=True)
+    (previous / "run.json").write_text(json.dumps({"owner": verify_service.RUN_OWNER, "run_id": run_id}), encoding="utf-8")
+    (previous / "result.json").write_text(json.dumps({"finished_at": 1, "returncode": 0}), encoding="utf-8")
+    original_remove = verify_service.shutil.rmtree
+    removed, started = [], []
+
+    def concurrently_removed(path):
+        removed.append(path)
+        original_remove(path)
+        raise FileNotFoundError("another pruner already removed the completed candidate")
+
+    def injected_start(*args, **kwargs):
+        started.append((args, kwargs))
+        return object()
+
+    monkeypatch.setattr(verify_service.shutil, "rmtree", concurrently_removed)
+    monkeypatch.setattr(verify_service.subprocess, "Popen", injected_start)
+    current = service.start_run(["core"], [], False, False)
+    assert len(removed) == len(started) == 1
+    assert not previous.exists()
+    assert VerifyService(str(tmp_path)).get_run(current)["status"] == "uncompleted"
+    assert started[0][1]["shell"] is False

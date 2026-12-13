@@ -80,7 +80,7 @@ def check_config(ctx: ToolContext) -> str:
     env_file = str((ctx.extra or {}).get("env_file") or _settings().env_file)
     items = EnvService(env_file, ENV_WHITELIST).list_masked()
     for item in items:
-        item["masked"] = redact_operational_text(item["masked"])
+        item["masked"] = redact_operational_text(item["masked"], key=item["name"])
     record_tool_audit(ctx, "check_config", "ok", "checked config {0}".format(env_file))
     return json.dumps(items, ensure_ascii=False, indent=2)
 

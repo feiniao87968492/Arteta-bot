@@ -42,6 +42,8 @@ ARTETA_PROMPTS_FILE=/opt/arteta_bot/config/prompts.json
 
 `DASHBOARD_ADMIN_PASSWORD` 用于登录校验，`DASHBOARD_SECRET_KEY` 用于签发和验证登录 JWT。在 `DASHBOARD_PUBLIC=true` 的生产环境中，两者都必须设置为非空强随机值；不要将真实值提交到仓库。
 
+Verify Center 的启动、输出流和报告接口即使在 `DASHBOARD_PUBLIC=false` 的本地模式也要求显式非默认 `DASHBOARD_SECRET_KEY` 及有效登录 token。未设置或仍为内置开发密钥时返回 503，不执行验证；普通本地其他路由保留既有开发行为。在启动 API 的进程环境中设置这些值，不能假定单独写入 `.env` 就已加载。只读用户持有效 token 可查看报告/输出，启动仍受只读开关禁止。
+
 `start_dashboard.ps1 -EcsSync` 仍可用于本地只读排障，但不再是生产管理主路径。
 
 ## 本地开发
@@ -64,7 +66,7 @@ npm run dev
 
 ## 功能模块
 
-- Mission Control：首页状态总览，显示 SQLite、ChromaDB、日志、配置和最近验证结果。
+- Mission Control：首页状态总览，显示 SQLite、ChromaDB、日志和配置。验证报告仅在受认证及非默认签名密钥保护的 Verify Center 查看；Overview 的 `latest_report` 字段固定为 null。
 - Chroma Memory：按群查看和搜索记忆，支持单条/批量删除。
 - Verify Center：选择 suite/case 运行 `tools/verify_features.py`，实时查看输出并读取最新报告。
 - Docs Library：浏览 `docs/` 和 `knowledge_base/`，支持 Markdown 内容查看和搜索。

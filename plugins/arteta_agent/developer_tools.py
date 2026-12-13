@@ -5,6 +5,7 @@ from typing import Set
 
 DEVELOPER_TOOLS = frozenset({"read_logs", "check_config", "run_verify_suite"})
 DEVELOPER_MODE_ENV = "ARTETA_AGENT_DEVELOPER_MODE"
+OPERATIONAL_SECRET_NAMES = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "COOKIE", "DATABASE_URL", "AUTHORIZATION")
 
 
 def developer_tools_allowed(ctx=None) -> bool:
@@ -34,10 +35,11 @@ def require_developer_tools(ctx) -> None:
         raise PermissionError("Operational Agent tools require server developer mode and a live administrator context; use authenticated Dashboard operations.")
 
 
-def redact_operational_text(text: str) -> str:
+def redact_operational_text(text: str, key: str = "") -> str:
     value = str(text)
-    sensitive_names = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "COOKIE", "DATABASE_URL", "AUTHORIZATION")
-    secrets = {secret for key, secret in os.environ.items() if secret and any(part in key.upper() for part in sensitive_names)}
+    if value and any(part in str(key).upper() for part in OPERATIONAL_SECRET_NAMES):
+        return "<masked>"
+    secrets = {secret for name, secret in os.environ.items() if secret and any(part in name.upper() for part in OPERATIONAL_SECRET_NAMES)}
     for secret in sorted(secrets, key=len, reverse=True):
         value = value.replace(secret, "<masked>")
     value = re.sub(

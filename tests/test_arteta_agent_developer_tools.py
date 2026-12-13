@@ -246,7 +246,7 @@ def test_config_is_readonly_and_masked(ctx, tmp_path, monkeypatch):
     path.write_text(original, encoding="utf-8")
     result = admin.check_config(ctx)
     assert "very-private-secret" not in result
-    assert "****" in result
+    assert {item["name"]: item["masked"] for item in json.loads(result)}["IMAGE_API_KEY"] == "<masked>"
     assert "http://localhost/v1" in result
     assert path.read_text(encoding="utf-8") == original
     assert get_tool("update_config") is None
@@ -556,6 +556,24 @@ def test_config_redacts_url_userinfo_before_json_serialization(ctx, tmp_path, mo
     assert items["ARTETA_MAGPIE_URL"]["masked"] == 'https://<masked>@example.test/api?note="quoted"&x=1'
     assert "config-user" not in result
     assert "fixture-url-pass" not in result
+    assert path.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize("key", ["SESSION_COOKIE", "service_credential", "PROXY_AUTHORIZATION", "SERVICE_TOKEN", "API_PASSWORD", "PRIVATE_KEY", "DATABASE_URL"])
+def test_config_masks_opaque_named_credentials_before_losing_key_context(ctx, tmp_path, monkeypatch, key):
+    monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
+    monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(admin, "ENV_WHITELIST", [key, "ARTETA_MAGPIE_URL", "ARTETA_EMPTY_COOKIE"])
+    path = tmp_path / ".env"
+    original = key + "=opaque-config-only-value\nARTETA_MAGPIE_URL=https://example.test/v1\nARTETA_EMPTY_COOKIE=\n"
+    path.write_text(original, encoding="utf-8")
+    result = admin.check_config(ctx)
+    items = {item["name"]: item for item in json.loads(result)}
+    assert items[key]["masked"] == "<masked>"
+    assert items[key]["exists"] is True
+    assert "opaque-config-only-value" not in result
+    assert items["ARTETA_MAGPIE_URL"]["masked"] == "https://example.test/v1"
+    assert items["ARTETA_EMPTY_COOKIE"]["masked"] == ""
     assert path.read_text(encoding="utf-8") == original
 
 

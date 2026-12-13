@@ -4,14 +4,13 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends
 
-from dashboard.api.config import ENV_WHITELIST, REPO_ROOT, get_settings
+from dashboard.api.config import ENV_WHITELIST, get_settings
 from dashboard.api.schemas import ok
 from dashboard.api.security import require_auth
 from dashboard.api.services.chroma_service import ChromaService
 from dashboard.api.services.env_service import EnvService
 from dashboard.api.services.logs_service import LogsService
 from dashboard.api.services.sqlite_service import SQLiteService
-from dashboard.api.services.verify_service import VerifyService
 from plugins.arteta_power import get_state as get_power_state
 
 router = APIRouter(prefix="/api/overview", tags=["overview"], dependencies=[Depends(require_auth)])
@@ -60,7 +59,6 @@ def overview():
     groups = SQLiteService(settings.db_path).list_groups()
     logs = LogsService(settings.logs_dir).list_logs()
     keys = EnvService(settings.env_file, ENV_WHITELIST).list_masked()
-    report = VerifyService(REPO_ROOT).latest_report()
 
     return ok(
         {
@@ -74,7 +72,7 @@ def overview():
             "chroma": ChromaService(settings.chroma_dir).health(),
             "logs": {"count": len(logs), "items": logs[:5]},
             "config": {"keys": keys},
-            "latest_report": report,
+            "latest_report": None,
             "readonly": settings.readonly,
             "sync": _sync_status(settings.sync_status_path),
             "bot_power": get_power_state(),

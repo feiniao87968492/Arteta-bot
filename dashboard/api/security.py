@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta
 from typing import Dict
 
-from fastapi import Header, HTTPException
+from fastapi import Depends, Header, HTTPException
 from jose import JWTError, jwt
 
 from dashboard.api.config import DEV_SECRET_KEY, get_settings, validate_public_settings
@@ -64,3 +64,10 @@ def require_verified_auth(authorization: str = Header("")) -> Dict[str, str]:
             headers={"WWW-Authenticate": "Bearer"},
         )
     return {"sub": subject}
+
+
+def require_verified_ops_auth(subject: Dict[str, str] = Depends(require_verified_auth)) -> Dict[str, str]:
+    settings = get_settings()
+    if not settings.secret_key or settings.secret_key == DEV_SECRET_KEY:
+        raise HTTPException(status_code=503, detail="Verification operations require an explicitly configured non-default DASHBOARD_SECRET_KEY")
+    return subject

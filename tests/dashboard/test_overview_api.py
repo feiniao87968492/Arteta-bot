@@ -1,6 +1,8 @@
 import json
 import sqlite3
 
+import pytest
+
 from fastapi.testclient import TestClient
 
 from dashboard.api.main import create_app
@@ -93,3 +95,34 @@ def test_overview_returns_ecs_sync_status(monkeypatch, tmp_path):
     assert sync["last_error"] == ""
     assert sync["remote_db"] == "/opt/arteta_bot/arsenal_data.db"
     assert sync["bytes"] == 123
+
+
+@pytest.mark.parametrize("authorization", ["missing", "forged", "valid"])
+def test_overview_never_reads_or_exposes_verification_reports(monkeypatch, tmp_path, authorization):
+    from jose import jwt
+    from dashboard.api.config import DEV_SECRET_KEY
+    from dashboard.api.security import ALGORITHM
+    from dashboard.api.services.verify_service import VerifyService
+
+    db_path = tmp_path / "arsenal.db"
+    _make_db(str(db_path))
+    monkeypatch.setenv("DASHBOARD_ADMIN_PASSWORD", "secret")
+    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "unit-test-secret")
+    monkeypatch.setenv("DASHBOARD_PUBLIC", "false")
+    monkeypatch.setenv("ARTETA_DB_PATH", str(db_path))
+    monkeypatch.setenv("ARTETA_CHROMA_DIR", str(tmp_path / "absent-chroma"))
+    monkeypatch.setenv("DASHBOARD_ENV_FILE", str(tmp_path / "absent.env"))
+    monkeypatch.setenv("DASHBOARD_LOGS_DIR", str(tmp_path / "logs"))
+    monkeypatch.setenv("ARTETA_POWER_FILE", str(tmp_path / "power.json"))
+
+    def no_report(*args):
+        pytest.fail("Overview must never load protected verifier reports")
+
+    monkeypatch.setattr(VerifyService, "latest_report", no_report)
+    client = TestClient(create_app())
+    headers = {} if authorization == "missing" else (
+        {"Authorization": "Bearer " + jwt.encode({"sub": "admin"}, DEV_SECRET_KEY, algorithm=ALGORITHM)}
+        if authorization == "forged" else _auth_headers(client))
+    response = client.get("/api/overview", headers=headers)
+    assert response.status_code == 200
+    assert response.json()["data"]["latest_report"] is None
