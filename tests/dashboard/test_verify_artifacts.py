@@ -1,6 +1,8 @@
 import io
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -111,6 +113,23 @@ def test_windows_cleanup_holds_directory_identity_while_validating_and_deleting(
     assert attempts
     assert not run.exists()
     assert not run.with_name("replaced").exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows mutex crash-recovery witness")
+def test_windows_artifact_lock_recovers_after_process_exit(tmp_path):
+    root = tmp_path / "runs"
+    root.mkdir()
+    code = (
+        "import os, sys; "
+        "from dashboard.api.services.verify_artifacts import _windows_artifact_lock; "
+        "lock = _windows_artifact_lock(sys.argv[1], sys.argv[2], True); "
+        "lock.__enter__(); os._exit(0)"
+    )
+    child = subprocess.run([sys.executable, "-c", code, str(root), "crash-recovery"], timeout=10)
+    assert child.returncode == 0
+
+    with verify_artifacts._windows_artifact_lock(str(root), "crash-recovery", True):
+        pass
 
 
 def test_cleanup_prevalidation_preserves_metadata_on_unexpected_nested_link(tmp_path):

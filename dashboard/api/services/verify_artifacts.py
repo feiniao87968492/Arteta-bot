@@ -20,25 +20,25 @@ def _windows_artifact_lock(root, path, blocking):
     normalized = os.path.normcase(os.path.abspath(os.path.join(root, path)))
     mutex_name = "Local\\ArtetaVerifyArtifact-" + hashlib.sha256(normalized.encode("utf-8")).hexdigest()
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    create_semaphore = kernel.CreateSemaphoreW
-    create_semaphore.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_long, wintypes.LPCWSTR]
-    create_semaphore.restype = wintypes.HANDLE
+    create_mutex = kernel.CreateMutexW
+    create_mutex.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    create_mutex.restype = wintypes.HANDLE
     wait_for = kernel.WaitForSingleObject
     wait_for.argtypes = [wintypes.HANDLE, wintypes.DWORD]
     wait_for.restype = wintypes.DWORD
-    release = kernel.ReleaseSemaphore
-    release.argtypes = [wintypes.HANDLE, ctypes.c_long, ctypes.POINTER(ctypes.c_long)]
+    release = kernel.ReleaseMutex
+    release.argtypes = [wintypes.HANDLE]
     release.restype = wintypes.BOOL
     close = kernel.CloseHandle
     close.argtypes = [wintypes.HANDLE]
     close.restype = wintypes.BOOL
-    handle = create_semaphore(None, 1, 1, mutex_name)
+    handle = create_mutex(None, False, mutex_name)
     if not handle:
         raise OSError(ctypes.get_last_error(), "Cannot coordinate verification artifact access")
     acquired = False
     try:
         result = wait_for(handle, 0xFFFFFFFF if blocking else 0)
-        if result == 0:
+        if result in {0, 0x80}:
             acquired = True
         elif result == 0x102:
             raise BlockingIOError("verification artifact is being read")
@@ -47,7 +47,7 @@ def _windows_artifact_lock(root, path, blocking):
         yield
     finally:
         if acquired:
-            release(handle, 1, None)
+            release(handle)
         close(handle)
 
 

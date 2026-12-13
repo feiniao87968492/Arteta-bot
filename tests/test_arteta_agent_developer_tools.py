@@ -135,19 +135,23 @@ def test_windows_remote_drives_and_unc_paths_are_rejected(monkeypatch):
 
 
 @pytest.mark.parametrize("operation", ["read_logs", "check_config"])
-def test_remote_configured_paths_rejected_before_worker_submission(ctx, monkeypatch, operation):
+def test_remote_configured_paths_rejected_inside_bounded_worker(ctx, monkeypatch, operation):
+    import threading
+
     monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
-    submitted = []
+    event_thread = threading.get_ident()
+    checked_threads = []
 
     def reject_remote(path):
+        checked_threads.append(threading.get_ident())
         raise ValueError("operational paths must use local controlled storage")
 
     monkeypatch.setattr(admin, "require_local_controlled_path", reject_remote)
-    monkeypatch.setattr(admin._OPERATIONS, "submit", lambda *args, **kwargs: submitted.append(args))
     handler = admin.read_logs if operation == "read_logs" else admin.check_config_async
     with pytest.raises(ValueError, match="local controlled storage"):
         asyncio.run(handler(ctx))
-    assert submitted == []
+    assert checked_threads
+    assert all(thread_id != event_thread for thread_id in checked_threads)
     assert admin._OPERATION_SLOT.acquire(blocking=False)
     admin._OPERATION_SLOT.release()
 
@@ -307,7 +311,11 @@ def test_model_hallucination_cannot_create_operational_pending_action(ctx, monke
         return {"content": "denied", "tool_calls": []}
 
     monkeypatch.setattr(planner, "call_llm_with_tools", fake_model)
-    asyncio.run(planner.run_agent_loop([{"role": "user", "content": "你好"}], ctx, "test", "unused"))
+    answer = asyncio.run(planner.run_agent_loop([{"role": "user", "content": "你好"}], ctx, "test", "unused"))
+    assert "denied" in answer
+    denied = asyncio.run(execute_tool_call_result(call("read_logs"), ctx))
+    assert denied.error_code == "developer_tools_denied"
+    assert calls
     assert store_from_context(ctx).list_actions() == []
 
 

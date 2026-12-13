@@ -169,8 +169,8 @@ def test_metadata_and_arguments_are_bounded_and_legacy_report_remains_readable(t
     legacy.mkdir(parents=True)
     (legacy / "report.json").write_text('{"legacy": true}', encoding="utf-8")
     assert service.latest_report() == {"legacy": True}
-    with pytest.raises(ValueError):
-        (legacy / "oversize.json").write_text(" " * 65537, encoding="utf-8")
+    with pytest.raises(ValueError, match="metadata exceeds limits"):
+        (legacy / "oversize.json").write_text(json.dumps({"padding": "x" * 65536}), encoding="utf-8")
         service._read_metadata(str(legacy / "oversize.json"))
 
 

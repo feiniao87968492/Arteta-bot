@@ -97,7 +97,6 @@ def _read_logs(ctx: ToolContext, name: str, limit: int) -> str:
 
 async def read_logs(ctx: ToolContext, name: str = "arteta_bot.log", limit: int = 100) -> str:
     require_developer_tools(ctx)
-    require_local_controlled_path(_settings().logs_dir)
     return await _offload_operation(ctx, _read_logs, name, limit)
 
 
@@ -153,7 +152,6 @@ def check_config(ctx: ToolContext) -> str:
 
 async def check_config_async(ctx: ToolContext) -> str:
     require_developer_tools(ctx)
-    require_local_controlled_path(_settings().env_file)
     return await _offload_operation(ctx, check_config)
 
 
