@@ -320,19 +320,44 @@ def test_digest_cleanup_and_search_follow_persisted_source_ownership(tmp_path, s
         assert (("Arsenal digest " + source_type) in result) == (age <= days)
 
 
-def test_explicit_provider_deadline_is_not_shortened_by_service_default(tmp_path):
+def test_explicit_provider_deadline_is_not_shortened_by_service_default(tmp_path, monkeypatch):
     module = load_module()
     service = make_service(module, tmp_path)
     service.discovery_timeout_seconds = 0.01
     service.sources = [SimpleNamespace(timeout_seconds=0.2)]
+    provider_deadlines = []
+
+    async def complete_provider(awaitable, timeout):
+        provider_deadlines.append(timeout)
+        return await awaitable
 
     async def discover(source, request, now):
-        await asyncio.sleep(0.03)
         return [news_item(module, "deadline-honored", now)]
 
+    monkeypatch.setattr("plugins.arteta_football_intelligence.sync_service.asyncio.wait_for", complete_provider)
     service.discover = discover
     result = asyncio.run(service.run_sync(now=NOW))
     assert result.run.status == "success" and result.inserted_items == 1
+    assert provider_deadlines == [0.2]
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_search_returns_no_candidates_for_nonpositive_limit(monkeypatch, limit):
+    store = load_module().FootballNewsChromaStore(collection=FakeFootballNewsCollection())
+    monkeypatch.setattr(store.collection, "query", lambda **kwargs: pytest.fail("empty search queried Chroma"))
+    assert "没有找到" in store.search("Arsenal", now=NOW, n_results=limit)
+
+
+def test_search_skips_malformed_candidate_timestamp(monkeypatch):
+    store = load_module().FootballNewsChromaStore(collection=FakeFootballNewsCollection())
+    monkeypatch.setattr(store.collection, "count", lambda: 2)
+    monkeypatch.setattr(store.collection, "query", lambda **kwargs: {
+        "documents": [["Title: malformed", "Title: retained"]],
+        "metadatas": [[{"fetched_at": "malformed"}, {"fetched_at": NOW}]],
+    })
+    result = store.search("Arsenal", now=NOW, n_results=1)
+    assert "retained" in result
+    assert "malformed" not in result
 
 
 def test_supported_schema_rejects_null_chroma_identity_without_losing_facts(tmp_path):

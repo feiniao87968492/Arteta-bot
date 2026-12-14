@@ -311,6 +311,9 @@ class FootballNewsChromaStore(object):
             return "足球新闻向量库尚未初始化。"
         if not query:
             return "请提供要查询的足球新闻关键词。"
+        output_limit = max(0, int(n_results))
+        if not output_limit:
+            return "没有找到符合时间范围的足球新闻。"
         safe_days = max(
             1,
             min(
@@ -344,9 +347,9 @@ class FootballNewsChromaStore(object):
                 {"category": value} for value in _category_metadata_values(category)
             ]}]}
         candidate_limit = (
-            max(1, int(n_results))
+            output_limit
             if available_count is None
-            else min(max(1, int(n_results)), available_count)
+            else min(output_limit, available_count)
         )
         legacy_limit = (
             max(candidate_limit, SEARCH_COMPATIBILITY_CANDIDATES)
@@ -382,7 +385,10 @@ class FootballNewsChromaStore(object):
         lines = []
         seen = set()
         for doc, meta, distance in candidates:
-            fetched_at = int(meta.get("fetched_at", 0) or 0)
+            try:
+                fetched_at = int(meta.get("fetched_at", 0) or 0)
+            except (TypeError, ValueError, OverflowError):
+                continue
             identity = (doc, str(meta.get("url") or ""), fetched_at)
             if fetched_at < cutoff or self.digest_is_expired(meta, current - FOOTBALL_NEWS_RETENTION_DAYS * 86400,
                                                            current - self.structured_retention_days * 86400) or identity in seen:
@@ -401,7 +407,7 @@ class FootballNewsChromaStore(object):
             if url and kind == "item":
                 line += "｜%s" % url
             lines.append(line)
-            if len(lines) >= n_results:
+            if len(lines) >= output_limit:
                 break
         return wrap_evidence("[足球情报状态：unverified；向量检索未经 SQLite 新鲜度/冲突核验，需要联网核实。]\n" + "\n".join(lines)) if lines else "没有找到符合时间范围的足球新闻。"
 
