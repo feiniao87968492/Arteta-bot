@@ -1,6 +1,6 @@
 import sqlite3
 import time
-from datetime import date
+from datetime import date, datetime
 from typing import List, Tuple
 
 from ..context import ToolContext
@@ -20,10 +20,9 @@ def _get_arteta_weekly():
     return arteta_weekly
 
 
-def _get_today_group_messages(group_id: str, limit: int = 300):
+def _get_today_group_messages(group_id: str, limit: int = 300, day=None):
     arteta_daily = _get_arteta_daily()
-    today = date.today()
-    start, end = reports.day_window(today)
+    start, end = reports.day_window(day or date.today())
     safe_limit = max(1, min(int(limit or 300), 1000))
     conn = sqlite3.connect(arteta_daily.DB_PATH)
     try:
@@ -85,15 +84,19 @@ async def generate_today_group_summary(ctx: ToolContext, limit: int = 300) -> st
     reports.require_current_group(ctx)
     if not reports.is_bot_enabled():
         return "机器人电源已关闭。"
-    messages = _get_today_group_messages(ctx.group_id, limit)
+    started_at = datetime.now()
+    messages = _get_today_group_messages(ctx.group_id, limit, started_at.date())
     if not messages:
         return "今天本群暂无可总结的聊天记录。"
     if not reports.is_bot_enabled():
         return "机器人电源已关闭。"
     summary = await _get_arteta_daily().generate_summary(messages)
+    if not reports.is_bot_enabled():
+        return "机器人电源已关闭。"
     if not summary:
         return "日报生成失败，可能是模型配置不可用或消息不足。"
-    reports.save_report_draft(ctx.group_id, "daily", summary)
+    if not reports.save_report_draft(ctx.group_id, "daily", summary, started_at):
+        return "已有更新的本群日报草稿。"
     return "[DailySummary: {0} messages at {1}]\n{2}".format(len(messages), int(time.time()), summary)
 
 
@@ -117,12 +120,15 @@ async def generate_weekly_report(ctx: ToolContext, articles=None) -> str:
     reports.require_current_group(ctx)
     if not reports.is_bot_enabled():
         return "机器人电源已关闭。"
+    started_at = datetime.now()
     normalized = _normalize_weekly_articles(articles)
     if not normalized:
         return "No weekly report articles provided."
     report = await _get_arteta_weekly().generate_weekly_report(normalized)
-    if report:
-        reports.save_report_draft(ctx.group_id, "weekly", report)
+    if not reports.is_bot_enabled():
+        return "机器人电源已关闭。"
+    if report and not reports.save_report_draft(ctx.group_id, "weekly", report, started_at):
+        return "已有更新的本群周报草稿。"
     return report
 
 
@@ -163,7 +169,7 @@ def register_tools() -> None:
     ))
     ensure_tool(ToolSpec(
         name="generate_weekly_report",
-        description="Generate and save a current-group weekly draft from provided articles. No publication or shared knowledge update; administrators publish with /周报 发布.",
+        description="Generate a current-group weekly draft from HTTPS BBC, Sky Sports, or Guardian articles. Administrators publish with /周报 发布.",
         parameters={
             "type": "object",
             "properties": {

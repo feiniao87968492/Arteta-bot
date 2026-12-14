@@ -7,8 +7,9 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+import threading
 import types
-from datetime import date
+from datetime import date, datetime, timedelta
 
 import pytest
 
@@ -106,7 +107,7 @@ def environment(tmp_path, monkeypatch):
 
     async def fetch():
         calls["fetch"] += 1
-        return [("news", "https://example.org/article")]
+        return [("news", "https://www.bbc.com/sport/article")]
 
     async def report(articles):
         calls["weekly"].append(articles)
@@ -251,6 +252,8 @@ def test_policy_tool_and_executor_deny_nonadmin_report_updates(environment):
         assert result.status == "permission_required"
         assert not result.pending_action_id
     assert not reports.report_settings("1", "daily")["subscribed"]
+    with pytest.raises(PermissionError):
+        policy_tools.update_behavior_policy(ctx, "reply.style", value="short", mode=" HARD ")
     clear_registry()
 
 
@@ -266,6 +269,10 @@ def test_settings_command_permission_group_roles_and_superuser(environment):
     mismatched = context(user="groupadmin", admin=False)
     mismatched.event.sender.role = "admin"
     mismatched.event.sender.user_id = "impostor"
+    with pytest.raises(PermissionError):
+        reports.update_report_setting(mismatched, "weekly", "subscribed", True)
+    mismatched.user_id = "super"
+    mismatched.event.user_id = "super"
     with pytest.raises(PermissionError):
         reports.update_report_setting(mismatched, "weekly", "subscribed", True)
 
@@ -297,13 +304,14 @@ def test_knowledge_atomic_failure_preserves_previous_and_no_false_success(enviro
         asyncio.run(weekly.handle_weekly_manual(environment.bots["first"], event(), args("发布")))
 
 
-def test_missing_bot_membership_never_sends_and_other_bot_failure_isolated(environment):
+def test_missing_bot_membership_never_sends_and_other_bot_failure_isolated(environment, caplog):
     environment.bots["first"].broken_list = True
     subscribe(1, "weekly")
     subscribe(3, "weekly")
     asyncio.run(environment.weekly.weekly_news_job())
     assert not environment.bots["first"].sent
     assert [message["group_id"] for message in environment.bots["second"].sent] == [3]
+    assert "membership lookup failed for bot first" in caplog.text
 
 
 def test_fallback_is_escaped_bounded_and_full_text_recoverable(environment):
@@ -324,9 +332,8 @@ def test_mid_continuation_revocation_stops_remaining_chunks(environment, monkeyp
 
     async def cream(sender, text, can_send):
         await sender(MessageSegment.image(b"preview"))
-        if can_send():
-            await sender(MessageSegment.text(text))
-        return can_send()
+        await sender(MessageSegment.text(text))
+        return True
 
     monkeypatch.setitem(sys.modules, "plugins.arteta_reply_delivery", types.SimpleNamespace(send_cream_reply=cream))
     bot = environment.bots["first"]
@@ -389,6 +396,7 @@ def test_power_or_subscription_revoked_during_generation_prevents_delivery(envir
     asyncio.run(module.daily_summary_job() if kind == "daily" else module.weekly_news_job())
     assert all(not bot.sent for bot in environment.bots.values())
     assert environment.calls["cache"] == 0
+    assert not reports.load_report_draft("1", kind)
 
 
 def test_expired_subscription_and_malformed_policy_cannot_publish(environment):
@@ -416,6 +424,11 @@ def test_current_group_scope_cannot_be_forged_for_settings_or_publication(enviro
     ctx.is_group = False
     with pytest.raises(PermissionError):
         reports.show_report_settings(ctx)
+    missing_group = event()
+    missing_group.group_id = None
+    ctx = reports.report_context(bot, missing_group, "2648955710")
+    with pytest.raises(PermissionError):
+        reports.update_report_setting(ctx, "daily", "subscribed", True)
 
 
 def test_send_failure_never_restarts_report_as_text_or_through_another_bot(environment, monkeypatch):
@@ -446,7 +459,7 @@ def test_agent_drafts_only_save_current_group_and_never_publish(environment, mon
     from plugins.arteta_agent.tools import summary
 
     ctx = context(user="ordinary", admin=False)
-    monkeypatch.setattr(summary, "_get_today_group_messages", lambda group, limit: [("p", "hello", 1)])
+    monkeypatch.setattr(summary, "_get_today_group_messages", lambda group, limit, day: [("p", "hello", 1)])
     monkeypatch.setattr(summary, "_get_arteta_daily", lambda: environment.daily)
     monkeypatch.setattr(summary, "_get_arteta_weekly", lambda: environment.weekly)
     result = asyncio.run(summary.generate_today_group_summary(ctx))
@@ -526,9 +539,150 @@ def test_actual_generators_do_not_call_provider_or_sources_when_power_off(enviro
     tree = ast.parse((ROOT / "plugins" / ("arteta_" + kind + ".py")).read_text(encoding="utf-8"))
     function = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == name)
     namespace = dict(module.__dict__)
+    calls = []
+
+    def track_client(*args, **kwargs):
+        calls.append("client")
+        raise AssertionError("provider client started with power off")
+
+    async def track_article(url):
+        calls.append("article")
+        raise AssertionError("article fetch started with power off")
+
+    namespace["httpx"] = types.SimpleNamespace(AsyncClient=track_client)
+    namespace["fetch_article_content"] = track_article
     namespace["DEEPSEEK_API_KEY"] = "fake-provider-key"
     environment.state["power"] = False
     exec(compile(ast.Module(body=[function], type_ignores=[]), "generator-test", "exec"), namespace)
-    result = asyncio.run(namespace[name]([("player", "message", 1)] if kind == "daily" else [("news", "https://example.org")]))
+    result = asyncio.run(namespace[name]([("player", "message", 1)] if kind == "daily" else [("news", "https://www.bbc.com/story")]))
     assert not result
-    assert not environment.calls["fetch"]
+    assert calls == []
+
+
+def test_weekly_article_fetch_only_calls_configured_sources_and_rechecks_redirects(environment, monkeypatch):
+    import httpx
+    from plugins.arteta_agent.tools.web import fetch
+
+    observed = []
+    allowed = "https://www.bbc.com/sport/report"
+    other_source = "https://outside.example/story"
+
+    async def respond(request):
+        observed.append(str(request.url))
+        return httpx.Response(302, headers={"location": other_source})
+
+    async def exercise():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            monkeypatch.setattr(fetch, "_http_client", lambda: client)
+            monkeypatch.setattr(fetch, "_validate_public_http_url", lambda url: types.SimpleNamespace(url=url))
+            assert await environment.weekly.fetch_article_content(other_source) == ""
+            assert await environment.weekly.fetch_article_content(allowed) == ""
+
+    asyncio.run(exercise())
+    assert observed == [allowed]
+
+
+def test_manual_daily_publishes_with_saved_calendar_date(environment):
+    timestamp = datetime.now() - timedelta(days=2)
+    reports.save_report_draft("1", "daily", "older draft", timestamp)
+    bot = environment.bots["first"]
+    with pytest.raises(Finished, match="日报已发布"):
+        asyncio.run(environment.daily.handle_manual_summary(bot, event(), args("发布")))
+    assert timestamp.date().isoformat() in bot.sent[0]["message"].data["text"]
+
+
+def test_scheduled_daily_keeps_its_original_day_after_midnight(environment, monkeypatch):
+    daily = environment.daily
+    initial = datetime.combine(date.today(), datetime.max.time())
+    current = [initial]
+    monkeypatch.setattr(daily, "datetime", types.SimpleNamespace(now=lambda: current[0]))
+    for group in (1, 2):
+        subscribe(group, "daily")
+
+    async def model(messages):
+        current[0] = initial + timedelta(seconds=1)
+        return messages[0][1]
+
+    monkeypatch.setattr(daily, "generate_summary", model)
+    asyncio.run(daily.daily_summary_job())
+    sent = environment.bots["first"].sent
+    assert [item["group_id"] for item in sent] == [1, 2]
+    assert all(initial.date().isoformat() in item["message"].data["text"] for item in sent)
+
+
+def test_old_run_cannot_replace_a_newer_draft_or_shared_knowledge(environment):
+    now = datetime.now()
+    old_run = reports.ReportDraft("old report", now - timedelta(days=7))
+    newer = reports.ReportDraft("new report", now)
+    assert reports.save_report_drafts(["1", "2"], "weekly", newer) == {"1", "2"}
+    assert reports.save_report_drafts(["1", "3"], "weekly", old_run) == {"3"}
+    assert reports.load_report_draft("1", "weekly") == newer.body
+    assert environment.weekly.save_to_knowledge_base(newer)
+    assert not environment.weekly.save_to_knowledge_base(old_run)
+    path = environment.root / "knowledge" / "weekly-news.md"
+    assert newer.body in path.read_text(encoding="utf-8")
+
+
+def test_batch_draft_save_rolls_back_every_group_on_failure(environment):
+    reports.save_report_draft("1", "weekly", "previous")
+    conn = sqlite3.connect(os.environ["ARTETA_DB_PATH"])
+    with conn:
+        conn.execute("""CREATE TRIGGER reject_second BEFORE INSERT ON report_drafts
+            WHEN NEW.group_id = '2' BEGIN SELECT RAISE(ABORT, 'test failure'); END""")
+    conn.close()
+    with pytest.raises(sqlite3.IntegrityError):
+        reports.save_report_drafts(["1", "2"], "weekly", reports.ReportDraft("new draft", datetime.now()))
+    assert reports.load_report_draft("1", "weekly") == "previous"
+    assert reports.load_report_draft("2", "weekly") == ""
+
+
+def test_weekly_revoked_during_render_does_not_refresh_knowledge(environment, monkeypatch):
+    from nonebot.adapters.onebot.v11 import MessageSegment
+
+    subscribe(1, "weekly")
+
+    async def cream(sender, text, can_send):
+        await asyncio.sleep(0)
+        reports.update_report_setting(context(), "weekly", "draft_only", True)
+        await sender(MessageSegment.image(b"preview"))
+
+    monkeypatch.setitem(sys.modules, "plugins.arteta_reply_delivery", types.SimpleNamespace(send_cream_reply=cream))
+    asyncio.run(environment.weekly.weekly_news_job())
+    assert reports.load_report_draft("1", "weekly") == "weekly-body"
+    assert not environment.bots["first"].sent
+    assert not (environment.root / "knowledge" / "weekly-news.md").exists()
+
+
+def test_scheduled_delivery_reads_subscription_off_the_event_loop(environment, monkeypatch):
+    subscribe(1, "daily")
+    loop_thread = threading.get_ident()
+    reads = []
+    read_settings = reports.report_settings
+
+    def observe(group, kind):
+        reads.append(threading.get_ident())
+        return read_settings(group, kind)
+
+    monkeypatch.setattr(reports, "report_settings", observe)
+    assert asyncio.run(reports.send_report(environment.bots["first"], "1", "daily", "summary"))
+    assert reads and all(thread != loop_thread for thread in reads)
+
+
+@pytest.mark.parametrize("kind", ["daily", "weekly"])
+def test_agent_drops_provider_result_when_power_closes(environment, monkeypatch, kind):
+    from plugins.arteta_agent.tools import summary
+
+    async def provider(inputs):
+        environment.state["power"] = False
+        return "generated contents"
+
+    ctx = context(user="ordinary", admin=False)
+    if kind == "daily":
+        monkeypatch.setattr(summary, "_get_today_group_messages", lambda *args: [("p", "hello", 1)])
+        monkeypatch.setattr(summary, "_get_arteta_daily", lambda: types.SimpleNamespace(generate_summary=provider))
+        call = summary.generate_today_group_summary(ctx)
+    else:
+        monkeypatch.setattr(summary, "_get_arteta_weekly", lambda: types.SimpleNamespace(generate_weekly_report=provider))
+        call = summary.generate_weekly_report(ctx, [{"title": "news", "url": "https://www.bbc.com/story"}])
+    assert asyncio.run(call) == "机器人电源已关闭。"
+    assert not reports.load_report_draft("1", kind)

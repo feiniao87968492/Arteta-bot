@@ -115,6 +115,7 @@ async def _fetch_url(
     max_bytes: int = MAX_FETCH_BYTES,
     max_redirects: int = MAX_FETCH_REDIRECTS,
     http_client_factory=None,
+    url_allowed=None,
 ) -> dict:
     original_url = _ensure_safe_fetch_url(url)
     current_url = original_url
@@ -122,6 +123,8 @@ async def _fetch_url(
     headers = {"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5"}
 
     for redirect_index in range(max(0, int(max_redirects or 0)) + 1):
+        if url_allowed is not None and not url_allowed(current_url):
+            raise ValueError("[WebFetchError] destination is outside the allowed sources")
         validated = _validate_public_http_url(current_url)
         async with client_factory().stream(
             "GET",
@@ -139,7 +142,6 @@ async def _fetch_url(
                 if redirect_index >= max_redirects:
                     raise ValueError("[WebFetchError] too many redirects")
                 current_url = urljoin(validated.url, location)
-                _validate_public_http_url(current_url)
                 continue
 
             response.raise_for_status()

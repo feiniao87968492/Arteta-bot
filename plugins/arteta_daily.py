@@ -18,7 +18,7 @@ import httpx
 import time
 import asyncio
 import logging
-from datetime import datetime, date, timedelta
+from datetime import datetime, timedelta
 from dashboard.api.services.prompt_service import get_prompt
 from plugins import arteta_reports as reports
 from plugins.arteta_power import is_bot_enabled
@@ -158,6 +158,8 @@ async def generate_summary(messages: list) -> str:
                         "max_tokens": 1000,
                     },
                 )
+                if not is_bot_enabled():
+                    return ""
                 if resp.status_code == 200:
                     summary = resp.json()["choices"][0]["message"]["content"].strip()
                     return summary
@@ -187,7 +189,8 @@ async def daily_summary_job():
         logger.info("[DailySummary] 机器人电源已关闭，跳过")
         return
 
-    today = date.today()
+    started_at = datetime.now()
+    today = started_at.date()
     today_start, today_end = reports.day_window(today)
     routes = await reports.member_routes(nonebot.get_bots())
 
@@ -206,11 +209,14 @@ async def daily_summary_job():
     for group_id in groups:
         group_id = str(group_id)
         try:
-            if group_id not in routes or not is_bot_enabled() or not reports.report_settings(group_id, "daily")["subscribed"]:
+            if not is_bot_enabled() or not (await reports.report_io(reports.report_settings, group_id, "daily"))["subscribed"]:
                 continue
-            summary_text = await generate_daily_draft(group_id)
-            if summary_text:
-                await reports.send_report(routes[group_id], group_id, "daily", reports.format_report("daily", summary_text))
+            if group_id not in routes:
+                logger.warning("[DailySummary] No member bot for subscribed group %s", group_id)
+                continue
+            draft = await generate_daily_draft(group_id, started_at=started_at, window=(today_start, today_end), scheduled=True)
+            if draft:
+                await reports.send_report(routes[group_id], group_id, "daily", reports.format_report("daily", draft.body, today))
         except Exception as e:
             logger.error(f"[DailySummary] 群 {group_id} 总结失败: {e}")
 
@@ -230,10 +236,11 @@ manual_cmd = on_command("今日总结", aliases={"日报", "daily"}, priority=5,
 settings_cmd = on_command("报告设置", aliases={"报表设置"}, priority=5, block=True)
 
 
-async def generate_daily_draft(group_id):
+async def generate_daily_draft(group_id, *, started_at=None, window=None, scheduled=False):
     if not is_bot_enabled():
-        return ""
-    today_start, today_end = reports.day_window()
+        return None
+    started_at = started_at or datetime.now()
+    today_start, today_end = window or reports.day_window(started_at.date())
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute(
             """SELECT nickname, message, timestamp FROM daily_messages
@@ -242,11 +249,16 @@ async def generate_daily_draft(group_id):
         ) as cursor:
             messages = await cursor.fetchall()
     if not messages or not is_bot_enabled():
-        return ""
+        return None
     summary = await generate_summary(messages)
-    if summary:
-        reports.save_report_draft(group_id, "daily", summary)
-    return summary or ""
+    if not summary or not is_bot_enabled():
+        return None
+    if scheduled and not (await reports.report_io(reports.report_settings, group_id, "daily"))["subscribed"]:
+        return None
+    if not is_bot_enabled():
+        return None
+    draft = reports.ReportDraft(summary, started_at)
+    return draft if reports.save_report_drafts([group_id], "daily", draft) else None
 
 
 @settings_cmd.handle()
@@ -259,8 +271,8 @@ async def handle_report_settings(bot: Bot, event: GroupMessageEvent, args=Comman
                 raise ValueError("用法：/报告设置 [日报|周报 订阅|仅草稿 true|false]")
             kind = {"日报": "daily", "周报": "weekly"}.get(fields[0], fields[0])
             setting = {"订阅": "subscribed", "仅草稿": "draft_only"}.get(fields[1], fields[1])
-            reports.update_report_setting(ctx, kind, setting, fields[2].lower() == "true")
-        text = reports.show_report_settings(ctx)
+            await reports.report_io(reports.update_report_setting, ctx, kind, setting, fields[2].lower() == "true")
+        text = await reports.report_io(reports.show_report_settings, ctx)
     except (PermissionError, ValueError) as exc:
         text = str(exc)
     await settings_cmd.finish(text)
@@ -282,13 +294,14 @@ async def handle_manual_summary(bot: Bot, event: GroupMessageEvent, args=Command
         await manual_cmd.finish("用法：/日报 [草稿|发布]；发布只发送本群已保存的草稿。")
         return
     try:
-        body = reports.load_report_draft(ctx.group_id, "daily") if action == "发布" else await generate_daily_draft(ctx.group_id)
-        if not body:
+        draft = reports.get_report_draft(ctx.group_id, "daily") if action == "发布" else await generate_daily_draft(ctx.group_id)
+        if not draft:
             text = "没有可发布的日报草稿，或今天暂无记录/生成失败。"
         elif action == "草稿":
             text = "日报草稿已保存，未发布；可用 /日报 发布。"
         else:
-            sent = await reports.send_report(bot, ctx.group_id, "daily", reports.format_report("daily", body), ctx=ctx)
+            body = reports.format_report("daily", draft.body, draft.started_at.date())
+            sent = await reports.send_report(bot, ctx.group_id, "daily", body, ctx=ctx)
             text = "日报已发布到本群。" if sent else "发布已停止，草稿已保留。"
     except Exception:
         logger.exception("[DailySummary] 手动报告失败")

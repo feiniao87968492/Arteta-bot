@@ -32,9 +32,9 @@ Only literal boolean true subscribes a group. Malformed stored draft-only values
 fail closed for publication. Unknown report keys and nonboolean writes are
 rejected. Settings are read for the exact current group without global fallback.
 Both the generic policy tool's direct handler and executor permission layer
-enforce administrator identity. The report settings command uses the same
-`policy_admin_allowed` contract: trusted server admin, NoneBot superuser, or a
-matching current-group event and matching sender with owner/admin role. Report
+enforce administrator identity and normalize hard-mode checks consistently.
+Report writes and manual publication bind the actor and sender to the current
+group event before checking server-admin, configured superuser, or group role. Report
 writes require an actual group scope; ordinary users can show settings and
 generate Agent text drafts but cannot opt in a group or manually publish.
 
@@ -47,7 +47,8 @@ These settings are independent of the global `daily_summary_enabled` and
 
 `report_drafts` is an additive SQLite table in `ARTETA_DB_PATH` (existing default
 `arsenal_data.db`), keyed by group and daily/weekly kind. It retains the latest
-successful full text, including across restarts; failed generation leaves the
+successful full text and its generation start time across restarts. Older
+overlapping runs cannot replace newer drafts. Failed generation leaves the
 previous draft intact. No old messages, profiles, policy values or knowledge
 files are migrated or deleted by this change. Existing seven-day message
 retention remains, with local calendar boundaries instead of fixed 86400-second
@@ -55,10 +56,10 @@ days. Collection is independent of report subscription and power.
 
 Subscribed scheduled groups generate drafts. A draft-only group receives no
 report delivery. Weekly sources/model run once for the eligible group set, and
-each group's copy is saved independently. Daily reads only the selected group's
-messages. Unsubscribed or nonmember groups cause no report generation. Bot
-memberships are unioned, selecting one actual member bot per group; failed
-membership lookups do not discard other bots' groups. No second bot retries a
+all eligible draft updates commit together. Daily selection, message queries,
+formatting, and retention use the captured local date even after midnight.
+Manual publication uses the stored draft date. Failed membership lookups are
+logged, and other bots' memberships remain eligible. No second bot retries a
 partially delivered report.
 
 Manual aliases stay `/今日总结`, `/日报`, `/daily` and `/周报`, `/weekly`,
@@ -73,10 +74,13 @@ target list other than that single current group. Calls without a context always
 use scheduled subscription gates, including calls with an explicit target list.
 
 Agent summary tools save the current group's draft and return its text only;
-they do not send or change the shared knowledge file. Their existing model
-inputs and current-group message query remain bounded. Power is checked before
-provider work and report publication; every image/continuation chunk rechecks
-power and scheduled subscription/draft-only or current manual authorization.
+they do not send or change the shared knowledge file. Weekly article requests
+accept the configured BBC, Sky Sports, and Guardian HTTPS hosts, with the same
+restriction on redirect destinations. Power is checked before provider work
+and after generation, before storing or returning generated content.
+Every image/continuation chunk rechecks power and scheduled subscription or
+current manual authorization. Async publication moves policy reads off the
+event loop. Once a QQ request starts, revocation stops subsequent chunks.
 
 Delivery uses task11's continuation-aware `send_cream_reply` contract, with an
 additional check in the sender itself. Until that shared module is present, the
@@ -87,13 +91,12 @@ send as a second whole report. Once task11 is merged its Cream primary/PIL
 fallback and full continuation are used automatically. This task does not edit
 the renderer or copy its implementation.
 
-Weekly publication requires an atomic knowledge save: write a unique temporary
-file in the same directory, flush/fsync, then `os.replace`. Failure preserves the
-old file, cleans the temporary file where possible, does not invalidate cache or
-claim knowledge success, and keeps saved group drafts for an explicit retry.
-Draft-only generation never changes shared knowledge. Knowledge saving and QQ
-publication cannot be one transaction: a send failure can follow a successful
-knowledge update and is reported without claiming successful delivery. An
+Weekly publication checks authorization immediately before its first transport
+request and saves shared knowledge at that boundary. A run older than the
+current knowledge file is refused. The timestamp check and atomic replacement
+run under the existing SQLite database's write lock. A failed knowledge save
+preserves the prior file and group draft. A send failure can follow a successful
+knowledge save and is reported without claiming successful delivery. An
 interrupted multi-chunk send can leave a partial report; no automatic replay is
 performed.
 
@@ -124,8 +127,9 @@ tests also import the real plugins under initialized NoneBot in a subprocess and
 verify command handlers and both scheduled jobs are registered, without starting
 the bot or making any network call.
 
-Merge coupling: task06 owns the authoritative SQLite policy-store migration and
-already includes the four operational report keys and `policy_requires_admin` /
+Merge coupling: task06 owns the authoritative SQLite policy-store migration,
+the JSON backend's concurrent-update finding, and the bounded policy worker
+pool. It already includes the four operational report keys and `policy_requires_admin` /
 `policy_admin_allowed` contracts. Preserve its broader validations and store;
 this task only adds the baseline's minimal report key/boolean guards and uses
 the public API. Task09 owns broader power/mute enforcement; keep the per-send

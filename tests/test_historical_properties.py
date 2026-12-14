@@ -184,9 +184,9 @@ def test_weekly_publish_targets_and_text_fallback(groups, manual, fallback, body
             sent.append(kwargs)
 
     async def cream(sender, text, can_send):
-        if can_send():
+        if await can_send():
             await sender(MessageSegment.image(b"image"))
-        return can_send()
+        return await can_send()
 
     namespace = selected_functions("plugins/arteta_weekly.py", ["publish_to_groups"], {
         "nonebot": SimpleNamespace(get_bots=lambda: {"bot": Bot()}),
@@ -194,7 +194,8 @@ def test_weekly_publish_targets_and_text_fallback(groups, manual, fallback, body
         "reports": reports, "is_bot_enabled": lambda: True,
     })
     targets = [groups[0]] if manual else None
-    ctx = ToolContext(bot=Bot(), event=None, group_id=str(groups[0]), user_id="admin", is_admin=True) if manual else None
+    event = SimpleNamespace(group_id=groups[0], user_id="admin", sender=SimpleNamespace(user_id="admin"))
+    ctx = ToolContext(bot=Bot(), event=event, group_id=str(groups[0]), user_id="admin", is_admin=True) if manual else None
     delivery = None if fallback else SimpleNamespace(send_cream_reply=cream)
     with patch.dict(sys.modules, {"plugins.arteta_reply_delivery": delivery}), \
             patch.object(reports, "is_bot_enabled", return_value=True), \
@@ -227,9 +228,11 @@ def test_manual_weekly_handler_can_only_publish_to_the_requesting_group(group, a
         raise Finished()
 
     async def report(group_id):
-        return "report"
+        return reports.ReportDraft("report", datetime.now())
 
-    async def publish(body, group_ids=None, ctx=None):
+    async def publish(body, group_ids=None, ctx=None, **kwargs):
+        assert ctx is not None and ctx.event is event and ctx.is_admin
+        assert ctx.group_id == str(group) and ctx.user_id == "admin"
         published.append((body, group_ids))
         return 1
 
@@ -238,9 +241,11 @@ def test_manual_weekly_handler_can_only_publish_to_the_requesting_group(group, a
         "weekly_cmd": SimpleNamespace(send=no_op, finish=finish),
         "generate_weekly_draft": report, "publish_to_groups": publish,
         "CommandArg": lambda: None, "reports": reports, "is_bot_enabled": lambda: True,
-        "save_to_knowledge_base": lambda body: True, "clear_cache": lambda: None,
+        "WeeklyKnowledgePublication": lambda draft: SimpleNamespace(failed=False),
     })
-    event = SimpleNamespace(group_id=group, get_user_id=lambda: "admin" if authorized else "other")
+    user = "admin" if authorized else "other"
+    event = SimpleNamespace(group_id=group, get_user_id=lambda: user, user_id=user,
+                            sender=SimpleNamespace(user_id=user))
     with patch.object(reports, "is_bot_enabled", return_value=True), pytest.raises(Finished):
         asyncio.run(namespace["handle_weekly_manual"](None, event, SimpleNamespace(extract_plain_text=lambda: "")))
     assert published == ([("report", [str(group)])] if authorized else [])
@@ -270,6 +275,9 @@ def test_daily_recorder_keeps_command_and_regular_messages(text, command):
 @given(group=st.integers(1, 100000), body=st.text(alphabet="abc中文 ", min_size=1, max_size=100),
        fallback=st.booleans())
 def test_manual_daily_summary_sends_one_result_without_redundant_text(group, body, fallback):
+    from nonebot.adapters.onebot.v11 import MessageSegment
+    from plugins import arteta_reports as reports
+
     class Finished(Exception):
         pass
 
@@ -287,20 +295,21 @@ def test_manual_daily_summary_sends_one_result_without_redundant_text(group, bod
     async def generate(messages):
         return body
 
-    def render(text):
-        if fallback:
-            raise RuntimeError("render unavailable")
-        return b"image"
+    async def cream(sender, text, can_send):
+        assert await can_send()
+        await sender(MessageSegment.image(b"image"))
+        return True
 
     with tempfile.TemporaryDirectory(prefix="arteta-summary-property-") as directory:
         db_path = str(Path(directory) / "daily.db")
-        namespace = selected_functions("plugins/arteta_daily.py", ["init_db", "handle_manual_summary"], {
+        namespace = selected_functions("plugins/arteta_daily.py", [
+            "init_db", "generate_daily_draft", "handle_manual_summary",
+        ], {
             "sqlite3": sqlite3, "aiosqlite": aiosqlite, "DB_PATH": db_path,
-            "date": date, "datetime": datetime, "ADMIN_QQ": "admin", "Bot": object,
-            "GroupMessageEvent": object, "generate_summary": generate, "Message": str,
-            "manual_cmd": SimpleNamespace(finish=finish),
-            "text_to_tactical_board": render,
-            "MessageSegment": SimpleNamespace(image=lambda data: ("image", data)),
+            "datetime": datetime, "ADMIN_QQ": "admin", "Bot": object,
+            "GroupMessageEvent": object, "generate_summary": generate, "CommandArg": lambda: None,
+            "manual_cmd": SimpleNamespace(finish=finish), "is_bot_enabled": lambda: True,
+            "reports": reports,
         })
         namespace["init_db"]()
         with closing(sqlite3.connect(db_path)) as connection:
@@ -309,13 +318,18 @@ def test_manual_daily_summary_sends_one_result_without_redundant_text(group, bod
                 ("user", str(group), "user", "hello", int(time.time())),
             )
             connection.commit()
-        event = SimpleNamespace(group_id=group, get_user_id=lambda: "admin")
-        with pytest.raises(Finished):
-            asyncio.run(namespace["handle_manual_summary"](SimpleNamespace(call_api=send), event))
-        assert finishes == [None]
+        event = SimpleNamespace(group_id=group, user_id="admin", get_user_id=lambda: "admin",
+                                sender=SimpleNamespace(user_id="admin"))
+        delivery = None if fallback else SimpleNamespace(send_cream_reply=cream)
+        with patch.dict(os.environ, {"ARTETA_DB_PATH": db_path}), \
+                patch.dict(sys.modules, {"plugins.arteta_reply_delivery": delivery}), \
+                patch.object(reports, "is_bot_enabled", return_value=True), pytest.raises(Finished):
+            asyncio.run(namespace["handle_manual_summary"](SimpleNamespace(call_api=send), event,
+                                                            SimpleNamespace(extract_plain_text=lambda: "")))
+        assert finishes == ["日报已发布到本群。"]
         assert len(sent) == 1
         assert sent[0]["group_id"] == group
-        assert isinstance(sent[0]["message"], str) if fallback else sent[0]["message"] == ("image", b"image")
+        assert sent[0]["message"].type == ("text" if fallback else "image")
 
 
 @given(token=st.text(alphabet="abcXYZ012", min_size=1, max_size=30))

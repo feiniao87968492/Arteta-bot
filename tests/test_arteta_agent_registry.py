@@ -5108,7 +5108,7 @@ def test_memory_tool_extracts_deep_green_reply_phrase_style(tmp_path, monkeypatc
     assert styled == "[color=#006400]飞鸟[/color]。现在应该是深绿。"
 
 
-def test_phase3_summary_tool_uses_daily_summary_generator(monkeypatch):
+def test_phase3_summary_tool_uses_daily_summary_generator(monkeypatch, tmp_path):
     from plugins.arteta_agent.tools import summary
 
     calls = []
@@ -5117,7 +5117,8 @@ def test_phase3_summary_tool_uses_daily_summary_generator(monkeypatch):
         calls.append(messages)
         return "daily-summary"
 
-    monkeypatch.setattr(summary, "_get_today_group_messages", lambda group_id, limit: [("A", "hello", 1)])
+    monkeypatch.setenv("ARTETA_DB_PATH", str(tmp_path / "drafts.db"))
+    monkeypatch.setattr(summary, "_get_today_group_messages", lambda group_id, limit, day: [("A", "hello", 1)])
     monkeypatch.setattr(summary, "_get_arteta_daily", lambda: types.SimpleNamespace(generate_summary=fake_generate_summary))
 
     result = asyncio.run(summary.generate_today_group_summary(make_context(group_id="g1"), limit=10))
@@ -5126,7 +5127,7 @@ def test_phase3_summary_tool_uses_daily_summary_generator(monkeypatch):
     assert calls == [[("A", "hello", 1)]]
 
 
-def test_phase3_weekly_report_tool_uses_weekly_generator(monkeypatch):
+def test_phase3_weekly_report_tool_uses_weekly_generator(monkeypatch, tmp_path):
     from plugins.arteta_agent.tools import summary
 
     calls = []
@@ -5135,6 +5136,7 @@ def test_phase3_weekly_report_tool_uses_weekly_generator(monkeypatch):
         calls.append(articles)
         return "weekly-report"
 
+    monkeypatch.setenv("ARTETA_DB_PATH", str(tmp_path / "drafts.db"))
     monkeypatch.setattr(summary, "_get_arteta_weekly", lambda: types.SimpleNamespace(generate_weekly_report=fake_generate_weekly_report))
 
     result = asyncio.run(summary.generate_weekly_report(make_context(), articles=[{"title": "A", "url": "https://example.com/a"}]))
