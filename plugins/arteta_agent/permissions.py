@@ -21,7 +21,7 @@ def check_permission(spec: ToolSpec, ctx: ToolContext, args: dict) -> Tuple[bool
 
             request = str(ctx.raw_message or "").strip()
             requested = detect_memory_preference_args([{"role": "user", "content": request}])
-            if not requested or requested["memory"] != str(args.get("memory") or "").strip():
+            if not requested:
                 return False, "只能保存用户在当前消息中明确要求记住的内容。"
         return True, ""
     if spec.permission == "confirm_write":

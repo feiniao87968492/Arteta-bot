@@ -234,6 +234,7 @@ def _x_post_source_metadata(data: dict, source_url: str, provenance: str, backen
             "published_time": _clean_text(data.get("created_at") or data.get("published_time") or ""),
             "source_name": source_name,
             "backend": _clean_text(backend or provenance),
+            "fetched": provenance in {X_PROVENANCE_CONFIGURED_BRIDGE, X_PROVENANCE_OFFICIAL_EMBED, "third_party_mirror"},
         })
     return {"tool": "fetch_x_post", "sources": sources, "provenance": _clean_text(provenance)}
 

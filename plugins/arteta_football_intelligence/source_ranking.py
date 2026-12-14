@@ -19,7 +19,7 @@ SOURCE_RANK = {
 
 
 def source_level_for_url(url: str, source_config, *, exact_host: bool = False) -> str:
-    domain = urlparse(str(url or "")).netloc.lower()
+    domain = (urlparse(str(url or "")).hostname or "").lower()
     if domain.startswith("www."):
         domain = domain[4:]
     for group in getattr(source_config, "source_groups", {}).values():

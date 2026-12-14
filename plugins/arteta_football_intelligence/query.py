@@ -87,7 +87,7 @@ def query_current_football_knowledge(
         status=status,
         last_synced_at=last_synced_at,
         newest_item_at=candidates[0][0],
-        items=[candidate[2] for candidate in candidates[:max(0, query.max_results)]],
+        items=[candidate[2] for candidate in candidates[:limit]],
         conflicts=["conflicting_status"] if conflict else [],
         requires_web_refresh=status != "fresh",
         reason_codes=[status] if status != "fresh" else [],

@@ -352,10 +352,10 @@ def detect_memory_preference_args(messages) -> dict:
     text = latest_user_content(messages).strip()
     if not text:
         return {}
-    if text.endswith(("?", "？")):
-        return {}
-    request = re.sub(r"^(?:请你|請你|请|請|帮我|幫我|你要)\s*", "", text)
+    request = re.sub(r"^(?:(?:请你|請你|请|請|帮我|幫我|麻烦|麻煩|劳驾|勞駕|能不能|可以|你要)\s*)+", "", text)
     explicit = request.startswith(("记住", "記住"))
+    if not explicit and text.endswith(("?", "？")):
+        return {}
     future_marker = request.startswith(("以后", "以後", "下次"))
     preference_shape = any(marker in text for marker in (
         "我说",
