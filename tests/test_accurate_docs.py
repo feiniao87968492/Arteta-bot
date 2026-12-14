@@ -112,7 +112,7 @@ def test_user_document_links_resolve(relative):
 def test_privileged_rows_do_not_grant_management_to_regular_group_admins():
     rows = command_rows()
     expected = {
-        "下放": "特权账号：@ 当前群成员禁言 10 分钟并扣 10 点信任度，机器人需群管理权限。",
+        "下放": "特权账号：@ 当前群成员禁言 10 分钟；已有本群评分记录时另扣 10 点信任度，机器人需群管理权限。",
         "clear": "特权账号且仅限群聊：清除当前群长期对话记忆；不删除成员档案、誓言、足球新闻。",
         "今日总结": "特权账号，群内：生成当前群当日总结；无消息或模型失败会提示。",
         "周报": "特权账号，群内：生成阿森纳周报，目标为**当前群**；当前会经每个连接的 bot 发送，同群多 bot 时可能重复。尝试更新共享知识库，写入失败仍可能报告成功。",
@@ -195,6 +195,19 @@ def test_disabled_daily_summary_exits_before_services():
 
     power.assert_not_called()
     generate.assert_not_called()
+
+
+def test_enabled_daily_summary_checks_connected_bots():
+    path = ROOT / "plugins/arteta_daily.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    job = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "daily_summary_job")
+    job.decorator_list = []
+    bots = Mock(return_value={})
+    namespace = {"SUMMARY_ENABLED": True, "logger": Mock(), "is_bot_enabled": Mock(return_value=True),
+                 "nonebot": SimpleNamespace(get_bots=bots)}
+    exec(compile(ast.Module(body=[job], type_ignores=[]), str(path), "exec"), namespace)
+    asyncio.run(namespace["daily_summary_job"]())
+    bots.assert_called_once_with()
 
 
 def weekly_function(name, namespace):

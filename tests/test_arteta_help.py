@@ -129,7 +129,7 @@ class BuildHelpTextTests(unittest.TestCase):
             self.assertIn("仅固定特权账号，非任意群管理员", text)
             management = text.split("[blue]*--- 球队管理（仅固定特权账号，非任意群管理员）---*[/blue]\n")[1].split("\n\n")[0]
             self.assertEqual(management.splitlines(), [
-                "下放/禁言/红牌 [@某人]：当前群禁言 10 分钟并扣 10 点信任度，机器人需群管理权限。",
+                "下放/禁言/红牌 [@某人]：当前群禁言 10 分钟；已有本群评分记录时另扣 10 点信任度，机器人需群管理权限。",
                 "clear/清除记忆/清空记忆：清空当前群的长期对话记忆（仅固定特权账号）。",
                 "今日总结/日报/daily：手动生成当前群当日总结。",
                 "周报/weekly/weeklynews：手动目标为当前群；多个 bot 同在该群时可能重复发布，并尝试更新共享知识库（写入失败仍可能提示成功）。",
