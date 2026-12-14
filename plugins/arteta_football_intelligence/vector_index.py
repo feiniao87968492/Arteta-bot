@@ -317,17 +317,14 @@ class FootballNewsChromaStore(object):
         safe_days = max(
             1,
             min(
-                int(days or SEARCH_DEFAULT_DAYS),
+                int(SEARCH_DEFAULT_DAYS if days is None else days),
                 max(FOOTBALL_NEWS_RETENTION_DAYS, self.retention_days, self.structured_retention_days),
             ),
         )
         current = int(now or time.time())
         cutoff = current - safe_days * 86400
         category_keys = set(category_search_keys(category)) if category else None
-        try:
-            available_count = _search_candidate_count(self.collection)
-        except Exception:
-            return "瓒崇悆鏂伴椈妫€绱㈠け璐ャ€?"
+        available_count = _search_candidate_count(self.collection)
         if available_count == 0:
             return "足球新闻库暂无可用内容。"
         where = {"$and": [{"fetched_at": {"$gte": cutoff}}, {"$or": [
@@ -362,13 +359,16 @@ class FootballNewsChromaStore(object):
                 n_results=candidate_limit,
                 where=where,
             )
+        except Exception:
+            return "足球新闻检索失败。"
+        try:
             legacy_results = self.collection.query(
                 query_texts=[query],
                 n_results=legacy_limit,
                 where=legacy_where,
             )
         except Exception:
-            return "足球新闻检索失败。"
+            legacy_results = {}
         candidates = []
         for query_results, legacy_only in ((results, False), (legacy_results, True)):
             distances = query_results.get("distances", [[]])[0]

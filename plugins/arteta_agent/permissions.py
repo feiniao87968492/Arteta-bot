@@ -16,6 +16,13 @@ def check_permission(spec: ToolSpec, ctx: ToolContext, args: dict) -> Tuple[bool
     if spec.permission == "safe_read":
         return True, ""
     if spec.permission == "safe_write":
+        if spec.name == "remember_user_preference":
+            from .routing.contextual_tools import detect_memory_preference_args
+
+            request = str(ctx.raw_message or "").strip()
+            requested = detect_memory_preference_args([{"role": "user", "content": request}])
+            if not requested or requested["memory"] != str(args.get("memory") or "").strip():
+                return False, "只能保存用户在当前消息中明确要求记住的内容。"
         return True, ""
     if spec.permission == "confirm_write":
         return False, "工具 {0} 会改变状态，需要用户确认。".format(spec.name)

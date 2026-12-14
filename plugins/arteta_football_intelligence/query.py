@@ -1,5 +1,6 @@
 import json
 import time
+from heapq import heappush, heappushpop
 from typing import List
 
 from .config import FOOTBALL_NEWS_RETENTION_DAYS, load_settings
@@ -24,77 +25,72 @@ def query_current_football_knowledge(
     if retention_days is None:
         retention_days = load_settings().retention_days
     structured_days = getattr(sqlite_store, "structured_retention_days", retention_days)
-    filters = {"category": query.category} if query.category else {}
-    rows = sqlite_store.list_recent_items(days=max(FOOTBALL_NEWS_RETENTION_DAYS, int(structured_days)), now=current, **filters)
-    rows = [row for row in rows if int(row.get("fetched_at") or 0) >= current - (
-        FOOTBALL_NEWS_RETENTION_DAYS if row.get("source_type") == "legacy_portal" else int(structured_days)) * 86400]
-    candidates = [_row_to_item(row) for row in rows if row.get("index_status") != "cleanup_pending"]
-    candidates = [_item for _item in candidates if _matches_query(_item, query)]
-    if query.window_days > 0:
-        window_cutoff = current - int(query.window_days) * 86400
-        candidates = [
-            item for item in candidates
-            if int(item.last_verified_at or item.fetched_at or item.published_at or 0) >= window_cutoff
-        ]
+    rows = sqlite_store.iter_recent_items(
+        days=max(FOOTBALL_NEWS_RETENTION_DAYS, int(structured_days)),
+        now=current,
+        category=query.category,
+        event_types=query.event_types,
+        verified_since=current - int(query.window_days) * 86400 if query.window_days > 0 else None,
+    )
+    limit = max(1, query.max_results)
+    groups = {"fresh": [], "stale": []}
+    statuses = {"fresh": set(), "stale": set()}
+    insufficient_items = []
+    newest_insufficient = None
+    for position, row in enumerate(rows):
+        days = FOOTBALL_NEWS_RETENTION_DAYS if row.get("source_type") == "legacy_portal" else int(structured_days)
+        if row.get("index_status") == "cleanup_pending" or int(row.get("fetched_at") or 0) < current - days * 86400:
+            continue
+        item = _row_to_item(row)
+        if not _matches_query(item, query):
+            continue
+        verified_at = int(item.last_verified_at or item.fetched_at or item.published_at or 0)
+        if query.min_source_level and compare_source_level(item.source_level, query.min_source_level) < 0:
+            if len(insufficient_items) < query.max_results:
+                insufficient_items.append(item)
+            newest_insufficient = verified_at if newest_insufficient is None else max(newest_insufficient, verified_at)
+            continue
+        max_age = int(query.max_age_seconds or max_age_for_event_type(item.event_type))
+        freshness = "fresh" if verified_at >= current - max_age else "stale"
+        statuses[freshness].add(item.status)
+        bucket = groups[freshness]
+        candidate = (verified_at, -position, item)
+        if len(bucket) < limit:
+            heappush(bucket, candidate)
+        else:
+            heappushpop(bucket, candidate)
+    freshness = "fresh" if groups["fresh"] else "stale"
+    candidates = sorted(groups[freshness], reverse=True)
+    last_synced_at = _latest_sync_time(sqlite_store)
+    if not candidates and newest_insufficient is not None:
+        return FootballKnowledgeResult(
+            status="stale",
+            last_synced_at=last_synced_at,
+            newest_item_at=newest_insufficient,
+            items=insufficient_items,
+            requires_web_refresh=True,
+            reason_codes=["insufficient_source"],
+        )
     if not candidates:
         return FootballKnowledgeResult(
             status="miss",
-            last_synced_at=_latest_sync_time(sqlite_store),
+            last_synced_at=last_synced_at,
             newest_item_at=0,
             items=[],
             requires_web_refresh=True,
             reason_codes=["no_local_match"],
         )
-    if query.min_source_level:
-        qualified = [
-            item for item in candidates
-            if compare_source_level(item.source_level, query.min_source_level) >= 0
-        ]
-        if not qualified:
-            newest = max(int(item.last_verified_at or item.fetched_at or item.published_at or 0) for item in candidates)
-            return FootballKnowledgeResult(
-                status="stale",
-                last_synced_at=_latest_sync_time(sqlite_store),
-                newest_item_at=newest,
-                items=candidates[:query.max_results],
-                requires_web_refresh=True,
-                reason_codes=["insufficient_source"],
-            )
-        candidates = qualified
-    candidates.sort(key=lambda item: int(item.last_verified_at or item.fetched_at or item.published_at or 0), reverse=True)
-    newest = int(candidates[0].last_verified_at or candidates[0].fetched_at or candidates[0].published_at or 0)
-    fresh_candidates = [item for item in candidates if
-                        int(item.last_verified_at or item.fetched_at or item.published_at or 0) >= current -
-                        int(query.max_age_seconds or max_age_for_event_type(item.event_type))]
-    if fresh_candidates:
-        candidates = fresh_candidates
-        newest = int(candidates[0].last_verified_at or candidates[0].fetched_at or candidates[0].published_at or 0)
-    if _has_conflict(candidates):
-        return FootballKnowledgeResult(
-            status="conflict",
-            last_synced_at=_latest_sync_time(sqlite_store),
-            newest_item_at=newest,
-            items=candidates[:query.max_results],
-            conflicts=["conflicting_status"],
-            requires_web_refresh=True,
-            reason_codes=["conflict"],
-        )
-    if not fresh_candidates:
-        return FootballKnowledgeResult(
-            status="stale",
-            last_synced_at=_latest_sync_time(sqlite_store),
-            newest_item_at=newest,
-            items=candidates[:query.max_results],
-            requires_web_refresh=True,
-            reason_codes=["stale"],
-        )
+    observed_statuses = statuses[freshness]
+    conflict = "denied" in observed_statuses and bool({"confirmed", "reported"} & observed_statuses)
+    status = "conflict" if conflict else freshness
     return FootballKnowledgeResult(
-        status="fresh",
-        last_synced_at=_latest_sync_time(sqlite_store),
-        newest_item_at=newest,
-        items=candidates[:query.max_results],
-        requires_web_refresh=False,
-        reason_codes=[],
+        status=status,
+        last_synced_at=last_synced_at,
+        newest_item_at=candidates[0][0],
+        items=[candidate[2] for candidate in candidates[:max(0, query.max_results)]],
+        conflicts=["conflicting_status"] if conflict else [],
+        requires_web_refresh=status != "fresh",
+        reason_codes=[status] if status != "fresh" else [],
     )
 
 
@@ -139,11 +135,6 @@ def _matches_query(item: FootballNewsItem, query: FootballKnowledgeQuery) -> boo
         return True
     haystack = text.lower()
     return any(token in haystack for token in tokens) or bool(query.event_types or query.teams or query.players)
-
-
-def _has_conflict(items: List[FootballNewsItem]) -> bool:
-    statuses = set(item.status for item in items if item.status)
-    return bool("denied" in statuses and ("confirmed" in statuses or "reported" in statuses))
 
 
 def _row_to_item(row: dict) -> FootballNewsItem:

@@ -18,14 +18,14 @@ SOURCE_RANK = {
 }
 
 
-def source_level_for_url(url: str, source_config) -> str:
+def source_level_for_url(url: str, source_config, *, exact_host: bool = False) -> str:
     domain = urlparse(str(url or "")).netloc.lower()
     if domain.startswith("www."):
         domain = domain[4:]
     for group in getattr(source_config, "source_groups", {}).values():
         for candidate in list(getattr(group, "domains", []) or []):
             value = str(candidate or "").lower()
-            if domain == value or domain.endswith("." + value):
+            if domain == value or (not exact_host and domain.endswith("." + value)):
                 return str(getattr(group, "source_level", "") or "unknown")
     return "unknown"
 

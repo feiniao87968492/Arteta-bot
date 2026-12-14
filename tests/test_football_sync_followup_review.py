@@ -30,7 +30,7 @@ def replacement_setup(tmp_path):
     options = dict(sqlite_store=service.sqlite_store, chroma_store=service.chroma_store)
     before = NOW - (service.structured_retention_days + 1) * 86400
     assert asyncio.run(ingest_tool_observation("web_search", observation, context, now=before, **options)).accepted == 1
-    candidate = _candidate_from_source("web_search", observation.metadata["sources"][0], context)
+    candidate = _candidate_from_source("web_search", observation.metadata["sources"][0])
     incoming = candidate_to_item(candidate, load_source_config(""), load_entity_catalog(""), NOW)
     return service, observation, context, options, incoming
 

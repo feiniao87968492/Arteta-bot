@@ -16,7 +16,7 @@ from .normalize import normalize_url
 from .sources.base import RawFootballCandidate
 from .run_lease import SyncRunLease
 from .storage import DuplicateIdentityConflict
-from .source_ranking import compare_source_level
+from .source_ranking import compare_source_level, source_level_for_url
 
 
 LOGGER = logging.getLogger(__name__)
@@ -106,7 +106,7 @@ def should_enqueue_tool_observation(tool_result, query_context: Dict[str, object
         return False
     if query_context.get("is_group") is False:
         return False
-    return any(_source_has_valid_url(source) for source in extract_structured_sources(tool_result))
+    return any(_fetched_source(source) for source in extract_structured_sources(tool_result))
 
 
 def is_football_query_context(query_context: Optional[Dict[str, object]]) -> bool:
@@ -155,7 +155,11 @@ async def ingest_tool_observation(
 
     candidates = []
     for source in sources:
-        candidate = _candidate_from_source(actual_tool_name, source, context)
+        if not _fetched_source(source):
+            result.rejected += 1
+            _add_reason(result, "article_not_fetched")
+            continue
+        candidate = _candidate_from_source(actual_tool_name, source)
         if candidate is None:
             result.rejected += 1
             _add_reason(result, "no_valid_sources")
@@ -165,7 +169,7 @@ async def ingest_tool_observation(
     if not candidates:
         if result.rejected == 0:
             result.rejected = 1
-        _add_reason(result, "no_valid_sources")
+            _add_reason(result, "no_valid_sources")
         return result
 
     current = int(now or time.time())
@@ -176,12 +180,14 @@ async def ingest_tool_observation(
         settings = load_settings()
         entity_catalog = load_entity_catalog(settings.entity_config_path)
 
-    items = [candidate_to_item(candidate, source_config, entity_catalog, fetched_at=current) for candidate in candidates]
-    trusted_items = [item for item in items if compare_source_level(item.source_level, "trusted_reporter") >= 0]
-    result.rejected += len(items) - len(trusted_items)
-    if len(trusted_items) != len(items):
+    trusted_candidates = [
+        candidate for candidate in candidates
+        if compare_source_level(source_level_for_url(candidate.url, source_config, exact_host=True), "trusted_reporter") >= 0
+    ]
+    result.rejected += len(candidates) - len(trusted_candidates)
+    if len(trusted_candidates) != len(candidates):
         _add_reason(result, "source_below_trust_threshold")
-    items = trusted_items
+    items = [candidate_to_item(candidate, source_config, entity_catalog, fetched_at=current) for candidate in trusted_candidates]
     if not items:
         return result
     if (sqlite_store is None) != (chroma_store is None):
@@ -374,14 +380,13 @@ async def drain_write_through_queue() -> None:
     _GLOBAL_QUEUE = None
 
 
-def _candidate_from_source(tool_name: str, source: Dict[str, object], query_context: Dict[str, object]):
+def _candidate_from_source(tool_name: str, source: Dict[str, object]):
     url = normalize_url(str(source.get("url") or ""))
-    if not url:
+    if not url or urlparse(url).scheme != "https":
         return None
-    title = str(source.get("title") or query_context.get("query") or url).strip()
+    title = str(source.get("title") or "").strip()
     snippet = str(source.get("snippet") or source.get("excerpt") or "").strip()
-    combined = " ".join([str(query_context.get("query") or ""), title, snippet, url])
-    if not _looks_like_football_context(combined):
+    if not title or not snippet or not _looks_like_football_context(" ".join([title, snippet, url])):
         return None
     domain = _domain_from_url(url)
     source_name = str(source.get("source_name") or domain or tool_name).strip()
@@ -397,8 +402,8 @@ def _candidate_from_source(tool_name: str, source: Dict[str, object], query_cont
     )
 
 
-def _source_has_valid_url(source: Dict[str, object]) -> bool:
-    return bool(normalize_url(str((source or {}).get("url") or "")))
+def _fetched_source(source: Dict[str, object]) -> bool:
+    return source.get("fetched") is True
 
 
 def _looks_like_football_context(text: str) -> bool:

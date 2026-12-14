@@ -55,6 +55,7 @@ FOOTBALL_SCHEMA_INDEX_NAMES = {
     "idx_football_news_story",
     "idx_football_news_verified",
     "idx_football_news_source_level",
+    "idx_football_chroma_cleanup_created_at",
 }
 
 
@@ -259,6 +260,10 @@ def _ensure_index_status(conn: sqlite3.Connection) -> None:
 
 
 def _create_indexes(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_football_chroma_cleanup_created_at "
+        "ON football_chroma_cleanup(created_at, chroma_id)"
+    )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_football_news_index_repair "
         "ON football_news_items(updated_at, fetched_at, id) "

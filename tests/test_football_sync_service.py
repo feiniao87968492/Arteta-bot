@@ -632,10 +632,11 @@ def test_retry_reconciles_partial_vector_persistence_without_duplicate_add(tmp_p
         def __init__(self):
             super(PartialCollection, self).__init__()
             self.fail_once = True
-            self.add_calls = 0
+            self.add_calls = []
+            self.update_calls = []
 
         def add(self, documents, metadatas, ids):
-            self.add_calls += 1
+            self.add_calls.extend(ids)
             if self.get(ids)["ids"]:
                 if duplicate_behavior == "reject":
                     raise ValueError("duplicate id")
@@ -645,6 +646,10 @@ def test_retry_reconciles_partial_vector_persistence_without_duplicate_add(tmp_p
                 self.fail_once = False
                 raise RuntimeError("write persisted before response failure")
 
+        def update(self, ids, documents, metadatas):
+            self.update_calls.extend(ids)
+            super(PartialCollection, self).update(ids, documents, metadatas)
+
     collection = PartialCollection()
     chroma = module.FootballNewsChromaStore(collection=collection)
     service = make_service(module, tmp_path, chroma)
@@ -653,9 +658,9 @@ def test_retry_reconciles_partial_vector_persistence_without_duplicate_add(tmp_p
     assert collection.added
     row = service.sqlite_store.list_recent_items(90, now=NOW)[0]
     assert row["index_status"] == "failed"
-    calls = collection.add_calls
     assert asyncio.run(service.maintain_index("retry")) == {"attempted": 1, "repaired": 1, "failed": 0}
-    assert collection.add_calls == calls + 1
+    assert collection.add_calls.count(row["chroma_id"]) == 1
+    assert collection.update_calls == [row["chroma_id"]]
     assert service.sqlite_store.list_recent_items(90, now=NOW)[0]["index_status"] == "ready"
     assert chroma.contains_item(row["chroma_id"])
     expected = dict(collection.added[0], metadata=dict(collection.added[0]["metadata"]))

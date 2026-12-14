@@ -176,6 +176,21 @@ def test_football_search_logs_only_sanitized_exception_category(monkeypatch, cap
     assert "D:/private/db/path" not in caplog.text
 
 
+def test_primary_vector_matches_survive_oversized_compatibility_query():
+    from plugins.arteta_football_intelligence.vector_index import FootballNewsChromaStore
+
+    collection = FakeFootballNewsCollection()
+    collection.count = lambda: (_ for _ in ()).throw(RuntimeError("count failed"))
+    collection.add(
+        documents=["Title: Arsenal injury report"],
+        metadatas=[{"source_type": "official_site", "fetched_at": NOW}],
+        ids=["arsenal-news"],
+    )
+    store = FootballNewsChromaStore("unused", collection=collection)
+
+    assert "Arsenal injury report" in store.search("Arsenal", now=NOW, n_results=1)
+
+
 def test_global_candidate_cap_rotates_topics_across_service_restarts(tmp_path):
     from plugins.arteta_football_intelligence.sources.base import FootballSourceRequest
 

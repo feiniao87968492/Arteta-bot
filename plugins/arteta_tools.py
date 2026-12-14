@@ -465,8 +465,8 @@ def _search_football_news_sync(query: str, category=None, days: int = 14) -> str
         from plugins.arteta_football_intelligence.query import query_current_football_knowledge
         from plugins.arteta_football_intelligence.evidence import wrap_evidence
         try:
-            safe_days = int(days)
-        except (TypeError, ValueError):
+            safe_days = max(1, int(days))
+        except (TypeError, ValueError, OverflowError):
             safe_days = 14
         category_value = str(category).strip() if category else None
         sqlite_store = FootballNewsSQLiteStore(DB_PATH)
@@ -477,7 +477,7 @@ def _search_football_news_sync(query: str, category=None, days: int = 14) -> str
                 query=str(query or ""),
                 category=category_value or "",
                 max_results=8,
-                window_days=max(1, safe_days),
+                window_days=safe_days,
             ),
         )
         if result.items:

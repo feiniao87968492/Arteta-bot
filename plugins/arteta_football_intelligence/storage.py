@@ -6,7 +6,7 @@ import re
 import sqlite3
 import time
 from contextlib import closing
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 
 from .models import FootballSyncRun
 from .schema import INDEX_STATUSES, ensure_football_intelligence_schema
@@ -475,6 +475,16 @@ class FootballNewsSQLiteStore(object):
         now: Optional[int] = None,
         category: Optional[str] = None,
     ) -> List[Dict[str, object]]:
+        return list(self.iter_recent_items(days, now, category))
+
+    def iter_recent_items(
+        self,
+        days: int,
+        now: Optional[int] = None,
+        category: Optional[str] = None,
+        event_types: Optional[List[str]] = None,
+        verified_since: Optional[int] = None,
+    ) -> Iterator[Dict[str, object]]:
         current = int(now or time.time())
         cutoff = current - int(days) * 86400
         sql = """
@@ -490,14 +500,18 @@ class FootballNewsSQLiteStore(object):
             sql += placeholders + ") OR lower(replace(replace(trim(competition), ' ', '_'), '-', '_')) IN ("
             sql += placeholders + "))"
             params.extend([str(category)] + list(category_keys) + list(category_keys))
+        if event_types:
+            placeholders = ",".join("?" for event_type in event_types)
+            sql += " AND COALESCE(NULLIF(event_type, ''), 'other') IN (" + placeholders + ")"
+            params.extend(event_types)
+        if verified_since is not None:
+            sql += " AND COALESCE(NULLIF(last_verified_at, 0), NULLIF(fetched_at, 0), published_at) >= ?"
+            params.append(verified_since)
         sql += " ORDER BY fetched_at DESC, id DESC"
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        try:
-            rows = conn.execute(sql, params).fetchall()
-            return [dict(row) for row in rows]
-        finally:
-            conn.close()
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            for row in conn.execute(sql, params):
+                yield dict(row)
 
     def restore_retained_cleanup_items(self, days: int, now: int, structured_days: int) -> int:
         with closing(sqlite3.connect(self.db_path)) as conn, conn:

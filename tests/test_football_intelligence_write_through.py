@@ -56,6 +56,7 @@ def source_result(url="https://www.arsenal.com/news/saka-update"):
                 "published_time": "2026-05-23T12:30:00Z",
                 "source_name": "Arsenal",
                 "backend": "grok",
+                "fetched": True,
             }],
         },
     )
@@ -173,15 +174,22 @@ def test_write_through_ingests_structured_football_web_source(tmp_path):
     assert chroma_store.items[0].title == "Arsenal confirm Saka injury update"
 
 
-def test_write_through_rejects_untrusted_public_source_before_shared_persistence(tmp_path):
+@pytest.mark.parametrize(("url", "fetched", "reason"), [
+    ("https://attacker.example/news/injected", True, "source_below_trust_threshold"),
+    ("https://unlisted.arsenal.com/news/injected", True, "source_below_trust_threshold"),
+    ("https://www.arsenal.com/news/injected", False, "article_not_fetched"),
+])
+def test_write_through_rejects_untrusted_public_source_before_shared_persistence(tmp_path, url, fetched, reason):
     from plugins.arteta_football_intelligence.write_through import ingest_tool_observation
 
     sqlite_store = FootballNewsSQLiteStore(str(Path(tmp_path) / "news.db"))
     sqlite_store.initialize()
     chroma_store = RecordingChromaStore()
+    observation = source_result(url=url)
+    observation.metadata["sources"][0]["fetched"] = fetched
     result = asyncio.run(ingest_tool_observation(
         "web_search",
-        source_result(url="https://attacker.example/news/injected"),
+        observation,
         {"is_football": True, "query": "Saka injury", "is_group": True},
         sqlite_store=sqlite_store,
         chroma_store=chroma_store,
@@ -190,7 +198,7 @@ def test_write_through_rejects_untrusted_public_source_before_shared_persistence
 
     assert result.accepted == 0
     assert result.rejected == 1
-    assert result.reason_codes == ["source_below_trust_threshold"]
+    assert reason in result.reason_codes
     assert sqlite_store.list_recent_items(days=120, now=1780000100) == []
     assert chroma_store.items == []
 
@@ -325,7 +333,7 @@ def test_write_through_rejects_url_hash_conflict_with_explicit_reason_and_preser
     observation = source_result()
     source_config, entities = load_source_config(""), load_entity_catalog("")
     context = {"is_football": True, "query": "Saka injury", "is_group": True}
-    candidate = _candidate_from_source("web_search", observation.metadata["sources"][0], context)
+    candidate = _candidate_from_source("web_search", observation.metadata["sources"][0])
     item = candidate_to_item(candidate, source_config, entities, fetched_at=1780000000)
     hash_owner = replace(item, canonical_url="https://www.arsenal.com/news/legacy-url")
     url_owner = replace(item, title="Another stored fact", content_hash="different-hash")

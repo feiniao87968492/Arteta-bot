@@ -300,7 +300,7 @@ def test_write_through_waits_for_actual_cleanup_interleaving_then_stores_fresh_o
     store, chroma = service.sqlite_store, service.chroma_store
     observation = source_result()
     context = {"is_football": True, "is_group": True, "query": "Saka injury"}
-    candidate = _candidate_from_source("web_search", observation.metadata["sources"][0], context)
+    candidate = _candidate_from_source("web_search", observation.metadata["sources"][0])
     old = candidate_to_item(candidate, load_source_config(""), load_entity_catalog(""), NOW - (service.structured_retention_days + 1) * 86400)
     old_id = chroma.add_item(old)
     assert store.insert_item(old, old_id)
