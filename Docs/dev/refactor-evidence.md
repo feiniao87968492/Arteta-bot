@@ -57,21 +57,22 @@ cloc Windows 二进制使用 AlDanial/cloc 的 v2.06 release 中的
 下表覆盖基线可达历史中 35 个以 `fix` 开头的提交，按当前有效契约归并；
 它不是“历史上未记录的所有故障已经穷尽”的声明。源文件结构和依赖类缺陷使用
 静态全称检查；输入、状态和并发类缺陷使用生成测试或状态机。
-“撤回先于最终消息”的中间实现已被后续提交替代，当前契约是最终消息不被撤回阻塞。
+“撤回先于最终消息”的中间实现已被后续提交替代；当前 QQ 主回复不发送进度消息，
+延迟回复仍须保留外层球员等级，最终消息不被进度发送或撤回阻塞。
 
 | Commit | 当前有效修复契约 | 属性或结构检查 |
 |---|---|---|
 | f6da0d7 | 过期登录凭据可以恢复配置页 | `test_dashboard_login_and_config_recovery_with_generated_tokens` |
-| c3f309e | 撤回失败不阻塞最终回复 | `test_delayed_reply_preserves_level_and_precedes_progress_recall` |
+| c3f309e | 最终回复不依赖进度消息或撤回 | `test_delayed_reply_preserves_level_without_progress_messages` |
 | fa4aad8 | 进度消息可清理；顺序服从后续修复 | `test_progress_recall_retries_failures_without_recalling_successes_twice` |
 | 8c72c06 | 成功撤回不重复，失败可重试 | `test_progress_recall_retries_failures_without_recalling_successes_twice` |
 | 137aed2 | 当前事实选择可用联网工具 | `test_current_football_fact_always_has_available_verification` |
 | d6f752a | Bing 重定向恢复目标且不引入私网结果 | `test_bing_redirect_roundtrip_preserves_public_result`, `test_bing_redirect_cannot_introduce_private_result` |
 | ebd8086 | 转会意向需要当前事实核验 | `test_current_football_fact_always_has_available_verification` |
 | 0e78452 | 富样式回复使用图片传输 | `test_rich_style_reply_requires_image_transport` |
-| 2898f9a | 普通 QQ 回复默认输出一张图片 | `test_default_qq_reply_sends_exactly_one_image` |
-| d26002f | 样式标签不作为短纯文本直接传输 | `test_rich_style_reply_requires_image_transport`, `test_default_qq_reply_sends_exactly_one_image` |
-| af7f59d | 后台回复保留外层球员等级 | `test_delayed_reply_preserves_level_and_precedes_progress_recall` |
+| 2898f9a | 普通 QQ 回复默认输出一张 Cream 图片 | `test_default_qq_reply_always_uses_cream_and_sends_exactly_one_image` |
+| d26002f | 样式标签不作为短纯文本直接传输 | `test_rich_style_reply_requires_image_transport`, `test_default_qq_reply_always_uses_cream_and_sends_exactly_one_image` |
+| af7f59d | 后台回复保留外层球员等级 | `test_delayed_reply_preserves_level_without_progress_messages` |
 | b75c213 | 人设知识作为可选素材 | `test_knowledge_personality_material_remains_optional` |
 | d567fff | 普通回复不自动附加 trace 标记 | `test_normal_composition_does_not_add_trace_to_body` |
 | c7c9f10 | 中性对话不强制表情 | `test_neutral_chat_never_forces_mood_emoji` |
