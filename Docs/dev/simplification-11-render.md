@@ -8,6 +8,16 @@ guide is intentionally limited to implementation and verification.
 
 `plugins/arteta_render.py` owns the canonical Cream renderer:
 
+Dashboard reply previews call the same renderer. See the
+[Playwright setup](../ops/server-setup.md#playwright-chromium-安装) to enable
+the HTML path on a fresh installation.
+
+Daily summaries and Dashboard member counts recognize recorded assistant
+IDs and the historical `arteta_bot` sentinel. If an earlier deployment used
+another assistant account before recording IDs, recover its verified account
+ID from deployment records and add it to `daily_assistant_ids`. A nickname
+alone cannot establish that a historical message came from the assistant.
+
 1. Markdown and supported inline/block HTML are rendered through the Cream
    template and the shared Playwright browser.
 2. If primary rendering is unavailable or fails, the Cream PIL renderer is used.

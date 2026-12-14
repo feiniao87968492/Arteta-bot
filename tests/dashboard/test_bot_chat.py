@@ -37,11 +37,12 @@ async def test_dashboard_retains_complete_reply_when_preview_is_bounded(monkeypa
     monkeypatch.setattr(bot_chat_service, "memory_store", Memory())
     monkeypatch.setattr(bot_chat_service, "run_tool_loop", model)
     monkeypatch.setattr(bot_chat_service, "call_algo_llm", model)
-    monkeypatch.setattr(bot_chat_service, "needs_html_render", lambda text: False)
-    if preview_fails:
-        monkeypatch.setattr(bot_chat_service, "render_reply_bubble_fallback", lambda text: (_ for _ in ()).throw(ValueError("preview over byte budget")))
-    else:
-        monkeypatch.setattr(bot_chat_service, "render_reply_bubble_fallback", lambda text: (b"bounded-preview", text))
+    async def render_preview(text):
+        if preview_fails:
+            raise ValueError("preview over byte budget")
+        return b"bounded-preview", text
+
+    monkeypatch.setattr(bot_chat_service, "render_cream_reply", render_preview)
     result = await bot_chat_service.BotChatService().reply(
         "/算法 question" if algorithm else "hello", "dashboard", "dashboard-user", "测试球员",
     )
@@ -348,10 +349,7 @@ async def test_bot_chat_service_strips_legacy_favor_marker_without_random_delta(
         def add_memory(self, group_id, user_id, user_msg, assistant_reply, nickname="", aliases=None):
             self.saved = (group_id, user_id, user_msg, assistant_reply, nickname)
 
-    def fake_needs_html_render(text):
-        return False
-
-    def fake_text_to_reply_bubble(text):
+    async def fake_render_cream_reply(text):
         assert "信任过程是每天训练出来的。" in text
         assert "【好感度+】" not in text
         assert "信任度无变化" not in text
@@ -359,8 +357,7 @@ async def test_bot_chat_service_strips_legacy_favor_marker_without_random_delta(
         return b"normal-chat-png", None
 
     monkeypatch.setattr("dashboard.api.services.bot_chat_service.run_tool_loop", fake_tool_loop)
-    monkeypatch.setattr("dashboard.api.services.bot_chat_service.needs_html_render", fake_needs_html_render)
-    monkeypatch.setattr("dashboard.api.services.bot_chat_service.render_reply_bubble_fallback", fake_text_to_reply_bubble)
+    monkeypatch.setattr("dashboard.api.services.bot_chat_service.render_cream_reply", fake_render_cream_reply)
     monkeypatch.setattr("dashboard.api.services.bot_chat_service.memory_store", FakeMemoryStore())
 
     from dashboard.api.services.bot_chat_service import BotChatService
@@ -386,13 +383,9 @@ async def test_bot_chat_service_routes_algo_command_to_rendered_image(monkeypatc
         assert "写一个二分查找" in user_text
         return "用二分，把区间每次砍半。\n```python\ndef search():\n    return 1\n```"
 
-    def fake_needs_html_render(text):
+    async def fake_render_cream_reply(text):
         assert "```python" in text
-        return True
-
-    async def fake_html_to_image(text):
-        assert "```python" in text
-        return b"algo-png"
+        return b"algo-png", None
 
     class FakeMemoryStore:
         def initialize(self):
@@ -405,8 +398,7 @@ async def test_bot_chat_service_routes_algo_command_to_rendered_image(monkeypatc
             raise AssertionError("algorithm command should not write normal chat memory")
 
     monkeypatch.setattr("dashboard.api.services.bot_chat_service.call_algo_llm", fake_algo_llm)
-    monkeypatch.setattr("dashboard.api.services.bot_chat_service.needs_html_render", fake_needs_html_render)
-    monkeypatch.setattr("dashboard.api.services.bot_chat_service.html_to_image", fake_html_to_image)
+    monkeypatch.setattr("dashboard.api.services.bot_chat_service.render_cream_reply", fake_render_cream_reply)
     monkeypatch.setattr("dashboard.api.services.bot_chat_service.memory_store", FakeMemoryStore())
 
     from dashboard.api.services.bot_chat_service import BotChatService
@@ -441,15 +433,11 @@ async def test_bot_chat_service_describes_uploaded_images(monkeypatch, tmp_path)
         def add_memory(self, group_id, user_id, user_msg, assistant_reply, nickname="", aliases=None):
             captured_messages["memory_user_msg"] = user_msg
 
-    def fake_needs_html_render(text):
-        return False
-
-    def fake_text_to_reply_bubble(text):
+    async def fake_render_cream_reply(text):
         return b"img-chat-png", None
 
     monkeypatch.setattr("dashboard.api.services.bot_chat_service.run_tool_loop", fake_tool_loop)
-    monkeypatch.setattr("dashboard.api.services.bot_chat_service.needs_html_render", fake_needs_html_render)
-    monkeypatch.setattr("dashboard.api.services.bot_chat_service.render_reply_bubble_fallback", fake_text_to_reply_bubble)
+    monkeypatch.setattr("dashboard.api.services.bot_chat_service.render_cream_reply", fake_render_cream_reply)
     monkeypatch.setattr("dashboard.api.services.bot_chat_service.memory_store", FakeMemoryStore())
     monkeypatch.setattr("dashboard.api.services.bot_chat_service._analyze_image_base64", fake_describe)
 

@@ -21,7 +21,7 @@ from plugins.arteta_agent.response.favorability import (
 )
 from plugins.arteta_agent.prompts import ARTETA_DEFAULT_PROMPT
 from plugins.arteta_memory import memory_store
-from plugins.arteta_render import html_to_image, needs_html_render, render_reply_bubble_fallback
+from plugins.arteta_render import render_cream_reply
 from plugins.arteta_tools import register_config, run_tool_loop
 from plugins.arteta_vision import VisionConfig, analyze_image_base64
 from plugins.arteta_model_gateway import get_model_gateway
@@ -304,20 +304,8 @@ class BotChatService:
         return "data:image/png;base64," + base64.b64encode(img_bytes).decode("ascii")
 
     async def _render_reply_image(self, answer: str) -> Tuple[Optional[str], Optional[str]]:
-        continuation = None
         try:
-            if needs_html_render(answer):
-                html_answer = answer.replace("[red]", '<span class="arsenal-red">')
-                html_answer = html_answer.replace("[/red]", "</span>")
-                html_answer = html_answer.replace("[blue]", '<span class="arsenal-blue">')
-                html_answer = html_answer.replace("[/blue]", "</span>")
-                try:
-                    img_bytes = await html_to_image(html_answer)
-                except Exception as exc:
-                    logger.warning("Dashboard HTML preview failed; using PIL fallback: %s", type(exc).__name__)
-                    img_bytes, continuation = render_reply_bubble_fallback(answer)
-            else:
-                img_bytes, continuation = render_reply_bubble_fallback(answer)
+            img_bytes, continuation = await render_cream_reply(answer)
             return self._image_data_url(img_bytes), continuation
         except Exception as exc:
             logger.warning("Dashboard reply preview unavailable; retaining text reply: %s", type(exc).__name__)
