@@ -74,6 +74,7 @@ def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_
         "prompt": "hello", "user_message": "hello", "messages": [],
         "event": None, "bot": SimpleNamespace(send=unexpected_send),
         "tool_context": SimpleNamespace(extra={}), "ADMIN_QQ": "admin",
+        "initial_policy_snapshot": None,
         "agent_visual_trace_enabled": lambda group: False,
         "agent_progress_enabled": lambda group: progress_enabled,
         "USE_AGENT_REGISTRY": True, "AGENT_PROGRESS_RECALL_ENABLED": True,
@@ -86,7 +87,7 @@ def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_
         "evaluate_favorability": evaluate_favorability, "apply_favor_change": apply_favor,
         "should_update_profile": dont_update, "get_known_aliases": aliases,
         "memory_store": SimpleNamespace(add_memory=lambda *args, **kwargs: None),
-        "format_favorability_notice": notice, "apply_text_preferences": lambda text, group: text,
+        "format_favorability_notice": notice, "apply_text_preferences": lambda text, group, **kwargs: text,
         "extract_agent_image_artifacts": lambda text: [], "send_agent_answer_message": send_answer,
         "save_bot_reply_to_daily_messages": no_op, "send_pending_mood_emojis": no_op,
     }

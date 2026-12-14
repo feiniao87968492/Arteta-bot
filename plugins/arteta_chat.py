@@ -19,6 +19,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 import asyncio
 import json
+from functools import partial
 from typing import Dict, Optional, Tuple
 from loguru import logger
 from dashboard.api.services.prompt_service import get_prompt
@@ -56,6 +57,7 @@ from plugins.arteta_vision import (
     detect_image_format as _detect_image_format,
 )
 from plugins.arteta_agent.context import ToolContext
+from plugins.arteta_agent.policy import store as policy_store
 from plugins.arteta_agent.activation import decide_activation_with_agent, is_activation_candidate
 from plugins.arteta_agent.planner import run_agent_loop
 from plugins.arteta_agent.prompts import ARTETA_DEFAULT_PROMPT
@@ -78,8 +80,9 @@ from plugins.arteta_agent.prompts import AGENT_TOOL_PRINCIPLES
 from plugins.arteta_agent.trace import format_trace_block, new_trace, set_fallback
 from plugins.arteta_agent.tools import register_all_tools
 from plugins.arteta_agent.tools.qq_actions import send_pending_mood_emojis
-from plugins.arteta_agent.ui_preferences import apply_text_preferences
-from plugins.arteta_agent.behavior_policy import format_group_policies
+from plugins.arteta_agent.ui_preferences import apply_text_preferences, snapshot_text_preferences
+from plugins.arteta_agent.behavior_policy import format_group_policies, snapshot_policy_state, policy_read_snapshot
+from plugins.arteta_agent.policy.io import read_policy
 try:
     from duckduckgo_search import DDGS
     HAS_WEB_SEARCH = True
@@ -1955,9 +1958,16 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
         f"如果他说话风格粗鲁，你可以严厉一些；如果他礼貌认真，你也可以更温和。"
         f"表现出你记得和这名球员之间的过往互动。"
     )
+    try:
+        initial_policy_snapshot = await read_policy(partial(snapshot_policy_state, group_id))
+    except (policy_store.sqlite3.Error, OSError, asyncio.TimeoutError, ValueError) as error:
+        logger.warning("Policy snapshot unavailable ({}); chat stopped before execution", type(error).__name__)
+        await bot.send(event, Message("行为策略暂时不可用，请稍后重试。此次未执行工具或生成回复。"))
+        return
     if USE_AGENT_REGISTRY:
         runtime_context += "\n\n" + AGENT_TOOL_PRINCIPLES
-        runtime_context += "\n\n【当前群行为策略】：\n" + format_group_policies(group_id)
+        with policy_read_snapshot(initial_policy_snapshot):
+            runtime_context += "\n\n【当前群行为策略】：\n" + format_group_policies(group_id)
 
     # 构建用户消息
     user_message = prompt
@@ -2040,12 +2050,17 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
             "image_urls": img_urls,
             "document_urls": document_urls,
             "detected_urls": detected_urls,
+            "policy_request_snapshot": initial_policy_snapshot,
+            "render_policy_snapshot": snapshot_text_preferences(group_id, initial_policy_snapshot),
         },
     )
 
     # 立即发送提示消息（不阻塞心跳）
     async def delayed_response():
         nonlocal lvl, fav
+        from plugins.arteta_agent.service import PolicyTurnCompletion, complete_policy_turn
+
+        policy_turn = PolicyTurnCompletion(str(group_id), str(user_id), snapshot=initial_policy_snapshot, deferred=True)
         print(f"[delayed_response] 后台任务开始 group={group_id} user={user_id}")
         trace = None
         show_trace = agent_visual_trace_enabled(group_id)
@@ -2073,6 +2088,8 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                         temperature=DEEPSEEK_TEMPERATURE,
                         request_timeout=AGENT_RESPONSE_TIMEOUT,
                         model_call_timeout=AGENT_MODEL_CALL_TIMEOUT,
+                        policy_snapshot=initial_policy_snapshot,
+                        policy_turn=policy_turn,
                     ),
                     timeout=AGENT_RESPONSE_TIMEOUT,
                 )
@@ -2082,7 +2099,8 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
             if trace is None:
                 trace = new_trace("legacy_run_tool_loop") if show_trace else None
                 set_fallback(trace, "legacy_run_tool_loop")
-            return await asyncio.wait_for(run_tool_loop(active_messages), timeout=AGENT_RESPONSE_TIMEOUT)
+            return await asyncio.wait_for(run_tool_loop(active_messages, ctx=tool_context,
+                policy_snapshot=initial_policy_snapshot, policy_turn=policy_turn), timeout=AGENT_RESPONSE_TIMEOUT)
 
         try:
             answer = await call_answer_model(messages)
@@ -2098,6 +2116,8 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                     ),
                 })
                 answer = await call_answer_model(retry_messages)
+            if policy_turn.snapshot is not None:
+                await complete_policy_turn(tool_context, policy_turn.snapshot, policy_turn)
         except asyncio.TimeoutError:
             print(f"[delayed_response] timeout group={group_id} user={user_id}")
             await bot.send(event, Message("连接中断：LLM 通道响应超时，请稍后再试。"))
@@ -2155,7 +2175,7 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                 if favor_notice:
                     answer += "\n\n" + favor_notice
 
-                answer = apply_text_preferences(answer, group_id)
+                answer = apply_text_preferences(answer, group_id, snapshot=tool_context.extra.get("render_policy_snapshot"))
                 agent_image_artifacts = extract_agent_image_artifacts(answer)
                 if agent_image_artifacts:
                     answer = strip_agent_image_artifact_markers(answer)
@@ -2163,9 +2183,10 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
 
                 trace_block = ""
                 if show_trace:
-                    trace_block = format_trace_block(trace)
-                    if trace_block:
-                        answer = append_agent_visual_trace(answer, trace)
+                    with policy_read_snapshot(tool_context.extra.get("policy_request_snapshot", initial_policy_snapshot)):
+                        trace_block = format_trace_block(trace)
+                        if trace_block:
+                            answer = append_agent_visual_trace(answer, trace)
 
                 transport_decision = await send_agent_answer_message(
                     bot,

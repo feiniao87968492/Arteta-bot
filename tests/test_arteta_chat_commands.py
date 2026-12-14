@@ -4,6 +4,7 @@ import os
 import sys
 import types
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 
 
@@ -208,11 +209,14 @@ def install_chat_import_stubs(memory_module, config_values=None):
     remember("plugins.arteta_agent.tools.qq_actions", qq_actions_mod)
 
     ui_preferences_mod = types.ModuleType("plugins.arteta_agent.ui_preferences")
-    ui_preferences_mod.apply_text_preferences = lambda text, group_id: text
+    ui_preferences_mod.apply_text_preferences = lambda text, group_id, snapshot=None: text
+    ui_preferences_mod.snapshot_text_preferences = lambda group_id, policy_snapshot=None: {"group_id": str(group_id), "rules": [], "body": {}}
     remember("plugins.arteta_agent.ui_preferences", ui_preferences_mod)
 
     behavior_policy_mod = types.ModuleType("plugins.arteta_agent.behavior_policy")
     behavior_policy_mod.format_group_policies = lambda group_id: ""
+    behavior_policy_mod.snapshot_policy_state = lambda group_id: {"group_id": str(group_id), "items": {}, "phrase_styles": [], "expiring": {"policies": [], "phrases": []}}
+    behavior_policy_mod.policy_read_snapshot = lambda snapshot: nullcontext()
     remember("plugins.arteta_agent.behavior_policy", behavior_policy_mod)
 
     return previous

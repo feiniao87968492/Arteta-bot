@@ -209,7 +209,7 @@ def test_legacy_style_repair_at_last_round_does_not_echo_internal_instruction(mo
 
     calls = []
 
-    async def model(messages):
+    async def model(messages, temperature=None):
         calls.append(True)
         content = "" if len(calls) < 5 else "证据不足" if len(calls) == 5 else "我看好这种踢法。"
         return [{"role": "assistant", "content": content}]
