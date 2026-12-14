@@ -2730,16 +2730,15 @@ def test_agent_loop_prefers_link_analysis_for_plain_link_intent_when_document_to
 
 def test_agent_loop_preserves_link_snapshot_artifact_after_model_summary(monkeypatch):
     from plugins.arteta_agent import planner
+    from plugins.arteta_agent.result import TOOL_STATUS_OK, ToolResult
     from plugins.arteta_agent.trace import new_trace
 
     clear_registry()
     trace = new_trace("agent_registry")
 
     async def link_handler(ctx: ToolContext, url: str = "", max_links: int = 3):
-        return (
-            "link analyzed: https://example.com/a\n"
-            "[LinkSnapshotImage: artifacts/agent_tools/link_snapshots/snapshot.png]"
-        )
+        marker = "[LinkSnapshotImage: artifacts/agent_tools/link_snapshots/snapshot.png]"
+        return ToolResult("analyze_links", "safe_read", TOOL_STATUS_OK, "link analyzed", artifacts=[marker])
 
     register_tool(ToolSpec(
         name="analyze_links",
@@ -5034,6 +5033,7 @@ def test_explicit_memory_tool_writes_current_group_user_memory(monkeypatch):
     class FakeMemoryStore(object):
         def add_memory(self, group_id, user_id, user_msg, assistant_reply, nickname="", aliases=None):
             calls.append((group_id, user_id, user_msg, assistant_reply, nickname, aliases))
+            return True
 
     monkeypatch.setattr(memory_actions, "_get_arteta_memory", lambda: types.SimpleNamespace(memory_store=FakeMemoryStore()))
 
@@ -5064,6 +5064,7 @@ def test_memory_tool_extracts_reply_phrase_style_preference(tmp_path, monkeypatc
     class FakeMemoryStore(object):
         def add_memory(self, group_id, user_id, user_msg, assistant_reply, nickname="", aliases=None):
             calls.append((group_id, user_id, user_msg, assistant_reply, nickname, aliases))
+            return True
 
     monkeypatch.setattr(memory_actions, "_get_arteta_memory", lambda: types.SimpleNamespace(memory_store=FakeMemoryStore()))
 
@@ -5088,7 +5089,7 @@ def test_memory_tool_extracts_deep_green_reply_phrase_style(tmp_path, monkeypatc
 
     class FakeMemoryStore(object):
         def add_memory(self, group_id, user_id, user_msg, assistant_reply, nickname="", aliases=None):
-            pass
+            return True
 
     monkeypatch.setattr(memory_actions, "_get_arteta_memory", lambda: types.SimpleNamespace(memory_store=FakeMemoryStore()))
 

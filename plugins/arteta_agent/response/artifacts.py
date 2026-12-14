@@ -21,7 +21,6 @@ LEGACY_ARTIFACT_TOOL_NAMES = {
     "render_markdown_to_image",
     "render_text_to_tactical_board",
     "generate_image",
-    "analyze_links",
 }
 
 

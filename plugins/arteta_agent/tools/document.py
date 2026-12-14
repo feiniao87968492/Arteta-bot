@@ -5,14 +5,14 @@ import tempfile
 import zipfile
 from io import BytesIO
 from typing import Optional
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse
 from xml.etree import ElementTree
 
 from ..context import ToolContext
-from ..providers.http_client import get_shared_async_client
 from ..registry import ToolSpec, ensure_tool
 from ..response.artifacts import AGENT_ARTIFACT_DIR, publish_artifact
 from . import web_access
+from .web.fetch import _public_download_client, fetch_public_download
 
 
 MAX_DOCUMENT_BYTES = 3_000_000
@@ -22,8 +22,7 @@ DOCUMENT_DIR = str(AGENT_ARTIFACT_DIR / "documents")
 DOCUMENT_FALLBACK_DIR = os.path.join(tempfile.gettempdir(), "arteta_agent_tools", "documents")
 
 
-def _http_client():
-    return get_shared_async_client()
+_http_client = _public_download_client
 
 
 def _clean_text(text: str) -> str:
@@ -71,26 +70,8 @@ def _document_type_from_content(content: bytes) -> str:
 
 
 async def _fetch_binary(url: str, timeout_seconds: float = 20.0, max_bytes: int = MAX_DOCUMENT_BYTES) -> dict:
-    url = web_access._ensure_safe_fetch_url(url)
     headers = {"User-Agent": USER_AGENT, "Accept": "application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,*/*;q=0.5"}
-    current_url = url
-    for index in range(web_access.MAX_FETCH_REDIRECTS + 1):
-        validated = web_access._validate_public_http_url(current_url)
-        async with _http_client().stream("GET", validated.url, headers=headers, timeout=timeout_seconds, follow_redirects=False) as response:
-            if response.status_code in (301, 302, 303, 307, 308):
-                location = response.headers.get("location", "")
-                if not location or index >= web_access.MAX_FETCH_REDIRECTS:
-                    raise ValueError("[DocumentError] Invalid or excessive redirects.")
-                current_url = urljoin(validated.url, location)
-                web_access._validate_public_http_url(current_url)
-                continue
-            response.raise_for_status()
-            return {
-                "url": url,
-                "final_url": validated.url,
-                "content_type": response.headers.get("content-type", ""),
-                "content": await web_access._read_limited_response(response, max_bytes),
-            }
+    return await fetch_public_download(url, headers, timeout_seconds, max_bytes, _http_client)
 
 
 def _write_document_file_to_dir(directory: str, name: str, content: bytes) -> str:

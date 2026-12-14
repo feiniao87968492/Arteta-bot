@@ -1,5 +1,6 @@
 """URL and response safety helpers for Web access tools."""
 
+import asyncio
 import ipaddress
 import re
 import socket
@@ -171,6 +172,17 @@ def _validate_public_http_url(url: str, allowed_ports: Optional[Set[int]] = None
         port=port,
         resolved_ips=_resolve_public_ips(hostname, port),
     )
+
+
+async def _validate_public_http_url_async(url: str) -> _ValidatedURL:
+    loop = asyncio.get_running_loop()
+    try:
+        return await asyncio.wait_for(
+            loop.run_in_executor(None, _validate_public_http_url, url),
+            timeout=3.0,
+        )
+    except asyncio.TimeoutError:
+        raise ValueError("[UnsafeURL] public DNS lookup timed out")
 
 
 def _is_allowed_text_content_type(content_type: str) -> bool:

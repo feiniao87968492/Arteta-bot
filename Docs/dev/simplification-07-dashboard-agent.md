@@ -148,22 +148,25 @@ a green security check or older-head review does not satisfy that gate.
 
 The independent review fixes retain the shared Agent/capability design:
 
-- Document fetching disables automatic redirects, validates each next URL and
-  its resolved public addresses before requesting it, and bounds redirect hops.
-  This fixes redirect-to-private-host requests. It does **not** close DNS
-  validation-to-connect rebinding yet: task11 owns the shared connection-pinned
-  public-IP helper with original Host/TLS handling. Before final approval,
-  binary document fetching must reuse that helper rather than reconnect by
-  hostname. No parallel transport framework was introduced on this branch.
+- Documents and provider-returned image URLs use the same bounded download.
+  Every hop resolves off the request loop and connects to a validated public
+  IP while preserving the original HTTP Host and TLS certificate hostname.
+  Task11's broader page fetching and rendering paths should share this
+  transport behavior on integration.
+- Dashboard development sessions without a configured signing key use a
+  random per-process key. Configure `DASHBOARD_SECRET_KEY` for stable tokens
+  across workers or restarts. Public mode requires a configured key.
 - Image validation bounds encoded input before decoding. The route-specific
-  ASGI middleware bounds actual HTTP body bytes before JSON parsing even with
+  ASGI middleware verifies authentication before buffering and bounds actual
+  HTTP body bytes before JSON parsing even with
   absent, chunked or misleading Content-Length. Four images, each at most
   6 MiB decoded, remain supported; the body ceiling is four encoded image
   allowances plus 256 KiB for message/quote/JSON overhead.
 - Image, render, document and link-snapshot publication uses UUID filenames and
   exclusive creation. Production writers share an absolute repository artifact
   root, independent of working directory. Delivery still requires matching
-  request/group/user registration and bounded PNG reads. The existing temporary
+  request/group/user registration and bounded PNG reads. Link snapshot
+  registration uses the tool's generated artifact fields. The existing temporary
   document fallback remains available when the primary directory is unavailable.
 - Alias reads precede model execution and favor mutation. Each favor transaction
   reads old level and applies/readbacks its delta atomically; simultaneous
@@ -180,7 +183,8 @@ The independent review fixes retain the shared Agent/capability design:
   503 before entering Agent or SQLite chat state. Optional bounded `quoted_text`
   travels through the same pure context preparation as QQ.
 - Every source used by live group/member inventory excludes `dashboard:*`
-  scopes. Existing simulation records remain stored and numeric QQ groups stay
+  scopes, and group-management routes reject direct access to them. Existing
+  simulation records remain stored and numeric QQ groups stay
   visible. Context parity tests compare every parsed shared field, including
   image/quote; multi-tool tests inspect the actual analyze_image observation.
 

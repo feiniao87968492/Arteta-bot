@@ -1,6 +1,6 @@
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel
 
 from dashboard.api.config import get_settings
@@ -9,7 +9,16 @@ from dashboard.api.security import require_auth
 from dashboard.api.services.audit_service import AuditService
 from dashboard.api.services.sqlite_service import SQLiteService
 
-router = APIRouter(prefix="/api/groups", tags=["groups"], dependencies=[Depends(require_auth)])
+def _require_live_group(request: Request) -> None:
+    group_id = request.path_params.get("group_id", "")
+    if group_id.startswith("dashboard:"):
+        raise HTTPException(status_code=404, detail="group not found")
+
+
+router = APIRouter(
+    prefix="/api/groups", tags=["groups"],
+    dependencies=[Depends(require_auth), Depends(_require_live_group)],
+)
 
 
 class UpdateProfileRequest(BaseModel):

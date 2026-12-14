@@ -5,9 +5,11 @@ from ..capabilities import simulation_write_allowed
 from ..providers.http_client import get_shared_async_client
 from ..registry import ToolSpec, ensure_tool
 from ..response.artifacts import AGENT_ARTIFACT_DIR, publish_artifact
+from .web.fetch import fetch_public_download
 
 
 ARTIFACT_DIR = str(AGENT_ARTIFACT_DIR)
+MAX_GENERATED_IMAGE_BYTES = 25_000_000
 
 
 def _http_client():
@@ -45,9 +47,10 @@ async def _request_generated_image(prompt: str, size: str = "1024x1024", config=
     if "b64_json" in item:
         return base64.b64decode(item["b64_json"])
     if "url" in item:
-        image_resp = await client.get(item["url"], timeout=180.0)
-        image_resp.raise_for_status()
-        return image_resp.content
+        download = await fetch_public_download(
+            item["url"], {"Accept": "image/*"}, 180.0, MAX_GENERATED_IMAGE_BYTES,
+        )
+        return download["content"]
     raise RuntimeError("image API response did not include b64_json or url")
 
 

@@ -1,7 +1,10 @@
 """Page fetching, parsing, and formatting helpers for Web access tools."""
 
+from contextlib import asynccontextmanager
 from html.parser import HTMLParser
 from urllib.parse import urljoin
+
+import httpx
 
 from ...providers.http_client import get_shared_async_client
 from .security import (
@@ -10,6 +13,7 @@ from .security import (
     _ensure_safe_fetch_url,
     _is_allowed_text_content_type,
     _validate_public_http_url,
+    _validate_public_http_url_async,
 )
 from .verification import _clean_text, _source_level
 
@@ -21,6 +25,51 @@ MAX_EXCERPT_CHARS = 1800
 
 def _http_client():
     return get_shared_async_client()
+
+
+def _public_download_client():
+    return httpx.AsyncClient(trust_env=False)
+
+
+@asynccontextmanager
+async def _stream_public_download(validated, headers, timeout_seconds, client_factory):
+    logical_url = httpx.URL(validated.url)
+    address = validated.resolved_ips[0]
+    pinned_url = logical_url.copy_with(host=address)
+    request_headers = dict(headers or {}, Host=logical_url.netloc.decode("ascii"))
+    client = client_factory()
+    try:
+        async with client.stream(
+            "GET", str(pinned_url), headers=request_headers, timeout=timeout_seconds,
+            follow_redirects=False, extensions={"sni_hostname": logical_url.raw_host.decode("ascii")},
+        ) as response:
+            yield response
+    finally:
+        close = getattr(client, "aclose", None)
+        if close is not None:
+            await close()
+
+
+async def fetch_public_download(url, headers, timeout_seconds, max_bytes, client_factory=_public_download_client):
+    original_url = _ensure_safe_fetch_url(url)
+    current_url = original_url
+    for redirect_index in range(MAX_FETCH_REDIRECTS + 1):
+        validated = await _validate_public_http_url_async(current_url)
+        async with _stream_public_download(validated, headers, timeout_seconds, client_factory) as response:
+            if response.status_code in (301, 302, 303, 307, 308):
+                location = response.headers.get("location", "")
+                if not location or redirect_index >= MAX_FETCH_REDIRECTS:
+                    break
+                current_url = urljoin(validated.url, location)
+                continue
+            response.raise_for_status()
+            return {
+                "url": original_url,
+                "final_url": validated.url,
+                "content_type": response.headers.get("content-type", ""),
+                "content": await _read_limited_response(response, max_bytes),
+            }
+    raise ValueError("[WebFetchError] Invalid or excessive redirects.")
 
 
 class PageExtractor(HTMLParser):

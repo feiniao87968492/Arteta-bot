@@ -469,6 +469,7 @@ def test_http_body_limit_before_downstream(monkeypatch, headers):
     from dashboard.api import body_limit
 
     monkeypatch.setattr(body_limit, "MAX_BOT_CHAT_BODY_BYTES", 16)
+    headers = headers + [(b"authorization", ("Bearer " + create_access_token({"sub": "admin"})).encode())]
     sent = []
     chunks = iter([{"type": "http.request", "body": b"a" * 10, "more_body": True}, {"type": "http.request", "body": b"b" * 10}])
 
@@ -489,6 +490,7 @@ def test_http_body_limit_replays_valid_chunks(monkeypatch):
     from dashboard.api import body_limit
 
     monkeypatch.setattr(body_limit, "MAX_BOT_CHAT_BODY_BYTES", 16)
+    headers = [(b"authorization", ("Bearer " + create_access_token({"sub": "admin"})).encode())]
     chunks = iter([{"type": "http.request", "body": b"first", "more_body": True}, {"type": "http.request", "body": b"second"}])
     received = []
 
@@ -498,8 +500,25 @@ def test_http_body_limit_replays_valid_chunks(monkeypatch):
     async def downstream(scope, receive, send):
         received.append(await receive())
 
-    asyncio.run(body_limit.BotChatBodyLimitMiddleware(downstream)({"type": "http", "method": "POST", "path": "/api/bot-chat/messages"}, receive, None))
+    asyncio.run(body_limit.BotChatBodyLimitMiddleware(downstream)({"type": "http", "method": "POST", "path": "/api/bot-chat/messages", "headers": headers}, receive, None))
     assert received == [{"type": "http.request", "body": b"firstsecond", "more_body": False}]
+
+
+def test_missing_auth_rejects_before_reading_body():
+    from dashboard.api.body_limit import BotChatBodyLimitMiddleware
+
+    async def unexpected(*args):
+        raise AssertionError("unauthenticated body reached receive or downstream")
+
+    responses = []
+
+    async def send(message):
+        responses.append(message)
+
+    scope = {"type": "http", "method": "POST", "path": "/api/bot-chat/messages", "headers": []}
+    asyncio.run(BotChatBodyLimitMiddleware(unexpected)(scope, unexpected, send))
+    assert responses[0]["status"] == 401
+
 
 
 @pytest.mark.parametrize("failure", ["initialize", "unavailable", "query", "write", "none", "success"])

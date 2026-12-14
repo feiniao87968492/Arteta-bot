@@ -33,7 +33,7 @@ def remember_user_preference(ctx: ToolContext, memory: str) -> str:
     if store is None and ctx.capabilities is not None:
         return "[ToolError] Memory service is unavailable."
     store = store or _get_arteta_memory().memory_store
-    store.add_memory(
+    saved = store.add_memory(
         ctx.group_id,
         ctx.user_id,
         text,
@@ -41,6 +41,8 @@ def remember_user_preference(ctx: ToolContext, memory: str) -> str:
         nickname=ctx.nickname or ctx.user_id,
         aliases=[],
     )
+    if not saved:
+        return "[ToolError] 长期记忆写入失败。"
     phrase_style = detect_phrase_style_preference(text)
     if phrase_style:
         set_phrase_preference(ctx.group_id, **phrase_style)

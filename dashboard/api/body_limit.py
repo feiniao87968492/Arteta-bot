@@ -1,5 +1,7 @@
+from fastapi import HTTPException
 from fastapi.responses import JSONResponse
 
+from dashboard.api.security import require_verified_auth
 from dashboard.api.services.bot_chat_service import MAX_BOT_CHAT_BODY_BYTES
 
 
@@ -11,6 +13,11 @@ class BotChatBodyLimitMiddleware:
         if scope["type"] != "http" or scope.get("method") != "POST" or scope.get("path") != "/api/bot-chat/messages":
             return await self.app(scope, receive, send)
         headers = dict(scope.get("headers", []))
+        try:
+            require_verified_auth(headers.get(b"authorization", b"").decode("latin-1"))
+        except HTTPException as exc:
+            response = JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
+            return await response(scope, receive, send)
         try:
             declared = int(headers.get(b"content-length", b"0"))
         except ValueError:

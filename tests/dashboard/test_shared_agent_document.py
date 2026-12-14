@@ -1,6 +1,7 @@
 import asyncio
 import socket
 from contextlib import asynccontextmanager
+from urllib.parse import urlparse
 
 import pytest
 
@@ -36,10 +37,11 @@ def test_document_validates_each_redirect_before_request(monkeypatch, locations,
     class Client:
         @asynccontextmanager
         async def stream(self, method, url, **kwargs):
-            from urllib.parse import urlparse
-            host = urlparse(url).hostname
+            host = kwargs["headers"]["Host"]
             assert host in resolved
             assert host != "private.example"
+            assert urlparse(url).hostname == "93.184.216.34"
+            assert kwargs["extensions"]["sni_hostname"] == host
             assert kwargs["follow_redirects"] is False
             index = len(requested)
             requested.append(host)
