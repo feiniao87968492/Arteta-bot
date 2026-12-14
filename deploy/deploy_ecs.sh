@@ -45,8 +45,7 @@ if ! id "$BOT_USER" &>/dev/null; then
 fi
 
 if [[ -n "$DASHBOARD_SECRET_KEY" ]]; then
-    DASHBOARD_SECRET_KEY="$DASHBOARD_SECRET_KEY" runuser -u "$BOT_USER" -- python3 - "$BOT_DIR/dashboard/api/config.py" <<'DASHBOARD_PREFLIGHT' || exit 1
-import os
+    printf '%s' "$DASHBOARD_SECRET_KEY" | runuser -u "$BOT_USER" -- python3 -c '
 import runpy
 import sys
 
@@ -54,9 +53,9 @@ try:
     validate = runpy.run_path(sys.argv[1])["is_generated_signing_secret"]
 except (OSError, KeyError):
     sys.exit("Upload the matching Dashboard source to /opt/arteta_bot before deploying it.")
-if not validate(os.environ["DASHBOARD_SECRET_KEY"]):
+if not validate(sys.stdin.read()):
     sys.exit("Set DASHBOARD_SECRET_KEY to a key generated with secrets.token_urlsafe(32) before deploying Dashboard.")
-DASHBOARD_PREFLIGHT
+' "$BOT_DIR/dashboard/api/config.py" || exit 1
 fi
 
 # ---- 3. 准备项目目录 ----

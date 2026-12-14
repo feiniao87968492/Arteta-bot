@@ -808,7 +808,8 @@ def test_latest_report_propagates_discovery_io_errors(tmp_path, monkeypatch):
     original_scandir = verify_service.os.scandir
 
     def fail_scandir(path):
-        if path == service.runs_root:
+        is_runs_root = os.path.samefile(path, service.runs_root) if isinstance(path, int) else path == service.runs_root
+        if is_runs_root:
             raise PermissionError("private report path")
         return original_scandir(path)
 

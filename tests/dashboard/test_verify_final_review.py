@@ -134,10 +134,10 @@ def test_capacity_walk_uses_opened_directory_after_path_replacement(tmp_path, mo
     service = VerifyService(str(tmp_path))
     victim = Path(service.runs_root) / "operator-data"
     victim.mkdir(parents=True)
-    (victim / "inside.bin").write_bytes(b"safe")
+    (victim / "inside.bin").write_bytes(b"safe" * 32)
     outside = tmp_path / "outside"
     outside.mkdir()
-    (outside / "large.bin").write_bytes(b"x" * 128)
+    (outside / "short.bin").write_bytes(b"x")
     moved = victim.with_name("operator-data-held")
     original = verify_service._child_directory
     replaced = []
@@ -154,11 +154,12 @@ def test_capacity_walk_uses_opened_directory_after_path_replacement(tmp_path, mo
     monkeypatch.setattr(verify_service, "_child_directory", replace_after_open)
     monkeypatch.setattr(verify_service, "MAX_STORED_BYTES", 64)
 
-    service._check_capacity()
+    with pytest.raises(ValueError, match="artifact capacity reached"):
+        service._check_capacity()
 
     assert replaced == [True]
-    assert (moved / "inside.bin").read_bytes() == b"safe"
-    assert (outside / "large.bin").exists()
+    assert (moved / "inside.bin").read_bytes() == b"safe" * 32
+    assert (outside / "short.bin").read_bytes() == b"x"
     assert victim.is_symlink()
 
 

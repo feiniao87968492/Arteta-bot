@@ -170,7 +170,17 @@ def read_log_tail(logs_dir, name, limit):
         os.lseek(descriptor, max(0, offset - 1), os.SEEK_SET)
         starts_mid_line = offset > 0 and os.read(descriptor, 1) != b"\n"
         os.lseek(descriptor, offset, os.SEEK_SET)
-        data = os.read(descriptor, length - offset)
+        remaining = length - offset
+        chunks = []
+        while True:
+            chunk = os.read(descriptor, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+            if not remaining:
+                break
+        data = b"".join(chunks)
     if starts_mid_line:
         data = data.partition(b"\n")[2]
     return data.decode("utf-8", errors="replace").splitlines()[-max(1, min(int(limit or 100), 500)):]

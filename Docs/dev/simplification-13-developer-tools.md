@@ -278,6 +278,8 @@ Connectivity provider tests load the environment file in a two-worker bounded ex
 
 Verify starts through the Dashboard limit the raw request body before JSON parsing, including chunked requests, and validate suite and case limits before calling the service. On Windows, the stream retains a directory handle that blocks pruning. The named mutex covers opening the reader or pruning the run and is released on its acquiring thread. Reconnect restores the displayed output if the request fails. Agent log reads report a disappearing storage directory as unavailable and record an error audit.
 
+Operational tails repeat short reads within the captured file length. Redaction masks the remainder of an unquoted credential assignment line, including whitespace in old values. The ECS signing-key preflight passes the key to the unprivileged validator over standard input so validation does not depend on `runuser` retaining its environment.
+
 ## 5b9caa8 follow-up review
 
 Verify root validation opens an existing artifacts root through the shared no-follow directory reader before listing or report traversal, so a symlinked root reports unavailable rather than appearing empty. Malformed creation timestamps, including JSON booleans, are excluded from run/report ordering. Latest-report discovery skips candidates that exceed the remaining aggregate read budget and continues to smaller older reports while retaining per-report and total byte caps.

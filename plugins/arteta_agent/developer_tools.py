@@ -54,7 +54,7 @@ def redact_operational_text(text: str, key: str = "") -> str:
         value,
     )
     return re.sub(
-        r"(?i)([\"']?\b[\w.-]*(?:key|token|secret|password|cookie|credential|database_url|proxy[_-]?authorization|authorization)[\w.-]*[\"']?\s*[:=]\s*)(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;}]+)",
+        r"(?i)([\"']?\b[\w.-]*(?:key|token|secret|password|cookie|credential|database_url|proxy[_-]?authorization|authorization)[\w.-]*[\"']?[^\S\r\n]*[:=][^\S\r\n]*)(?:\"(?:\\.|[^\"\\\r\n])*\"|'(?:\\.|[^'\\\r\n])*'|[^\r\n]+)",
         r"\1<masked>",
         value,
     )

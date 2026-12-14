@@ -551,11 +551,14 @@ def test_redaction_longest_secret_first_and_historical_credential_forms(monkeypa
         "Set-Cookie: private-cookie=historical; HttpOnly", "credentials=historical-credential",
         'DATABASE_URL="postgres://old:oldpass@host/db"', "url postgresql://historical-user:historical-password@host/db",
         "PROXY_AUTHORIZATION=historical-proxy-secret", "proxy_authorization: historical-proxy-token",
+        "password=word-one word-two; word-three", "following log entry",
     ])
     result = redact_operational_text(source)
     for secret in ("hidden", "fixture-short", "dbuser", "dbpassword", "session-cookie-value", "dXNlcjpwYXNz", "opaque-value", "old-cookie", "historical", "oldpass", "historical-proxy-secret", "historical-proxy-token"):
         assert secret not in result
     assert "<masked>" in result
+    assert "password=<masked>\nfollowing log entry" in result
+    assert "word-two" not in result and "word-three" not in result
 
 
 @pytest.mark.parametrize("signature_error", [None, ValueError, TypeError])
@@ -827,6 +830,23 @@ def test_log_tail_stops_at_observed_end_under_append(tmp_path, monkeypatch, init
     monkeypatch.setattr(developer_logs.os, "read", append_before_read)
     expected = ["first", "last!"] if len(initial) > 12 else initial.decode().splitlines()
     assert developer_logs.read_log_tail(tmp_path, path.name, 10) == expected
+
+
+def test_log_tail_retries_short_reads_until_captured_end(tmp_path, monkeypatch):
+    from plugins.arteta_agent import developer_logs
+
+    log = tmp_path / "arteta_bot.log"
+    log.write_bytes(b"first\nlast\n")
+    original_read = developer_logs.os.read
+    sizes = []
+
+    def short_read(descriptor, size):
+        sizes.append(size)
+        return original_read(descriptor, min(size, 4))
+
+    monkeypatch.setattr(developer_logs.os, "read", short_read)
+    assert developer_logs.read_log_tail(tmp_path, log.name, 10) == ["first", "last"]
+    assert sizes == [11, 7, 3]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="native Windows handle sharing test")
