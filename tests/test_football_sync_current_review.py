@@ -5,6 +5,7 @@ import os
 import sqlite3
 import sys
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -590,13 +591,16 @@ def test_actual_legacy_tool_does_not_return_results_outside_requested_days(tmp_p
 
     module = load_module()
     store = make_service(module, tmp_path).sqlite_store
-    item = news_item(module, "Arsenal old news", NOW - 3 * 86400)
+    item = news_item(module, "Arsenal old news", int(time.time()) - 3 * 86400)
     assert store.insert_item(item, "old")
-    empty_chroma = vector_index.FootballNewsChromaStore("unused", collection=FakeFootballNewsCollection())
-    monkeypatch.setattr(vector_index, "FootballNewsChromaStore", lambda *unused, **unused_kwargs: empty_chroma)
-    monkeypatch.setitem(sys.modules, "plugins.arteta_football_news", SimpleNamespace(DB_PATH=store.db_path, CHROMA_DB_DIR="unused"))
+    chroma = vector_index.FootballNewsChromaStore(str(tmp_path), collection=FakeFootballNewsCollection())
+    chroma.collection.add(["old vector"], [{"fetched_at": item.fetched_at, "kind": "item"}], ["old"])
+    monkeypatch.setattr(vector_index, "FootballNewsChromaStore", lambda *unused, **unused_kwargs: chroma)
+    monkeypatch.setitem(sys.modules, "plugins.arteta_football_news", SimpleNamespace(DB_PATH=store.db_path, CHROMA_DB_DIR=str(tmp_path)))
+    wide = asyncio.run(arteta_tools._search_football_news("Arsenal", days=7))
+    assert item.title in wide and item.url in wide
     text = asyncio.run(arteta_tools._search_football_news("Arsenal", days=1))
-    assert item.title not in text and item.url not in text
+    assert text == "没有找到符合时间范围的足球新闻。"
 
 
 @pytest.mark.parametrize("cap", [0, -1])

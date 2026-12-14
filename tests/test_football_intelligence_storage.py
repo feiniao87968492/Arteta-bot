@@ -7,8 +7,7 @@ from pathlib import Path
 import pytest
 
 from plugins.arteta_football_intelligence.storage import (
-    DIGEST_RETRY_AFTER_ID_SQL,
-    DIGEST_RETRY_AT_OR_BEFORE_ID_SQL,
+    DIGEST_RETRY_RANGE_SQL,
     FootballNewsSQLiteStore,
     PENDING_DIGEST_SQL,
 )
@@ -140,11 +139,10 @@ def test_digest_retry_cursor_queries_use_ordered_cursor_index(tmp_path):
     store = FootballNewsSQLiteStore(str(tmp_path / "digest-retry-plan.db"))
     store.initialize()
     with sqlite3.connect(store.db_path) as conn:
-        for sql in (DIGEST_RETRY_AFTER_ID_SQL, DIGEST_RETRY_AT_OR_BEFORE_ID_SQL):
-            plan = conn.execute("EXPLAIN QUERY PLAN " + sql, (0, 10, 0, 100)).fetchall()
-            details = " ".join(str(row[-1]) for row in plan).upper()
-            assert "IDX_FOOTBALL_NEWS_DIGEST_RETRY_CURSOR" in details
-            assert "TEMP B-TREE" not in details
+        plan = conn.execute("EXPLAIN QUERY PLAN " + DIGEST_RETRY_RANGE_SQL, (0, 10, 0, 1000, 100)).fetchall()
+        details = " ".join(str(row[-1]) for row in plan).upper()
+        assert "IDX_FOOTBALL_NEWS_DIGEST_RETRY_CURSOR" in details
+        assert "TEMP B-TREE" not in details
 
 
 def test_retention_queries_use_fetched_at_range_index_for_each_source(tmp_path):

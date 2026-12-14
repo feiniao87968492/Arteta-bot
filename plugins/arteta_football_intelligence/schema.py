@@ -38,6 +38,8 @@ FOOTBALL_SCHEMA_TRIGGER_NAMES = {
     "football_news_dedupe_content_update",
     "football_news_index_status_insert",
     "football_news_index_status_update",
+    "football_news_chroma_id_insert",
+    "football_news_chroma_id_update",
 }
 FOOTBALL_SCHEMA_INDEX_NAMES = {
     "idx_football_news_index_repair",
@@ -242,6 +244,17 @@ def _ensure_index_status(conn: sqlite3.Connection) -> None:
         "CREATE TRIGGER IF NOT EXISTS football_news_index_status_update BEFORE UPDATE OF index_status ON football_news_items "
         "WHEN NEW.index_status IS NULL OR NEW.index_status NOT IN ('pending', 'ready', 'failed', 'cleanup_pending') "
         "BEGIN SELECT RAISE(ABORT, 'invalid football index status'); END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS football_news_chroma_id_insert BEFORE INSERT ON football_news_items "
+        "WHEN EXISTS (SELECT 1 FROM football_news_items WHERE chroma_id = NEW.chroma_id) "
+        "BEGIN SELECT RAISE(ABORT, 'duplicate football chroma id'); END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS football_news_chroma_id_update BEFORE UPDATE OF chroma_id ON football_news_items "
+        "WHEN NEW.chroma_id IS NOT OLD.chroma_id AND EXISTS "
+        "(SELECT 1 FROM football_news_items WHERE chroma_id = NEW.chroma_id AND id != OLD.id) "
+        "BEGIN SELECT RAISE(ABORT, 'duplicate football chroma id'); END"
     )
 
 

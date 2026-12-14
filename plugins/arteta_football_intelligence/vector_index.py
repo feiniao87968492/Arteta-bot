@@ -275,7 +275,11 @@ class FootballNewsChromaStore(object):
             max(cutoff, structured_cutoff) if source_type == "mixed" else
             structured_cutoff if source_type else min(cutoff, structured_cutoff)
         )
-        return int((metadata or {}).get("fetched_at", 0) or 0) < expiry_cutoff
+        try:
+            fetched_at = int((metadata or {}).get("fetched_at", 0) or 0)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        return fetched_at < expiry_cutoff
 
     def list_expired_digest_ids(self, cutoff: int, structured_cutoff=None) -> List[str]:
         expired = []
@@ -484,24 +488,28 @@ def rebuild_index_from_sqlite(sqlite_store, chroma_store, days: int = 3650, now:
 
 def write_pending_digests(sqlite_store, chroma_store, min_fetched_at=None, retention_cutoffs=None) -> dict:
     watermark = sqlite_store.digest_retry_watermark()
-    cursor = sqlite_store.digest_retry_cursor()
+    cursor, upper_id = sqlite_store.digest_retry_position()
+    resumed_round = bool(upper_id)
+    if not upper_id:
+        upper_id = sqlite_store.start_digest_retry_round(min_fetched_at, watermark)
     written = 0
     errors = []
     failed = 0
     remaining = DIGEST_MAX_WORK_ROWS
-    while remaining >= DIGEST_BATCH_SIZE + 1:
+    while upper_id and remaining >= DIGEST_BATCH_SIZE + 1:
         pending = sqlite_store.list_pending_digest_items(
             limit=1, min_fetched_at=min_fetched_at,
-            max_attempted_at=watermark, after_id=cursor if cursor else None,
+            max_attempted_at=watermark, after_id=cursor, at_or_before_id=upper_id,
         )
-        if not pending and cursor:
-            pending = sqlite_store.list_pending_digest_items(
-                limit=1, min_fetched_at=min_fetched_at,
-                max_attempted_at=watermark, at_or_before_id=cursor,
-            )
         remaining -= len(pending)
         if not pending:
-            break
+            sqlite_store.complete_digest_retry_round()
+            if not resumed_round:
+                break
+            resumed_round = False
+            cursor = 0
+            upper_id = sqlite_store.start_digest_retry_round(min_fetched_at, watermark)
+            continue
         representative = pending[0]
         fetched_at = int(representative["fetched_at"])
         rows = sqlite_store.list_digest_batch(representative["id"], fetched_at, DIGEST_BATCH_SIZE)
@@ -510,7 +518,10 @@ def write_pending_digests(sqlite_store, chroma_store, min_fetched_at=None, reten
             break
         attempt_recorded = False
         try:
-            sqlite_store.mark_digest_attempted([int(row["id"]) for row in rows])
+            sqlite_store.mark_digest_attempted(
+                [int(row["id"]) for row in rows], cursor_id=int(representative["id"]),
+                round_upper_id=upper_id,
+            )
             attempt_recorded = True
             retained = [row for row in rows if _retained(row, retention_cutoffs)]
             if not retained:

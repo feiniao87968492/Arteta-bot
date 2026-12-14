@@ -10,7 +10,7 @@ from plugins.arteta_football_intelligence import schema
 from plugins.arteta_football_intelligence.models import FootballKnowledgeQuery
 from plugins.arteta_football_intelligence.query import query_current_football_knowledge
 from plugins.arteta_football_intelligence.run_lease import SyncRunLease
-from plugins.arteta_football_intelligence.vector_index import StoredFootballNewsItem, repair_pending_indexes
+from plugins.arteta_football_intelligence.vector_index import DIGEST_BATCH_SIZE, StoredFootballNewsItem, repair_pending_indexes
 from plugins.arteta_football_intelligence.sources.base import FootballSourceRequest
 from test_arteta_football_news import FakeFootballNewsCollection, load_module
 from test_football_sync_recovery import news_item
@@ -200,13 +200,13 @@ def test_global_candidate_cap_rotates_topics_across_service_restarts(tmp_path):
     assert all(request.max_candidates == 4 for request in requests)
 
 
-def test_digest_cleanup_treats_malformed_bucket_metadata_as_unknown(tmp_path, monkeypatch):
+def test_digest_cleanup_treats_malformed_bucket_without_stable_bucket_id_as_unknown(tmp_path, monkeypatch):
     module = load_module()
     service = make_service(module, tmp_path)
     pending_calls = []
     deleted = []
     old_digest = {
-        "id": "football_news_digest_%s_bucket_0" % (NOW - 130 * 86400),
+        "id": "football_news_digest_%s_abcdef012345" % (NOW - 130 * 86400),
         "metadata": {"fetched_at": NOW - 130 * 86400, "digest_bucket": "broken"},
     }
     monkeypatch.setattr(service.chroma_store, "get_digest_page", lambda offset, limit: [old_digest] if offset == 0 else [])
@@ -461,7 +461,7 @@ def test_digest_attempt_write_failure_stops_pass_and_later_retry_writes_digest(t
     original = service.sqlite_store.mark_digest_attempted
     attempts = []
 
-    def locked(identities):
+    def locked(identities, *unused, **unused_kwargs):
         attempts.append(identities)
         raise sqlite3.OperationalError("database is locked")
 
@@ -478,40 +478,60 @@ def test_digest_attempt_write_failure_stops_pass_and_later_retry_writes_digest(t
     assert any(item["metadata"].get("kind") == "daily_digest" for item in service.chroma_store.collection.added)
 
 
-def test_digest_persisted_cursor_prevents_old_backlog_starving_new_rows(tmp_path, monkeypatch):
+def test_digest_persisted_cursor_retries_skipped_timestamp_under_continuous_arrivals(tmp_path, monkeypatch):
     import plugins.arteta_football_intelligence.vector_index as vector_index
     from plugins.arteta_football_intelligence.vector_index import write_pending_digests
 
     module = load_module()
     service = make_service(module, tmp_path)
     store, chroma = service.sqlite_store, service.chroma_store
-    old_fetched_at = NOW - 60
-    for index in range(12):
-        assert store.insert_item(
-            news_item(module, "old backlog %s" % index, old_fetched_at),
-            "old-backlog-%s" % index,
-        )
-    assert store.insert_item(news_item(module, "new healthy row", NOW), "new-healthy")
-    monkeypatch.setattr(vector_index, "DIGEST_BATCH_SIZE", 2)
-    monkeypatch.setattr(vector_index, "DIGEST_MAX_WORK_ROWS", 8)
-    original_add_digest = chroma.add_digest
+    first_time, skipped_time = NOW - 60, NOW - 30
+    for title, fetched_at, identity in (
+        ("first bucket row", first_time, "bucket-first"),
+        ("different timestamp in bucket", skipped_time, "bucket-middle"),
+        ("later same timestamp", first_time, "bucket-later"),
+    ):
+        assert store.insert_item(news_item(module, title, fetched_at), identity)
+    monkeypatch.setattr(vector_index, "DIGEST_BATCH_SIZE", 3)
+    monkeypatch.setattr(vector_index, "DIGEST_MAX_WORK_ROWS", 4)
+    first_pass = write_pending_digests(store, chroma)
+    assert first_pass["written"] == 1
+    assert store.digest_retry_position() == (1, 3)
+    store = module.FootballNewsSQLiteStore(store.db_path)
+    store.initialize()
+    assert store.insert_item(news_item(module, "continuous high id arrival", NOW), "high-arrival")
+    second_pass = write_pending_digests(store, chroma)
+    assert second_pass["written"] == 1
+    assert any("different timestamp in bucket" in item["document"] for item in chroma.collection.added)
+    assert write_pending_digests(store, chroma)["written"] == 1
+    assert any("continuous high id arrival" in item["document"] for item in chroma.collection.added)
 
-    def fail_old_batches(items, fetched_at):
-        if fetched_at == old_fetched_at:
-            raise RuntimeError("old rows unavailable")
-        return original_add_digest(items, fetched_at)
 
-    monkeypatch.setattr(chroma, "add_digest", fail_old_batches)
-    passes = []
-    for unused in range(4):
-        store = module.FootballNewsSQLiteStore(store.db_path)
-        store.initialize()
-        passes.append(write_pending_digests(store, chroma))
-        if any("new healthy row" in item["document"] for item in chroma.collection.added):
-            break
-    assert any("new healthy row" in item["document"] for item in chroma.collection.added)
-    assert len(passes) <= 4
-    assert store.digest_retry_cursor() > 0
+def test_corrupt_digest_timestamp_is_recovered_from_stable_id_and_cleanup_continues(tmp_path, monkeypatch):
+    module = load_module()
+    service = make_service(module, tmp_path)
+    old_time = NOW - 130 * 86400
+    item = news_item(module, "recoverable expired digest", old_time)
+    item.source_type = "legacy_portal"
+    assert service.sqlite_store.insert_item(item, "digest-member")
+    service.sqlite_store.mark_index_status("digest-member", "ready")
+    row = service.sqlite_store.list_recent_items(365, now=NOW)[0]
+    bucket = (row["id"] - 1) // DIGEST_BATCH_SIZE
+    record = {
+        "id": "football_news_digest_%d_bucket_%d" % (old_time, bucket),
+        "metadata": {"fetched_at": "corrupt", "digest_bucket": "corrupt", "source_type": "legacy_portal"},
+    }
+    deleted, requeued = [], []
+    unknown = {"id": "unknown-digest", "metadata": {"fetched_at": "corrupt"}}
+    monkeypatch.setattr(service.chroma_store, "get_digest_page", lambda offset, limit: [unknown, record] if offset == 0 else [])
+    monkeypatch.setattr(service.chroma_store, "delete_ids", lambda ids: deleted.extend(ids))
+    monkeypatch.setattr(
+        service.sqlite_store, "mark_digest_bucket_pending",
+        lambda fetched, row_bucket, *args: requeued.append((fetched, row_bucket)),
+    )
+    service._cleanup_expired_digests(NOW)
+    assert requeued == [(old_time, bucket)]
+    assert deleted == [record["id"]]
 
 
 @pytest.mark.parametrize("action", ["retry", "rebuild"])
@@ -576,6 +596,8 @@ def test_old_v2_schema_with_triggers_is_upgraded_before_current_queries(tmp_path
             conn.execute("DROP INDEX idx_football_news_digest_retry")
         conn.execute("DROP TRIGGER football_news_index_status_insert")
         conn.execute("DROP TRIGGER football_news_index_status_update")
+        conn.execute("DROP TRIGGER football_news_chroma_id_insert")
+        conn.execute("DROP TRIGGER football_news_chroma_id_update")
         assert conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger'").fetchone()[0] == 4
         before = conn.execute("SELECT title,url,chroma_id,fetched_at,published_at,content_hash,index_status,digest_status FROM football_news_items").fetchall()
     store.initialize()
@@ -657,7 +679,18 @@ def test_collision_retry_rewrites_both_original_and_reassigned_vector_with_corre
     assert store.insert_item(first, "first-legacy-vector")
     assert store.insert_item(later, "later-legacy-vector")
     with sqlite3.connect(store.db_path) as conn:
+        with pytest.raises(sqlite3.IntegrityError, match="duplicate football chroma id"):
+            conn.execute("UPDATE football_news_items SET chroma_id = 'first-legacy-vector' WHERE url = ?", (later.url,))
+        with pytest.raises(sqlite3.IntegrityError, match="duplicate football chroma id"):
+            conn.execute(
+                "INSERT INTO football_news_items (chroma_id, url, title, source, category, published_at, fetched_at, content_hash) "
+                "VALUES ('first-legacy-vector', 'https://example.invalid/new', 'new fact', 'source', 'premier_league', ?, ?, 'new-hash')",
+                (NOW, NOW),
+            )
+        conn.execute("DROP TRIGGER football_news_chroma_id_insert")
+        conn.execute("DROP TRIGGER football_news_chroma_id_update")
         conn.execute("UPDATE football_news_items SET chroma_id = 'shared-legacy-vector'")
+    store.initialize()
     chroma.collection.add(["Title: later-colliding-row"], [{"fetched_at": NOW, "kind": "item"}], ["shared-legacy-vector"])
     before = store.list_recent_items(90, now=NOW)
     store.ensure_repair_identities()

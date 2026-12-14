@@ -171,6 +171,7 @@ def test_rebuild_preserves_distinct_legacy_facts_and_only_repairs_bad_ids(tmp_pa
         conn.execute("DROP TRIGGER football_news_dedupe_content_update")
         conn.execute("UPDATE football_news_items SET content_hash='same-legacy-hash'")
         if ids[0] == ids[1]:
+            conn.execute("DROP TRIGGER football_news_chroma_id_update")
             conn.execute("UPDATE football_news_items SET chroma_id='shared'")
     store.initialize()
     before = store.list_recent_items(90, now=NOW)

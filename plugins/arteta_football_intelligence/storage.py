@@ -6,7 +6,7 @@ import re
 import sqlite3
 import time
 from contextlib import closing
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from .models import FootballSyncRun
 from .schema import INDEX_STATUSES, ensure_football_intelligence_schema
@@ -19,15 +19,10 @@ PENDING_DIGEST_SQL = (
     "SELECT * FROM football_news_items WHERE digest_status = 'pending' AND index_status = 'ready' "
     "AND fetched_at >= ? ORDER BY fetched_at, id LIMIT ?"
 )
-DIGEST_RETRY_AFTER_ID_SQL = (
+DIGEST_RETRY_RANGE_SQL = (
     "SELECT * FROM football_news_items WHERE digest_status = 'pending' "
     "AND index_status = 'ready' AND fetched_at >= ? AND digest_attempted_at <= ? "
-    "AND id > ? ORDER BY id LIMIT ?"
-)
-DIGEST_RETRY_AT_OR_BEFORE_ID_SQL = (
-    "SELECT * FROM football_news_items WHERE digest_status = 'pending' "
-    "AND index_status = 'ready' AND fetched_at >= ? AND digest_attempted_at <= ? "
-    "AND id <= ? ORDER BY id LIMIT ?"
+    "AND id > ? AND id <= ? ORDER BY id LIMIT ?"
 )
 
 
@@ -289,18 +284,12 @@ class FootballNewsSQLiteStore(object):
         conn.row_factory = sqlite3.Row
         try:
             cutoff = int(min_fetched_at) if min_fetched_at is not None else -9223372036854775808
-            if after_id is not None or at_or_before_id is not None:
+            if at_or_before_id is not None:
                 row_limit = max(1, min(int(limit or 32), 100))
-                if after_id is not None:
-                    rows = conn.execute(
-                        DIGEST_RETRY_AFTER_ID_SQL,
-                        (cutoff, int(max_attempted_at), int(after_id), row_limit),
-                    ).fetchall()
-                else:
-                    rows = conn.execute(
-                        DIGEST_RETRY_AT_OR_BEFORE_ID_SQL,
-                        (cutoff, int(max_attempted_at), int(at_or_before_id), row_limit),
-                    ).fetchall()
+                rows = conn.execute(
+                    DIGEST_RETRY_RANGE_SQL,
+                    (cutoff, int(max_attempted_at), int(after_id or 0), int(at_or_before_id), row_limit),
+                ).fetchall()
             elif max_attempted_at is None:
                 rows = conn.execute(PENDING_DIGEST_SQL, (cutoff, max(1, int(limit)) if limit is not None else -1)).fetchall()
             else:
@@ -317,15 +306,33 @@ class FootballNewsSQLiteStore(object):
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
             return int(conn.execute("SELECT COALESCE(MAX(digest_attempted_at), 0) FROM football_news_items").fetchone()[0])
 
-    def digest_retry_cursor(self) -> int:
+    def digest_retry_position(self) -> Tuple[int, int]:
         with closing(sqlite3.connect(self.db_path)) as conn:
             row = conn.execute(
                 "SELECT continuation_token FROM football_sync_cursors WHERE source_key = 'digest_retry_rows'",
             ).fetchone()
         try:
-            return max(0, int(row[0])) if row else 0
+            cursor, upper_id = str(row[0]).split(":", 1) if row else ("0", "0")
+            return int(cursor), int(upper_id)
         except (TypeError, ValueError):
-            return 0
+            return 0, 0
+
+    def start_digest_retry_round(self, min_fetched_at: Optional[int], max_attempted_at: int) -> int:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            cutoff = int(min_fetched_at) if min_fetched_at is not None else -9223372036854775808
+            row = conn.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM football_news_items WHERE digest_status = 'pending' "
+                "AND index_status = 'ready' AND fetched_at >= ? AND digest_attempted_at <= ?",
+                (cutoff, int(max_attempted_at)),
+            ).fetchone()
+            upper_id = int(row[0] or 0)
+            return upper_id
+
+    def complete_digest_retry_round(self) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute(
+                "DELETE FROM football_sync_cursors WHERE source_key = 'digest_retry_rows'",
+            )
 
     def list_digest_batch(self, row_id: int, fetched_at: int, batch_size: int) -> List[Dict[str, object]]:
         first = ((int(row_id) - 1) // batch_size) * batch_size + 1
@@ -337,7 +344,7 @@ class FootballNewsSQLiteStore(object):
                 (first, first + batch_size, int(fetched_at), batch_size),
             ).fetchall()]
 
-    def mark_digest_attempted(self, row_ids: List[int]) -> None:
+    def mark_digest_attempted(self, row_ids: List[int], cursor_id: int, round_upper_id: int) -> None:
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             attempt = int(conn.execute("SELECT COALESCE(MAX(digest_attempted_at), 0) + 1 FROM football_news_items").fetchone()[0])
@@ -347,7 +354,7 @@ class FootballNewsSQLiteStore(object):
                     "INSERT OR REPLACE INTO football_sync_cursors "
                     "(source_key, last_success_at, continuation_token, updated_at) "
                     "VALUES ('digest_retry_rows', 0, ?, ?)",
-                    (str(max(int(row_id) for row_id in row_ids)), int(time.time())),
+                    ("%d:%d" % (cursor_id, round_upper_id), int(time.time())),
                 )
 
     def ensure_repair_identities(self) -> None:
@@ -574,13 +581,10 @@ class FootballNewsSQLiteStore(object):
             else:
                 candidates = []
                 identities = list(dict.fromkeys(str(value) for value in chroma_ids if value))
-                for offset in range(0, len(identities), 500):
-                    batch = identities[offset:offset + 500]
-                    placeholders = ",".join("?" for unused in batch)
+                for identity in identities:
                     candidates.extend(conn.execute(
-                        "SELECT id, chroma_id, source_type, fetched_at FROM football_news_items "
-                        "WHERE chroma_id IN (" + placeholders + ")",
-                        batch,
+                        "SELECT id, chroma_id, source_type, fetched_at FROM football_news_items WHERE chroma_id = ?",
+                        (identity,),
                     ).fetchall())
             candidates.sort(key=lambda row: (row[3] or 0, row[0]))
             deleted_ids = []

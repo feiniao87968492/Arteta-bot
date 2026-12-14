@@ -407,33 +407,30 @@ class FootballSyncService(object):
                 break
             delete_ids = []
             for record in page:
-                metadata = record.get("metadata") or {}
+                metadata = dict(record.get("metadata") or {})
+                digest_id = str(record.get("id") or "")
+                stable_id = re.fullmatch(r"football_news_digest_(\d+)(?:_bucket_(\d+)|_[0-9a-fA-F]{12})", digest_id)
+                try:
+                    fetched_at = int(metadata.get("fetched_at"))
+                except (TypeError, ValueError, OverflowError):
+                    if not stable_id:
+                        logger.warning("[FootballSync] skipped digest cleanup with invalid identity")
+                        continue
+                    fetched_at = int(stable_id.group(1))
+                    metadata["fetched_at"] = fetched_at
                 if not expired_check(metadata, cutoff, structured_cutoff):
                     continue
-                digest_id = str(record.get("id") or "")
-                fetched_at = int(metadata.get("fetched_at") or 0)
                 raw_bucket = metadata.get("digest_bucket")
-                invalid_bucket = False
                 try:
                     bucket = int(raw_bucket) if raw_bucket is not None else None
                     if bucket is not None and bucket < 0:
                         bucket = None
-                        invalid_bucket = True
                 except (TypeError, ValueError, OverflowError):
                     bucket = None
-                    invalid_bucket = raw_bucket is not None
-                if bucket is None and not invalid_bucket:
-                    match = re.fullmatch(r"football_news_digest_\d+_bucket_(\d+)", digest_id)
-                    bucket = int(match.group(1)) if match else None
-                if bucket is None:
-                    self.sqlite_store.mark_digest_bucket_pending(
-                        fetched_at, None, now, FOOTBALL_NEWS_RETENTION_DAYS,
-                        self.structured_retention_days, DIGEST_BATCH_SIZE,
-                    )
-                    delete_ids.append(digest_id)
-                    continue
+                if bucket is None and stable_id and stable_id.group(2) is not None:
+                    bucket = int(stable_id.group(2))
                 self.sqlite_store.mark_digest_bucket_pending(
-                    fetched_at, int(bucket), now, FOOTBALL_NEWS_RETENTION_DAYS,
+                    fetched_at, bucket, now, FOOTBALL_NEWS_RETENTION_DAYS,
                     self.structured_retention_days, DIGEST_BATCH_SIZE,
                 )
                 delete_ids.append(digest_id)
