@@ -412,6 +412,19 @@ class ArtetaMemoryTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             store.clear_group_memories("100", strict=True)
 
+    def test_strict_clear_deletes_by_group_in_one_call_without_count_on_legacy_chroma(self):
+        store = load_arteta_memory_module().MemoryStore()
+        store._ready = True
+        calls = []
+
+        class LegacyCollection:
+            def delete(self, *, where):
+                calls.append(where)
+
+        store.collection = LegacyCollection()
+        self.assertIsNone(store.clear_group_memories("100", strict=True))
+        self.assertEqual([{"group_id": "100"}], calls)
+
     def test_strict_clear_propagates_failure_without_changing_other_groups(self):
         store = load_arteta_memory_module().MemoryStore()
         store._ready = True
@@ -419,6 +432,8 @@ class ArtetaMemoryTests(unittest.TestCase):
         class BrokenCollection:
             def get(self, **kwargs):
                 raise RuntimeError("vector store unavailable")
+
+            delete = get
 
         store.collection = BrokenCollection()
         with self.assertRaises(RuntimeError):

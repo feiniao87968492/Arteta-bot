@@ -29,19 +29,21 @@ initialization; live profile runtime is loaded only when that operation executes
   the legacy command's authorization. Nonadmin requests produce no PendingAction.
 - `/确认 <ID>`, `/确认执行 <ID>`, and `/confirm <ID>` execute the existing explicit
   confirmation path independently of the Agent feature switch or an LLM call.
+  This path registers the confirmable QQ, management, and profile tools.
   Existing Agent confirmation phrasing remains available. A request is bound to
   the original actor, originating group, tool, and stored arguments, expires after
   the existing five-minute TTL, and can be consumed once. The originating group
   remains the confirmation scope even for an authorized cross-group target.
 - `update_favor` and discipline deductions share the existing SQLite favor
-  service, including level recalculation. The former duplicate SQL subtraction
-  is removed. Group-qualified writes preserve other groups' values.
+  service, including transaction-scoped level recalculation. Group-qualified
+  writes preserve other groups' values. Discipline preserves the player's last
+  check-in time.
 - Self-profile refresh still needs confirmation. Refreshing another user in
   the current group requires administrator identity. Profile refresh across
   groups is denied for all callers, including administrators, before creating a
   PendingAction or calling a provider. Preexisting cross-group pending requests
-  are denied again at confirmation. Target refresh uses target
-  nickname/level/favor facts, instead of borrowing the requester's profile.
+  are denied again at confirmation. Every refresh reads the target's current
+  nickname, level, and favor at confirmation time.
 
 Executor schema validation and disabled-tool/public-read restrictions remain in
 force for command requests and confirmations. Administrator identity remains the
@@ -66,8 +68,10 @@ confirmation, so revocation cannot execute an earlier administrator request.
 The existing executor audits request, denial, confirmation execution, and failure.
 Each service also writes an authorization audit containing the consumed action
 ID before side effects. Failure to write this audit prevents mutation. Successful
-clear/favor/mute/profile operations write their specific outcome. Legacy command
-denials are audited without creating an action.
+clear/favor/mute/profile operations write their specific outcome. After a clear,
+favor change, or profile has committed, an audit failure adds a warning to the
+success response and is logged. Legacy command denials are audited without
+creating an action. If that audit write fails, the server logs the failure.
 
 ## Failure and preservation
 
@@ -76,20 +80,25 @@ canonical discipline path mutes first and deducts only after QQ succeeds. Failed
 mute never deducts. If mute succeeds and favor fails, the result explicitly says
 mute completed but deduction failed, returns error status, and retains the
 single-use confirmation constraint. Post-mute outcome-audit failures likewise
-report which effects completed. There is no automatic replay of QQ actions.
+report which effects completed. If QQ acknowledgment times out or the network
+fails, the response asks the administrator to check QQ for the actual ban
+status. The deduction requires positive acknowledgment, and the confirmation
+can only be used once.
 
 `MemoryStore.clear_group_memories(..., strict=True)` raises on an unavailable
 store or Chroma error. Confirmed deletion uses strict mode so failed deletion
 cannot be presented as an empty successful clear. The default compatibility API
 keeps its prior zero-on-error behavior for existing non-management callers.
-Only the requested group's Chroma IDs are removed; relational profiles, other
-groups, and runtime configuration remain intact.
+The confirmed tool uses a single group-metadata deletion on a worker thread.
+Older Chroma versions do not return a deletion count. If the worker times out
+after reaching Chroma, the response reports an unconfirmed outcome and asks for
+verification before another request. A worker that has yet to reach Chroma
+checks the execution receipt and deadline before issuing the deletion.
 
-The existing profile updater now returns `True` only after the profile/history
-transaction commits and `False` on skip/failure. The management wrapper requires
-that success result before reporting successful refresh. Existing automatic
-callers can continue to ignore the return value. No profile scheduler changes
-are included.
+The profile updater writes history only when the active player profile and its
+history revision still match the starting snapshot. It returns `False` if the
+player row is missing or another write superseded the snapshot. The management
+wrapper reports a successful refresh after the profile and history commit.
 
 Pending actions are consumed before side effects, as in the existing executor.
 An action failure requires a fresh request; a consumed action cannot be retried

@@ -213,6 +213,7 @@ def install_chat_import_stubs(memory_module, config_values=None):
 
     behavior_policy_mod = types.ModuleType("plugins.arteta_agent.behavior_policy")
     behavior_policy_mod.format_group_policies = lambda group_id: ""
+    behavior_policy_mod.get_group_policy = lambda group_id: {}
     remember("plugins.arteta_agent.behavior_policy", behavior_policy_mod)
 
     return previous
@@ -413,6 +414,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
                 def __init__(self, rows=None, row=None):
                     self.rows = rows or []
                     self.row = row
+                    self.rowcount = 1
 
                 async def __aenter__(self):
                     return self
@@ -440,7 +442,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
 
                 def execute(self, sql, params=()):
                     if "SELECT profile_json" in sql:
-                        return FakeCursor(row=('{}',))
+                        return FakeCursor(row=('{}', None))
                     if "SELECT COUNT" in sql:
                         return FakeCursor(row=(3,))
                     if "SELECT message, timestamp" in sql:

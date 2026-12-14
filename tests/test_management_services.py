@@ -2,13 +2,19 @@ import asyncio
 import ast
 import importlib.util
 import json
+import re
 import sqlite3
-import sys
 import subprocess
+import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
+import aiosqlite
+import httpx
 import pytest
 
 from plugins.arteta_agent import management
@@ -123,6 +129,7 @@ def test_expired_confirmation_and_wrong_tool_preserve_data(environment):
     wrong_ctx = ToolContext(**dict(vars(env.ctx), extra=dict(env.ctx.extra, confirmed_action_id=result.pending_action_id)))
     wrong = asyncio.run(execute_tool_call_result({"function": {"name": "mute_member", "arguments": '{"user_id":"123"}'}}, wrong_ctx))
     assert wrong.status == "permission_required"
+    assert env.calls == [] and favor(env) == (205, "核心首发")
     assert PendingActionStore(str(env.db)).get_action(result.pending_action_id)
     with sqlite3.connect(str(env.db)) as conn:
         conn.execute("UPDATE pending_agent_actions SET expires_at=0 WHERE id=?", (result.pending_action_id,))
@@ -164,7 +171,7 @@ def test_confirmed_execution_uses_stored_args_not_new_llm_args(environment):
         "name": "mute_member", "arguments": '{"user_id":"999","group_id":"200","duration":1,"deduct_favor":true}',
     }}, env.ctx))
     assert executed.status == "ok"
-    assert env.calls == [{"group_id": "100", "user_id": 123, "duration": 60}]
+    assert env.calls == [{"group_id": 100, "user_id": 123, "duration": 60}]
     assert favor(env) == (205, "核心首发")
 
 
@@ -175,7 +182,7 @@ def test_direct_handlers_reject_forged_confirmation_metadata(environment):
     pending = request(env, "clear_group_memory", {})
     env.ctx.extra.update(confirmed_tool="clear_group_memory", confirmed_action_id=pending.pending_action_id)
     for handler in [
-        lambda: memory_actions.clear_group_memory(env.ctx),
+        lambda: asyncio.run(memory_actions.clear_group_memory(env.ctx)),
         lambda: admin.update_favor(env.ctx, user_id="123", delta=-10),
         lambda: asyncio.run(admin.mute_member(env.ctx, "123")),
         lambda: asyncio.run(profile_actions.update_user_profile_by_llm(env.ctx)),
@@ -240,6 +247,34 @@ def test_clear_memory_failure_is_not_reported_as_empty_success(environment, monk
     assert env.memory["100"] == ["one", "two"]
 
 
+def test_clear_expiring_before_chroma_starts_does_not_delete(environment, monkeypatch):
+    env = environment
+    opening_store = Event()
+    release_store = Event()
+    original_get = management._get_memory_store
+
+    def delayed_store():
+        opening_store.set()
+        release_store.wait(timeout=5)
+        return original_get()
+
+    monkeypatch.setattr(management, "_get_memory_store", delayed_store)
+    monkeypatch.setattr(management, "CLEAR_MEMORY_TIMEOUT", 0.15)
+    result = request(env, "clear_group_memory", {})
+
+    async def scenario():
+        try:
+            text = await confirm_management_action(env.ctx, result.pending_action_id)
+            assert opening_store.is_set()
+            assert "清除尚未返回结果" in text
+        finally:
+            release_store.set()
+
+    asyncio.run(scenario())
+    assert "PermissionRequired" in confirm(env, result.pending_action_id)
+    assert env.memory == {"100": ["one", "two"], "200": ["preserved"]}
+
+
 def test_self_profile_requires_confirmation_and_cannot_borrow_another_target(environment, monkeypatch):
     env = environment
     env.ctx.is_admin = False
@@ -249,11 +284,17 @@ def test_self_profile_requires_confirmation_and_cannot_borrow_another_target(env
         calls.append(args)
         return True
 
-    monkeypatch.setattr(management, "_get_profile_runtime", lambda: SimpleNamespace(update_user_profile=update))
+    async def get_profile(user_id, group_id):
+        assert (user_id, group_id) == ("2648955710", "100")
+        return {"current_nickname": "Stored", "level": "一线队", "favorability": 91}
+
+    monkeypatch.setattr(management, "_get_profile_runtime", lambda: SimpleNamespace(
+        get_user_profile=get_profile, update_user_profile=update,
+    ))
     result = request(env, "update_user_profile_by_llm", {})
     assert result.pending_action_id and not calls
     assert "已触发" in confirm(env, result.pending_action_id)
-    assert calls[0][:2] == ("2648955710", "100")
+    assert calls == [("2648955710", "100", "Stored", "一线队", 91)]
 
 
 def load_admin(monkeypatch):
@@ -316,8 +357,7 @@ def test_legacy_ban_denial_or_invalid_target_preserves_state(environment, monkey
     assert ("没有权限" if actor == "other" else "明确艾特") in matchers["下放"].message
 
 
-def test_legacy_clear_handler_requests_and_confirms_through_shared_service(environment):
-    env = environment
+def load_clear_handler():
     source = ast.parse(Path("plugins/arteta_chat.py").read_text(encoding="utf-8"))
     names = {"can_clear_group_memory", "handle_clear_memory", "clear_group_memory_for_group"}
     nodes = [node for node in source.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names]
@@ -334,6 +374,12 @@ def test_legacy_clear_handler_requests_and_confirms_through_shared_service(envir
 
     namespace = {"clear_memory_cmd": Matcher(), "ADMIN_QQ": "2648955710"}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "clear_handler", "exec"), namespace)
+    return namespace, messages
+
+
+def test_legacy_clear_handler_requests_and_confirms_through_shared_service(environment):
+    env = environment
+    namespace, messages = load_clear_handler()
     event = SimpleNamespace(group_id=100, get_user_id=lambda: "2648955710")
     asyncio.run(namespace["handle_clear_memory"](env.ctx.bot, event))
     assert len(messages) == 1 and "尚未执行" in messages[0]
@@ -350,14 +396,13 @@ def test_legacy_clear_handler_requests_and_confirms_through_shared_service(envir
 @pytest.mark.parametrize("group", [False, True])
 def test_legacy_clear_denial_has_no_pending_and_is_audited(environment, group):
     env = environment
-    from plugins.arteta_agent.management_commands import can_manage_group, record_command_denial
+    namespace, messages = load_clear_handler()
 
     event = SimpleNamespace(get_user_id=lambda: "other")
     if group:
         event.group_id = 100
-    allowed, reason = can_manage_group(event, "other", "2648955710")
-    assert not allowed and ("管理员" if group else "群聊") in reason
-    record_command_denial(command_context(env.ctx.bot, event, "2648955710"), "clear_group_memory")
+    asyncio.run(namespace["handle_clear_memory"](env.ctx.bot, event))
+    assert len(messages) == 1 and ("管理员" if group else "群聊") in messages[0]
     assert env.memory["100"] == ["one", "two"]
     assert not PendingActionStore(str(env.db)).list_actions()
     assert any(json.loads(row["detail"]).get("event") == "command_permission_denied"
@@ -384,6 +429,20 @@ def test_invalid_confirmation_input_does_not_create_or_run_actions(environment):
     assert "有效" in confirm(env, "bad!")
     assert not PendingActionStore(str(env.db)).list_actions()
     assert not env.calls
+
+
+def test_confirmation_registers_qq_actions_from_empty_registry(environment):
+    env = environment
+
+    async def call_api(name, **kwargs):
+        env.calls.append((name, kwargs))
+
+    env.ctx.bot = SimpleNamespace(call_api=call_api)
+    action_id = PendingActionStore(str(env.db)).create_action(
+        env.ctx.user_id, env.ctx.group_id, "send_group_message", {"message": "confirmed"},
+    )
+    confirm(env, action_id)
+    assert env.calls == [("send_group_msg", {"group_id": 100, "message": "confirmed"})]
 
 
 def test_inherited_confirmation_receipt_expires_when_handler_returns(environment):
@@ -491,6 +550,70 @@ def test_mute_call_api_compatibility_and_duration_bound(environment):
     assert env.calls == [("set_group_ban", {"group_id": 100, "user_id": 123, "duration": 30 * 86400})]
 
 
+def test_discipline_normalizes_user_id_and_preserves_last_seen(environment):
+    env = environment
+    result = request(env, "mute_member", {"user_id": " 123 ", "deduct_favor": True})
+    assert "执行纪律" in confirm(env, result.pending_action_id)
+    assert env.calls == [{"group_id": 100, "user_id": 123, "duration": 600}]
+    with sqlite3.connect(str(env.db)) as conn:
+        assert conn.execute(
+            "SELECT favorability, last_seen FROM players WHERE group_id='100' AND user_id='123'",
+        ).fetchone() == (195, 1)
+
+
+def test_parallel_favor_changes_each_commit_once(environment):
+    env = environment
+    service = management._get_sqlite_service()
+
+    def deduct(_index):
+        return service.update_user_favor("100", "123", delta=-1, include_detail=False)["favorability"]
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        favor_values = sorted(pool.map(deduct, range(12)))
+
+    assert favor_values == list(range(193, 205))
+    assert favor(env) == (193, "一线队")
+
+
+def test_mute_acknowledgment_timeout_preserves_favor_and_consumes_confirmation(environment, monkeypatch):
+    env = environment
+
+    async def set_group_ban(**kwargs):
+        env.calls.append(kwargs)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(management, "QQ_MUTE_TIMEOUT", 0.01)
+    env.ctx.bot = SimpleNamespace(set_group_ban=set_group_ban)
+    result = request(env, "mute_member", {"user_id": "123", "deduct_favor": True})
+    text = confirm(env, result.pending_action_id)
+    assert "禁言可能已生效" in text and "好感度未扣除" in text
+    assert "PermissionRequired" in confirm(env, result.pending_action_id)
+    assert len(env.calls) == 1 and favor(env) == (205, "核心首发")
+
+
+@pytest.mark.parametrize("tool_name,args,completed", [
+    ("update_favor", {"user_id": "123", "delta": -10}, "已更新"),
+    ("clear_group_memory", {}, "已清除"),
+])
+def test_completed_mutation_survives_outcome_audit_failure(environment, monkeypatch, tool_name, args, completed):
+    env = environment
+    original_audit = management.record_tool_audit
+
+    def audit(ctx, name, status, detail):
+        if status == "ok":
+            raise sqlite3.OperationalError("outcome audit unavailable")
+        return original_audit(ctx, name, status, detail)
+
+    result = request(env, tool_name, args)
+    monkeypatch.setattr(management, "record_tool_audit", audit)
+    text = confirm(env, result.pending_action_id)
+    assert completed in text and "审计结果写入失败" in text
+    assert "PermissionRequired" in confirm(env, result.pending_action_id)
+    assert (favor(env)[0], "100" in env.memory) == (
+        (195, True) if tool_name == "update_favor" else (205, False)
+    )
+
+
 def test_no_bot_confirmation_fails_without_deduction(environment):
     env = environment
     env.ctx.bot = None
@@ -538,3 +661,60 @@ def test_preexisting_admin_cross_group_profile_pending_cannot_bypass_boundary(en
     monkeypatch.setattr(management, "_get_profile_runtime", lambda: calls.append(True))
     assert "跨群" in confirm(env, action_id)
     assert not calls and favor(env) == (205, "核心首发")
+
+
+def test_profile_refresh_rejects_stale_snapshot_and_missing_player(environment):
+    env = environment
+    with sqlite3.connect(str(env.db)) as conn:
+        conn.execute("ALTER TABLE players ADD COLUMN profile_json TEXT DEFAULT '{}'")
+        conn.execute("CREATE TABLE messages (user_id TEXT, group_id TEXT, message TEXT, timestamp INTEGER)")
+        conn.execute("""CREATE TABLE profile_updates (
+            id INTEGER PRIMARY KEY, user_id TEXT, group_id TEXT, old_profile TEXT, new_profile TEXT,
+            trigger_message TEXT, timestamp INTEGER)""")
+        conn.executemany("INSERT INTO messages VALUES (?, ?, 'sample', 1700000000)", [("123", "100"), ("999", "100")])
+
+    source = ast.parse(Path("plugins/arteta_chat.py").read_text(encoding="utf-8"))
+    names = {"update_user_profile", "get_message_count"}
+    nodes = [node for node in source.body if isinstance(node, ast.AsyncFunctionDef) and node.name in names]
+
+    async def scenario():
+        first_request = asyncio.Event()
+        release_first = asyncio.Event()
+        provider_calls = []
+
+        async def answer(_request):
+            provider_calls.append(True)
+            if len(provider_calls) == 1:
+                first_request.set()
+                await release_first.wait()
+                profile = '{"personality":"older"}'
+            else:
+                profile = '{"personality":"newer"}'
+            return httpx.Response(200, json={"choices": [{"message": {"content": profile}}]})
+
+        namespace = {
+            "DB_PATH": str(env.db), "aiosqlite": aiosqlite, "json": json, "re": re,
+            "time": time, "datetime": datetime,
+            "httpx": SimpleNamespace(AsyncClient=lambda **kwargs: httpx.AsyncClient(
+                transport=httpx.MockTransport(answer), **kwargs,
+            )),
+            "get_prompt": lambda *args, **kwargs: "profile prompt", "PROFILE_ANALYSIS_PROMPT": "",
+            "DEEPSEEK_API_URL": "https://example.test", "DEEPSEEK_API_KEY": "", "DEEPSEEK_MODEL": "test",
+        }
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), "profile_refresh", "exec"), namespace)
+        update = namespace["update_user_profile"]
+        assert await update("999", "100", "Missing", "", 0) is False
+        assert provider_calls == []
+        older = asyncio.create_task(update("123", "100", "Saka", "核心首发", 205))
+        try:
+            await asyncio.wait_for(first_request.wait(), timeout=2)
+            assert await update("123", "100", "Saka", "核心首发", 205) is True
+        finally:
+            release_first.set()
+        assert await older is False
+
+    asyncio.run(scenario())
+    with sqlite3.connect(str(env.db)) as conn:
+        current = conn.execute("SELECT profile_json FROM players WHERE group_id='100' AND user_id='123'").fetchone()
+        history = conn.execute("SELECT new_profile FROM profile_updates").fetchall()
+    assert current == ('{"personality":"newer"}',) and history == [current]

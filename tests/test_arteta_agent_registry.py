@@ -5768,8 +5768,13 @@ def test_phase4_update_profile_tool_wraps_existing_updater(monkeypatch):
         calls.append((user_id, group_id, nickname, level, favorability))
         return True
 
+    async def get_profile(user_id, group_id):
+        return {"current_nickname": "Nick", "level": "主力", "favorability": 99}
+
     clear_registry()
-    monkeypatch.setattr(management, "_get_profile_runtime", lambda: types.SimpleNamespace(update_user_profile=fake_update))
+    monkeypatch.setattr(management, "_get_profile_runtime", lambda: types.SimpleNamespace(
+        get_user_profile=get_profile, update_user_profile=fake_update,
+    ))
     ctx = make_context(user_id="u1", group_id="g1", nickname="Nick", extra={"level": "主力", "favorability": 99})
 
     result = run_confirmed_management_tool(ctx, "update_user_profile_by_llm", {})
@@ -5828,7 +5833,7 @@ def test_phase5_mute_member_calls_bot_and_audits(tmp_path):
 
     ctx = make_context(
         bot=FakeBot(),
-        group_id="g1",
+        group_id="100",
         is_admin=True,
         extra={"audit_db_path": str(tmp_path / "audit.db")},
     )
@@ -5837,7 +5842,7 @@ def test_phase5_mute_member_calls_bot_and_audits(tmp_path):
     result = run_confirmed_management_tool(ctx, "mute_member", {"user_id": "123", "duration": 60})
 
     assert "123" in result
-    assert calls == [{"group_id": "g1", "user_id": 123, "duration": 60}]
+    assert calls == [{"group_id": 100, "user_id": 123, "duration": 60}]
     from plugins.arteta_agent.audit import AuditStore
     assert any(row["tool_name"] == "mute_member" and row["status"] == "ok"
                for row in AuditStore(str(tmp_path / "audit.db")).list_records())
@@ -5868,7 +5873,9 @@ def test_phase5_update_favor_tool_uses_sqlite_service(monkeypatch, tmp_path):
         def __init__(self, db_path):
             calls.append(("init", db_path))
 
-        def update_user_favor(self, group_id, user_id, *, favor=None, delta=None, nickname=None):
+        def update_user_favor(self, group_id, user_id, *, favor=None, delta=None, nickname=None,
+                              update_last_seen=True, include_detail=True):
+            assert update_last_seen and not include_detail
             calls.append((group_id, user_id, favor, delta, nickname))
             return {"favorability": 320, "level": "核心首发"}
 

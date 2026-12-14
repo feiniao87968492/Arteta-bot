@@ -1,7 +1,11 @@
 import json
+import logging
 import os
 
 from .context import ToolContext
+
+
+logger = logging.getLogger(__name__)
 
 
 def can_manage_group(event, user_id, admin_qq):
@@ -28,7 +32,7 @@ def record_command_denial(ctx, tool_name):
     try:
         record_tool_audit(ctx, tool_name, "permission_required", '{"event":"command_permission_denied"}')
     except Exception:
-        pass
+        logger.exception("Command denial audit failed for %s (actor %s, group %s)", tool_name, ctx.user_id, ctx.group_id)
 
 
 async def request_management_action(ctx, tool_name, arguments):
@@ -52,11 +56,10 @@ def format_management_result(result):
 
 async def confirm_management_action(ctx, action_id):
     from .runtime.confirmation import PENDING_ACTION_ID_RE, execute_explicit_pending_action_confirmation
-    from .tools import admin, memory_actions, profile_actions
+    from .tools import register_phase4_tools, register_phase5_tools
 
-    admin.register_tools()
-    memory_actions.register_tools()
-    profile_actions.register_tools()
     if not PENDING_ACTION_ID_RE.fullmatch(str(action_id)):
         return "请提供有效的 PendingAction ID：/确认 <ID>。"
+    register_phase4_tools()
+    register_phase5_tools()
     return await execute_explicit_pending_action_confirmation(str(action_id), ctx, None)

@@ -10,8 +10,8 @@ def _get_arteta_memory():
     return arteta_memory
 
 
-def clear_group_memory(ctx: ToolContext, group_id: str = "") -> str:
-    return management.clear_group_memory(ctx, group_id)
+async def clear_group_memory(ctx: ToolContext, group_id: str = ""):
+    return await management.clear_group_memory_async(ctx, group_id)
 
 
 def remember_user_preference(ctx: ToolContext, memory: str) -> str:

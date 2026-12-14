@@ -376,13 +376,16 @@ class SQLiteService:
         favor: Optional[int] = None,
         delta: Optional[int] = None,
         nickname: Optional[str] = None,
+        update_last_seen: bool = True,
+        include_detail: bool = True,
     ) -> Dict[str, Any]:
         if (favor is None) == (delta is None):
             raise ValueError("update_user_favor requires exactly one of favor or delta")
         now = int(time.time())
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
-                "SELECT favorability, nickname FROM players WHERE group_id = ? AND user_id = ?",
+                "SELECT favorability, nickname, last_seen FROM players WHERE group_id = ? AND user_id = ?",
                 (group_id, user_id),
             ).fetchone()
             if existing:
@@ -392,7 +395,7 @@ class SQLiteService:
                 new_level = _level_for_favor(new_favor)
                 conn.execute(
                     "UPDATE players SET favorability = ?, level = ?, nickname = ?, last_seen = ? WHERE group_id = ? AND user_id = ?",
-                    (new_favor, new_level, resolved_nickname, now, group_id, user_id),
+                    (new_favor, new_level, resolved_nickname, now if update_last_seen else existing["last_seen"], group_id, user_id),
                 )
             else:
                 resolved_nickname = nickname or user_id
@@ -400,9 +403,11 @@ class SQLiteService:
                 new_level = _level_for_favor(new_favor)
                 conn.execute(
                     "INSERT INTO players (user_id, group_id, nickname, favorability, level, last_seen) VALUES (?, ?, ?, ?, ?, ?)",
-                    (user_id, group_id, resolved_nickname, new_favor, new_level, now),
+                    (user_id, group_id, resolved_nickname, new_favor, new_level, now if update_last_seen else 0),
                 )
             conn.commit()
+        if not include_detail:
+            return {"favorability": new_favor, "level": new_level}
         return self.get_user_detail(group_id, user_id)
 
     def delete_user_profile(self, group_id: str, user_id: str) -> Dict[str, Any]:

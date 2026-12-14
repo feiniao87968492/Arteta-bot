@@ -1106,12 +1106,17 @@ async def update_user_profile(user_id: str, group_id: str, nickname: str, level:
     # 获取当前画像
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute(
-            "SELECT profile_json FROM players WHERE user_id = ? AND group_id = ?",
-            (user_id, group_id)
+            """SELECT profile_json, (
+                   SELECT MAX(id) FROM profile_updates WHERE user_id = ? AND group_id = ?
+               ) FROM players WHERE user_id = ? AND group_id = ?""",
+            (user_id, group_id, user_id, group_id)
         ) as cursor:
             row = await cursor.fetchone()
 
-    current_profile = row[0] if row and row[0] else '{}'
+    if row is None:
+        return False
+    original_profile, history_id = row
+    current_profile = original_profile or '{}'
 
     # 获取消息总数
     total_count = await get_message_count(user_id, group_id)
@@ -1180,10 +1185,14 @@ async def update_user_profile(user_id: str, group_id: str, nickname: str, level:
 
                     # 保存到数据库
                     async with aiosqlite.connect(DB_PATH) as db:
-                        await db.execute(
-                            "UPDATE players SET profile_json = ? WHERE user_id = ? AND group_id = ?",
-                            (new_profile, user_id, group_id)
-                        )
+                        async with db.execute(
+                            """UPDATE players SET profile_json = ?
+                               WHERE user_id = ? AND group_id = ? AND profile_json IS ?
+                               AND (SELECT MAX(id) FROM profile_updates WHERE user_id = ? AND group_id = ?) IS ?""",
+                            (new_profile, user_id, group_id, original_profile, user_id, group_id, history_id)
+                        ) as cursor:
+                            if cursor.rowcount != 1:
+                                return False
                         # 记录更新历史
                         await db.execute(
                             "INSERT INTO profile_updates (user_id, group_id, old_profile, new_profile, trigger_message, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
