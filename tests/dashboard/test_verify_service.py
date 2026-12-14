@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from dashboard.api.services.verify_service import VerifyService
+from dashboard.api.services import verify_artifacts
 
 
 def test_build_args_for_suite_and_case(tmp_path):
@@ -172,6 +173,32 @@ def test_metadata_and_arguments_are_bounded_and_legacy_report_remains_readable(t
     with pytest.raises(ValueError, match="metadata exceeds limits"):
         (legacy / "oversize.json").write_text(json.dumps({"padding": "x" * 65536}), encoding="utf-8")
         service._read_metadata(str(legacy / "oversize.json"))
+
+
+def test_metadata_reader_handles_short_reads(tmp_path, monkeypatch):
+    service = VerifyService(str(tmp_path))
+    legacy = Path(service.runs_root) / "20260101-000000"
+    legacy.mkdir(parents=True)
+    metadata = json.dumps({"owner": "arteta-verify-v1", "run_id": "legacy"}).encode("utf-8")
+    (legacy / "run.json").write_bytes(metadata)
+
+    original_read = os.read
+
+    def short_read(fd, size):
+        return original_read(fd, min(size, 3))
+
+    monkeypatch.setattr(os, "read", short_read)
+    @contextmanager
+    def opened_file(path, _descriptor, name):
+        descriptor = os.open(str(Path(path) / name), os.O_RDONLY)
+        try:
+            yield descriptor
+        finally:
+            os.close(descriptor)
+
+    monkeypatch.setattr(verify_artifacts, "_file_fd", opened_file)
+    value = verify_artifacts.read_metadata_at(str(legacy), None, "run.json")
+    assert value["owner"] == "arteta-verify-v1"
 
 
 def test_verification_artifact_root_rejects_nonlocal_storage_before_access(tmp_path, monkeypatch):

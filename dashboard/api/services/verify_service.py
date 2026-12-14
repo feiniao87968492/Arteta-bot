@@ -471,7 +471,15 @@ class VerifyService:
             size = os.fstat(source.fileno()).st_size
             if size > 65536:
                 raise ValueError("verification metadata exceeds limits")
-            data = source.read(65537)
+            chunks = []
+            remaining = 65537
+            while remaining:
+                chunk = source.read(remaining)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            data = b"".join(chunks)
         if len(data) > 65536:
             raise ValueError("verification metadata exceeds limits")
         try:

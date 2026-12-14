@@ -158,6 +158,7 @@ test('report loading failure does not claim that a completed output stream was i
   await page.buttonAt(0).onClick();
   assert.match(page.output(), /accepted output/);
   assert.match(page.output(), /latest report could not be loaded/);
+  assert.match(page.output(), /最新报告暂时不可用/);
   assert.doesNotMatch(page.output(), /output connection interrupted/);
   assert.equal(page.starts(), 1);
 });

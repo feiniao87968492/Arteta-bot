@@ -24,14 +24,22 @@ export function VerifyPage() {
   const [allowSideEffects, setAllowSideEffects] = useState(false);
   const [lines, setLines] = useState<string[]>([]);
   const [report, setReport] = useState<Report>(null);
+  const [reportError, setReportError] = useState('');
   const [running, setRunning] = useState(false);
   const [runId, setRunId] = useState('');
   const [runs, setRuns] = useState<VerifyRunSummary[]>([]);
 
   useEffect(() => { void loadReport(); }, []);
 
-  async function loadReport() {
-    setReport(await apiGet<Report>('/api/verify/latest-report'));
+  async function loadReport(): Promise<boolean> {
+    try {
+      setReport(await apiGet<Report>('/api/verify/latest-report'));
+      setReportError('');
+      return true;
+    } catch {
+      setReportError('最新报告暂时不可用，请检查签名密钥和验证存储状态。');
+      return false;
+    }
   }
 
   function toggleSuite(name: string) {
@@ -99,9 +107,7 @@ export function VerifyPage() {
   }
 
   async function loadReportAfterStream() {
-    try {
-      await loadReport();
-    } catch {
+    if (!await loadReport()) {
       setLines(current => [...current, '[dashboard] Run output was received, but the latest report could not be loaded.']);
     }
   }
@@ -156,7 +162,7 @@ export function VerifyPage() {
         </li>)}</ul>}
       </section>
       <section className="panel page-panel console"><pre>{lines.join('\n') || '暂无运行任务'}</pre></section>
-      <section className="panel page-panel"><h2>最新报告</h2><pre>{report ? JSON.stringify(report, null, 2) : '未找到报告'}</pre></section>
+      <section className="panel page-panel"><h2>最新报告</h2><pre>{reportError || (report ? JSON.stringify(report, null, 2) : '未找到报告')}</pre></section>
     </div>
   );
 }

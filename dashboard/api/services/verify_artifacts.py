@@ -174,7 +174,15 @@ def read_metadata_at(path, descriptor, name):
     import json
 
     with _file_fd(path, descriptor, name) as source:
-        data = os.read(source, 65537)
+        chunks = []
+        remaining = 65537
+        while remaining:
+            chunk = os.read(source, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
     if len(data) > 65536:
         raise ValueError("verification metadata exceeds limits")
     value = json.loads(data.decode("utf-8"))
