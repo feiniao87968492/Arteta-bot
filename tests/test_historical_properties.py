@@ -347,8 +347,9 @@ def test_default_qq_reply_always_uses_cream_and_sends_exactly_one_image(body, br
     def forbidden_legacy(text):
         raise AssertionError("old tactical board must not render normal replies")
 
-    namespace = selected_functions("plugins/arteta_chat.py", ["send_agent_answer_message"], {
+    namespace = selected_functions("plugins/arteta_chat.py", ["is_chat_entry_allowed", "send_agent_answer_message"], {
         "asyncio": asyncio,
+        "is_bot_enabled": lambda: True,
         "choose_reply_transport": choose_reply_transport,
         "ReplyTransportDecision": ReplyTransportDecision,
         "needs_html_render": lambda text: False,
@@ -610,15 +611,22 @@ def test_mute_toggle_removes_stale_keys_and_preserves_other_groups(group, action
         raise Finished()
 
     muted = {"other": True}
-    namespace = selected_functions("plugins/arteta_mute.py", ["is_muted", "handle_mute", "handle_unmute"], {
+    namespace = selected_functions("plugins/arteta_mute.py", [
+        "can_manage_group_participation", "is_muted", "handle_mute", "handle_unmute",
+    ], {
         "GroupMessageEvent": object, "muted_groups": muted,
+        "get_driver": lambda: SimpleNamespace(config=SimpleNamespace(superusers=set())),
         "mute_cmd": SimpleNamespace(finish=finish), "unmute_cmd": SimpleNamespace(finish=finish),
         "logger": logging.getLogger("mute-property"),
     })
+    event = SimpleNamespace(
+        group_id=group, user_id=123, get_user_id=lambda: "123",
+        sender=SimpleNamespace(user_id=123, role="admin"),
+    )
     for should_mute in actions:
         handler = namespace["handle_mute" if should_mute else "handle_unmute"]
         try:
-            asyncio.run(handler(SimpleNamespace(group_id=group)))
+            asyncio.run(handler(event))
         except Finished:
             pass
         assert namespace["is_muted"](str(group)) == should_mute
