@@ -43,10 +43,19 @@ def policy_tool_recovery_allowed(ctx: ToolContext, tool_name: str) -> bool:
     return tool_name in {"show_behavior_policy", "update_behavior_policy"} and policy_admin_allowed(ctx)
 
 
+def policy_tool_context_denied(ctx: ToolContext, tool_name: str) -> bool:
+    extra = ctx.extra or {}
+    return tool_name in {"show_behavior_policy", "update_behavior_policy"} and (
+        extra.get("public_information_only") or extra.get("dashboard_simulation")
+    )
+
+
 def check_permission(spec: ToolSpec, ctx: ToolContext, args: dict) -> Tuple[bool, str]:
     # Permission levels are intentionally coarse: read/generate tools can run,
     # state-changing tools need confirmation, and admin tools require admin +
     # second confirmation.
+    if policy_tool_context_denied(ctx, spec.name):
+        return False, "当前上下文不能访问群行为策略。"
     if spec.permission == "safe_read":
         return True, ""
     if spec.permission == "safe_write":

@@ -934,9 +934,12 @@ def get_phrase_styles(group_id: str):
         conn.close()
 
 
-def set_tool_disabled(group_id: str, tool_name: str, turns: int = 10, reason: str = "") -> Dict[str, Any]:
+def set_tool_disabled(group_id: str, tool_name: str, turns: int = 10, reason: str = "", *,
+                      allow_permanent: bool = False) -> Dict[str, Any]:
+    if not _normalize_ttl(turns) and not allow_permanent:
+        raise PermissionError("permanent tool blocks require administrator permission")
     return set_group_policy(group_id, "tool.{0}.disabled".format(str(tool_name or "").strip()), True,
-                            ttl_turns=turns, reason=reason, source="tool_policy")
+                            ttl_turns=0 if turns is None else turns, reason=reason, source="tool_policy")
 
 
 def get_disabled_tools(group_id: str) -> Set[str]:
@@ -1007,15 +1010,16 @@ def parse_behavior_policy_instruction(text: str) -> Dict[str, Any]:
     if not value:
         return {}
     compact = value.replace(" ", "").lower()
+    reason = value[:MAX_POLICY_METADATA_CHARS]
     if (any(marker in value for marker in ("实事性", "实时", "当前事实", "最新", "新闻", "转会", "伤病", "官宣"))
             and any(marker in value for marker in ("以后", "以后类似", "统一", "默认", "优先"))
             and "grok" in compact):
-        return {"key": "route.public_current_fact.preferred_tool", "value_json": json.dumps("grok_search"), "reason": value}
+        return {"key": "route.public_current_fact.preferred_tool", "value_json": json.dumps("grok_search"), "reason": reason}
     if ("tool" in compact or "工具" in value or "调用" in value) and re.search(r"[A-Za-z_][A-Za-z0-9_]*", value):
         return {}
     if any(marker in compact for marker in ("表情", "emoji", "发图", "发表情")):
         if any(marker in compact for marker in ("不要", "别", "禁止", "禁用", "不许", "停止")):
-            return {"key": "emoji.enabled", "value_json": "false", "ttl_turns": _parse_turns(value), "reason": value}
+            return {"key": "emoji.enabled", "value_json": "false", "ttl_turns": _parse_turns(value), "reason": reason}
         if any(marker in compact for marker in ("恢复", "可以", "允许", "继续")):
-            return {"key": "emoji.enabled", "value_json": "true", "reason": value}
+            return {"key": "emoji.enabled", "value_json": "true", "reason": reason}
     return {}

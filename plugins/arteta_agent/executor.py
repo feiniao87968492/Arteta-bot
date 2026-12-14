@@ -9,7 +9,7 @@ from .context import ToolContext
 from .policy import store as policy_store
 from .pending import store_from_context
 from .policy.io import read_policy
-from .permissions import check_permission, group_scope_allowed, policy_tool_recovery_allowed
+from .permissions import check_permission, group_scope_allowed, policy_tool_context_denied, policy_tool_recovery_allowed
 from .registry import ToolArgumentError, get_tool, parse_and_validate_arguments
 from .response.artifacts import legacy_artifacts_for_tool
 from .result import (
@@ -257,6 +257,13 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
         spec.permission != "safe_read" or spec.category not in {"web", "football"}
     ):
         result = _make_result(trace, name, spec.permission, {}, TOOL_STATUS_ERROR, "[PermissionDenied] This entrypoint only permits public information reads.", error_code="public_information_only")
+        _record_executor_audit(ctx, name, result.status, "permission_denied", spec.permission, {})
+        return result
+
+    if policy_tool_context_denied(ctx, name):
+        result = _make_result(trace, name, spec.permission, {}, TOOL_STATUS_ERROR,
+                              "[PermissionDenied] Current context cannot access group behavior policies.",
+                              error_code="policy_context_denied")
         _record_executor_audit(ctx, name, result.status, "permission_denied", spec.permission, {})
         return result
 

@@ -9,7 +9,7 @@ from ..policy import store
 from ..policy.io import read_policy
 from ..policy.write_guard import WriteGuard, guarded_write
 from ..context import ToolContext
-from ..permissions import policy_admin_allowed
+from ..permissions import policy_admin_allowed, policy_tool_context_denied
 from ..registry import ToolSpec, ensure_tool
 
 
@@ -26,7 +26,7 @@ def policy_write_scope(ctx, actions):
 
 
 def _require_policy_context(ctx):
-    if (ctx.extra or {}).get("public_information_only") or (ctx.extra or {}).get("dashboard_simulation"):
+    if policy_tool_context_denied(ctx, "show_behavior_policy"):
         raise PermissionError("read-only public context cannot access scoped behavior policy tools")
 
 
@@ -100,7 +100,14 @@ async def _update_with_retry(ctx, arguments, guard):
 async def update_behavior_policy_with_retry(ctx: ToolContext, **arguments) -> str:
     identity = (str(ctx.request_id or ""), json.dumps(arguments, sort_keys=True, ensure_ascii=False))
     scope = _WRITE_SCOPE.get()
-    actions = scope[1] if scope is not None and scope[0] is ctx else {}
+    scoped = scope is not None and scope[0] is ctx
+    if scoped:
+        actions = scope[1]
+    else:
+        request_id, actions = getattr(ctx, "_unscoped_policy_writes", (None, {}))
+        if request_id != identity[0]:
+            actions = {}
+            ctx._unscoped_policy_writes = (identity[0], actions)
     ctx._policy_write_actions = actions
     if identity not in actions:
         guard = WriteGuard()
@@ -113,6 +120,9 @@ async def update_behavior_policy_with_retry(ctx: ToolContext, **arguments) -> st
     except asyncio.CancelledError:
         guard.cancelled.set()
         raise
+    finally:
+        if not scoped and task.done() and not guard.cancelled.is_set() and actions.get(identity) == (guard, task):
+            actions.pop(identity, None)
 
 
 async def show_behavior_policy_async(ctx: ToolContext) -> str:

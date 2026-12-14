@@ -51,7 +51,9 @@ recover access to the two policy tools even when those tools are blocked for
 members. An ordinary member may set a finite tool block of 1–100 turns.
 Creating a permanent block or removing, shortening, or overriding a protected
 block requires administrator authority. Repeating a finite block with omitted
-TTL preserves its remaining lifetime. Tool policy names use lowercase
+TTL through the canonical tool preserves its remaining lifetime. The
+compatibility setter requires a positive TTL unless a trusted caller explicitly
+authorizes permanence. Tool policy names use lowercase
 identifiers.
 
 Request preparation snapshots active policy revisions, model preferences and
@@ -86,6 +88,8 @@ slot until the underlying operation completes. A cancelled write checks for
 cancellation before commit, with an unknown result possible if commit has
 already started. Timed-out writes are never automatically replayed. Identical
 canonical writes in the same logical request share a request-local result.
+Direct executor calls using the same context and request ID also remember
+timed-out or cancelled writes so an automatic retry cannot repeat them.
 
 ## Storage and cutover
 
@@ -101,7 +105,9 @@ SQLite uses WAL and a 50 ms busy timeout. Ordinary initialized reads use
 autocommit. Operations that mutate storage use `BEGIN IMMEDIATE`, with
 schema and migration state rechecked inside the transaction. Generic and
 phrase rows are keyed by group and retain separate mode and revision
-metadata. Legacy SQLite inserts that omit a revision receive a fresh one,
+metadata. The legacy SQLite schema upgrade moves embedded highlight names to
+the canonical row with their original mode, metadata and remaining turns.
+Legacy SQLite inserts that omit a revision receive a fresh one,
 and supported generic phrase rows are moved to the phrase table on upgrade.
 Malformed rows stay available for operator repair and are excluded from
 active reads. Style repair keeps supported valid fields and preserves hard

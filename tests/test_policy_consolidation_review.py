@@ -156,8 +156,8 @@ def test_ordinary_finite_tool_disable_expires_and_admin_can_recover_self_disable
     assert policy.get_group_policy("one", args["key"])["ttl_turns"] == 1
     policy.consume_group_policy_turn("one")
     assert policy.get_group_policy("one", args["key"]) == {}
-    policy.set_tool_disabled("one", "update_ui_preference", turns=0)
-    policy.set_tool_disabled("one", "update_behavior_policy", turns=0)
+    policy.set_tool_disabled("one", "update_ui_preference", turns=0, allow_permanent=True)
+    policy.set_tool_disabled("one", "update_behavior_policy", turns=0, allow_permanent=True)
     recovery = {"function": {"name": "update_behavior_policy", "arguments": json.dumps({"key": args["key"], "value_json": "false"})}}
     assert asyncio.run(execute_tool_call_result(recovery, context())).status == "disabled"
     assert asyncio.run(execute_tool_call_result(recovery, event_context("admin"))).status == "ok"
@@ -172,7 +172,7 @@ def test_admin_policy_recovery_survives_agent_planning_and_cannot_bypass_public_
 
     clear_registry()
     tools.register_tools()
-    policy.set_tool_disabled("one", "update_behavior_policy", turns=0)
+    policy.set_tool_disabled("one", "update_behavior_policy", turns=0, allow_permanent=True)
 
     async def no_model(*args, **kwargs):
         pytest.fail("explicit style request should execute the forced policy plan")
@@ -215,7 +215,7 @@ def test_runtime_model_schema_can_show_and_restore_canonical_and_retired_policy_
     called = []
     register_tool(ToolSpec("other_tool", "blocked", {"type": "object"}, lambda ctx: called.append(True), permission="safe_read", category="behavior_policy"))
     for name in ("show_behavior_policy", "update_behavior_policy", "update_ui_preference", "other_tool"):
-        policy.set_tool_disabled("one", name, turns=0)
+        policy.set_tool_disabled("one", name, turns=0, allow_permanent=True)
     requests = []
     observations = []
 

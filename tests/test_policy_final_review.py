@@ -19,6 +19,55 @@ def call(args):
     return {"function": {"name": "update_behavior_policy", "arguments": json.dumps(args)}}
 
 
+@pytest.mark.parametrize("turns", [None, 0])
+def test_compatibility_tool_block_requires_permanent_authority(turns):
+    with pytest.raises(PermissionError, match="permanent tool blocks"):
+        policy.set_tool_disabled("one", "web_search", turns=turns)
+    assert "web_search" not in policy.get_disabled_tools("one")
+
+
+@pytest.mark.parametrize("flag", ["dashboard_simulation", "public_information_only"])
+def test_forbidden_policy_context_does_not_read_storage(flag, monkeypatch):
+    clear_registry()
+    tools.register_tools()
+    ctx = context()
+    ctx.extra[flag] = True
+
+    async def forbidden_read(*args, **kwargs):
+        pytest.fail("denied update accessed policy storage")
+
+    monkeypatch.setattr(executor, "read_policy", forbidden_read)
+    result = asyncio.run(executor.execute_tool_call_result(call({"key": "emoji.enabled", "value_json": "false"}), ctx))
+    assert result.content.startswith("[PermissionDenied]")
+    assert not executor.check_permission(get_tool("update_behavior_policy"), ctx, {"key": "emoji.enabled"})[0]
+
+
+def test_long_explicit_behavior_request_preserves_bounded_reason():
+    text = "接下来十轮不要发表情" + "。" * policy.MAX_POLICY_METADATA_CHARS
+    instruction = policy.parse_behavior_policy_instruction(text)
+    assert len(instruction["reason"]) == policy.MAX_POLICY_METADATA_CHARS
+    assert "已更新" in tools.update_behavior_policy(context(), **instruction)
+
+
+def test_color_patch_after_legacy_sqlite_upgrade_preserves_embedded_names():
+    with sqlite3.connect(str(store.sqlite_path())) as conn:
+        conn.execute("""CREATE TABLE behavior_policies (
+            group_id TEXT NOT NULL, policy_key TEXT NOT NULL, value_json TEXT NOT NULL,
+            mode TEXT NOT NULL, reason TEXT NOT NULL, source TEXT NOT NULL,
+            remaining_turns INTEGER NULL, PRIMARY KEY (group_id, policy_key))""")
+        conn.execute("INSERT INTO behavior_policies VALUES (?, ?, ?, ?, ?, ?, ?)", (
+            "one", "render.reply_body.name_highlight", json.dumps({"color": "red", "target_names": ["player"]}),
+            "soft", "legacy reason", "legacy source", 2,
+        ))
+
+    policy.set_render_preference("one", "reply_body.name_highlight", {"color": "blue"})
+    selection = policy.get_group_policy("one", "render.reply_body.target_names")
+    assert (selection["value"], selection["ttl_turns"], selection["reason"]) == (["player"], 2, "legacy reason")
+    assert ui_preferences.apply_text_preferences("player", "one") == "[blue]player[/blue]"
+    policy.delete_group_policy("one", "render.reply_body.target_names")
+    assert ui_preferences.apply_text_preferences("player", "one") == "player"
+
+
 def test_recreated_source_cannot_replace_pending_import_or_its_backup(tmp_path, monkeypatch):
     source = tmp_path / "policy.json"
     write_json(source, {"groups": {"one": {"policies": {"emoji.enabled": {"value": False}}}}})
@@ -273,7 +322,8 @@ def test_actual_first_migration_and_permission_reads_do_not_block_event_loop(mon
     assert policy.get_group_policy("one", "render.reply_body")["value"] == {"bold": True}
 
 
-def test_timed_out_actual_write_rolls_back_after_release_and_cannot_replay(monkeypatch):
+@pytest.mark.parametrize("scoped", [True, False])
+def test_timed_out_actual_write_rolls_back_after_release_and_cannot_replay(monkeypatch, scoped):
     clear_registry()
     tools.register_tools()
     policy.set_group_policy("one", "render.reply_body", {"bold": True}, ttl_turns=3)
@@ -311,7 +361,10 @@ def test_timed_out_actual_write_rolls_back_after_release_and_cannot_replay(monke
         replay = await executor.execute_tool_call_result(call(args), ctx)
         assert replay.status != "ok"
 
-    with tools.policy_write_scope(ctx, {}):
+    if scoped:
+        with tools.policy_write_scope(ctx, {}):
+            asyncio.run(run())
+    else:
         asyncio.run(run())
     after = policy.snapshot_policy_state("one")
     assert after["expiring"] == initial["expiring"]

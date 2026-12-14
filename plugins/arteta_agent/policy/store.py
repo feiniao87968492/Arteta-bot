@@ -188,6 +188,7 @@ def connect():
             conn.execute("ALTER TABLE behavior_policy_pending_sources ADD COLUMN observed_hash TEXT NOT NULL DEFAULT ''")
         policy_columns = {row[1] for row in conn.execute("PRAGMA table_info(behavior_policies)")}
         if "revision" not in policy_columns:
+            _split_legacy_highlight_names(conn)
             conn.execute("ALTER TABLE behavior_policies ADD COLUMN revision TEXT NOT NULL DEFAULT ''")
         columns = {row[1] for row in conn.execute("PRAGMA table_info(behavior_phrase_styles)")}
         if "revision" not in columns:
@@ -224,6 +225,34 @@ def connect():
     except BaseException:
         conn.close()
         raise
+
+
+def _split_legacy_highlight_names(conn):
+    from ..behavior_policy import _normalize_value
+
+    for group_id, value_json, mode, reason, source, remaining in conn.execute(
+        """SELECT group_id, value_json, mode, reason, source, remaining_turns
+        FROM behavior_policies WHERE policy_key='render.reply_body.name_highlight'"""
+    ).fetchall():
+        try:
+            value = json.loads(value_json)
+            if not isinstance(value, dict) or "target_names" not in value:
+                continue
+            names = _normalize_value("render.reply_body.target_names", value.pop("target_names"))
+            style = _normalize_value("render.reply_body.name_highlight", value)
+        except (TypeError, ValueError, OverflowError, RecursionError):
+            continue
+        conn.execute(
+            """INSERT OR IGNORE INTO behavior_policies
+            (group_id, policy_key, value_json, mode, reason, source, remaining_turns)
+            VALUES (?, 'render.reply_body.target_names', ?, ?, ?, ?, ?)""",
+            (group_id, json.dumps(names, ensure_ascii=False), mode, reason, source, remaining),
+        )
+        conn.execute(
+            """UPDATE behavior_policies SET value_json=?
+            WHERE group_id=? AND policy_key='render.reply_body.name_highlight'""",
+            (json.dumps(style, ensure_ascii=False), group_id),
+        )
 
 
 def _legacy_phrase_rows(conn):
