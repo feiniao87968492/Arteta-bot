@@ -966,8 +966,10 @@ async def get_message_count(user_id: str, group_id: str) -> int:
             row = await cursor.fetchone()
             return row[0] if row else 0
 
-async def track_member_interaction(user_id: str, target_id: str, group_id: str):
+async def track_member_interaction(user_id: str, target_id: str, group_id: str, response_allowed=None):
     """记录用户 A 与用户 B 之间的互动（回复/@），建立关系数据"""
+    if response_allowed is not None and not await response_allowed():
+        return False
     now = int(time.time())
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("""INSERT INTO member_relations (user_id, target_user_id, group_id, interaction_count, last_interaction_time)
@@ -975,7 +977,13 @@ async def track_member_interaction(user_id: str, target_id: str, group_id: str):
             ON CONFLICT(user_id, target_user_id, group_id)
             DO UPDATE SET interaction_count = interaction_count + 1, last_interaction_time = ?""",
             (user_id, target_id, group_id, now, now))
+        if response_allowed is not None and not await response_allowed():
+            await db.rollback()
+            return False
         await db.commit()
+    if response_allowed is not None and not await response_allowed():
+        return False
+    return True
 
 
 def get_active_members_snapshot(group_id: str, limit: int = 8) -> str:
@@ -1645,8 +1653,10 @@ async def apply_favor_change(user_id: str, group_id: str, nickname: str, inc: in
                              (user_id, group_id, nickname, 999999, "传奇队长", int(time.time())))
             if response_allowed is not None and not await response_allowed():
                 await db.rollback()
-                return ("传奇队长", 999999)
+                return None
             await db.commit()
+        if response_allowed is not None and not await response_allowed():
+            return None
         return ("传奇队长", 999999)
 
     async with aiosqlite.connect(DB_PATH) as db:
@@ -1668,9 +1678,11 @@ async def apply_favor_change(user_id: str, group_id: str, nickname: str, inc: in
                          (new_level, user_id, group_id))
         if response_allowed is not None and not await response_allowed():
             await db.rollback()
-            return new_level, current_fav
+            return None
         await db.commit()
-        return new_level, current_fav
+    if response_allowed is not None and not await response_allowed():
+        return None
+    return new_level, current_fav
 
 
 # --- 递归引用消息链提取 ---
@@ -1681,13 +1693,18 @@ async def fetch_quoted_chain(
     analyze_images: bool = True,
     document_urls: list = None,
     detected_urls: list = None,
+    response_allowed=None,
 ) -> str:
     """递归提取引用消息链，最多 3 层。返回由旧到新的缩进格式文本。"""
 
     async def _collect(mid: int, depth: int, chain: list):
         """收集引用链条目到 chain 列表（新→旧），异常时占位。"""
         try:
+            if response_allowed is not None and not await response_allowed():
+                return False
             msg_data = await asyncio.wait_for(bot.get_msg(message_id=mid), timeout=45.0)
+            if response_allowed is not None and not await response_allowed():
+                return False
             with open("/tmp/debug.log", "a") as df:
                 df.write(f"_collect mid={mid} depth={depth}\n")
                 df.write(f"  msg_data keys={list(msg_data.keys())}\n")
@@ -1774,7 +1791,11 @@ async def fetch_quoted_chain(
                                 # 优先从 bot.get_image() 获取最新 URL（含最新 auth 参数）
                                 img_url = None
                                 if file_id:
+                                    if response_allowed is not None and not await response_allowed():
+                                        return False
                                     img_info = await asyncio.wait_for(bot.get_image(file=file_id), timeout=45.0)
+                                    if response_allowed is not None and not await response_allowed():
+                                        return False
                                     img_url = img_info.get("url")
                                     with open("/tmp/debug.log", "a") as df:
                                         df.write(f"  get_image returned url={img_url}\n")
@@ -1784,7 +1805,11 @@ async def fetch_quoted_chain(
                                 if img_url and image_urls is not None:
                                     image_urls.append(img_url)
                                 if img_url and analyze_images:
+                                    if response_allowed is not None and not await response_allowed():
+                                        return False
                                     desc = await analyze_image(img_url)
+                                    if response_allowed is not None and not await response_allowed():
+                                        return False
                                     img_descriptions.append(desc)
                                 elif img_url:
                                     img_descriptions.append("[图片：可调用 analyze_image 工具识别]")
@@ -1812,13 +1837,17 @@ async def fetch_quoted_chain(
                 if seg.get("type") == "reply" and depth < 2:
                     nested_id = seg.get("data", {}).get("id")
                     if nested_id:
-                        await _collect(int(nested_id), depth + 1, chain)
+                        if not await _collect(int(nested_id), depth + 1, chain):
+                            return False
                     break
+            return True
         except Exception as e:
             chain.append((f"[消息获取失败：{e}]", "", "", False))
+            return True
 
     chain = []
-    await _collect(message_id, 0, chain)
+    if not await _collect(message_id, 0, chain):
+        return None
     # chain = [最新, ..., 最旧] → 反转得到 [最旧, ..., 最新]
     chain.reverse()
 
@@ -1874,12 +1903,16 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
     nickname = event.sender.card or event.sender.nickname or "未知球员"
     if isinstance(event, GroupMessageEvent):
         await refresh_group_name(bot, group_id, getattr(event, "group_name", ""))
+        if not await response_allowed():
+            return
 
     # 保存发言记录（仅非自定义 prompt 时）
     if not custom_prompt:
         raw_message = event.get_message().extract_plain_text().strip()
         if raw_message:
             await save_message(user_id, group_id, raw_message)
+            if not await response_allowed():
+                return
 
     prompt = custom_prompt if custom_prompt else event.get_message().extract_plain_text().strip()
     if not custom_prompt:
@@ -1917,7 +1950,12 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
             analyze_images=not USE_AGENT_REGISTRY,
             document_urls=quoted_document_urls,
             detected_urls=quoted_detected_urls,
+            response_allowed=response_allowed,
         )
+        if chain_text is None:
+            return
+        if not await response_allowed():
+            return
         with open("/tmp/debug.log", "a") as df:
             df.write(f"chain_text length={len(chain_text) if chain_text else 0}\n")
             if chain_text:
@@ -1939,14 +1977,20 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
             if m:
                 reply_to_id = m.group(1)
         if reply_to_id and reply_to_id != user_id and reply_to_id != bot.self_id:
-            await track_member_interaction(user_id, reply_to_id, group_id)
+            if not await track_member_interaction(
+                user_id, reply_to_id, group_id, response_allowed=response_allowed
+            ):
+                return
 
         # 追踪 @ 关系
         for seg in event.get_message():
             if seg.type == "at":
                 target_id = str(seg.data.get("qq", ""))
                 if target_id and target_id != user_id and target_id != bot.self_id:
-                    await track_member_interaction(user_id, target_id, group_id)
+                    if not await track_member_interaction(
+                        user_id, target_id, group_id, response_allowed=response_allowed
+                    ):
+                        return
 
     # 分析当前消息中的图片。新 Agent Registry 链路只收集 URL，让
     # analyze_image 作为工具调用进入 trace；旧链路仍保留预处理 fallback。
@@ -1964,19 +2008,31 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
         document_urls.extend(collect_document_refs_from_segments(current_segments))
         detected_urls.extend(collect_detected_urls_from_segments(current_segments))
         if current_img_urls and not USE_AGENT_REGISTRY:
+            if not await response_allowed():
+                return
             descs = await asyncio.gather(*[analyze_image(u) for u in current_img_urls])
+            if not await response_allowed():
+                return
             img_analysis = "\n\n【用户发送的图片内容】：" + "；".join(descs)
         elif current_img_urls or quoted_image_urls:
             img_analysis = "\n\n【用户发送了图片】：需要理解图片内容时，请调用 analyze_image 工具。"
 
     # --- 用 LLM 评估好感度（在 LLM 回复后处理），之前只获取当前数据 ---
+    if not await response_allowed():
+        return
     lvl, fav = await get_player_data(user_id, group_id, nickname)
+    if not await response_allowed():
+        return
 
     # 获取消息数量并检查是否需要更新画像
     msg_count = await get_message_count(user_id, group_id)
+    if not await response_allowed():
+        return
 
     # 加载用户画像
     profile_section = await get_profile_section(user_id, group_id)
+    if not await response_allowed():
+        return
 
     # 获取系统当前的准确时间，作为大模型的"现实时间基准"
     current_time = datetime.now().strftime('%Y年%m月%d日 %H:%M')
@@ -2026,6 +2082,8 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
     messages = [{"role": "system", "content": STATIC_CHAT_SYSTEM_PROMPT}]
     append_untrusted_context_message(messages, "当前运行上下文", runtime_context)
     recent_group_messages = await get_recent_group_messages(group_id, RECENT_GROUP_CONTEXT_LIMIT)
+    if not await response_allowed():
+        return
     append_recent_group_context(messages, recent_group_messages)
 
     # 优先补充“某人今天说了什么”这类按别名追问的最近发言
@@ -2048,8 +2106,14 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
         memory_banner = f"【相关历史对话（本群）】：\n{memory_block}"
         append_untrusted_context_message(messages, "相关历史对话（本群）", memory_banner)
 
+    if not await response_allowed():
+        return
     direct_football_news_answer = await maybe_answer_football_news_directly(user_message)
+    if not await response_allowed():
+        return
     football_news_context = await maybe_search_football_news_for_prompt(user_message)
+    if not await response_allowed():
+        return
     if football_news_context:
         append_untrusted_context_message(messages, "足球新闻上下文", football_news_context)
 
@@ -2211,9 +2275,21 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                 if not await response_allowed():
                     return
                 if not is_admin:
-                    lvl, fav = await apply_favor_change(user_id, group_id, nickname, inc, response_allowed=response_allowed)
+                    favor_result = await apply_favor_change(
+                        user_id, group_id, nickname, inc, response_allowed=response_allowed
+                    )
                 else:
-                    lvl, fav = await apply_favor_change(user_id, group_id, nickname, 0, is_admin=True, response_allowed=response_allowed)
+                    favor_result = await apply_favor_change(
+                        user_id,
+                        group_id,
+                        nickname,
+                        0,
+                        is_admin=True,
+                        response_allowed=response_allowed,
+                    )
+                if favor_result is None:
+                    return
+                lvl, fav = favor_result
 
                 with open("/tmp/debug.log", "a") as df:
                     df.write(f"[FAV] user={user_id} nick={nickname} inc={inc} reason={reason}\n")

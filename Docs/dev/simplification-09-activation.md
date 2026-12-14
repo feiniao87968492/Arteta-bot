@@ -40,6 +40,13 @@ checks the gate before each additional call. Favorability and profile
 transactions check the predicate before commit and roll back if blocked during
 database awaits.
 Memory writes and profile scheduling recheck after their preceding awaits.
+Preparation rechecks the gate after incoming-message logging, quoted-message
+retrieval, image analysis, player data reads, and external context lookups.
+Relationship-count writes roll back when the gate closes before commit. A
+blocked relationship or favorability transaction aborts the current turn even
+if the gate reopens before its caller checks again. Favorability rollbacks
+return no result, so the caller cannot format or persist a response from a
+discarded transaction.
 
 `塔闭嘴` and `塔说话` require the configured bot superuser, the existing bot
 administrator, or an admin/owner from the current group. Event user identity
@@ -64,6 +71,8 @@ dependencies open until the consolidation and its concurrent-write tests land.
 The live gate reads the current value. An off/on transition entirely between
 checks can let an earlier turn continue. Permanently invalidating those turns
 requires a durable opt-out revision shared across policy writers.
+The per-turn mood-emoji queue remains request-scoped. Items are discarded when
+that turn closes before delivery.
 Preserve Task08's keyed `parse_policy_value` integration with strict boolean
 validation and verified group administration. Integrate Task11's accepted
 reply memory and group history with this branch's per-send gate, including

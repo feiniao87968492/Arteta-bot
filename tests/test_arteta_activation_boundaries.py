@@ -210,6 +210,113 @@ def test_deferred_rechecks_after_awaits(chat, switch, phase):
     assert record["models"] == (2 if phase == "retry" else 1)
 
 
+def test_preparation_revocation_stops_before_vision(chat):
+    module, event, bot, state, record = chat
+    calls = []
+
+    class Message(list):
+        def extract_plain_text(self):
+            return "A explain this"
+
+    event.get_message = lambda: Message([
+        FakeSegment("text", {"text": "A explain this"}),
+        FakeSegment("image", {"url": "https://example.test/image"}),
+    ])
+    module.USE_AGENT_REGISTRY = False
+
+    async def analyze_image(url):
+        calls.append(url)
+        state["mute"] = True
+        return "image description"
+
+    module.analyze_image = analyze_image
+    run_chat(chat)
+
+    assert calls == ["https://example.test/image"]
+    assert record["models"] == 0
+    assert record["sent"] == []
+
+
+def test_quote_revocation_stops_before_quote_vision(chat):
+    module, event, bot, state, record = chat
+    analyzed = []
+
+    class Message(list):
+        def extract_plain_text(self):
+            return "A explain this"
+
+    event.get_message = lambda: Message([
+        FakeSegment("reply", {"id": "123"}),
+        FakeSegment("text", {"text": "A explain this"}),
+    ])
+    module.USE_AGENT_REGISTRY = False
+
+    async def get_msg(*args, **kwargs):
+        return {
+            "sender": {"user_id": "30003", "nickname": "Quoted"},
+            "message": [{"type": "image", "data": {"file": "file-1"}}],
+        }
+
+    async def get_image(*args, **kwargs):
+        state["mute"] = True
+        return {"url": "https://example.test/quoted-image"}
+
+    async def analyze_image(url):
+        analyzed.append(url)
+        return "image description"
+
+    bot.get_msg = get_msg
+    bot.get_image = get_image
+    module.analyze_image = analyze_image
+    run_chat(chat)
+
+    assert analyzed == []
+    assert record["models"] == 0
+    assert record["sent"] == []
+
+
+def test_relationship_gate_failure_stops_later_mentions(chat):
+    module, event, bot, state, record = chat
+    calls = []
+
+    class Message(list):
+        def extract_plain_text(self):
+            return "A explain this"
+
+    event.get_message = lambda: Message([
+        FakeSegment("text", {"text": "A explain this"}),
+        FakeSegment("at", {"qq": "30003"}),
+        FakeSegment("at", {"qq": "30004"}),
+    ])
+
+    async def track(*args, **kwargs):
+        calls.append(args[1])
+        return False
+
+    module.track_member_interaction = track
+    run_chat(chat)
+
+    assert calls == ["30003"]
+    assert record["models"] == 0
+    assert record["sent"] == []
+
+
+def test_favor_rollback_sentinel_stops_after_gate_reopens(chat):
+    module, event, bot, state, record = chat
+
+    async def favor(*args, **kwargs):
+        state["mute"] = True
+        await asyncio.sleep(0)
+        state["mute"] = False
+        return None
+
+    module.apply_favor_change = favor
+    run_chat(chat)
+
+    assert record["memory"] == []
+    assert record["sent"] == []
+
+
 @pytest.mark.parametrize("switch", ["power", "mute", "policy"])
 def test_secondary_artifacts_stop_before_next_send(chat, tmp_path, switch):
     module, event, bot, state, record = chat
@@ -580,7 +687,12 @@ def test_favor_transaction_rolls_back_when_blocked_during_write(chat, tmp_path, 
     async def gate():
         return module.is_chat_entry_allowed(event)
 
-    asyncio.run(record["apply_favor_change"]("20002", "10001", "Tester", 5, is_admin=admin, response_allowed=gate))
+    result = asyncio.run(
+        record["apply_favor_change"](
+            "20002", "10001", "Tester", 5, is_admin=admin, response_allowed=gate
+        )
+    )
+    assert result is None
     assert state["mute"]
     with sqlite3.connect(str(path)) as db:
         assert db.execute("SELECT favorability, last_seen FROM players").fetchone() == (10, 0)
