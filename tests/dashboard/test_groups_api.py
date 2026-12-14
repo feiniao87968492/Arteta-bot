@@ -118,7 +118,9 @@ def test_history_detail_requires_verified_token_and_respects_readonly_and_passwo
     SQLiteService(str(db_path)).set_group_password("g1", "group-password")
     assert client.get(route, headers=headers).status_code == 403
     assert client.get(route, headers={**headers, "X-Group-Password": "group-password"}).status_code == 200
-    assert client.delete(route + "/profile", headers=headers).status_code == 403
+    assert client.delete(
+        route + "/profile", headers={**headers, "X-Group-Password": "group-password"},
+    ).status_code == 403
 
 
 @pytest.mark.parametrize("host,key,status", [

@@ -146,6 +146,10 @@ preserve detached eligibility and the bounded profile projection.
   at most 20 bounded fact rows into that task; at most 256 tasks may exist. The
   recheck waits at least the automatic cooldown and observed lease, reloads the
   database, enforces both claims/cooldowns again, and cannot enqueue a successor.
+The active provider call renews both its per-user claim and the shared group
+lease. Before committing a result, it verifies that both claim tokens remain
+owned and the group lease is current. If renewal fails or the lease expires, the
+result is discarded.
   Retained rows survive ordinary chatter pushing them beyond the latest-message
   window, but manual edits invalidate their revision/baseline and clears disable
   them. This is a bounded best-effort timer, not a durable retry queue; process
@@ -210,3 +214,12 @@ Review-fix verification (2026-12-13):
 - Previous-head Dashboard `npx tsc --noEmit`: blocked by the unchanged
   `src/pages/DocsPage.tsx:56` (`string | Promise<string>` passed as `string`).
   No unrelated documentation-page change is included in this task.
+
+Review-fix verification (2026-12-14):
+
+- Shared group leases now renew for long-running provider requests; result
+  commits require current ownership of both the user and group claims.
+- Dashboard profile detail uses the same supported-field projection and 4 KiB
+  bound as the chat and Agent readers.
+- Readonly profile-delete verification supplies the group password so it
+  reaches the readonly guard rather than relying on the separate password gate.

@@ -569,6 +569,8 @@ class ProfileRefreshService(object):
         token = uuid.uuid4().hex
         group_claim_key = "private:" + str(user_id) if group_id == "private" else group_id
         lease_claimed = False
+        lease_lost = asyncio.Event()
+        lease_heartbeat = None
         try:
             async with aiosqlite.connect(self.db_path) as db:
                 await self._ensure_schema(db)
@@ -623,6 +625,9 @@ class ProfileRefreshService(object):
                 ) as cursor:
                     snapshot["message_count"] = (await cursor.fetchone())[0]
                 await db.commit()
+            lease_heartbeat = asyncio.create_task(
+                self._renew_refresh_lease(user_id, group_id, group_claim_key, token, lease_lost),
+            )
             generated = await generate(snapshot)
             finished_at = int(self.clock())
             if not isinstance(generated, dict) or not any(generated.get(key) for key in PROFILE_FIELDS):
@@ -648,7 +653,13 @@ class ProfileRefreshService(object):
                     (user_id, group_id),
                 ) as cursor:
                     owner = await cursor.fetchone()
-                if not owner or owner[0] != token:
+                async with db.execute(
+                    "SELECT attempt_token, lease_until FROM profile_refresh_group_state WHERE group_id = ?",
+                    (group_claim_key,),
+                ) as cursor:
+                    group_owner = await cursor.fetchone()
+                if (lease_lost.is_set() or not owner or owner[0] != token or not group_owner
+                        or group_owner[0] != token or group_owner[1] <= finished_at):
                     return False
                 cursor = await db.execute(
                     "UPDATE players SET profile_json = ? WHERE user_id = ? AND group_id = ? AND profile_json IS ?",
@@ -677,6 +688,9 @@ class ProfileRefreshService(object):
                 raise ProfileRefreshError("profile refresh failed: " + _failure_category(exc)) from None
             return False
         finally:
+            if lease_heartbeat:
+                lease_heartbeat.cancel()
+                await asyncio.gather(lease_heartbeat, return_exceptions=True)
             if lease_claimed:
                 try:
                     async with aiosqlite.connect(self.db_path) as db:
@@ -695,6 +709,39 @@ class ProfileRefreshService(object):
                         "[Profile] refresh lease cleanup failed category=%s error_type=%s detail=%s",
                         _failure_category(exc), type(exc).__name__, _safe_failure_detail(exc),
                     )
+
+    async def _renew_refresh_lease(self, user_id, group_id, group_claim_key, token, lease_lost):
+        interval = max(1, self.policy.lease_seconds // 3)
+        stop = asyncio.Event()
+        while True:
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=interval)
+                return
+            except asyncio.TimeoutError:
+                pass
+            now = int(self.clock())
+            try:
+                async with aiosqlite.connect(self.db_path) as db:
+                    await db.execute("BEGIN IMMEDIATE")
+                    group_update = await db.execute(
+                        "UPDATE profile_refresh_group_state SET lease_until = ? "
+                        "WHERE group_id = ? AND attempt_token = ? AND lease_until > ?",
+                        (now + self.policy.lease_seconds, group_claim_key, token, now),
+                    )
+                    user_update = await db.execute(
+                        "UPDATE profile_refresh_state SET lease_until = ? "
+                        "WHERE user_id = ? AND group_id = ? AND attempt_token = ? AND lease_until > ?",
+                        (now + self.policy.lease_seconds, user_id, group_id, token, now),
+                    )
+                    if group_update.rowcount != 1 or user_update.rowcount != 1:
+                        await db.rollback()
+                        lease_lost.set()
+                        return
+                    await db.commit()
+            except Exception as exc:
+                logger.warning("[Profile] refresh lease renewal failed error_type=%s", type(exc).__name__)
+                lease_lost.set()
+                return
 
     async def _ensure_schema(self, db):
         await db.execute(SCHEMA)

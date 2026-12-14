@@ -1426,3 +1426,101 @@ def test_dashboard_clear_during_generation_rejects_stale_refresh(tmp_path, monke
         assert parse_profile(connection.execute("SELECT profile_json FROM players").fetchone()[0]) == {}
         assert connection.execute("SELECT COUNT(*) FROM profile_updates").fetchone()[0] == 0
         assert connection.execute("SELECT last_success_at FROM profile_refresh_state").fetchone()[0] == 0
+
+
+def test_group_lease_is_renewed_while_provider_call_is_active(tmp_path):
+    db_path = tmp_path / "profiles.db"
+    profile = {"personality": "沉稳", "last_profile_update": NOW - 90000}
+    make_db(db_path, profile, ["普通聊天"])
+    with sqlite3.connect(str(db_path)) as connection:
+        connection.execute(
+            "INSERT INTO players (user_id, group_id, nickname, profile_json) VALUES ('u2','g1','队友',?)",
+            (json.dumps(profile),),
+        )
+        connection.execute("INSERT INTO messages VALUES (2,'u2','g1','普通聊天',?)", (NOW,))
+    current = [NOW]
+    profile_service = service(
+        db_path, clock=lambda: current[0],
+        policy=ProfileRefreshPolicy(group_cooldown_seconds=60, lease_seconds=3),
+    )
+
+    async def run():
+        entered, release = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def first(snapshot):
+            calls.append(snapshot)
+            entered.set()
+            await release.wait()
+            return {"personality": "更沉稳"}
+
+        async def second(snapshot):
+            calls.append(snapshot)
+            return {"personality": "另一档案"}
+
+        running = asyncio.create_task(profile_service.refresh("u1", "g1", first))
+        await entered.wait()
+        try:
+            await asyncio.sleep(1.1)
+            current[0] += 2
+            with sqlite3.connect(str(db_path)) as connection:
+                lease = connection.execute(
+                    "SELECT lease_until FROM profile_refresh_group_state WHERE group_id='g1'",
+                ).fetchone()[0]
+                assert lease > current[0]
+                connection.execute(
+                    "UPDATE profile_refresh_group_state SET last_attempt_at=? WHERE group_id='g1'",
+                    (NOW - 600,),
+                )
+            assert not await profile_service.refresh("u2", "g1", second)
+            assert len(calls) == 1
+        finally:
+            release.set()
+        assert await running
+
+    asyncio.run(run())
+
+
+def test_profile_result_requires_current_group_lease_owner(tmp_path):
+    db_path = tmp_path / "profiles.db"
+    make_db(db_path, {"personality": "沉稳", "last_profile_update": NOW - 90000}, ["普通聊天"])
+    profile_service = service(db_path)
+
+    async def run():
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def generate(snapshot):
+            entered.set()
+            await release.wait()
+            return {"personality": "结果"}
+
+        running = asyncio.create_task(profile_service.refresh("u1", "g1", generate))
+        await entered.wait()
+        with sqlite3.connect(str(db_path)) as connection:
+            connection.execute(
+                "UPDATE profile_refresh_group_state SET attempt_token='replacement' WHERE group_id='g1'",
+            )
+        release.set()
+        assert not await running
+
+    asyncio.run(run())
+    with sqlite3.connect(str(db_path)) as connection:
+        profile = json.loads(connection.execute("SELECT profile_json FROM players").fetchone()[0])
+        assert profile["personality"] == "沉稳"
+        assert connection.execute("SELECT COUNT(*) FROM profile_updates").fetchone()[0] == 0
+
+
+def test_dashboard_profile_detail_projects_only_supported_bounded_fields(tmp_path):
+    from dashboard.api.services.sqlite_service import SQLiteService
+
+    db_path = tmp_path / "profiles.db"
+    make_db(db_path, {"personality": "沉稳", "unknown_secret": "private", "background": "x" * 10000})
+    with sqlite3.connect(str(db_path)) as connection:
+        connection.execute(
+            "CREATE TABLE nicknames(user_id TEXT, group_id TEXT, nickname TEXT, first_seen INTEGER, last_seen INTEGER)",
+        )
+    detail = SQLiteService(str(db_path)).get_user_detail("g1", "u1")
+
+    assert set(detail["profile"]) == {"personality", "background"}
+    assert len(json.dumps(detail["profile"], ensure_ascii=False)) <= 4000
+    assert "unknown_secret" not in json.dumps(detail, ensure_ascii=False)

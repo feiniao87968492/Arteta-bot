@@ -12,7 +12,7 @@ def _make_db(path):
     conn.execute("CREATE TABLE nicknames (user_id TEXT, group_id TEXT, nickname TEXT, first_seen TEXT, last_seen TEXT)")
     conn.execute("CREATE TABLE profile_updates (user_id TEXT, group_id TEXT, old_profile TEXT, new_profile TEXT, trigger_message TEXT, timestamp TEXT)")
     conn.execute("CREATE TABLE member_relations (user_id TEXT, target_user_id TEXT, group_id TEXT, interaction_count INTEGER, last_interaction_time TEXT)")
-    conn.execute("INSERT INTO players VALUES (?, ?, ?, ?, ?, ?, ?)", ("u1", "g1", "Saka", "核心首发", 230, "2026-05-22", json.dumps({"style": "winger"})))
+    conn.execute("INSERT INTO players VALUES (?, ?, ?, ?, ?, ?, ?)", ("u1", "g1", "Saka", "核心首发", 230, "2026-05-22", json.dumps({"personality": "winger"})))
     conn.execute("INSERT INTO messages VALUES (?, ?, ?, ?)", ("u1", "g1", "hello", "2026-05-22 10:00:00"))
     conn.execute("INSERT INTO nicknames VALUES (?, ?, ?, ?, ?)", ("u1", "g1", "Starboy", "2026-05-01", "2026-05-22"))
     conn.commit()
@@ -93,7 +93,7 @@ def test_user_detail(tmp_path):
     service = SQLiteService(str(db_path))
     detail = service.get_user_detail("g1", "u1")
     assert detail["user"]["nickname"] == "Saka"
-    assert detail["profile"]["style"] == "winger"
+    assert detail["profile"]["personality"] == "winger"
     assert detail["nicknames"][0]["nickname"] == "Starboy"
 
 
@@ -107,7 +107,7 @@ def test_user_detail_matches_profile_command_shape(tmp_path):
     assert detail["level"] == "核心首发"
     assert detail["favorability"] == 230
     assert detail["message_count"] == 1
-    assert detail["personality_profile"] == {"style": "winger"}
+    assert detail["personality_profile"] == {"personality": "winger"}
     assert detail["recent_messages"] == [{"message": "hello", "timestamp": "2026-05-22 10:00:00"}]
 
 
@@ -256,7 +256,7 @@ def test_dashboard_profile_edit_merges_refresh_that_committed_after_form_load(tm
     db_path = tmp_path / "arsenal_data.db"
     _make_db(str(db_path))
     conn = sqlite3.connect(str(db_path))
-    refreshed = {"style": "refreshed", "interests": "摄影"}
+    refreshed = {"personality": "refreshed", "interests": "摄影"}
     conn.execute(
         "UPDATE players SET profile_json = ? WHERE group_id = ? AND user_id = ?",
         (json.dumps(refreshed, ensure_ascii=False), "g1", "u1"),
@@ -267,12 +267,12 @@ def test_dashboard_profile_edit_merges_refresh_that_committed_after_form_load(tm
     result = SQLiteService(str(db_path)).update_user_profile(
         "g1",
         "u1",
-        {"style": "style", "background": "manual detail"},
-        base_profile={"style": "style"},
+        {"personality": "personality", "background": "manual detail"},
+        base_profile={"personality": "personality"},
     )
 
     assert {key: value for key, value in result["personality_profile"].items() if not key.startswith("_profile_")} == {
-        "style": "refreshed", "interests": "摄影", "background": "manual detail",
+        "personality": "refreshed", "interests": "摄影", "background": "manual detail",
     }
     conn = sqlite3.connect(str(db_path))
     history = conn.execute(

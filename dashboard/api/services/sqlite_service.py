@@ -9,7 +9,7 @@ import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from plugins.arteta_agent.profile_refresh import effective_profile, public_profile
+from plugins.arteta_agent.profile_refresh import bounded_display_profile, effective_profile, public_profile
 
 
 FAVOR_LEVEL_THRESHOLDS = [
@@ -246,7 +246,7 @@ class SQLiteService:
             personality_profile = self._effective_profile(
                 conn, group_id, user_id, user_dict.get("profile_json") if user_dict else None,
             )
-            personality_profile = public_profile(personality_profile)
+            personality_profile = bounded_display_profile(personality_profile)
             if user_dict:
                 user_dict.pop("profile_json", None)
         detail = {
