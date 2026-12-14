@@ -244,7 +244,9 @@ async def _analyze_one(url: str, index: int, total: int, ctx=None):
         artifacts.append(marker)
         result += "\n" + marker
     if ctx is not None:
-        register_image_artifact(ctx, snapshot_image_path, SNAPSHOT_DIR)
+        image_key = str(Path(snapshot_image_path).resolve())
+        if image_key not in ctx.extra.get("image_artifacts", {}):
+            register_image_artifact(ctx, snapshot_image_path, SNAPSHOT_DIR)
         ctx.extra.setdefault("trusted_artifacts", []).append({
             "marker": artifacts[0],
             "group_id": str(ctx.group_id),

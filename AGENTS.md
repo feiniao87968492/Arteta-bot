@@ -82,7 +82,7 @@ arteta_bot/
 
 ### 数据库
 
-- **`arsenal_data.db`** (SQLite): players, nicknames, messages, profile_updates, member_relations, daily_likes, daily_messages, football_news_items
+- **`arsenal_data.db`** (SQLite): players, nicknames, messages, profile_updates, member_relations, daily_likes, daily_messages, daily_assistant_ids, football_news_items
 - **`chroma_db/`** (ChromaDB): `group_memories`、`football_news` collections, all-MiniLM-L6-v2 384维
 - **`data/arteta_swears.json`**: 誓言存储
 

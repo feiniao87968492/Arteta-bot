@@ -191,6 +191,34 @@ def test_text_snapshot_registers_sidecar_as_image_recovery_artifact(tmp_path, mo
     assert artifacts.resolve_render_text_artifact(ctx, recovery[1]).read_text(encoding="utf-8") == "omitted tail"
 
 
+def test_analyzed_text_snapshot_preserves_recovery_registration(tmp_path, monkeypatch):
+    from plugins.arteta_agent.response import artifacts
+
+    monkeypatch.setattr(link_analysis, "SNAPSHOT_DIR", str(tmp_path))
+    monkeypatch.setattr(link_analysis.web_access, "_fetch_url", AsyncMock(return_value={
+        "final_url": "https://public.example", "text": "article body",
+    }))
+    monkeypatch.setattr(link_analysis.web_access, "_parse_page", lambda url, text: {
+        "title": "headline", "url": url, "text": text,
+    })
+    monkeypatch.setattr(link_analysis, "_write_snapshot", lambda *args: str(tmp_path / "snapshot.json"))
+    monkeypatch.setattr(link_analysis, "_capture_page_screenshot", AsyncMock(side_effect=OSError("offline")))
+    monkeypatch.setattr(
+        "plugins.arteta_render.render_reply_bubble_fallback",
+        lambda unused: (b"preview", "omitted tail"),
+    )
+    ctx = ToolContext(None, None, "user", "group", request_id="snapshot-analysis")
+
+    result = asyncio.run(link_analysis._analyze_links_result(ctx, url="https://public.example"))
+    image = result.artifacts[0][len("[LinkSnapshotImage: "):-1]
+    recovery = artifacts.resolve_image_recovery(ctx, image)
+
+    assert result.status == "ok"
+    assert recovery is not None
+    assert recovery[1] == image + ".txt"
+    assert artifacts.resolve_render_text_artifact(ctx, recovery[1]).read_text(encoding="utf-8") == "omitted tail"
+
+
 @pytest.mark.parametrize("command", ["refresh", "box", "fav", "profile", "help"])
 @pytest.mark.parametrize("phase", ["initial", "render", "between", "enabled"])
 @pytest.mark.parametrize("guard", ["power", "mute"])

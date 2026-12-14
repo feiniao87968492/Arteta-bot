@@ -23,6 +23,7 @@
 | `nickname` | TEXT DEFAULT '' | 群昵称 / 名片 |
 | `message` | TEXT NOT NULL | 消息纯文本 |
 | `timestamp` | INTEGER NOT NULL | Unix 时间戳 |
+| `daily_assistant_ids.user_id` | TEXT PRIMARY KEY | 已记录的机器人身份，用于从总结输入中排除机器人回复 |
 
 - 索引：`idx_daily_ts` on `(group_id, timestamp)` — 加速按群和时间范围查询。
 - 数据库在模块加载时由 `init_db()` 自动创建。
