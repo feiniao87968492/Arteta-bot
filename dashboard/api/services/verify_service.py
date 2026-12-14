@@ -67,68 +67,52 @@ class VerificationLaunchGate:
 
     def check_cancelled(self):
         with self.lock:
-            if self.cancelled and self.phase != "launching":
+            if self.cancelled:
                 raise VerificationCancelled("Verification cancelled before launch")
 
     def cancel(self):
-        self.cancelled = True
-        if self.lock.acquire(False):
-            try:
-                if self.phase == "preparing":
-                    self.phase = "cancelled"
-            finally:
-                self.lock.release()
+        with self.lock:
+            self.cancelled = True
+            if self.phase not in ("spawning", "started"):
+                self.phase = "cancelled"
 
     def claim_prune(self, authorize=None):
+        self._authorize(authorize, "artifact cleanup")
         with self.lock:
             if self.cancelled:
-                self.phase = "cancelled"
                 raise VerificationCancelled("Verification cancelled before artifact cleanup")
-            try:
-                if authorize is not None:
-                    authorize()
-            except PermissionError as error:
-                self.phase = "access_denied"
-                raise VerificationAccessDenied("Verification access revoked before artifact cleanup") from error
             self.phase = "pruning"
 
-    def publish(self, run_id):
-        with self.lock:
-            self.run_id = str(run_id)
-
-    def claim(self, run_id, authorize=None):
+    def claim(self, authorize=None):
+        self._authorize(authorize, "launch")
         with self.lock:
             if self.cancelled:
-                self.phase = "cancelled"
                 raise VerificationCancelled("Verification cancelled before launch")
-            try:
-                if authorize is not None:
-                    authorize()
-            except PermissionError as error:
-                self.phase = "access_denied"
-                raise VerificationAccessDenied("Verification access revoked before launch") from error
-            self.run_id = str(run_id)
             self.phase = "launching"
+
+    def _authorize(self, authorize, action):
+        self.check_cancelled()
+        if authorize is None:
+            return
+        try:
+            authorize()
+        except PermissionError as error:
+            with self.lock:
+                if not self.cancelled:
+                    self.phase = "access_denied"
+            raise VerificationAccessDenied("Verification access revoked before " + action) from error
 
     def started(self):
         with self.lock:
             if self.phase == "spawning":
                 self.phase = "started"
 
-    def authorize_spawn(self, authorize=None):
+    def authorize_spawn(self, run_id, authorize=None):
+        self._authorize(authorize, "child launch")
         with self.lock:
             if self.cancelled:
-                self.phase = "cancelled"
                 raise VerificationCancelled("Verification cancelled before child launch")
-            try:
-                if authorize is not None:
-                    authorize()
-            except PermissionError as error:
-                self.phase = "access_denied"
-                raise VerificationAccessDenied("Verification access revoked before child launch") from error
-            if self.cancelled:
-                self.phase = "cancelled"
-                raise VerificationCancelled("Verification cancelled before child launch")
+            self.run_id = run_id
             self.phase = "spawning"
 
     def snapshot(self):
@@ -206,22 +190,26 @@ class VerifyService:
         run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex
         run_dir = os.path.join(self.runs_root, run_id)
         if self.launch_gate is not None:
-            self.launch_gate.check_cancelled()
-            self.launch_gate.claim(run_id, self.before_start)
-        elif self.before_start is not None:
-            self.before_start()
+            self.launch_gate.claim(self.before_start)
+        else:
+            self._check_start_allowed()
         created = None
+        retained_run_id = None
         try:
             with create_child_directory(self.runs_root, root_descriptor, run_id) as (run_dir, run_descriptor):
                 created = os.fstat(run_descriptor)
-                return self._start_in_run_dir(options, run_id, run_dir, root_descriptor, run_descriptor)
-        except Exception:
+                retained_run_id = self._start_in_run_dir(options, run_id, run_dir, root_descriptor, run_descriptor)
+        except Exception as error:
+            if retained_run_id is not None:
+                logging.getLogger(__name__).warning("Verification artifact directory close failed for %s (%s)", run_id, type(error).__name__)
+                return retained_run_id
             if created is not None:
                 try:
                     self._remove_incomplete_run(run_dir, created)
                 except (OSError, ValueError) as cleanup_error:
                     self._record_incomplete_cleanup_failure(run_dir, run_id, created, cleanup_error)
             raise
+        return retained_run_id
 
     def _start_in_run_dir(self, options, run_id, run_dir, root_descriptor, run_descriptor):
         if os.name != "nt" and not os.path.isdir("/dev/fd"):
@@ -256,15 +244,10 @@ class VerifyService:
                     if os.name != "nt":
                         popen_options["pass_fds"] = (run_descriptor,)
                     if self.launch_gate is not None:
-                        self.launch_gate.authorize_spawn(self.before_start)
-                        subprocess.Popen(command, **popen_options)
+                        self.launch_gate.authorize_spawn(run_id, self.before_start)
                     else:
-                        if self.before_start is not None:
-                            self.before_start()
-                        subprocess.Popen(command, **popen_options)
-                    started = True
-                    if self.launch_gate is not None:
-                        self.launch_gate.started()
+                        self._check_start_allowed()
+                    subprocess.Popen(command, **popen_options)
                 except (VerificationCancelled, VerificationAccessDenied):
                     raise
                 except (OSError, ValueError) as exc:
@@ -274,14 +257,15 @@ class VerifyService:
                     self._write_terminal_receipt(run_dir, run_id, {"status": "unknown", "returncode": None, "error": type(exc).__name__})
                     logging.getLogger(__name__).warning("Verification launch outcome unknown for %s (%s)", run_id, type(exc).__name__)
                     return run_id
-        except VerificationCancelled:
-            raise
-        except VerificationAccessDenied:
-            raise
-        except (OSError, ValueError) as exc:
+                started = True
+                if self.launch_gate is not None:
+                    self.launch_gate.started()
+        except Exception as exc:
             if started:
-                logging.getLogger(__name__).warning("%s", type(exc).__name__)
+                logging.getLogger(__name__).warning("Verification post-launch cleanup failed for %s (%s)", run_id, type(exc).__name__)
                 return run_id
+            if isinstance(exc, (VerificationCancelled, VerificationAccessDenied)) or not isinstance(exc, (OSError, ValueError)):
+                raise
             self._write_terminal_receipt(run_dir, run_id, {"status": "failed_to_start", "returncode": None, "error": type(exc).__name__})
             return run_id
         return run_id
@@ -473,7 +457,10 @@ class VerifyService:
         return run_dir
 
     def _read_metadata(self, path: str) -> Dict[str, object]:
-        return self._read_metadata_with_size(path)[0]
+        metadata, _ = self._read_metadata_with_size(path)
+        if metadata is None:
+            raise ValueError("invalid verification metadata")
+        return metadata
 
     def _read_metadata_with_size(self, path: str):
         with open_artifact(self.runs_root, path) as source:
@@ -483,10 +470,11 @@ class VerifyService:
             data = source.read(65537)
         if len(data) > 65536:
             raise ValueError("verification metadata exceeds limits")
-        result = json.loads(data.decode("utf-8"))
-        if not isinstance(result, dict):
-            raise ValueError("invalid verification metadata")
-        return result, len(data)
+        try:
+            metadata = json.loads(data.decode("utf-8"))
+        except ValueError:
+            metadata = None
+        return metadata if isinstance(metadata, dict) else None, len(data)
 
     def get_run(self, run_id: str) -> Dict[str, object]:
         self._require_local_artifacts()
@@ -676,11 +664,11 @@ class VerifyService:
                                 if metadata_bytes[0] > MAX_REPORT_METADATA_SCAN_BYTES:
                                     raise ArtifactStorageUnavailable("verification metadata scan budget reached")
                                 run_metadata[run_entry.name] = metadata
-                            except FileNotFoundError:
+                            except (FileNotFoundError, ValueError):
                                 continue
                             except ArtifactStorageUnavailable:
                                 raise
-                            except (OSError, ValueError) as exc:
+                            except OSError as exc:
                                 raise ArtifactStorageUnavailable("verification run metadata unavailable") from exc
                             if (not isinstance(metadata, dict)
                                     or metadata.get("owner") != RUN_OWNER
@@ -742,6 +730,8 @@ class VerifyService:
                     metadata_bytes[0] += metadata_size
                     if metadata_bytes[0] > MAX_REPORT_METADATA_SCAN_BYTES:
                         raise ArtifactStorageUnavailable("verification metadata scan budget reached")
+                    if metadata is None:
+                        continue
                     run_metadata[parent_name] = metadata
                 if metadata is not None:
                     created_at = self._creation_timestamp(metadata.get("created_at"))

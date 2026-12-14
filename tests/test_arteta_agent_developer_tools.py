@@ -1092,9 +1092,9 @@ def test_final_effect_callback_rechecks_before_run_directory_creation(ctx, tmp_p
     original_claim = verify_service.VerificationLaunchGate.claim
     starts = []
 
-    def revoke_at_claim(gate, run_id, authorize=None):
+    def revoke_at_claim(gate, authorize=None):
         monkeypatch.setenv(DEVELOPER_MODE_ENV, "false")
-        return original_claim(gate, run_id, authorize)
+        return original_claim(gate, authorize)
 
     monkeypatch.setattr(verify_service.VerificationLaunchGate, "claim", revoke_at_claim)
     monkeypatch.setattr(verify_service.subprocess, "Popen", lambda *args, **kwargs: starts.append(args))

@@ -256,8 +256,10 @@ def test_logs_routes_map_storage_faults_to_service_unavailable(monkeypatch):
 
 
 def test_logs_route_exposes_truncation_without_leaking_paths(monkeypatch):
+    from fastapi.testclient import TestClient
+    from dashboard.api.main import create_app
     from dashboard.api.routers import logs as logs_router
-    from starlette.responses import Response
+    from dashboard.api.security import require_auth
 
     class Service:
         last_list_truncated = True
@@ -266,7 +268,12 @@ def test_logs_route_exposes_truncation_without_leaking_paths(monkeypatch):
             return [{"name": "arteta_bot.log", "size": 1, "mtime": 1}]
 
     monkeypatch.setattr(logs_router, "_service", lambda: Service())
-    headers = Response()
-    response = logs_router.list_logs(headers)
-    assert response["data"][0]["name"] == "arteta_bot.log"
-    assert headers.headers["X-Logs-Truncated"] == "true"
+    monkeypatch.setenv("DASHBOARD_ALLOWED_ORIGINS", "http://localhost:5173")
+    app = create_app()
+    app.dependency_overrides[require_auth] = lambda: {"sub": "admin"}
+    with TestClient(app) as client:
+        response = client.get("/api/logs", headers={"Origin": "http://localhost:5173"})
+    assert response.status_code == 200
+    assert response.json()["data"][0]["name"] == "arteta_bot.log"
+    assert response.headers["X-Logs-Truncated"] == "true"
+    assert "x-logs-truncated" in response.headers["Access-Control-Expose-Headers"].lower()

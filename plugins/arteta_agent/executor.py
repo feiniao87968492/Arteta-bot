@@ -211,6 +211,8 @@ async def _run_tool_handler(spec, args: dict, ctx: ToolContext, trace, name: str
                 content = "[ToolTimeout] Verification launch status is {0}; run ID {1}. Inspect this run; do not replay automatically.".format(
                     snapshot.get("phase", "unknown"), run_id
                 )
+            elif snapshot.get("cancelled"):
+                content = "[ToolTimeout] Verification cancelled before launch."
         return _make_result(
             trace,
             name,

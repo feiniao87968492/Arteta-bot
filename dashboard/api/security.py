@@ -1,7 +1,4 @@
-import base64
-import binascii
 import ipaddress
-import re
 import secrets
 from datetime import datetime, timedelta
 from typing import Dict
@@ -9,7 +6,7 @@ from typing import Dict
 from fastapi import Header, HTTPException
 from jose import JWTError, jwt
 
-from dashboard.api.config import DEV_SECRET_KEY, get_settings, validate_public_settings
+from dashboard.api.config import DEV_SECRET_KEY, get_settings, is_generated_signing_secret, validate_public_settings
 
 ALGORITHM = "HS256"
 TOKEN_TTL_MINUTES = 480
@@ -34,30 +31,12 @@ def _secret_key() -> str:
         loopback = ipaddress.ip_address(host).is_loopback
     except ValueError:
         loopback = host == "localhost"
-    if (settings.public or not loopback) and not _is_generated_signing_secret(settings.secret_key):
+    if (settings.public or not loopback) and not is_generated_signing_secret(settings.secret_key):
         raise HTTPException(
             status_code=503,
             detail="Externally reachable Dashboard authentication requires DASHBOARD_SECRET_KEY generated with secrets.token_urlsafe(32)",
         )
     return settings.secret_key or _LOCAL_SECRET_KEY
-
-
-def _is_generated_signing_secret(secret: str) -> bool:
-    if not isinstance(secret, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", secret):
-        return False
-    try:
-        decoded = base64.b64decode(secret + "=" * (-len(secret) % 4), altchars=b"-_", validate=True)
-        known_weak = {b"0123456789abcdef" * 2, bytes(range(32)), b"abcdefghijklmnopqrstuvwxyzABCDEF"}
-        return (
-            len(decoded) >= 32
-            and len(set(decoded)) >= 12
-            and not re.search(r"(.)\1{5,}", secret)
-            and decoded not in known_weak
-            and base64.urlsafe_b64encode(decoded).decode("ascii").rstrip("=") == secret
-            and not any(word in secret.lower() for word in ("changeme", "change-me", "secret", "password"))
-        )
-    except (ValueError, binascii.Error):
-        return False
 
 
 def create_access_token(payload: Dict[str, str]) -> str:
@@ -104,6 +83,6 @@ def require_verified_auth(authorization: str = Header("")) -> Dict[str, str]:
 
 def require_verified_ops_auth(authorization: str = Header("")) -> Dict[str, str]:
     settings = get_settings()
-    if settings.secret_key == DEV_SECRET_KEY or not _is_generated_signing_secret(settings.secret_key):
+    if settings.secret_key == DEV_SECRET_KEY or not is_generated_signing_secret(settings.secret_key):
         raise HTTPException(status_code=503, detail="Verification operations require a non-default DASHBOARD_SECRET_KEY generated with secrets.token_urlsafe(32) (at least 32 bytes); configure it in the API process environment")
     return require_verified_auth(authorization)

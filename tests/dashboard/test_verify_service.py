@@ -474,7 +474,9 @@ def test_successful_spawn_is_not_relabeled_when_parent_output_close_fails(tmp_pa
     run_id = service.start_run(["core"], [], False, False)
     assert list(VerifyService(str(tmp_path)).stream_lines(run_id, max_seconds=10)) == ["started once", "[dashboard] verification exited with code 0"]
     assert "secret-close-detail" not in caplog.text
-    assert [record.getMessage() for record in caplog.records] == ["OSError"]
+    assert [record.getMessage() for record in caplog.records] == [
+        "Verification post-launch cleanup failed for {} (OSError)".format(run_id)
+    ]
 
 
 def test_case_arguments_remain_literal_without_shell_execution(tmp_path):

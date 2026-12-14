@@ -3,8 +3,10 @@ import json
 import os
 import stat
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +14,78 @@ import pytest
 from dashboard.api.services import verify_artifacts, verify_runner, verify_service
 from dashboard.api.services.verify_service import VerificationCancelled, VerificationLaunchGate, VerifyService
 from test_verify_artifacts import owned_run
+
+
+def test_cancellation_during_final_authorization_prevents_spawn_claim():
+    gate = VerificationLaunchGate()
+    authorizing, release = Event(), Event()
+
+    def authorize():
+        authorizing.set()
+        assert release.wait(5)
+
+    gate.claim()
+    with ThreadPoolExecutor(2) as workers:
+        claim = workers.submit(gate.authorize_spawn, "candidate", authorize)
+        try:
+            assert authorizing.wait(5)
+            workers.submit(gate.cancel).result(timeout=5)
+            assert gate.snapshot() == {"run_id": "", "phase": "cancelled", "cancelled": True}
+        finally:
+            release.set()
+        with pytest.raises(VerificationCancelled):
+            claim.result(timeout=5)
+
+
+@pytest.mark.parametrize("artifact_context", ["output_file", "run_directory"])
+def test_cleanup_exception_after_spawn_keeps_inspectable_run(tmp_path, monkeypatch, artifact_context):
+    service = VerifyService(str(tmp_path))
+    spawned = []
+
+    def spawn(*args, **kwargs):
+        spawned.append(True)
+
+    monkeypatch.setattr(verify_service.subprocess, "Popen", spawn)
+    if artifact_context == "output_file":
+        real_create = verify_service.create_artifact_file
+
+        @contextmanager
+        def close_with_error(root, descriptor, name, **kwargs):
+            with real_create(root, descriptor, name, **kwargs) as handle:
+                yield handle
+            if name == "output.log":
+                raise RuntimeError("output cleanup")
+
+        monkeypatch.setattr(verify_service, "create_artifact_file", close_with_error)
+    else:
+        real_create_directory = verify_service.create_child_directory
+
+        @contextmanager
+        def close_directory_with_error(*args):
+            with real_create_directory(*args) as directory:
+                yield directory
+            raise RuntimeError("run directory cleanup")
+
+        monkeypatch.setattr(verify_service, "create_child_directory", close_directory_with_error)
+
+    run_id = service.start_run(["core"], [], False, False)
+    assert spawned == [True]
+    assert service.get_run(run_id)["status"] == "uncompleted"
+
+
+def test_invalid_run_metadata_does_not_hide_older_report(tmp_path, monkeypatch):
+    service = VerifyService(str(tmp_path))
+    legacy = Path(service.runs_root, "20261213-000000")
+    legacy.mkdir(parents=True)
+    (legacy / "report.json").write_text('{"old":true}', encoding="utf-8")
+    malformed_run = legacy.with_name("20261214-000000-" + "b" * 32)
+    malformed_run.mkdir()
+    (malformed_run / "run.json").write_text('{"owner":', encoding="utf-8")
+    assert service.latest_report() == {"old": True}
+
+    monkeypatch.setattr(verify_service, "MAX_REPORT_METADATA_SCAN_BYTES", 1)
+    with pytest.raises(verify_service.ArtifactStorageUnavailable, match="metadata scan budget"):
+        service.latest_report()
 
 
 @pytest.mark.parametrize("component", ["root", "ancestor"])

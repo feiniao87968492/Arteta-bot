@@ -9,6 +9,7 @@ test('renders an unavailable alert when the log API rejects', async () => {
   const slots = [];
   let index = 0;
   let effect;
+  let requests = 0;
   const jsx = (type, props) => ({ type, props: props || {} });
   const exports = {};
   const sourcePath = path.join(__dirname, '../src/pages/LogsPage.tsx');
@@ -30,7 +31,7 @@ test('renders an unavailable alert when the log API rejects', async () => {
           }
           }
         : name === '../api/client'
-          ? { apiGet: async () => { throw new Error('private storage path'); } }
+          ? { apiGetWithHeaders: async () => { requests++; throw new Error('private storage path'); } }
           : (() => { throw new Error('unexpected module: ' + name); })()
   });
 
@@ -48,6 +49,7 @@ test('renders an unavailable alert when the log API rejects', async () => {
   render();
   await effect();
   await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests, 1);
   const alert = nodes(render()).find(node => node.props?.role === 'alert');
   assert.ok(alert);
   assert.match(alert.props.children, /Log storage is unavailable/);
