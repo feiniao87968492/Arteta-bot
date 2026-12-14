@@ -344,6 +344,26 @@ def test_sync_consumes_lazy_source_iterables_off_event_loop(tmp_path):
     assert iterator_threads
 
 
+def test_sync_ingests_candidates_yielded_before_lazy_source_failure(tmp_path):
+    module = load_module()
+    service = make_service(module, tmp_path)
+
+    async def discover(source, request, now):
+        def candidates():
+            yield news_item(module, "candidate before source failure", now)
+            raise RuntimeError("provider stream ended unexpectedly")
+        return candidates()
+
+    service.discover = discover
+    result = asyncio.run(service.run_sync(now=NOW))
+
+    assert result.run.status == "failed"
+    assert result.run.failed_source_count == 1
+    assert result.fetched_items == result.inserted_items == 1
+    assert service.sqlite_store.count_news_items() == 1
+    assert "RuntimeError" in result.run.error_summary
+
+
 def test_lazy_source_timeout_keeps_worker_lease_until_iterator_finishes(tmp_path):
     module = load_module()
     service = make_service(module, tmp_path)
@@ -634,8 +654,10 @@ def test_collision_retry_rewrites_both_original_and_reassigned_vector_with_corre
     store, chroma = service.sqlite_store, service.chroma_store
     first = news_item(module, "first-authoritative-row", NOW)
     later = news_item(module, "later-colliding-row", NOW)
-    assert store.insert_item(first, "shared-legacy-vector")
-    assert store.insert_item(later, "shared-legacy-vector")
+    assert store.insert_item(first, "first-legacy-vector")
+    assert store.insert_item(later, "later-legacy-vector")
+    with sqlite3.connect(store.db_path) as conn:
+        conn.execute("UPDATE football_news_items SET chroma_id = 'shared-legacy-vector'")
     chroma.collection.add(["Title: later-colliding-row"], [{"fetched_at": NOW, "kind": "item"}], ["shared-legacy-vector"])
     before = store.list_recent_items(90, now=NOW)
     store.ensure_repair_identities()
@@ -655,6 +677,34 @@ def test_collision_retry_rewrites_both_original_and_reassigned_vector_with_corre
         assert "Title: " + row["title"] in vector["document"]
         assert vector["metadata"]["url"] == row["url"] and row["index_status"] == "ready"
     assert repair_pending_indexes(store, chroma) == {"attempted": 0, "repaired": 0, "failed": 0}
+
+
+def test_ingestion_reassigns_occupied_deterministic_vector_id_without_losing_fact(tmp_path):
+    from plugins.arteta_football_intelligence.ingestion import FootballIngestionService
+    from plugins.arteta_football_intelligence.vector_index import build_item_chroma_id
+
+    module = load_module()
+    service = make_service(module, tmp_path)
+    item = news_item(module, "new independent football fact", NOW)
+    occupied_id = build_item_chroma_id(item)
+    legacy_item = news_item(module, "unrelated legacy fact", NOW - 1)
+    assert service.sqlite_store.insert_item(legacy_item, occupied_id)
+    service.chroma_store.collection.add(
+        ["Title: " + legacy_item.title],
+        [{"kind": "item", "url": legacy_item.url, "fetched_at": legacy_item.fetched_at}],
+        [occupied_id],
+    )
+
+    outcome = FootballIngestionService(service.sqlite_store, service.chroma_store).ingest_item(item)
+
+    stored = service.sqlite_store.find_existing_item(item)
+    assert outcome.inserted and outcome.index_status == "ready"
+    assert stored["chroma_id"] != occupied_id
+    vectors = service.chroma_store.collection.added
+    vector = next(value for value in vectors if value["id"] == stored["chroma_id"])
+    legacy_vector = next(value for value in vectors if value["id"] == occupied_id)
+    assert "Title: " + item.title in vector["document"]
+    assert "Title: " + legacy_item.title in legacy_vector["document"]
 
 
 class MissingMetadataStrictCollection(FakeFootballNewsCollection):

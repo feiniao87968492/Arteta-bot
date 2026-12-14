@@ -5,7 +5,6 @@ from typing import Iterable, Set, Tuple
 
 MIGRATION_VERSION = "football_intelligence_v5"
 INDEX_STATUSES = ("pending", "ready", "failed", "cleanup_pending")
-INDEX_STATUS_SQL = "(" + ", ".join("'%s'" % status for status in INDEX_STATUSES) + ")"
 
 FOOTBALL_NEWS_NEW_COLUMNS = [
     ("canonical_url", "TEXT DEFAULT ''"),
@@ -232,16 +231,16 @@ def _ensure_digest_status(conn: sqlite3.Connection, normalize_existing: bool) ->
 def _ensure_index_status(conn: sqlite3.Connection) -> None:
     conn.execute(
         "UPDATE football_news_items SET index_status = 'pending' "
-        "WHERE index_status IS NULL OR index_status NOT IN " + INDEX_STATUS_SQL
+        "WHERE index_status IS NULL OR index_status NOT IN ('pending', 'ready', 'failed', 'cleanup_pending')"
     )
     conn.execute(
         "CREATE TRIGGER IF NOT EXISTS football_news_index_status_insert BEFORE INSERT ON football_news_items "
-        "WHEN NEW.index_status IS NULL OR NEW.index_status NOT IN " + INDEX_STATUS_SQL + " "
+        "WHEN NEW.index_status IS NULL OR NEW.index_status NOT IN ('pending', 'ready', 'failed', 'cleanup_pending') "
         "BEGIN SELECT RAISE(ABORT, 'invalid football index status'); END"
     )
     conn.execute(
         "CREATE TRIGGER IF NOT EXISTS football_news_index_status_update BEFORE UPDATE OF index_status ON football_news_items "
-        "WHEN NEW.index_status IS NULL OR NEW.index_status NOT IN " + INDEX_STATUS_SQL + " "
+        "WHEN NEW.index_status IS NULL OR NEW.index_status NOT IN ('pending', 'ready', 'failed', 'cleanup_pending') "
         "BEGIN SELECT RAISE(ABORT, 'invalid football index status'); END"
     )
 

@@ -267,6 +267,53 @@ def test_write_through_restores_retained_cleanup_pending_duplicate_and_reindexes
     assert chroma.items[-1].title == before["title"]
 
 
+@pytest.mark.parametrize("fail_new_vector", [False, True])
+def test_write_through_replaces_expired_cleanup_pending_fact_with_fresh_observation(
+    tmp_path, monkeypatch, fail_new_vector,
+):
+    from plugins.arteta_football_intelligence.write_through import ingest_tool_observation
+    from plugins.arteta_football_intelligence.vector_index import FootballNewsChromaStore, repair_pending_indexes
+    from test_arteta_football_news import FakeFootballNewsCollection
+
+    store = FootballNewsSQLiteStore(str(tmp_path / "news.db"))
+    store.initialize()
+    chroma = FootballNewsChromaStore(str(tmp_path / "chroma"), collection=FakeFootballNewsCollection())
+    old_now = 1780000000
+    context = {"is_football": True, "query": "Saka injury", "is_group": True}
+    initial = asyncio.run(ingest_tool_observation(
+        "web_search", source_result(), context,
+        sqlite_store=store, chroma_store=chroma, now=old_now,
+    ))
+    assert initial.accepted == 1
+    old = store.list_recent_items(365, now=old_now)[0]
+    store.mark_index_status(old["chroma_id"], "cleanup_pending")
+    expired_now = old_now + 121 * 86400
+    add_item = chroma.add_item
+    if fail_new_vector:
+        def fail_add(item):
+            raise RuntimeError("temporary index outage")
+        monkeypatch.setattr(chroma, "add_item", fail_add)
+
+    refreshed = asyncio.run(ingest_tool_observation(
+        "web_search", source_result(), context,
+        sqlite_store=store, chroma_store=chroma, now=expired_now,
+    ))
+
+    fresh = store.list_recent_items(365, now=expired_now)[0]
+    assert refreshed.accepted == 1 and refreshed.duplicate == 0
+    assert refreshed.index_failed == int(fail_new_vector)
+    assert fresh["fetched_at"] == expired_now
+    assert fresh["chroma_id"] != old["chroma_id"]
+    assert not chroma.contains_item(old["chroma_id"])
+    assert store.count_news_items() == 1
+    if fail_new_vector:
+        assert fresh["index_status"] == "failed"
+        monkeypatch.setattr(chroma, "add_item", add_item)
+        assert repair_pending_indexes(store, chroma) == {"attempted": 1, "repaired": 1, "failed": 0}
+    assert store.list_recent_items(365, now=expired_now)[0]["index_status"] == "ready"
+    assert chroma.contains_item(fresh["chroma_id"])
+
+
 def test_write_through_rejects_url_hash_conflict_with_explicit_reason_and_preserves_both_rows(tmp_path):
     from plugins.arteta_football_intelligence.config import load_source_config
     from plugins.arteta_football_intelligence.entities import load_entity_catalog

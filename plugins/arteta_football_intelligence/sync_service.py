@@ -24,6 +24,20 @@ from .vector_index import (
 )
 
 
+class _PartialSourceDiscoveryError(Exception):
+    def __init__(self, cause):
+        self.cause_type = type(cause).__name__
+
+
+def _collect_lazy_source_items(iterator, limit):
+    collected = []
+    try:
+        collected.extend(islice(iterator, limit))
+    except Exception as exc:
+        return collected, exc
+    return collected, None
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -242,10 +256,11 @@ class FootballSyncService(object):
                         request_limit = self._request_candidate_limit(bounded_request)
                         if discovered is not None and not isinstance(discovered, (list, tuple)):
                             worker = asyncio.get_running_loop().run_in_executor(
-                                None, list, islice(discovered, min(remaining, request_limit)),
+                                None, _collect_lazy_source_items, discovered,
+                                min(remaining, request_limit),
                             )
                             try:
-                                discovered = await asyncio.wait_for(
+                                discovered, discovery_error = await asyncio.wait_for(
                                     asyncio.shield(worker), timeout=max(0.0, deadline - asyncio.get_running_loop().time()),
                                 )
                             except asyncio.TimeoutError as exc:
@@ -254,7 +269,11 @@ class FootballSyncService(object):
                             except asyncio.CancelledError:
                                 deferred_lease_release = _release_lease_after_worker(worker, lease)
                                 raise
-                        items.extend(islice(discovered if discovered is not None else (), min(remaining, request_limit)))
+                            items.extend(discovered)
+                            if discovery_error is not None:
+                                raise _PartialSourceDiscoveryError(discovery_error)
+                        else:
+                            items.extend(islice(discovered if discovered is not None else (), min(remaining, request_limit)))
                         result.sources_succeeded += 1
                     except _LazyDiscoveryTimeout as exc:
                         run.failed_source_count += 1
@@ -266,7 +285,8 @@ class FootballSyncService(object):
                     except Exception as exc:
                         run.failed_source_count += 1
                         source_id = _safe_source_identity(source, source_index + 1)
-                        self._record_error(run, "source[%s]" % source_id, type(exc).__name__)
+                        error_type = exc.cause_type if isinstance(exc, _PartialSourceDiscoveryError) else type(exc).__name__
+                        self._record_error(run, "source[%s]" % source_id, error_type)
                     next_pair = (pair_index + 1) % pair_count
                 run.fetched_count = len(items)
                 selected = await _run_sync_storage(self.select_items, items) if self.select_items else items

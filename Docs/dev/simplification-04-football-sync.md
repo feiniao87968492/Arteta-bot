@@ -1023,3 +1023,25 @@ parsing on host Python 3.10; `git diff --check` passed. Native Python 3.8 was no
 run. The shared executor's evidence-derived `safe_write` authorization finding
 is outside this sync-owned implementation boundary and remains unresolved for
 the shared policy owner; this handoff does not claim merge approval.
+
+### Latest review regression follow-up
+
+- Lazy iterators that yield candidates and then raise now return the yielded
+  bounded candidates for ingestion while recording the source failure; the run
+  remains failed/partial rather than counting the source as healthy.
+- Expired `cleanup_pending` write-through matches use the existing compare-and-
+  replace transaction. The new observation remains repairable if indexing fails,
+  and the old vector is removed only after the replacement row is committed.
+- Pending ingestion reserves each Chroma ID inside `BEGIN IMMEDIATE`. If a
+  legacy row occupies the deterministic ID for a different fact, ingestion uses
+  a stable URL/hash-derived alternate ID and passes that exact ID to Chroma;
+  repeated collisions return a bounded failure instead of a duplicate result.
+- An actual registered `safe_write` authorization gap was reproduced at the
+  shared Agent executor. This PR does not claim source labeling as authorization
+  and leaves that shared permission boundary to its policy owner.
+
+Validation for this follow-up: the focused lazy-source, ID-collision,
+cleanup-replacement, and schema cases **22 passed**; complete football selection
+**368 passed**; related Agent/tools/registry/help/freshness tests **227 passed**;
+seven changed Python files parsed with Python 3.8 grammar on host Python 3.10;
+`git diff --check` passed. Native Python 3.8 execution was not run.

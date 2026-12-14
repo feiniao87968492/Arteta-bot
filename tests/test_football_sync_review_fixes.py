@@ -164,11 +164,14 @@ def test_rebuild_preserves_distinct_legacy_facts_and_only_repairs_bad_ids(tmp_pa
     store = service.sqlite_store
     first = news_item(module, "first", NOW)
     second = news_item(module, "second", NOW)
+    second_id = "legacy-second" if ids[0] == ids[1] else ids[1]
     assert store.insert_item(first, ids[0])
-    assert store.insert_item(second, ids[1])
+    assert store.insert_item(second, second_id)
     with sqlite3.connect(store.db_path) as conn:
         conn.execute("DROP TRIGGER football_news_dedupe_content_update")
         conn.execute("UPDATE football_news_items SET content_hash='same-legacy-hash'")
+        if ids[0] == ids[1]:
+            conn.execute("UPDATE football_news_items SET chroma_id='shared'")
     store.initialize()
     before = store.list_recent_items(90, now=NOW)
     service.chroma_store.collection.add(documents=["unrelated"], metadatas=[{"kind": "item", "fetched_at": NOW}], ids=["unrelated-id"])

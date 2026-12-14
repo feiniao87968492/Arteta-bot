@@ -94,6 +94,13 @@ class FootballNewsSQLiteStore(object):
             try:
                 if replacing is not None:
                     conn.execute("BEGIN IMMEDIATE")
+                    occupied_id = conn.execute(
+                        "SELECT 1 FROM football_news_items WHERE chroma_id = ? AND id != ? LIMIT 1",
+                        (str(chroma_id), int(replacing["id"])),
+                    ).fetchone()
+                    if occupied_id is not None:
+                        conn.rollback()
+                        return False
                     updated = conn.execute(
                         "UPDATE football_news_items SET chroma_id = ?, url = ?, title = ?, source = ?, category = ?, "
                         "summary = ?, published_at = ?, fetched_at = ?, content_hash = ?, canonical_url = ?, "
@@ -140,6 +147,14 @@ class FootballNewsSQLiteStore(object):
                     )
                     conn.commit()
                     return True
+                conn.execute("BEGIN IMMEDIATE")
+                occupied_id = conn.execute(
+                    "SELECT 1 FROM football_news_items WHERE chroma_id = ? LIMIT 1",
+                    (str(chroma_id),),
+                ).fetchone()
+                if occupied_id is not None:
+                    conn.rollback()
+                    return False
                 conn.execute(
                     """
                     INSERT INTO football_news_items
@@ -223,6 +238,17 @@ class FootballNewsSQLiteStore(object):
                     str(row["chroma_id"]) for row in rows
                 ))
             return dict(rows[0]) if rows else None
+        finally:
+            conn.close()
+
+    def chroma_id_exists(self, chroma_id: str) -> bool:
+        conn = sqlite3.connect(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM football_news_items WHERE chroma_id = ? LIMIT 1",
+                (str(chroma_id),),
+            ).fetchone()
+            return row is not None
         finally:
             conn.close()
 
