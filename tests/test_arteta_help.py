@@ -144,7 +144,7 @@ class BuildHelpTextTests(unittest.TestCase):
             self.assertIn("已实现不代表当前已启用", text)
             self.assertNotIn("塔闭嘴", text)
             self.assertNotIn("塔说话", text)
-            self.assertIn("不更新后续聊天上下文或全局新闻索引", text)
+            self.assertIn("同步全局足球资料，仅固定特权账号", text)
             self.assertIn("Cream PIL", text)
             self.assertIn("确定性规则", text)
             self.assertIn("https://github.com/feiniao87968492/Arteta-bot/blob/main/Docs/user/commands.md", text)

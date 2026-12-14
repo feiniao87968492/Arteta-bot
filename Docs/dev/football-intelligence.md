@@ -47,22 +47,7 @@ With all flags off, existing `search_football_news` and web-current-fact behavio
 
 ## Write-through Contract
 
-Write-through only consumes `ToolResult.metadata`, never user-visible display text. Supported tools are:
-
-- `grok_search`
-- `web_search`
-- `web_fetch`
-- `fetch_x_post`
-- `verify_recent_claim`
-
-An observation is enqueued only when:
-
-- the tool result status is `ok`;
-- the runtime context is football-related;
-- the context is a group context;
-- metadata contains at least one valid HTTP(S) source URL.
-
-No-URL summaries, permission/error outputs, private context, unrelated pages, and plain visible-text URLs are rejected before storage.
+Write-through consumes `ToolResult.metadata` from successful group football queries. `web_fetch` and `verify_recent_claim` mark locally fetched articles in this metadata. Before storing an article, the queue requires a title, football-related article content, and an HTTPS response URL on a configured trusted host. Each configured domain permits its `www` variant. The storage decision uses the HTTP response URL and ignores canonical links supplied by the page. Search snippets, remote proxy results, and unfetched verification results still serve the current reply.
 
 ## Query Path
 

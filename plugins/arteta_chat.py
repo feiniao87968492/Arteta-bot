@@ -508,7 +508,6 @@ algo_cmd = on_command("算法", aliases={"代码", "leetcode", "战术演练", "
 box_cmd = on_command("盒", priority=8, block=True)
 fav_cmd = on_command("好感度", priority=5, block=True)
 rank_cmd = on_command("好感度排行", aliases={"排行", "ranking", "信任度排行"}, priority=5, block=True)
-refresh_cmd = on_command("刷新情报", priority=4, block=True)
 clear_memory_cmd = on_command("clear", aliases={"清除记忆", "清空记忆"}, priority=4, block=True)
 profile_cmd = on_command("档案", aliases={"profile", "个人档案"}, priority=6, block=True)
 at_cmd = on_message(rule=_message_should_trigger_agent, priority=11, block=True)
@@ -2248,21 +2247,6 @@ async def handle_notices(bot: Bot, event: NoticeEvent):
         elif tid == str(bot.self_id):
             await bot.send_group_msg(group_id=int(gid), message="保持你的专注度！在场上你需要自主做出正确的决策！")
             await bot.call_api("group_poke", group_id=int(gid), user_id=int(sid))
-
-@refresh_cmd.handle()
-async def handle_refresh(bot: Bot, event: MessageEvent):
-    global tactical_cache
-    tactical_cache["last_update"] = 0
-    tactical_cache["report"] = ""
-    
-    intel = await fetch_global_intel()
-    reply = (
-        f"战术情报已更新。\n\n"
-        f"最新截获数据：\n{intel}\n\n"
-        f"[red]各位，保持专注，准备下一场硬仗！[/red]"
-    )
-    img_bytes = text_to_tactical_board(reply)
-    await refresh_cmd.finish(MessageSegment.image(img_bytes))
 
 @box_cmd.handle()
 async def handle_box(bot: Bot, event: GroupMessageEvent):

@@ -3,6 +3,7 @@
 import httpx
 import asyncio
 import json
+import logging
 import sqlite3
 import time
 from datetime import datetime
@@ -23,6 +24,7 @@ DEEPSEEK_MODEL = MODEL_GATEWAY.model
 DEEPSEEK_TEMPERATURE = 1.15
 ARSENAL_ID = 57
 HAS_WEB_SEARCH = False
+LOGGER = logging.getLogger(__name__)
 
 
 def _coerce_temperature(value, default=1.15):
@@ -523,14 +525,23 @@ async def _search_news(q: str) -> str:
 
 
 async def _search_football_news(query: str, category=None, days: int = 14) -> str:
+    return await asyncio.get_running_loop().run_in_executor(
+        None, lambda: _search_football_news_sync(query, category, days),
+    )
+
+
+def _search_football_news_sync(query: str, category=None, days: int = 14) -> str:
     """查询本地足球新闻向量库。"""
     try:
-        from plugins.arteta_football_news import FootballNewsChromaStore, FootballNewsSQLiteStore, CHROMA_DB_DIR, DB_PATH
+        from plugins.arteta_football_news import CHROMA_DB_DIR, DB_PATH
+        from plugins.arteta_football_intelligence.storage import FootballNewsSQLiteStore
+        from plugins.arteta_football_intelligence.vector_index import FootballNewsChromaStore
         from plugins.arteta_football_intelligence.models import FootballKnowledgeQuery
         from plugins.arteta_football_intelligence.query import query_current_football_knowledge
+        from plugins.arteta_football_intelligence.evidence import wrap_evidence
         try:
-            safe_days = int(days)
-        except (TypeError, ValueError):
+            safe_days = max(1, int(days))
+        except (TypeError, ValueError, OverflowError):
             safe_days = 14
         category_value = str(category).strip() if category else None
         sqlite_store = FootballNewsSQLiteStore(DB_PATH)
@@ -539,13 +550,13 @@ async def _search_football_news(query: str, category=None, days: int = 14) -> st
             sqlite_store,
             FootballKnowledgeQuery(
                 query=str(query or ""),
-                competitions=[category_value] if category_value else [],
-                max_age_seconds=max(1, safe_days) * 86400,
+                category=category_value or "",
                 max_results=8,
+                window_days=safe_days,
             ),
         )
         if result.items:
-            lines = []
+            lines = [] if result.status == "fresh" else ["[足球情报状态：%s；以下为保留资料，不能视为最新消息，需要联网核实。]" % result.status]
             for item in result.items:
                 date_text = datetime.fromtimestamp(int(item.fetched_at or item.published_at or 0)).strftime("%Y-%m-%d")
                 lines.append("• [%s] %s｜%s｜%s｜%s" % (
@@ -555,12 +566,12 @@ async def _search_football_news(query: str, category=None, days: int = 14) -> st
                     item.summary[:180],
                     item.canonical_url,
                 ))
-            return "\n".join(lines)
+            return wrap_evidence("\n".join(lines), verification=result.status)
         store = FootballNewsChromaStore(CHROMA_DB_DIR)
         store.initialize()
         return store.search(query=query, category=category_value, days=safe_days)
-    except Exception as e:
-        print(f"[Tool Error] _search_football_news: {e}")
+    except Exception as exc:
+        LOGGER.warning("football_news_search_failed error_code=%s", type(exc).__name__)
         return "足球新闻库暂时不可用。"
 
 

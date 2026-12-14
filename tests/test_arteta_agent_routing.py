@@ -176,7 +176,7 @@ def test_agent_loop_executes_multi_intent_memory_and_document_plan(monkeypatch):
 
     result = __import__("asyncio").run(planner.run_agent_loop(
         [{"role": "user", "content": "记住以后简短回答并分析这个 PDF"}],
-        make_context(extra={
+        make_context(raw_message="记住以后简短回答并分析这个 PDF", extra={
             "agent_trace": trace,
             "document_urls": [{"url": "https://files.example/a.pdf", "name": "a.pdf"}],
         }),
