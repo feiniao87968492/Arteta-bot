@@ -8,7 +8,7 @@
 
 `process_chat()` 先执行 `strip_legacy_favor_markers(answer)`，再执行 `evaluate_favorability(prompt, answer, is_admin=...)`，最后对非特权账号调用 `apply_favor_change(...)`。用户输入和清理后的回复共同参与匹配；负面规则优先，其次价值贡献，最后持续贡献；只返回第一个命中的决定，不叠加。`extract_favor_marker()` 与 `check_keyword_penalty()` 仍作为旧接口兼容 helper 存在，但当前主聊天评分不调用它们。`tests/test_accurate_docs.py` 保护这一调用链，`tests/test_arteta_favorability.py` 验证评分行为。
 
-以下第 1–8 节和代码片段仅保留历史设计，不是当前操作指南。用户提供的 `AGENTS.md` / `CLAUDE.md` 中旧评分流程图也未随实现更新；依照本任务权限不重写这些约定，当前行为以本节、运行时代码和用户文档为准。
+`AGENTS.md` 和 `CLAUDE.md` 的流程图也使用当前确定性评分链路。第 1–8 节和其中的代码片段保留早期评分方案供查阅。
 
 ## 1. 历史背景
 

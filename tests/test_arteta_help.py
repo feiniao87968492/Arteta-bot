@@ -8,6 +8,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
+from test_accurate_docs import LEGACY_MUTE_COMMANDS, registered_commands
+
 
 HELP_MODULE_PATH = Path(__file__).resolve().parents[1] / "plugins" / "arteta_help.py"
 
@@ -91,26 +93,19 @@ class BuildHelpTextTests(unittest.TestCase):
         arteta_help, previous = load_arteta_help_module()
         try:
             text = arteta_help.build_help_text()
-            for path in HELP_MODULE_PATH.parent.glob("*.py"):
-                for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "on_command":
-                        command_name = ast.literal_eval(node.args[0])
-                        if command_name in {"塔闭嘴", "塔说话"}:
-                            continue
-                        self.assertIn(command_name, text, str(path))
-                        aliases = next(
-                            (ast.literal_eval(keyword.value) for keyword in node.keywords if keyword.arg == "aliases"),
-                            set(),
-                        )
-                        for alias in aliases:
-                            self.assertTrue(
-                                any(
-                                    self._has_menu_token(line, command_name)
-                                    and self._has_menu_token(line, alias)
-                                    for line in text.splitlines()
-                                ),
-                                "{0}: {1} alias {2} must appear with its command".format(path, command_name, alias),
-                            )
+            for command_name, aliases in registered_commands().items():
+                if command_name in LEGACY_MUTE_COMMANDS:
+                    continue
+                self.assertTrue(any(self._has_menu_token(line, command_name) for line in text.splitlines()), command_name)
+                for alias in aliases:
+                    self.assertTrue(
+                        any(
+                            self._has_menu_token(line, command_name)
+                            and self._has_menu_token(line, alias)
+                            for line in text.splitlines()
+                        ),
+                        "{0} alias {1} must appear with its command".format(command_name, alias),
+                    )
             self.assertIn("图生图 [修改要求]", text)
             self.assertIn("发誓 /CLEAR", text)
             for obsolete in ("画图-pro", "画图pro", "画图2", "IMAGE2_", "DEEPSEEK_API_KEY"):
