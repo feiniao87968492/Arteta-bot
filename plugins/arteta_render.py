@@ -1003,4 +1003,10 @@ def needs_html_render(text: str) -> bool:
         return True
     if re.search(r'(?m)^    ', text):
         return True
+    if re.search(r'(?m)^ {0,3}(?:#{1,6}\s|>\s|[-*+]\s|\d+[.)]\s)', text):
+        return True
+    if re.search(r'(?m)^\s*\|?.+\|.+\|?\s*$\n^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$', text):
+        return True
+    if re.search(r'(?<![\\*])\*\*?[^*\n]+\*\*?(?!\*)|(?<!_)_[^_\n]+_(?!_)|!?\[[^\]\n]+\]\([^)\n]+\)', text):
+        return True
     return False

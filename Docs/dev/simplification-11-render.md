@@ -13,10 +13,11 @@ Dashboard reply previews call the same renderer. See the
 the HTML path on a fresh installation.
 
 Daily summaries and Dashboard member counts recognize recorded assistant
-IDs and the historical `arteta_bot` sentinel. If an earlier deployment used
-another assistant account before recording IDs, recover its verified account
-ID from deployment records and add it to `daily_assistant_ids`. A nickname
-alone cannot establish that a historical message came from the assistant.
+IDs and the historical `arteta_bot` sentinel. On connection, each bot records
+its current ID before receiving messages; queries then exclude its historical
+rows as well. If an earlier deployment used another account that will no longer
+connect, recover its verified ID from deployment records and add it to
+`daily_assistant_ids`.
 
 1. Markdown and supported inline/block HTML are rendered through the Cream
    template and the shared Playwright browser.

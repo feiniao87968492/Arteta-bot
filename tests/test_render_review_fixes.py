@@ -187,7 +187,7 @@ def test_definitely_rejected_preview_recovers_original_text_without_replaying_im
     result = asyncio.run(send_reply_parts(
         image, send, b"png", continuation=None, image_recovery_text=text, on_text_sent=record
     ))
-    assert not result.complete and result.text_chars == len(text) and result.images_sent == 0
+    assert result.complete and result.text_chars == len(text) and result.images_sent == 0
     assert attempts.count("image") == 1
     assert "".join(recorded) == text
 
@@ -486,7 +486,7 @@ def test_algorithm_stores_only_accepted_prefix_after_delivery(stop_after, double
         isinstance(case.type, ast.Name) and case.type.id == "FinishedException" for case in node.handlers
     ))
     namespace = {
-        "asyncio": asyncio, "answer": text, "user_text": "question", "event": None,
+        "asyncio": asyncio, "answer": text, "user_text": "question", "event": SimpleNamespace(group_id="group"),
         "tool_context": SimpleNamespace(group_id="group", user_id="user", nickname="player"),
         "memory_store": SimpleNamespace(add_memory=lambda *args, **kwargs: memories.append(args[3])),
         "bot": SimpleNamespace(send=send), "algo_cmd": SimpleNamespace(finish=finish),
@@ -496,6 +496,7 @@ def test_algorithm_stores_only_accepted_prefix_after_delivery(stop_after, double
         "render_reply_bubble_fallback": fallback, "logger": logging.getLogger("algo-double"),
         "is_bot_enabled": lambda: len(sent) < stop_after, "is_muted": lambda group: False,
         "send_reply_parts": send_reply_parts,
+        "save_bot_reply_to_daily_messages": AsyncMock(return_value=1),
     }
     wrapper = wrapped_body("run_handler", [protected], asynchronous=True)
     exec(compile(ast.Module(body=[wrapper], type_ignores=[]), "plugins/arteta_chat.py", "exec"), namespace)

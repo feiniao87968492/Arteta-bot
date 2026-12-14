@@ -70,7 +70,6 @@ TOOL_PROGRESS_CATALOG: Dict[str, ToolProgressSpec] = {
     "generate_weekly_report": ToolProgressSpec("阿森纳周报生成 Agent 服务", "根据文章资料生成结构化周报"),
     "show_behavior_policy": ToolProgressSpec("行为策略读取服务", "读取当前群已生效的软行为设置", visibility="slow_only"),
     "update_behavior_policy": ToolProgressSpec("行为策略更新服务", "更新当前群的回复偏好", visibility="slow_only"),
-    "update_ui_preference": ToolProgressSpec("UI 偏好更新服务", "调整受控的字体、颜色或排版设置", visibility="slow_only"),
     "show_agent_trace": ToolProgressSpec("Agent Trace 服务", "生成本次请求的脱敏调用记录", visibility="slow_only"),
     "send_mood_emoji": ToolProgressSpec("表情发送服务", "发送匹配情绪的白名单表情", visibility="silent"),
     "send_like": ToolProgressSpec("QQ 名片赞服务", "准备发送名片赞，执行前等待确认"),

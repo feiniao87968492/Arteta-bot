@@ -46,7 +46,7 @@ def test_exhausted_definite_image_rate_limits_recover_text_under_fresh_gate(cont
     ))
     assert attempts == [b"png"] * 3 and sleeps == [0.1, 0.3]
     assert result.images_sent == 0
-    assert not result.complete
+    assert result.complete is (not revoked)
     assert result.text_chars == (0 if revoked else len(body))
     assert "".join(sent) == ("" if revoked else body)
 
@@ -242,6 +242,23 @@ def test_active_continuation_survives_expiry_scan_until_consumed(monkeypatch, tm
     artifacts.release_render_text_artifact(ctx, path)
     assert not path.exists()
     assert Path(replacement).read_text() == "new result"
+
+
+def test_quota_scan_does_not_delete_files_in_symlinked_snapshot_directory(tmp_path):
+    root = tmp_path / "agent_tools"
+    root.mkdir()
+    external = tmp_path / "external"
+    external.mkdir()
+    old_file = external / ("link_snapshot_" + "a" * 32 + ".png.txt")
+    old_file.write_text("unowned", encoding="utf-8")
+    os.utime(old_file, (0, 0))
+    try:
+        (root / "link_snapshots").symlink_to(external, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlink creation unavailable")
+    ctx = ToolContext(None, None, "user", "group")
+    artifacts.write_render_text_artifact(ctx, "current", root)
+    assert old_file.read_text() == "unowned"
 
 
 def test_release_waits_for_quota_scan_and_does_not_break_concurrent_write(monkeypatch, tmp_path):
@@ -635,9 +652,9 @@ def test_recovery_cleanup_failure_is_recorded_without_raising_after_acceptance(m
         record_history, record_memory,
     ))
 
-    assert not result.complete and result.images_sent == 0
+    assert result.complete and result.images_sent == 0
     assert result.recording_failures == 1
-    assert sent[0] == body and "未能送达" in sent[-1]
+    assert sent == [body]
     assert artifacts.resolve_render_text_artifact(ctx, sidecar) is None
 
 
@@ -774,6 +791,26 @@ def test_daily_summary_persists_observed_bot_ids_but_does_not_guess_legacy_by_na
     assert [row[1] for row in second] == ["unclassified legacy", "human named Arteta"]
     with sqlite3.connect(path) as conn:
         assert conn.execute("SELECT user_id FROM daily_assistant_ids").fetchall() == [("observed-bot",)]
+
+
+def test_connect_backfills_current_bot_before_summary_selection(tmp_path):
+    path = tmp_path / "assistant-backfill.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE daily_messages (id INTEGER PRIMARY KEY, user_id TEXT, group_id TEXT, nickname TEXT, message TEXT, timestamp INTEGER)")
+        conn.execute("CREATE TABLE daily_assistant_ids (user_id TEXT PRIMARY KEY)")
+        conn.executemany("INSERT INTO daily_messages VALUES (?, ?, 'group', 'Arteta', ?, 1)", [
+            (1, "human", "first"), (2, "bot", "historical assistant"), (3, "human", "second"),
+        ])
+    namespace = {"aiosqlite": aiosqlite, "DB_PATH": str(path)}
+    source = str(Path(__file__).resolve().parents[1] / "plugins/arteta_daily.py")
+    selected_functions(source, ["record_daily_assistant_identity", "_fetch_human_summary_messages"], namespace)
+
+    async def connected():
+        await namespace["record_daily_assistant_identity"](SimpleNamespace(self_id="bot"))
+        async with aiosqlite.connect(str(path)) as db:
+            return await namespace["_fetch_human_summary_messages"](db, "group", 0, 2, [])
+
+    assert [row[1] for row in asyncio.run(connected())] == ["first", "second"]
 
 
 def test_daily_summary_query_uses_single_atomic_assistant_filter_with_concurrent_reply(tmp_path):

@@ -409,7 +409,7 @@ def test_rejected_image_keeps_definite_failure_with_successful_text_recovery(rat
         accepted.append(payload)
 
     result = asyncio.run(send_reply_parts(reject, text, b"png", image_recovery_text="original report", sleep=AsyncMock()))
-    assert result.error is rejection and not result.complete and result.images_sent == 0
+    assert result.error is rejection and result.complete and result.images_sent == 0
     assert accepted == ["original report"] and result.text_chars == len("original report")
     assert len(attempts) == (3 if rate_limited else 1)
 
@@ -678,10 +678,10 @@ def test_agent_render_image_rejection_recovers_source_once_without_duplicate_sid
     ))
 
     chunk_count = len(list(iter_reply_text_chunks(source)))
-    assert not result.complete and isinstance(result.error, ReplyRejected)
+    assert result.complete and isinstance(result.error, ReplyRejected)
     assert attempts == ["image"]
     assert "".join(sent[:chunk_count]) == source
-    assert len(sent) == chunk_count + 1
+    assert len(sent) == chunk_count
     assert saved == [source]
     if text_path:
         assert artifacts.resolve_render_text_artifact(ctx, text_path) is None

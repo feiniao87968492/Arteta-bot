@@ -22,3 +22,14 @@ class ToolContext:
     is_admin: bool = False
     request_id: str = ""
     extra: Dict[str, Any] = field(default_factory=dict)
+
+
+class PublicInformationContext(ToolContext):
+    def __init__(self):
+        super().__init__(bot=None, event=None, user_id="", group_id="", is_group=False,
+                         is_admin=False, extra={"public_information_only": True})
+
+
+def is_context_free_public_read(ctx):
+    return (isinstance(ctx, PublicInformationContext) and ctx.bot is None and ctx.event is None
+            and not ctx.user_id and not ctx.group_id and not ctx.is_group and not ctx.is_admin)

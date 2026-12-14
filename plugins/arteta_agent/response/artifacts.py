@@ -34,6 +34,8 @@ def agent_artifact_root():
 
 def ensure_private_artifact_directory(path):
     directory = Path(path)
+    if directory.is_symlink() or os.path.ismount(str(directory)):
+        raise OSError("artifact directory must be a local owned directory")
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     if os.name != "nt":
         os.chmod(str(directory), 0o700)
@@ -135,7 +137,7 @@ def write_render_text_artifact(ctx, text, root, name=None):
     if ctx is None:
         raise ValueError("render continuations require a request context")
     encoded = validate_render_continuation(text)
-    folder = ensure_private_artifact_directory(Path(root).resolve())
+    folder = ensure_private_artifact_directory(Path(root).absolute())
     owner = continuation_owner_key(ctx)
     name = name or "render_continuation_{0}_{1}.txt".format(owner, uuid.uuid4().hex)
     if not _CONTINUATION_NAME.fullmatch(name):
@@ -150,7 +152,7 @@ def write_render_text_artifact(ctx, text, root, name=None):
         count = total = 0
         owner_count = owner_total = 0
         for directory in (base, base / "link_snapshots"):
-            if not directory.is_dir():
+            if directory.is_symlink() or os.path.ismount(str(directory)) or not directory.is_dir():
                 continue
             trusted_directory = directory.resolve()
             for candidate in directory.glob("*.txt"):

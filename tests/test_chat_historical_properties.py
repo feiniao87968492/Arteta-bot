@@ -30,15 +30,21 @@ def wrapped_body(name, body, arguments=(), asynchronous=False):
     ))
 
 
+@pytest.mark.parametrize("score_text,expected_delta", [
+    ("", 0), ("来源", 2), ("长期整理", 3), ("废物教练", -8),
+])
 @given(
     old_level=st.sampled_from(["青训生", "核心首发", "看台内鬼"]),
     new_level=st.sampled_from(["青训生", "核心首发", "传奇队长"]),
     favor=st.integers(-100, 1000), progress_enabled=st.booleans(),
     body=st.text(alphabet="abc中文 ", min_size=1, max_size=100),
 )
-def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_level, favor, progress_enabled, body):
+def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_level, favor, progress_enabled, body, score_text, expected_delta):
+    body += score_text + "【好感度+++】"
     events = []
     notices = []
+    applied_deltas = []
+    delivered_answers = []
 
     class Reporter:
         def __init__(self, *args, **kwargs):
@@ -58,9 +64,11 @@ def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_
         return []
 
     async def apply_favor(*args, **kwargs):
+        applied_deltas.append(args[3])
         return new_level, favor
 
     async def send_answer(*args, **kwargs):
+        delivered_answers.append(args[2])
         events.append("final")
         result = kwargs["on_text_sent"](args[2])
         if inspect.isawaitable(result):
@@ -83,6 +91,7 @@ def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_
         "is_bot_enabled": lambda: True, "is_muted": lambda group: False,
         "_resolve_agent_image_artifact": lambda path: None,
         "MessageSegment": SimpleNamespace(image=lambda value: value, text=lambda value: value),
+        "initial_policy_snapshot": {"group_id": "group", "items": {}, "phrase_styles": [], "expiring": {"policies": [], "phrases": []}},
         "agent_visual_trace_enabled": lambda group: False,
         "agent_progress_enabled": lambda group: progress_enabled,
         "USE_AGENT_REGISTRY": True, "AGENT_PROGRESS_RECALL_ENABLED": True,
@@ -95,7 +104,7 @@ def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_
         "evaluate_favorability": evaluate_favorability, "apply_favor_change": apply_favor,
         "should_update_profile": dont_update, "get_known_aliases": aliases,
         "memory_store": SimpleNamespace(add_memory=lambda *args, **kwargs: None),
-        "format_favorability_notice": notice, "apply_text_preferences": lambda text, group: text,
+        "format_favorability_notice": notice, "apply_text_preferences": lambda text, group, **kwargs: text,
         "extract_agent_image_artifacts": lambda text, ctx=None: [], "send_agent_answer_message": send_answer,
         "extract_render_text_artifacts": extract_render_text_artifacts, "strip_render_text_artifacts": strip_render_text_artifacts,
         "send_render_text_artifacts": no_op,
@@ -115,8 +124,13 @@ def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_
     ], arguments=("lvl", "fav"))
     exec(compile(ast.Module(body=[wrapper], type_ignores=[]), str(CHAT_PATH), "exec"), namespace)
     asyncio.run(namespace["make_reply"](old_level, favor)())
+    clean_body, _marker = strip_legacy_favor_markers(body)
+    assert evaluate_favorability("hello", clean_body).delta == expected_delta
+    assert applied_deltas == [expected_delta]
     assert notices == [(old_level, new_level, favor)]
     assert events == ["final"]
+    assert delivered_answers == [clean_body.strip()]
+    assert "【好感度" not in delivered_answers[0]
 
 
 @pytest.mark.parametrize("stop_after", [0, 1, 2, 4, 100])
@@ -224,6 +238,7 @@ def run_delayed_chat_case(tmp_path, monkeypatch, stop_after=100, transport_failu
         "prompt": "hello", "user_message": "hello", "messages": [],
         "event": None, "bot": SimpleNamespace(send=send, self_id="bot"), "tool_context": ctx,
         "ADMIN_QQ": "admin", "USE_AGENT_REGISTRY": True,
+        "initial_policy_snapshot": {"group_id": "group", "items": {}, "phrase_styles": [], "expiring": {"policies": [], "phrases": []}},
         "agent_visual_trace_enabled": lambda group: bool(trace_text),
         "new_trace": new_trace,
         "agent_progress_enabled": lambda group: False,
@@ -234,7 +249,7 @@ def run_delayed_chat_case(tmp_path, monkeypatch, stop_after=100, transport_failu
         "evaluate_favorability": evaluate_favorability, "apply_favor_change": apply_favor,
         "should_update_profile": dont_update, "get_known_aliases": aliases,
         "memory_store": SimpleNamespace(add_memory=lambda *args, **kwargs: memories.append(args[3])),
-        "format_favorability_notice": lambda *args: "", "apply_text_preferences": lambda text, group: text,
+        "format_favorability_notice": lambda *args: "", "apply_text_preferences": lambda text, group, **kwargs: text,
         "extract_agent_image_artifacts": lambda text, ctx=None: ["image-artifact"] if image_failure else [],
         "strip_agent_image_artifact_markers": lambda text: text,
         "_resolve_agent_image_artifact": lambda path, ctx=None: SimpleNamespace(read_bytes=lambda: b"artifact"),
@@ -243,6 +258,7 @@ def run_delayed_chat_case(tmp_path, monkeypatch, stop_after=100, transport_failu
         "save_bot_reply_to_daily_messages": save, "send_pending_mood_emojis": no_op,
         "is_bot_enabled": lambda: transport_failure or len(sent) < stop_after,
         "is_muted": lambda group: False, "format_trace_block": lambda trace: trace_text,
+        "policy_read_snapshot": lambda snapshot: __import__("contextlib").nullcontext(),
         "append_agent_visual_trace": lambda text, trace: text + trace_text,
         "choose_reply_transport": choose_reply_transport, "ReplyTransportDecision": ReplyTransportDecision,
         "html_to_image": unavailable, "style_tags_to_html": lambda text: text,

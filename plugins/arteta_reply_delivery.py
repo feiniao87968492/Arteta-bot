@@ -110,22 +110,30 @@ class ReplyDeliveryResult:
         return bool(self.images_sent or self.text_chars)
 
 
-def iter_reply_text_chunks(text, max_bytes=MAX_REPLY_TEXT_BYTES):
+def _iter_reply_text_chunk_pairs(text, max_bytes=MAX_REPLY_TEXT_BYTES):
     if max_bytes < 5:
         raise ValueError("text chunk budget must fit an escaped UTF-8 character")
-    chunk = []
+    original_chunk = []
+    escaped_chunk = []
     chunk_bytes = 0
     for character in str(text or ""):
         escaped = {"&": "&amp;", "[": "&#91;", "]": "&#93;"}.get(character, character)
         character_bytes = len(escaped.encode("utf-8"))
         if chunk_bytes + character_bytes > max_bytes:
-            yield "".join(chunk)
-            chunk = []
+            yield "".join(original_chunk), "".join(escaped_chunk)
+            original_chunk = []
+            escaped_chunk = []
             chunk_bytes = 0
-        chunk.append(character)
+        original_chunk.append(character)
+        escaped_chunk.append(escaped)
         chunk_bytes += character_bytes
-    if chunk:
-        yield "".join(chunk)
+    if original_chunk:
+        yield "".join(original_chunk), "".join(escaped_chunk)
+
+
+def iter_reply_text_chunks(text, max_bytes=MAX_REPLY_TEXT_BYTES):
+    for original, _escaped in _iter_reply_text_chunk_pairs(text, max_bytes):
+        yield original
 
 
 async def send_reply_parts(
@@ -215,7 +223,7 @@ async def send_reply_parts(
             except (ReplyRejected, ReplyRateLimited) as exc:
                 if continuation is None and image_recovery_text is None:
                     raise
-                if continuation is None:
+                if image_recovery_text is not None:
                     continuation = image_recovery_text
                 accepted = False
                 rejected = True
@@ -225,17 +233,15 @@ async def send_reply_parts(
                 await record(on_image_sent)
                 if accepted_cancellation is not None:
                     raise accepted_cancellation
-            elif rejected:
-                result.complete = False
-            else:
+            elif not rejected:
                 result.complete = False
                 return result
-        for chunk in iter_reply_text_chunks(continuation):
-            if not await deliver(send_text, chunk):
+        for original_chunk, _escaped_chunk in _iter_reply_text_chunk_pairs(continuation):
+            if not await deliver(send_text, original_chunk):
                 result.complete = False
                 return result
-            result.text_chars += len(chunk)
-            await record(on_text_sent, chunk)
+            result.text_chars += len(original_chunk)
+            await record(on_text_sent, original_chunk)
             if accepted_cancellation is not None:
                 raise accepted_cancellation
     except Exception as exc:

@@ -1148,7 +1148,7 @@ def test_complete_html_image_sends_once_and_retains_rejection_recovery():
     assert accepted.complete and accepted_sends == [("image", image)]
 
     rejected, rejected_sends = asyncio.run(run(reject=True))
-    assert not rejected.complete and rejected.images_sent == 0
+    assert rejected.complete and rejected.images_sent == 0
     assert isinstance(rejected.error, ReplyRejected)
     assert rejected_sends[0] == ("image", image)
     assert "".join(payload for kind, payload in rejected_sends[1:] if kind == "text") == text

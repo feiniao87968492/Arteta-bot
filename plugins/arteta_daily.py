@@ -51,6 +51,17 @@ init_db()
 
 # --- 2. 配置 ---
 driver = get_driver()
+
+
+async def record_daily_assistant_identity(bot):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("INSERT OR IGNORE INTO daily_assistant_ids (user_id) VALUES (?)", (str(bot.self_id),))
+        await db.commit()
+
+
+if callable(getattr(driver, "on_bot_connect", None)):
+    driver.on_bot_connect(record_daily_assistant_identity)
+
 try:
     config = driver.config.model_dump()
 except AttributeError:
@@ -197,7 +208,7 @@ async def _fetch_human_summary_messages(db, group_id, start, end, bot_ids):
                          SELECT 1 FROM daily_assistant_ids AS assistants
                          WHERE assistants.user_id = messages.user_id
                      )
-                   ORDER BY messages.timestamp ASC"""
+                   ORDER BY messages.timestamp ASC, messages.rowid ASC"""
         cursor = await db.execute(query, (str(group_id), start, end))
         try:
             rows = await cursor.fetchall()
