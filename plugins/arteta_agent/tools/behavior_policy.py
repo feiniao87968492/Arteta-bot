@@ -7,8 +7,6 @@ AUTONOMOUS_ACTIVATION_POLICY_KEY = "reply.autonomous_activation.enabled"
 
 
 def _is_group_admin(ctx: ToolContext) -> bool:
-    if ctx.is_admin:
-        return True
     if not ctx.is_group or ctx.event is None:
         return False
     sender = getattr(ctx.event, "sender", None)
@@ -16,8 +14,13 @@ def _is_group_admin(ctx: ToolContext) -> bool:
     role = str(getattr(sender, "role", "")).lower()
     event_group = str(getattr(ctx.event, "group_id", ""))
     event_user = str(getattr(ctx.event, "user_id", ""))
-    return (event_group == str(ctx.group_id) and event_user == str(ctx.user_id)
-            and sender_id == event_user and role in ("admin", "owner"))
+    if not (
+        event_group and event_user and event_group == str(ctx.group_id)
+        and event_user == str(ctx.user_id) and sender_id == event_user
+    ):
+        return False
+    superusers = getattr(getattr(ctx.bot, "config", None), "superusers", ())
+    return ctx.is_admin or role in ("admin", "owner") or event_user in {str(user) for user in superusers}
 
 
 def show_behavior_policy(ctx: ToolContext) -> str:
@@ -35,7 +38,7 @@ def update_behavior_policy(
 ) -> str:
     parsed_value = behavior_policy.parse_policy_value(value=value, value_json=value_json)
     if str(key or "").strip().lower() == AUTONOMOUS_ACTIVATION_POLICY_KEY and not _is_group_admin(ctx):
-        return "自主参与开关仅限本群管理员或群主修改。"
+        return "自主参与开关仅限机器人管理员或本群管理员/群主修改。"
     item = behavior_policy.set_group_policy(
         ctx.group_id,
         key,

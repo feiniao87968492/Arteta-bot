@@ -481,6 +481,9 @@ def should_consider_agent_response(event, raw_text: str = "", has_image=None) ->
     return False
 
 
+ACTIVATION_POLICY_READ_TIMEOUT = 1.0
+
+
 def is_chat_entry_allowed(event) -> bool:
     if not is_bot_enabled():
         return False
@@ -493,9 +496,17 @@ async def is_chat_response_allowed(event, autonomous: bool = False) -> bool:
         return False
     if autonomous:
         group_id = str(getattr(event, "group_id", "") or "")
-        if not group_id or not await asyncio.get_running_loop().run_in_executor(
-            None, is_autonomous_activation_enabled, group_id
-        ):
+        if not group_id:
+            return False
+        try:
+            enabled = await asyncio.wait_for(
+                asyncio.get_running_loop().run_in_executor(None, is_autonomous_activation_enabled, group_id),
+                timeout=ACTIVATION_POLICY_READ_TIMEOUT,
+            )
+        except asyncio.TimeoutError:
+            logger.warning("[AgentActivation] group opt-in policy read timed out")
+            return False
+        if not enabled:
             return False
     return is_chat_entry_allowed(event)
 
@@ -2082,6 +2093,7 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
         is_group=isinstance(event, GroupMessageEvent),
         is_admin=str(user_id) == ADMIN_QQ,
         request_id=f"{group_id}_{user_id}_{int(time.time() * 1000)}",
+        tool_effects_allowed=response_allowed,
         extra={
             "level": lvl,
             "favorability": fav,
@@ -2303,15 +2315,22 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
 
 @notice_handler.handle()
 async def handle_notices(bot: Bot, event: NoticeEvent):
-    raw = event.dict()
-    sid, tid, gid, sub = str(raw.get("user_id", "")), str(raw.get("target_id", "")), str(raw.get("group_id", "")), raw.get("sub_type", "")
-    if sub in ["poke", "pat"]:
-        if sid == ADMIN_QQ and tid != str(bot.self_id):
-            await bot.send_group_msg(group_id=int(gid), message="（满意地点头）这名球员展现了惊人的能量，我们在关注他。")
-            await bot.call_api("group_poke", group_id=int(gid), user_id=int(tid))
-        elif tid == str(bot.self_id):
-            await bot.send_group_msg(group_id=int(gid), message="保持你的专注度！在场上你需要自主做出正确的决策！")
-            await bot.call_api("group_poke", group_id=int(gid), user_id=int(sid))
+    group_id = getattr(event, "group_id", None)
+    if not group_id or getattr(event, "sub_type", None) not in ("poke", "pat") or not is_chat_entry_allowed(event):
+        return
+    sender = str(event.user_id)
+    target = str(event.target_id)
+    if target == str(bot.self_id):
+        reply = "保持你的专注度！在场上你需要自主做出正确的决策！"
+        poke_user = sender
+    elif sender == ADMIN_QQ:
+        reply = "（满意地点头）这名球员展现了惊人的能量，我们在关注他。"
+        poke_user = target
+    else:
+        return
+    await bot.send_group_msg(group_id=int(group_id), message=reply)
+    if is_chat_entry_allowed(event):
+        await bot.call_api("group_poke", group_id=int(group_id), user_id=int(poke_user))
 
 @refresh_cmd.handle()
 async def handle_refresh(bot: Bot, event: MessageEvent):

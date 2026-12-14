@@ -5,11 +5,13 @@
 Autonomous participation defaults off. A group can enable it through the
 persisted behavior policy `reply.autonomous_activation.enabled`; the policy is
 strictly boolean and stored in the existing central behavior-policy store.
-Only the bot administrator or that group's administrator/owner can change this
-permission-bearing policy. Policy read errors fail closed.
+Only a configured bot superuser, the existing bot administrator, or that group's
+administrator/owner can change this policy from a verified current-group event.
+Policy read errors fail closed.
 Reader exceptions emit only the exception class, without exception messages or
 credentials. Ordinary noncandidate chatter never reads the policy store; the
-activation gate runs necessary synchronous store reads in an executor.
+activation gate runs necessary synchronous store reads in an executor and stops
+waiting after one second. A timed-out synchronous read may finish afterward.
 
 Commands, bot mentions/naming, pending-action confirmations, and explicit image
 questions remain direct request paths and do not require autonomous opt-in.
@@ -29,15 +31,21 @@ The answer helper accepts an async `send_allowed` predicate and evaluates it
 after primary rendering or the Cream fallback, immediately before the QQ send.
 The same predicate guards each artifact and queued emoji. Transport/policy
 helpers stay independent of NoneBot authorization; the chat caller supplies the
-current event gate. Favorability and background profile transactions also check
-the predicate before commit and roll back if blocked during database awaits.
+current event gate. The tool executor checks it before running write tools and
+before creating or consuming a pending action. Explicit confirmations still
+work with autonomous participation off. A confirmed QQ like operation also
+checks the gate before each additional call. Favorability and profile
+transactions check the predicate before commit and roll back if blocked during
+database awaits.
 Memory writes and profile scheduling recheck after their preceding awaits.
 
 `塔闭嘴` and `塔说话` require the configured bot superuser, the existing bot
 administrator, or an admin/owner from the current group. Event user identity
 must match the sender before mutation. They retain their names and in-memory
 state; authorized unmute remains available with global power off. `/算法` and
-all its aliases check mute/power before vision, solving, and final sends.
+all its aliases check mute/power before vision, solving, and final sends. Group
+poke and pat responses check power and mute before both the reply and the
+return poke.
 
 ## Scope and risks
 
@@ -64,10 +72,13 @@ admin/member authorization, and activation suppression when the entry gate is
 closed. Executable deferred tests inject changes during the initial model,
 explicit retry, primary/fallback render, aliases, favorability, profile work,
 artifact delivery and emoji delivery. Temporary SQLite transaction tests verify
-blocked favor/profile writes roll back; no live QQ or model calls are made.
+blocked favor/profile writes roll back. Tests also exercise the real Agent
+executor with a stub model and QQ adapter, including blocked and retried
+confirmations, a policy read deadline, and late mute/power changes during poke
+responses.
 Python 3.8 syntax compatibility is checked with `ast.parse` using the 3.8 feature
 version. The focused command is:
 
 ```text
-python -m pytest tests/test_arteta_activation_boundaries.py tests/test_arteta_chat_vision.py tests/test_arteta_chat_commands.py tests/test_arteta_agent_behavior_policy_store.py -q
+python -m pytest tests/test_arteta_activation_boundaries.py tests/test_arteta_chat_vision.py tests/test_arteta_chat_commands.py tests/test_arteta_agent_behavior_policy_store.py tests/test_arteta_agent_registry.py -q
 ```

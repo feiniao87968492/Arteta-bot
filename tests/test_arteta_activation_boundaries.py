@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from plugins.arteta_agent import executor, planner, registry
 from test_arteta_chat_commands import load_arteta_chat_module, restore_modules
 from test_arteta_chat_vision import FakeEvent, FakeSegment, _load_chat_trigger_helpers
 
@@ -112,6 +113,45 @@ def run_chat(chat, autonomous=False):
         await asyncio.gather(*record["tasks"])
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("switch", ["power", "mute", "policy"])
+def test_chat_runtime_blocks_tool_effect_after_model_wait(chat, monkeypatch, tmp_path, switch):
+    module, event, bot, state, record = chat
+    observed = []
+    effects = []
+
+    async def effect(ctx):
+        effects.append(ctx.group_id)
+        return "effect"
+
+    async def model(messages, *args, **kwargs):
+        if messages[-1]["role"] == "tool":
+            observed.append(messages[-1]["content"])
+            return {"role": "assistant", "content": "answer"}
+        await asyncio.sleep(0)
+        state[switch] = switch == "mute"
+        return {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "effect", "function": {"name": "send_mood_emoji", "arguments": "{}"}}],
+        }
+
+    spec = registry.ToolSpec("send_mood_emoji", "Queue an emoji", {"type": "object"}, effect,
+                             permission="safe_write")
+    monkeypatch.setattr(registry, "_TOOL_REGISTRY", {spec.name: spec})
+    monkeypatch.setattr(planner, "call_llm_with_tools", model)
+    monkeypatch.setattr(executor, "_record_executor_audit", lambda *args, **kwargs: None)
+    monkeypatch.setenv("ARTETA_AGENT_BEHAVIOR_POLICY_PATH", str(tmp_path / "policy.json"))
+    monkeypatch.delenv("ARTETA_AGENT_BEHAVIOR_POLICY_DB_PATH", raising=False)
+    module.run_agent_loop = planner.run_agent_loop
+
+    run_chat(chat, autonomous=switch == "policy")
+
+    assert len(observed) == 1
+    assert "no longer permits tool effects" in observed[0]
+    assert effects == []
+    assert record["sent"] == []
 
 
 @pytest.mark.parametrize("switch,phase", [
@@ -250,8 +290,11 @@ def test_algorithm_gate_across_waits(chat, monkeypatch, phase, switch):
         close()
     asyncio.run(module.handle_algo(bot, event))
     assert record["sent"] == []
-    if phase == "entry":
-        assert calls == []
+    assert calls == {
+        "entry": [], "vision": ["vision"], "solver": ["vision", "solver"],
+        "render": ["vision", "solver", "render"],
+    }[phase]
+    assert state[switch] is (switch == "mute")
     if phase in ("entry", "vision", "solver"):
         assert record["memory"] == []
 
@@ -272,6 +315,66 @@ def test_candidate_filter_avoids_policy_io_and_policy_read_runs_off_loop():
     assert calls == []
     assert not asyncio.run(trigger(FakeEvent([FakeSegment("text", {"text": "最近阿森纳怎么样"})])))
     assert len(calls) == 1
+
+
+def test_slow_activation_policy_read_times_out_without_judging(caplog):
+    namespace = _load_chat_trigger_helpers()
+    release_reader = threading.Event()
+    started_reading = threading.Event()
+
+    def read(group):
+        started_reading.set()
+        return release_reader.wait(2)
+
+    async def judge(*args, **kwargs):
+        pytest.fail("The activation judge must wait for a positive opt-in")
+
+    namespace.update(
+        is_autonomous_activation_enabled=read, decide_activation_with_agent=judge,
+        ACTIVATION_POLICY_READ_TIMEOUT=0.05,
+    )
+
+    async def exercise():
+        try:
+            event = FakeEvent([FakeSegment("text", {"text": "最近阿森纳怎么样"})])
+            assert not await namespace["_message_should_trigger_agent"](event)
+            assert started_reading.is_set()
+            assert "policy read timed out" in caplog.text
+        finally:
+            release_reader.set()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("switch,phase", [
+    ("power", "entry"), ("mute", "entry"), ("power", "after_send"), ("mute", "after_send"),
+    (None, None),
+])
+def test_group_poke_checks_power_and_mute_before_each_effect(chat, switch, phase):
+    module, event, bot, state, record = chat
+    notice = types.SimpleNamespace(group_id=10001, user_id=20002, target_id=bot.self_id, sub_type="poke")
+    calls = []
+    state["policy"] = False
+
+    async def send_group_msg(**kwargs):
+        calls.append(("send", kwargs["group_id"]))
+        if phase == "after_send":
+            state[switch] = switch == "mute"
+
+    async def call_api(name, **kwargs):
+        calls.append((name, kwargs["group_id"], kwargs["user_id"]))
+
+    bot.send_group_msg = send_group_msg
+    bot.call_api = call_api
+    if phase == "entry":
+        state[switch] = switch == "mute"
+    asyncio.run(module.handle_notices(bot, notice))
+
+    assert calls == {
+        "entry": [],
+        "after_send": [("send", 10001)],
+        None: [("send", 10001), ("group_poke", 10001, 20002)],
+    }[phase]
 
 
 def test_opt_out_during_judgement_discards_decision():
@@ -335,9 +438,10 @@ def test_mute_commands_authorize_current_group(mute_module, user, role, allowed)
                                   sender=types.SimpleNamespace(user_id=user, role=role))
     asyncio.run(module.handle_mute(event))
     assert module.is_muted("456") is allowed
+    module.muted_groups["456"] = True
     module.muted_groups["789"] = True
     asyncio.run(module.handle_unmute(event))
-    assert not module.is_muted("456")
+    assert module.is_muted("456") is (not allowed)
     assert module.is_muted("789")
 
 
@@ -477,8 +581,9 @@ def test_favor_transaction_rolls_back_when_blocked_during_write(chat, tmp_path, 
         return module.is_chat_entry_allowed(event)
 
     asyncio.run(record["apply_favor_change"]("20002", "10001", "Tester", 5, is_admin=admin, response_allowed=gate))
+    assert state["mute"]
     with sqlite3.connect(str(path)) as db:
-        assert db.execute("SELECT favorability FROM players").fetchone()[0] == 10
+        assert db.execute("SELECT favorability, last_seen FROM players").fetchone() == (10, 0)
 
 
 @pytest.mark.parametrize("phase", ["model", "write"])
@@ -516,6 +621,7 @@ def test_profile_transaction_discards_blocked_result(chat, tmp_path, phase):
         return module.is_chat_entry_allowed(event)
 
     asyncio.run(module.update_user_profile("20002", "10001", "Tester", "Academy", 0, response_allowed=gate))
+    assert state["mute"]
     with sqlite3.connect(str(path)) as db:
         assert db.execute("SELECT profile_json FROM players").fetchone()[0] == "{}"
         assert db.execute("SELECT COUNT(*) FROM profile_updates").fetchone()[0] == 0

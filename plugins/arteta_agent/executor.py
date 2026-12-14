@@ -23,6 +23,10 @@ from .tool_policy import get_disabled_tools
 from .trace import record_tool
 
 
+_PARTICIPATION_BLOCKED = "[ToolDisabled] The chat turn no longer permits tool effects."
+_EFFECT_PERMISSIONS = {"safe_write", "confirm_write", "admin_action"}
+
+
 def _audit_args_from_raw(raw_arguments) -> dict:
     if isinstance(raw_arguments, dict):
         value = raw_arguments
@@ -182,6 +186,10 @@ async def _run_tool_handler(spec, args: dict, ctx: ToolContext, trace, name: str
         return max(0, int((time.monotonic() - started) * 1000))
 
     async def _run():
+        gate = ctx.tool_effects_allowed
+        if spec.permission in _EFFECT_PERMISSIONS and gate is not None and not await gate():
+            return ToolResult(name, spec.permission, TOOL_STATUS_DISABLED, _PARTICIPATION_BLOCKED,
+                              error_code="participation_blocked")
         result = spec.handler(ctx=ctx, **args)
         if inspect.isawaitable(result):
             result = await result
@@ -255,6 +263,10 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
 
     confirmed_action_id = str((getattr(ctx, "extra", {}) or {}).get("confirmed_action_id") or "").strip()
     if confirmed_action_id:
+        gate = ctx.tool_effects_allowed
+        if gate is not None and not await gate():
+            return _make_result(trace, name, spec.permission, {}, TOOL_STATUS_DISABLED,
+                                _PARTICIPATION_BLOCKED, error_code="participation_blocked")
         action = store_from_context(ctx).consume_matching_action(
             confirmed_action_id,
             ctx.user_id,
@@ -337,6 +349,10 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
         if spec.permission in ("confirm_write", "admin_action") and (
             spec.permission != "admin_action" or ctx.is_admin
         ):
+            gate = ctx.tool_effects_allowed
+            if gate is not None and not await gate():
+                return _make_result(trace, name, spec.permission, args, TOOL_STATUS_DISABLED,
+                                    _PARTICIPATION_BLOCKED, error_code="participation_blocked")
             action_id = store_from_context(ctx).create_action(
                 user_id=ctx.user_id,
                 group_id=ctx.group_id,
@@ -371,7 +387,7 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
         return result
 
     result = await _run_tool_handler(spec, args, ctx, trace, name)
-    if spec.permission in ("safe_write", "admin_action", "confirm_write") or result.status in (
+    if spec.permission in _EFFECT_PERMISSIONS or result.status in (
         TOOL_STATUS_TIMEOUT,
         TOOL_STATUS_ERROR,
     ):

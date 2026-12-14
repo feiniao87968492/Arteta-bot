@@ -1,5 +1,6 @@
 import asyncio
 import importlib.util
+import logging
 import pathlib
 import types
 from typing import Dict, Tuple
@@ -29,6 +30,7 @@ def _load_chat_trigger_helpers():
         "is_autonomous_activation_enabled": lambda group_id: True,
         "is_bot_enabled": lambda: True,
         "is_muted": lambda group_id: False,
+        "logger": logging.getLogger(__name__),
     }
     exec(source[start:end], namespace)
     return namespace

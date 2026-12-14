@@ -30,7 +30,10 @@ async def send_like(ctx: ToolContext, user_id: str = "", times: int = 1) -> str:
     target_id = str(user_id or ctx.user_id)
     safe_times = max(1, min(int(times or 1), 10))
     if hasattr(ctx.bot, "send_like"):
-        for _ in range(safe_times):
+        gate = ctx.tool_effects_allowed
+        for sent in range(safe_times):
+            if sent and gate is not None and not await gate():
+                return "已为 {0} 点赞 {1} 次，当前对话已停止，剩余点赞已取消。".format(target_id, sent)
             await ctx.bot.send_like(user_id=int(target_id))
     else:
         await ctx.bot.call_api("send_like", user_id=int(target_id), times=safe_times)

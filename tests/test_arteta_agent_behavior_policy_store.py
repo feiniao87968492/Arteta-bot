@@ -139,10 +139,20 @@ def test_autonomous_activation_policy_tool_requires_group_admin(tmp_path, monkey
     assert behavior_policy.get_group_policy("g1", "reply.autonomous_activation.enabled")["value"] is True
     assert allowed
 
+    superuser = context("member")
+    superuser.bot = SimpleNamespace(config=SimpleNamespace(superusers={"u1"}))
+    assert "已更新" in update_behavior_policy(superuser, "reply.autonomous_activation.enabled", "false")
+    assert not superuser.is_admin
+    assert behavior_policy.get_group_policy("g1", "reply.autonomous_activation.enabled")["value"] is False
+
+    superuser.event.sender.user_id = "someone-else"
+    assert "仅限" in update_behavior_policy(superuser, "reply.autonomous_activation.enabled", "true")
+    assert behavior_policy.get_group_policy("g1", "reply.autonomous_activation.enabled")["value"] is False
+
     forged = context("owner")
     forged.event.group_id = "other-group"
-    assert "仅限" in update_behavior_policy(forged, "reply.autonomous_activation.enabled", "false")
-    assert behavior_policy.get_group_policy("g1", "reply.autonomous_activation.enabled")["value"] is True
+    assert "仅限" in update_behavior_policy(forged, "reply.autonomous_activation.enabled", "true")
+    assert behavior_policy.get_group_policy("g1", "reply.autonomous_activation.enabled")["value"] is False
 
 
 def test_autonomous_activation_default_reader_fails_closed_and_logs_type(tmp_path, monkeypatch, caplog):
