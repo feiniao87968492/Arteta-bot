@@ -87,7 +87,7 @@ class BuildHelpTextTests(unittest.TestCase):
         finally:
             restore_modules(previous)
 
-    def test_help_lists_every_registered_command_and_image_editing(self):
+    def test_help_lists_supported_commands_and_image_editing(self):
         arteta_help, previous = load_arteta_help_module()
         try:
             text = arteta_help.build_help_text()
@@ -95,6 +95,8 @@ class BuildHelpTextTests(unittest.TestCase):
                 for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
                     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "on_command":
                         command_name = ast.literal_eval(node.args[0])
+                        if command_name in {"塔闭嘴", "塔说话"}:
+                            continue
                         self.assertIn(command_name, text, str(path))
                         aliases = next(
                             (ast.literal_eval(keyword.value) for keyword in node.keywords if keyword.arg == "aliases"),
@@ -145,7 +147,8 @@ class BuildHelpTextTests(unittest.TestCase):
             self.assertIn("手动目标为当前群；多个 bot 同在该群时可能重复发布", text)
             self.assertIn("周报每周一 09:00 目标为机器人加入的所有群", text)
             self.assertIn("已实现不代表当前已启用", text)
-            self.assertIn("任意群成员可切换显式聊天命令；塔闭嘴无角色校验，@ 提及路径仍可能回复", text)
+            self.assertNotIn("塔闭嘴", text)
+            self.assertNotIn("塔说话", text)
             self.assertIn("不更新后续聊天上下文或全局新闻索引", text)
             self.assertIn("Cream PIL", text)
             self.assertIn("确定性规则", text)

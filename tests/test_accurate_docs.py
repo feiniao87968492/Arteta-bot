@@ -14,6 +14,7 @@ from plugins.arteta_model_gateway import get_model_gateway
 ROOT = Path(__file__).resolve().parents[1]
 COMMANDS_PATH = ROOT / "Docs/user/commands.md"
 USER_DOCS = ("README.md", "Docs/user/features.md", "Docs/user/commands.md")
+LEGACY_MUTE_COMMANDS = {"塔闭嘴", "塔说话"}
 
 
 def registered_commands():
@@ -59,9 +60,9 @@ def command_rows():
 def test_documented_commands_and_aliases_match_registered_implementation():
     implemented = registered_commands()
     rows = command_rows()
-    assert set(rows) == set(implemented) | {"图生图", "发誓 /CLEAR"}
-    for name, aliases in implemented.items():
-        assert set(re.findall(r"`([^`]+)`", rows[name][0])) == aliases, name
+    assert set(rows) == (set(implemented) - LEGACY_MUTE_COMMANDS) | {"图生图", "发誓 /CLEAR"}
+    for name in set(implemented) - LEGACY_MUTE_COMMANDS:
+        assert set(re.findall(r"`([^`]+)`", rows[name][0])) == implemented[name], name
 
 
 def test_command_registration_inside_uninvoked_function_is_not_registered():
@@ -123,10 +124,7 @@ def test_privileged_rows_do_not_grant_management_to_regular_group_admins():
     }
     for name, permission in expected.items():
         assert rows[name][1].strip() == permission, name
-    assert "任意群成员" in rows["塔闭嘴"][1]
-    assert "任意群成员" in rows["塔说话"][1]
     assert "普通用户" in rows["刷新情报"][1]
-    assert "无角色权限校验" in rows["塔闭嘴"][1]
 
 
 def test_docs_disclose_confirmed_daily_and_refresh_boundaries():
@@ -138,13 +136,16 @@ def test_docs_disclose_confirmed_daily_and_refresh_boundaries():
     assert "不写入后续主聊天上下文" in features
 
 
-def test_docs_disclose_mute_trigger_gap_powershell_activation_and_score_precedence():
+def test_legacy_mute_controls_are_not_advertised():
+    help_text = (ROOT / "plugins/arteta_help.py").read_text(encoding="utf-8")
+    docs = [(ROOT / relative).read_text(encoding="utf-8") for relative in USER_DOCS]
+    assert all(command not in text for command in LEGACY_MUTE_COMMANDS for text in [help_text] + docs)
+
+
+def test_docs_include_powershell_activation_and_score_precedence():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    commands = COMMANDS_PATH.read_text(encoding="utf-8")
     features = (ROOT / "Docs/user/features.md").read_text(encoding="utf-8")
     assert r".\.venv\Scripts\Activate.ps1" in readme
-    assert "at_cmd` 路径目前仍可能回复" in commands
-    assert "at_cmd` 路径目前没有 mute 检查" in features
     assert "两类规则同时命中时先匹配价值贡献，结果为 +2" in features
 
 
@@ -178,6 +179,22 @@ def test_daily_summary_setting_controls_runtime_gate(configured, expected):
     namespace = {"config": {} if configured is None else {"daily_summary_enabled": configured}}
     exec(compile(ast.Module(body=[assignment], type_ignores=[]), str(path), "exec"), namespace)
     assert namespace["SUMMARY_ENABLED"] is expected
+
+
+def test_disabled_daily_summary_exits_before_services():
+    path = ROOT / "plugins/arteta_daily.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    job = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "daily_summary_job")
+    job.decorator_list = []
+    power = Mock(side_effect=AssertionError("disabled job reached the power check"))
+    generate = AsyncMock(side_effect=AssertionError("disabled job reached the summary generator"))
+    namespace = {"SUMMARY_ENABLED": False, "logger": Mock(), "is_bot_enabled": power, "generate_summary": generate}
+    exec(compile(ast.Module(body=[job], type_ignores=[]), str(path), "exec"), namespace)
+
+    asyncio.run(namespace["daily_summary_job"]())
+
+    power.assert_not_called()
+    generate.assert_not_called()
 
 
 def weekly_function(name, namespace):

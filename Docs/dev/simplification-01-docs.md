@@ -1,6 +1,6 @@
 # 精简任务 01：文档与帮助对齐当前实现
 
-协调器复核补充：延迟回复属性测试捕获实际传入发送函数的完整正文，验证等于去除旧好感度标记后的正文，防止清理结果被忽略时测试误通过。`DAILY_SUMMARY_ENABLED` 是 NoneBot 配置键，`SUMMARY_ENABLED` 是读取该键后的模块变量，两者不是互斥配置项；静音授权和全部入口校验由任务 09 实现，本 PR 仅如实披露现状。
+延迟回复属性测试检查实际发送的正文已清理旧好感度标记。`DAILY_SUMMARY_ENABLED` 是 NoneBot 配置键，`SUMMARY_ENABLED` 是读取该键后的模块变量。日报禁用测试执行实际定时任务函数并验证其在查询服务前退出。旧静音指令由任务 09 收尾，用户指南和帮助暂不宣传这两个入口。
 
 日期：2026-12-13。分支：`refactor/simplify-01-accurate-docs`。
 
@@ -25,7 +25,7 @@
 | 日报日期 | `daily_summary_job`、`handle_manual_summary` | 用本地午夜时间戳加固定 86400 秒算当天结束；夏令时切换日边界不等于下个本地午夜，可能错分消息。任务 10 跟进修复。 |
 | 日报 | `arteta_daily.py` | 手动当前群；定时当天有记录的群；定时开关不拦截手动入口。多个 bot 同在目标群时定时摘要可能重复投递。 |
 | 图片预处理 | `arteta_image.preprocess_reference_image` | 非正方形参考图按比例完整贴到白色正方形画布，再缩放 1024×1024；不是裁剪，已有文档描述与当前实现一致。 |
-| 独立积分榜模块 | `plugins/arteta_standings.py` | 文件仅保留 DEPRECATED 说明，不注册命令；实时积分榜问题当前走主 Agent 路由。用户提供的 AGENTS/CLAUDE 目录树是历史快照，本轮不改写。 |
+| 独立积分榜模块 | `plugins/arteta_standings.py` | 文件仅保留 DEPRECATED 说明。积分榜问题走主聊天，AGENTS/CLAUDE 目录树已同步。 |
 | 足球资料 | `arteta_chat.handle_refresh`、`arteta_football_news.py`、`arteta_football_intelligence/config.py` | `刷新情报` 仅清理自身缓存并获取/展示本次情报；主聊天不读取这份缓存，不能宣称影响后续聊天。全局新闻同步另有入口，新情报链路有独立启用条件。 |
 | 群/全局开关 | `arteta_mute.py`、`arteta_chat.py`、`arteta_power.py` | 显式 `chat_cmd` 检查静音；`handle_mute` 无角色校验，任意成员能禁用该路径。独立 `at_cmd` 没有相同 mute 检查，静音后 @ 仍可能收到回复；任务 09 跟进授权及全路径静音边界。 |
 | 权限 | 传统 handler 的 `ADMIN_QQ`、Registry Executor | 固定特权账号不是任意群管理员；传统入口不自动走工具二次确认。 |
@@ -37,7 +37,7 @@ Registry 缺省关闭；自主唤醒配置在当前源码缺省为 true，但还
 
 已读取主协调器的 `artifacts/simplification-20261213/architecture-contract.md`。其中未来统一策略键、默认关闭的订阅/娱乐、管理员控制的群发布等是后续任务约束，当前分支尚无对应实现，不能预先宣传已完成。其他任务改动合并后应重新核对用户文档与命令清单。
 
-本轮不改用户提供的 `AGENTS.md` / `CLAUDE.md` 历史架构约定；其中旧 marker-based favorability 描述和独立 standings 插件目录项均为历史快照，不符合当前实现。面向用户的 README/指令表/功能概览和本说明以当前实现为准，不将这些历史条目当作运行时行为。`Docs/dev/favorability.md` 已将旧评分章节标为历史，并提供当前 runtime 行为说明。
+`AGENTS.md` / `CLAUDE.md` 的好感度流程和积分榜目录项已同步当前实现。`Docs/dev/favorability.md` 先说明当前确定性评分，再保留早期实现的历史记录。
 
 本轮除用户追加指定的 `Docs/dev/refactor-evidence.md` witness 台账及对应说明外，不修改其他任务的职责文件。保留传统命令、数据和现有权限，无数据库迁移、无新依赖、无 ECS 部署、无实际 QQ 发送。帮助菜单渲染失败时纯文本会清理颜色/强调标签，失败日志只记录异常类型，不包含异常正文或帮助内容；消息图片测试用结构不同的 image segment 哨兵，不能让裸 bytes 通过。
 
