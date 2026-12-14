@@ -5938,6 +5938,7 @@ def test_web_source_level_requires_exact_or_subdomain_primary_match():
 
 def test_fetch_url_rechecks_final_redirect_url(monkeypatch):
     from plugins.arteta_agent.tools import web_access
+    from plugins.arteta_agent.tools.web import fetch
 
     class FakeResponse(object):
         url = "http://127.0.0.1/private"
@@ -5980,7 +5981,7 @@ def test_fetch_url_rechecks_final_redirect_url(monkeypatch):
         )]
 
     monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
-    monkeypatch.setattr(web_access, "_http_client", lambda: FakeAsyncClient())
+    monkeypatch.setattr(fetch, "_public_download_client", FakeAsyncClient)
 
     try:
         asyncio.run(web_access._fetch_url("https://public.example/redirect"))
@@ -5992,6 +5993,7 @@ def test_fetch_url_rechecks_final_redirect_url(monkeypatch):
 
 def test_fetch_url_stops_streaming_at_byte_limit(monkeypatch):
     from plugins.arteta_agent.tools import web_access
+    from plugins.arteta_agent.tools.web import fetch
 
     consumed = []
 
@@ -6038,7 +6040,7 @@ def test_fetch_url_stops_streaming_at_byte_limit(monkeypatch):
         )]
 
     monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
-    monkeypatch.setattr(web_access, "_http_client", lambda: FakeAsyncClient())
+    monkeypatch.setattr(fetch, "_public_download_client", FakeAsyncClient)
 
     fetched = asyncio.run(web_access._fetch_url("https://public.example/large", max_bytes=5))
 

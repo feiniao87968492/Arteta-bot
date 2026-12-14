@@ -9,6 +9,9 @@ class AgentCapabilities:
     live_qq: bool = False
     readonly: bool = False
 
+    def __post_init__(self):
+        object.__setattr__(self, "tools", frozenset(self.tools))
+
 
 SIMULATION_TOOLS = frozenset({
     "get_arsenal_result", "get_pl_table", "get_arsenal_injuries",

@@ -7,10 +7,12 @@ import sqlite3
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import httpx
 from fastapi.testclient import TestClient
 from fastapi import HTTPException
 
@@ -87,7 +89,7 @@ def test_chat_requires_real_token_and_rejects_capability_dto(isolated_chat):
 
 def test_valid_token_enters_server_created_simulation(isolated_chat, monkeypatch):
     async def model(messages, *args, **kwargs):
-        assert "send_group_message" in kwargs["disabled_tools"]
+        assert {"send_group_message", "delete_message"} <= set(kwargs["disabled_tools"])
         return {"role": "assistant", "content": "Simulation response"}
 
     monkeypatch.setattr(chat, "call_llm_with_tools", model)
@@ -290,10 +292,15 @@ def test_generated_image_http_and_executor_register_current_artifact(isolated_ch
     captured = {}
 
     class Client:
-        async def post(self, url, **kwargs):
+        @asynccontextmanager
+        async def stream(self, method, url, **kwargs):
+            assert method == "POST"
             captured["url"] = url
             captured.update(kwargs)
-            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"data": [{"b64_json": base64.b64encode(png).decode("ascii")}]})
+            yield httpx.Response(
+                200, request=httpx.Request(method, url),
+                json={"data": [{"b64_json": base64.b64encode(png).decode("ascii")}]},
+            )
 
     monkeypatch.setattr(image, "_http_client", lambda: Client())
     register_all_tools()
@@ -329,9 +336,47 @@ def test_provider_payload_hides_qq_but_keeps_safe_tools(isolated_chat, monkeypat
     result = asyncio.run(chat.BotChatService().reply("请搜索训练方法", "123", "u", "player"))
     names = {tool["function"]["name"] for tool in captured["tools"]}
     assert "web_search" in names
-    assert not names.intersection({"send_like", "send_group_message", "mute_member", "read_logs", "update_ui_preference"})
+    assert names <= SIMULATION_TOOLS
+    assert "delete_message" not in names
     assert captured["model"] == "group/artetabot"
     assert result["reply"] == "safe"
+
+
+def test_simulation_capabilities_cannot_be_changed_through_input_set():
+    grants = {"web_search"}
+    capabilities = AgentCapabilities(grants)
+    grants.add("delete_message")
+    assert capabilities.tools == frozenset({"web_search"})
+
+
+@pytest.mark.parametrize("encoded", ["?!", "eHh4eHh4eHh4", "eHh4eHh4eHh4eHh4"])
+def test_generated_image_rejects_invalid_or_oversized_base64(monkeypatch, encoded):
+    from plugins.arteta_agent.tools import image
+
+    class Client:
+        @asynccontextmanager
+        async def stream(self, method, url, **kwargs):
+            yield httpx.Response(200, request=httpx.Request(method, url), json={"data": [{"b64_json": encoded}]})
+
+    monkeypatch.setattr(image, "_http_client", Client)
+    monkeypatch.setattr(image, "MAX_GENERATED_IMAGE_BYTES", 8)
+    monkeypatch.setattr(image, "MAX_ENCODED_IMAGE_BYTES", 12)
+    config = SimpleNamespace(IMAGE_API_URL="https://images.example", IMAGE_API_KEY="test", IMAGE_MODEL="test")
+    with pytest.raises(ValueError):
+        asyncio.run(image._request_generated_image("training", config=config))
+
+
+def test_chat_returns_a_clear_storage_error_before_model_execution(isolated_chat, monkeypatch):
+    def unavailable(*args):
+        raise sqlite3.OperationalError("locked")
+
+    monkeypatch.setattr(chat.BotChatService, "_get_player_data", unavailable)
+    monkeypatch.setattr(chat, "run_agent_request", lambda *args: pytest.fail("chat must stop before running the model"))
+    headers = {"Authorization": "Bearer " + create_access_token({"sub": "admin"})}
+    response = TestClient(create_app()).post("/api/bot-chat/messages", json={"message": "hello"}, headers=headers)
+    assert response.status_code == 503
+    assert response.json()["detail"] == "Dashboard chat storage unavailable."
+    assert isolated_chat.saved == []
 
 
 def test_qq_and_dashboard_use_the_same_request_context_preparation(isolated_chat, monkeypatch):

@@ -1,15 +1,18 @@
 import base64
+import json
 
 from ..context import ToolContext
 from ..capabilities import simulation_write_allowed
 from ..providers.http_client import get_shared_async_client
 from ..registry import ToolSpec, ensure_tool
-from ..response.artifacts import AGENT_ARTIFACT_DIR, publish_artifact
-from .web.fetch import fetch_public_download
+from ..response.artifacts import AGENT_ARTIFACT_DIR, MAX_IMAGE_ARTIFACT_BYTES, publish_artifact
+from .web.fetch import _read_limited_response, fetch_public_download
 
 
 ARTIFACT_DIR = str(AGENT_ARTIFACT_DIR)
-MAX_GENERATED_IMAGE_BYTES = 25_000_000
+MAX_GENERATED_IMAGE_BYTES = MAX_IMAGE_ARTIFACT_BYTES
+MAX_ENCODED_IMAGE_BYTES = ((MAX_GENERATED_IMAGE_BYTES + 2) // 3) * 4
+MAX_GENERATION_RESPONSE_BYTES = MAX_ENCODED_IMAGE_BYTES + 64 * 1024
 
 
 def _http_client():
@@ -31,7 +34,8 @@ def _get_arteta_chat():
 async def _request_generated_image(prompt: str, size: str = "1024x1024", config=None) -> bytes:
     arteta_image = config or _get_arteta_image()
     client = _http_client()
-    resp = await client.post(
+    async with client.stream(
+        "POST",
         "{0}/v1/images/generations".format(arteta_image.IMAGE_API_URL),
         headers={"Authorization": "Bearer {0}".format(arteta_image.IMAGE_API_KEY)},
         json={
@@ -41,17 +45,27 @@ async def _request_generated_image(prompt: str, size: str = "1024x1024", config=
             "size": size,
         },
         timeout=180.0,
-    )
-    resp.raise_for_status()
-    item = resp.json()["data"][0]
+    ) as response:
+        response.raise_for_status()
+        payload = await _read_limited_response(response, MAX_GENERATION_RESPONSE_BYTES + 1)
+    if len(payload) > MAX_GENERATION_RESPONSE_BYTES:
+        raise ValueError("Image provider response exceeds the size limit.")
+    item = json.loads(payload)["data"][0]
     if "b64_json" in item:
-        return base64.b64decode(item["b64_json"])
-    if "url" in item:
+        encoded = item["b64_json"]
+        if not isinstance(encoded, str) or len(encoded) > MAX_ENCODED_IMAGE_BYTES:
+            raise ValueError("Encoded image exceeds the size limit or is invalid.")
+        content = base64.b64decode(encoded, validate=True)
+    elif "url" in item:
         download = await fetch_public_download(
-            item["url"], {"Accept": "image/*"}, 180.0, MAX_GENERATED_IMAGE_BYTES,
+            item["url"], {"Accept": "image/*"}, 180.0, MAX_GENERATED_IMAGE_BYTES + 1,
         )
-        return download["content"]
-    raise RuntimeError("image API response did not include b64_json or url")
+        content = download["content"]
+    else:
+        raise ValueError("Image provider response did not include b64_json or url.")
+    if not content or len(content) > MAX_GENERATED_IMAGE_BYTES:
+        raise ValueError("Generated image exceeds the size limit or is empty.")
+    return content
 
 
 def _write_image(content: bytes) -> str:

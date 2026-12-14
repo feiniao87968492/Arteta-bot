@@ -17,6 +17,7 @@ from fastapi import HTTPException
 from dashboard.api.config import REPO_ROOT, get_settings
 from dashboard.api.services.env_service import EnvService
 from dashboard.api.services.prompt_service import get_prompt
+from plugins.arteta_agent.response.artifacts import MAX_IMAGE_ARTIFACT_BYTES
 from plugins.arteta_agent.response.favorability import (
     evaluate_favorability,
     format_favorability_notice,
@@ -383,10 +384,10 @@ class BotChatService:
             try:
                 path = Path(match.group(1)).resolve()
                 path.relative_to(root)
-                if path.is_file() and path.stat().st_size <= 8 * 1024 * 1024:
+                if path.is_file() and path.stat().st_size <= MAX_IMAGE_ARTIFACT_BYTES:
                     with path.open("rb") as artifact:
-                        content = artifact.read(8 * 1024 * 1024 + 1)
-                    if len(content) <= 8 * 1024 * 1024 and content.startswith(b"\x89PNG\r\n\x1a\n"):
+                        content = artifact.read(MAX_IMAGE_ARTIFACT_BYTES + 1)
+                    if len(content) <= MAX_IMAGE_ARTIFACT_BYTES and content.startswith(b"\x89PNG\r\n\x1a\n"):
                         artifacts.append({"kind": "image", "data_url": self._image_data_url(content)})
             except (OSError, ValueError):
                 continue
@@ -407,8 +408,13 @@ class BotChatService:
         if not clean_message and not image_context:
             raise HTTPException(status_code=400, detail="message or images required")
         scope = "dashboard:" + hashlib.sha256(clean_group_id.encode("utf-8")).hexdigest()
-        level, favor = self._get_player_data(clean_user_id, scope, clean_nickname)
-        aliases = self._known_aliases(clean_user_id, scope, clean_nickname)
+        worker = asyncio.get_running_loop()
+        try:
+            level, favor = await worker.run_in_executor(None, self._get_player_data, clean_user_id, scope, clean_nickname)
+            aliases = await worker.run_in_executor(None, self._known_aliases, clean_user_id, scope, clean_nickname)
+        except sqlite3.Error as exc:
+            LOGGER.warning("Dashboard simulation storage unavailable: %s", type(exc).__name__)
+            raise HTTPException(status_code=503, detail="Dashboard chat storage unavailable.") from None
         messages = self._build_messages(clean_message, scope, clean_user_id, clean_nickname, level, favor, image_context=image_context)
         trace = new_trace("dashboard_simulation")
         ctx = ToolContext(
@@ -433,7 +439,13 @@ class BotChatService:
         answer, _legacy_marker = strip_legacy_favor_markers(answer)
         decision = evaluate_favorability(clean_message + (image_context or ""), answer)
         favor_delta = decision.delta
-        old_level, level, favor = self._apply_favor_change(clean_user_id, scope, clean_nickname, favor_delta)
+        try:
+            old_level, level, favor = await worker.run_in_executor(
+                None, self._apply_favor_change, clean_user_id, scope, clean_nickname, favor_delta,
+            )
+        except sqlite3.Error as exc:
+            LOGGER.warning("Dashboard favor update unavailable: %s", type(exc).__name__)
+            old_level, favor_delta = level, 0
         memory_message = clean_message + (image_context or "")
         memory_saved = False
         try:

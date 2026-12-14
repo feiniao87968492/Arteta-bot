@@ -5,6 +5,7 @@ from uuid import uuid4
 
 
 AGENT_ARTIFACT_DIR = Path(__file__).resolve().parents[3] / "artifacts" / "agent_tools"
+MAX_IMAGE_ARTIFACT_BYTES = 8 * 1024 * 1024
 
 
 def publish_artifact(directory, prefix: str, content: bytes, suffix: str = ".png") -> str:

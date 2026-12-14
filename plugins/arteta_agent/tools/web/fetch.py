@@ -6,13 +6,11 @@ from urllib.parse import urljoin
 
 import httpx
 
-from ...providers.http_client import get_shared_async_client
 from .security import (
     MAX_FETCH_REDIRECTS,
     _content_length_exceeds,
     _ensure_safe_fetch_url,
     _is_allowed_text_content_type,
-    _validate_public_http_url,
     _validate_public_http_url_async,
 )
 from .verification import _clean_text, _source_level
@@ -21,10 +19,6 @@ from .verification import _clean_text, _source_level
 USER_AGENT = "ArtetaBot/1.0 (+https://github.com/arteta-bot; factual verification)"
 MAX_FETCH_BYTES = 500_000
 MAX_EXCERPT_CHARS = 1800
-
-
-def _http_client():
-    return get_shared_async_client()
 
 
 def _public_download_client():
@@ -43,6 +37,9 @@ async def _stream_public_download(validated, headers, timeout_seconds, client_fa
             "GET", str(pinned_url), headers=request_headers, timeout=timeout_seconds,
             follow_redirects=False, extensions={"sni_hostname": logical_url.raw_host.decode("ascii")},
         ) as response:
+            received = httpx.URL(str(getattr(response, "url", pinned_url)))
+            if received not in (pinned_url, logical_url):
+                raise ValueError("[UnsafeURL] Unexpected URL in a direct response.")
             yield response
     finally:
         close = getattr(client, "aclose", None)
@@ -167,18 +164,12 @@ async def _fetch_url(
 ) -> dict:
     original_url = _ensure_safe_fetch_url(url)
     current_url = original_url
-    client_factory = http_client_factory or _http_client
+    client_factory = http_client_factory or _public_download_client
     headers = {"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5"}
 
     for redirect_index in range(max(0, int(max_redirects or 0)) + 1):
-        validated = _validate_public_http_url(current_url)
-        async with client_factory().stream(
-            "GET",
-            validated.url,
-            headers=headers,
-            timeout=timeout_seconds,
-            follow_redirects=False,
-        ) as response:
+        validated = await _validate_public_http_url_async(current_url)
+        async with _stream_public_download(validated, headers, timeout_seconds, client_factory) as response:
             status_code = int(getattr(response, "status_code", 0) or 0)
             is_redirect = bool(getattr(response, "is_redirect", False)) or status_code in (301, 302, 303, 307, 308)
             if is_redirect:
@@ -188,11 +179,9 @@ async def _fetch_url(
                 if redirect_index >= max_redirects:
                     raise ValueError("[WebFetchError] too many redirects")
                 current_url = urljoin(validated.url, location)
-                _validate_public_http_url(current_url)
                 continue
 
             response.raise_for_status()
-            final_url = _ensure_safe_fetch_url(str(getattr(response, "url", validated.url)))
             content_type = response.headers.get("content-type", "")
             if not _is_allowed_text_content_type(content_type):
                 raise ValueError("[UnsupportedContentType] 不支持直接抓取该 Content-Type：{0}".format(content_type or "(unknown)"))
@@ -202,7 +191,7 @@ async def _fetch_url(
             encoding = getattr(response, "encoding", None) or "utf-8"
             return {
                 "url": original_url,
-                "final_url": final_url,
+                "final_url": validated.url,
                 "content_type": content_type,
                 "text": content.decode(encoding, errors="replace"),
                 "truncated": len(content) >= max(0, int(max_bytes or 0)),

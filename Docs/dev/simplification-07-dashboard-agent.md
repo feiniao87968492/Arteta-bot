@@ -153,9 +153,13 @@ The independent review fixes retain the shared Agent/capability design:
   IP while preserving the original HTTP Host and TLS certificate hostname.
   Task11's broader page fetching and rendering paths should share this
   transport behavior on integration.
-- Dashboard development sessions without a configured signing key use a
-  random per-process key. Configure `DASHBOARD_SECRET_KEY` for stable tokens
-  across workers or restarts. Public mode requires a configured key.
+- Dashboard single-worker development sessions without a configured key use
+  a random process key. Public mode and multi-worker deployments must set
+  the same `DASHBOARD_SECRET_KEY` for all workers and restarts. The API checks
+  this requirement when worker count is configured via `WEB_CONCURRENCY`.
+- Each `POST /api/bot-chat/messages` submits a new simulated turn. The Dashboard
+  client sends it once. Clients and proxies should avoid automatically
+  retrying this POST after an ambiguous timeout.
 - Image validation bounds encoded input before decoding. The route-specific
   ASGI middleware verifies authentication before buffering and bounds actual
   HTTP body bytes before JSON parsing even with

@@ -1,9 +1,11 @@
 """URL and response safety helpers for Web access tools."""
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import ipaddress
 import re
 import socket
+import threading
 from dataclasses import dataclass
 from typing import Optional, Set, Tuple
 from urllib.parse import parse_qs, urlparse
@@ -12,6 +14,10 @@ from urllib.parse import parse_qs, urlparse
 MAX_URL_CHARS = 2048
 ALLOWED_FETCH_PORTS = set([80, 443])
 MAX_FETCH_REDIRECTS = 5
+DNS_LOOKUP_TIMEOUT_SECONDS = 3.0
+MAX_DNS_LOOKUPS = 16
+_dns_capacity = threading.BoundedSemaphore(MAX_DNS_LOOKUPS)
+_dns_executor = ThreadPoolExecutor(max_workers=MAX_DNS_LOOKUPS, thread_name_prefix="arteta-public-dns")
 ALLOWED_TEXT_CONTENT_TYPES = (
     "text/html",
     "text/plain",
@@ -175,14 +181,21 @@ def _validate_public_http_url(url: str, allowed_ports: Optional[Set[int]] = None
 
 
 async def _validate_public_http_url_async(url: str) -> _ValidatedURL:
-    loop = asyncio.get_running_loop()
+    if not _dns_capacity.acquire(blocking=False):
+        raise ValueError("[UnsafeURL] public DNS lookup capacity reached")
+    try:
+        lookup = _dns_executor.submit(_validate_public_http_url, url)
+    except RuntimeError:
+        _dns_capacity.release()
+        raise ValueError("[UnsafeURL] public DNS lookup unavailable") from None
+    lookup.add_done_callback(lambda completed: _dns_capacity.release())
     try:
         return await asyncio.wait_for(
-            loop.run_in_executor(None, _validate_public_http_url, url),
-            timeout=3.0,
+            asyncio.wrap_future(lookup),
+            timeout=DNS_LOOKUP_TIMEOUT_SECONDS,
         )
     except asyncio.TimeoutError:
-        raise ValueError("[UnsafeURL] public DNS lookup timed out")
+        raise ValueError("[UnsafeURL] public DNS lookup timed out") from None
 
 
 def _is_allowed_text_content_type(content_type: str) -> bool:

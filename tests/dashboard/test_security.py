@@ -1,4 +1,6 @@
 from dashboard.api.security import create_access_token, decode_access_token, verify_admin_password
+from fastapi import HTTPException
+import pytest
 
 
 def test_verify_admin_password_requires_configured_password(monkeypatch):
@@ -18,3 +20,11 @@ def test_token_round_trip(monkeypatch):
     token = create_access_token({"sub": "admin"})
     payload = decode_access_token(token)
     assert payload["sub"] == "admin"
+
+
+def test_multiple_workers_require_stable_dashboard_key(monkeypatch):
+    monkeypatch.setenv("WEB_CONCURRENCY", "2")
+    monkeypatch.setenv("DASHBOARD_PUBLIC", "false")
+    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
+    with pytest.raises(HTTPException, match="multiple Dashboard workers"):
+        create_access_token({"sub": "admin"})
