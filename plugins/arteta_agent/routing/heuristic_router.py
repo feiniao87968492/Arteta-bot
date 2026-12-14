@@ -277,7 +277,7 @@ def route_message(messages, ctx: ToolContext = None) -> RouteDecision:
         ))
         return decision
 
-    phrase_style = detect_phrase_style_preference(text)
+    phrase_style = detect_phrase_style_preference(getattr(ctx, "raw_message", "") or text)
     ui_args = detect_ui_preference_args(messages) if not phrase_style else {}
     if phrase_style:
         ui_args = {"target": "phrase_style", **phrase_style}

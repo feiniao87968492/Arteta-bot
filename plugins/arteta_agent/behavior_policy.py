@@ -556,7 +556,7 @@ def set_group_policy(group_id: str, key: str, value: Any, mode=None, ttl_turns=N
         phrase_patch = {name: field for name, field in value.items() if name != "phrase"}
         rule = set_phrase_style(group_id, value["phrase"], phrase_patch, reason=reason,
                                ttl_turns=ttl_turns, allow_hard_override=allow_hard_override, renew=renew,
-                               mode=None if preserve_mode else mode, source=source)
+                               mode=None if preserve_mode else mode, source=source, write_guard=write_guard)
         item = {"key": key, "value": rule, "mode": rule.get("mode", "soft"), "reason": reason, "source": source}
         if rule.get("ttl_turns"):
             item["ttl_turns"] = rule["ttl_turns"]
@@ -846,7 +846,7 @@ def _visible_phrase_style(value):
 
 
 def set_phrase_style(group_id: str, phrase: str, value: Dict[str, Any], reason: str = "", ttl_turns=None,
-                     allow_hard_override=False, renew=False, mode=None, source=None) -> Dict[str, Any]:
+                     allow_hard_override=False, renew=False, mode=None, source=None, write_guard=None) -> Dict[str, Any]:
     renew = validate_policy_renewal(renew, ttl_turns)
     phrase = str(phrase or "").strip()
     if not phrase:
@@ -862,6 +862,8 @@ def set_phrase_style(group_id: str, phrase: str, value: Dict[str, Any], reason: 
         patch["source"] = _metadata(source)
     ttl = _normalize_ttl(ttl_turns)
     with _transaction() as conn:
+        if write_guard is not None:
+            write_guard(conn)
         row = conn.execute("SELECT value_json, mode, remaining_turns, revision FROM behavior_phrase_styles WHERE group_id=? AND phrase=? AND (remaining_turns IS NULL OR remaining_turns>0)", (_group_id(group_id), phrase)).fetchone()
         current = _repair_stored_style(row[0], allow_metadata=True) if row else {}
         current_mode = row[1] if row else "soft"

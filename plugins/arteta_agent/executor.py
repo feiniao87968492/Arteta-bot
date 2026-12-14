@@ -22,7 +22,7 @@ from .result import (
     TOOL_STATUS_UNAVAILABLE,
     ToolResult,
 )
-from .tool_policy import get_disabled_tools
+from .tool_policy import PolicyToolBlocked, get_disabled_tools
 from .trace import record_tool
 
 
@@ -185,13 +185,18 @@ async def _run_tool_handler(spec, args: dict, ctx: ToolContext, trace, name: str
         return max(0, int((time.monotonic() - started) * 1000))
 
     async def _run():
+        blocked = await _recheck_disabled_tool(ctx, spec, trace, name)
+        if blocked is not None:
+            return blocked, None
         result = spec.handler(ctx=ctx, **args)
         if inspect.isawaitable(result):
             result = await result
-        return result
+        return None, result
 
     try:
-        raw_result = await asyncio.wait_for(_run(), timeout=spec.timeout_seconds)
+        blocked, raw_result = await asyncio.wait_for(_run(), timeout=spec.timeout_seconds)
+        if blocked is not None:
+            return blocked
         if isinstance(raw_result, ToolResult):
             return _normalize_handler_tool_result(
                 trace,
@@ -217,6 +222,8 @@ async def _run_tool_handler(spec, args: dict, ctx: ToolContext, trace, name: str
             duration_ms=_elapsed_ms(),
             error_code="TimeoutError",
         )
+    except PolicyToolBlocked as exc:
+        return _make_result(trace, name, spec.permission, args, TOOL_STATUS_DISABLED, str(exc), duration_ms=_elapsed_ms())
     except PermissionError:
         if name != "update_behavior_policy":
             return _make_result(trace, name, spec.permission, args, TOOL_STATUS_ERROR,
@@ -336,9 +343,6 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
                 error_code=result.error_code,
             )
             return result
-        blocked = await _recheck_disabled_tool(ctx, spec, trace, name)
-        if blocked:
-            return blocked
         result = await _run_tool_handler(spec, args, ctx, trace, name)
         _record_executor_audit(
             ctx,
@@ -422,9 +426,6 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
         _record_executor_audit(ctx, name, result.status, "permission_denied", spec.permission, args)
         return result
 
-    blocked = await _recheck_disabled_tool(ctx, spec, trace, name)
-    if blocked:
-        return blocked
     result = await _run_tool_handler(spec, args, ctx, trace, name)
     if spec.permission in ("safe_write", "admin_action", "confirm_write") or result.status in (
         TOOL_STATUS_TIMEOUT,

@@ -371,6 +371,25 @@ def test_existing_sqlite_phrase_table_is_upgraded_without_losing_data(tmp_path, 
     assert policy.get_phrase_styles("one") == [{"phrase": "focus", "color": "red"}]
 
 
+def test_sqlite_phrase_collision_preserves_hard_mode_and_complementary_style():
+    policy.set_phrase_style("one", "focus", {"bold": True, "color": "blue"})
+    with sqlite3.connect(str(store.sqlite_path())) as conn:
+        conn.execute(
+            "INSERT INTO behavior_policies VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("one", "render.phrase_style", '{"phrase":"focus","color":"red"}', "hard", "legacy", "admin", 3, "old"),
+        )
+
+    rule = policy.get_phrase_styles("one")[0]
+    assert rule["mode"] == "hard"
+    assert rule["ttl_turns"] == 3
+    assert rule["color"] == "red"
+    assert rule["bold"] is True
+    assert rule["reason"] == "legacy"
+    assert rule["source"] == "admin"
+    with sqlite3.connect(str(store.sqlite_path())) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM behavior_policies WHERE policy_key='render.phrase_style'").fetchone()[0] == 0
+
+
 def test_previous_sqlite_backup_alone_does_not_skip_unimported_source(tmp_path, monkeypatch):
     database = tmp_path / "existing.db"
     source = tmp_path / "policy.json"

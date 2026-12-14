@@ -211,12 +211,11 @@ def test_dispatch_rechecks_concurrent_tool_disable(monkeypatch):
     calls = []
     reads = iter((set(), {"get_pl_table"}))
     monkeypatch.setattr(executor, "read_policy", lambda call: asyncio.sleep(0, result=next(reads)))
-    monkeypatch.setattr(executor, "_run_tool_handler", lambda *args: calls.append(args) or asyncio.sleep(0))
-    from plugins.arteta_agent.registry import clear_registry
-    from plugins.arteta_agent.tools import register_all_tools
+    from plugins.arteta_agent.registry import ToolSpec, clear_registry, register_tool
 
     clear_registry()
-    register_all_tools()
+    register_tool(ToolSpec("get_pl_table", "standings", {"type": "object", "properties": {}},
+                           lambda **kwargs: calls.append(kwargs), permission="safe_read"))
     result = asyncio.run(executor.execute_tool_call_result({"function": {
         "name": "get_pl_table", "arguments": "{}",
     }}, context()))

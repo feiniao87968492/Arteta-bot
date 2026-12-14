@@ -30,14 +30,16 @@ def test_explicit_renewal_via_executor_restores_budget_and_survives_old_request(
     clear_registry()
     tools.register_tools()
     args = {"key": key, "value_json": json.dumps(value), "ttl_turns": 3}
-    assert execute(context(), args).status == "ok"
+    ctx = context()
+    ctx.raw_message = "把focus这个词标红" if key == "render.phrase_style" else ""
+    assert execute(ctx, args).status == "ok"
     policy.consume_group_policy_turn("one")
     policy.consume_group_policy_turn("one")
     prepared = service.prepare_agent_run([], context(), None)
-    assert execute(context(), args).status == "ok"
+    assert execute(ctx, args).status == "ok"
     current = policy.get_phrase_styles("one")[0] if key == "render.phrase_style" else policy.get_group_policy("one", key)
     assert current["ttl_turns"] == 1
-    assert execute(context(), dict(args, renew=True)).status == "ok"
+    assert execute(ctx, dict(args, renew=True)).status == "ok"
     service.finish_agent_run("focus", context(), prepared)
     renewed = policy.get_phrase_styles("one")[0] if key == "render.phrase_style" else policy.get_group_policy("one", key)
     assert renewed["ttl_turns"] == 3

@@ -178,8 +178,10 @@ def test_admin_policy_recovery_survives_agent_planning_and_cannot_bypass_public_
         pytest.fail("explicit style request should execute the forced policy plan")
 
     monkeypatch.setattr(planner, "call_llm_with_tools", no_model)
+    owner = event_context("owner")
+    owner.raw_message = "把飞鸟这个名字改成深绿"
     answer = asyncio.run(planner.run_agent_loop(
-        [{"role": "user", "content": "把飞鸟这个名字改成深绿"}], event_context("owner"), "unused", "unused",
+        [{"role": "user", "content": owner.raw_message}], owner, "unused", "unused",
     ))
     assert "已更新本群行为策略" in answer
     assert policy.get_phrase_styles("one")[0]["color"] == "#006400"
@@ -390,6 +392,25 @@ def test_unquoted_explicit_phrase_styles_force_canonical_policy_tool(message):
     assert decision.constraints["execute_single_required_tool"]
 
 
-@pytest.mark.parametrize("message", ["把我的名字改成飞鸟", "飞鸟这个名字是绿色的吗？", "为什么飞鸟这个名字显示为深绿？"])
+@pytest.mark.parametrize("message", [
+    "把我的名字改成飞鸟",
+    "飞鸟这个名字是绿色的吗？",
+    "为什么飞鸟这个名字显示为深绿？",
+    "飞鸟这个名字改成深绿吗？",
+    "请分析下面这条文案：飞鸟这个名字改成深绿",
+])
 def test_nonstyle_or_question_wording_does_not_swallow_nickname_requests(message):
     assert ui_preferences.detect_phrase_style_preference(message) == {}
+
+
+def test_executor_refuses_a_phrase_write_not_requested_by_the_user():
+    clear_registry()
+    tools.register_tools()
+    ctx = context()
+    ctx.raw_message = "飞鸟这个名字改成深绿吗？"
+    result = asyncio.run(execute_tool_call_result({"function": {
+        "name": "update_behavior_policy",
+        "arguments": json.dumps({"key": "render.phrase_style", "value_json": '{"phrase":"飞鸟","color":"#006400"}'}),
+    }}, ctx))
+    assert result.status == "permission_required"
+    assert policy.get_phrase_styles("one") == []

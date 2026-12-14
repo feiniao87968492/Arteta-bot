@@ -121,6 +121,8 @@ precedence only after validation. Invalid records stay in the source and
 backup and count toward `rejected_count`. Phrase lists are imported through
 their dedicated path.
 
+A legacy SQLite phrase row that collides with a current row keeps both rows' compatible style fields. An active hard row supplies the conflicting fields and lifetime when the other row is soft. When both active rows have the same mode, the current phrase row supplies those fields and lifetime.
+
 Migration commits imported rows and a marker together for each source kind
 and resolved path. Older path-only markers still prevent resurrection from
 previously imported sources. The importer records observed source state,

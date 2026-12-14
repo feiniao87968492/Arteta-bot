@@ -63,9 +63,16 @@ def check_permission(spec: ToolSpec, ctx: ToolContext, args: dict) -> Tuple[bool
             from .behavior_policy import parse_policy_value, policy_update_requires_admin, validate_policy_renewal
 
             try:
-                value = parse_policy_value(args.get("value", ""), args.get("value_json", ""), key=args.get("key", ""))
+                key = args.get("key", "")
+                value = parse_policy_value(args.get("value", ""), args.get("value_json", ""), key=key)
+                if key == "render.phrase_style":
+                    from .ui_preferences import detect_phrase_style_preference
+
+                    requested_style = detect_phrase_style_preference(ctx.raw_message)
+                    if not requested_style or value != requested_style:
+                        return False, "短语样式必须与当前消息明确请求的样式一致。"
                 validate_policy_renewal(args.get("renew", False), args.get("ttl_turns"))
-                requires_admin = policy_update_requires_admin(ctx.group_id, args.get("key"), args.get("mode"), args.get("ttl_turns"), value=value)
+                requires_admin = policy_update_requires_admin(ctx.group_id, key, args.get("mode"), args.get("ttl_turns"), value=value)
             except (ValueError, TypeError):
                 return False, "行为策略值或有效轮数无效。"
             if requires_admin and not policy_admin_allowed(ctx):

@@ -282,6 +282,9 @@ def _migrate_legacy_phrase_rows(conn):
     rows = _legacy_phrase_rows(conn)
     if not rows:
         return
+    from ..behavior_policy import _repair_stored_style
+    from .styles import merge_style
+
     owned = not conn.in_transaction
     if owned:
         conn.execute("BEGIN IMMEDIATE")
@@ -289,8 +292,25 @@ def _migrate_legacy_phrase_rows(conn):
         if owned:
             rows = _legacy_phrase_rows(conn)
         for row in rows:
-            conn.execute("""INSERT OR IGNORE INTO behavior_phrase_styles
-                (group_id,phrase,value_json,remaining_turns,mode,revision) VALUES (?,?,?,?,?,?)""", row)
+            current = conn.execute("""SELECT value_json, remaining_turns, mode FROM behavior_phrase_styles
+                WHERE group_id=? AND phrase=?""", row[:2]).fetchone()
+            if current is None:
+                conn.execute("""INSERT INTO behavior_phrase_styles
+                    (group_id,phrase,value_json,remaining_turns,mode,revision) VALUES (?,?,?,?,?,?)""", row)
+            else:
+                legacy = row[2:5]
+                current_active = current[1] is None or (type(current[1]) is int and current[1] > 0)
+                legacy_active = legacy[1] is None or (type(legacy[1]) is int and legacy[1] > 0)
+                use_legacy = legacy_active and (not current_active or (legacy[2] != "soft" and current[2] == "soft"))
+                preferred, alternate = (legacy, current) if use_legacy else (current, legacy)
+                style = _repair_stored_style(preferred[0], allow_metadata=True)
+                if current_active and legacy_active:
+                    style = merge_style(_repair_stored_style(alternate[0], allow_metadata=True), style)
+                style["mode"] = "soft" if preferred[2] == "soft" else "hard"
+                style["phrase"] = row[1]
+                conn.execute("""UPDATE behavior_phrase_styles SET value_json=?, remaining_turns=?, mode=?,
+                    revision=lower(hex(randomblob(16))) WHERE group_id=? AND phrase=?""",
+                    (json.dumps(style, ensure_ascii=False), preferred[1], style["mode"], *row[:2]))
             conn.execute("DELETE FROM behavior_policies WHERE group_id=? AND policy_key='render.phrase_style'", (row[0],))
         if owned:
             conn.execute("COMMIT")

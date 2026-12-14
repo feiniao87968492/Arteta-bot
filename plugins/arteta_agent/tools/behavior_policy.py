@@ -11,6 +11,7 @@ from ..policy.write_guard import WriteGuard, guarded_write
 from ..context import ToolContext
 from ..permissions import policy_admin_allowed, policy_tool_context_denied
 from ..registry import ToolSpec, ensure_tool
+from ..tool_policy import require_policy_writer_enabled
 
 
 _WRITE_SCOPE = ContextVar("behavior_policy_write_scope", default=None)
@@ -44,7 +45,6 @@ def update_behavior_policy(
     reason: str = "",
     mode=None,
     renew: bool = False,
-    _write_guard=None,
     _return_item: bool = False,
 ) -> str:
     _require_policy_context(ctx)
@@ -65,7 +65,7 @@ def update_behavior_policy(
         merge=isinstance(parsed_value, dict) and key in {"render." + target for target in behavior_policy.ALLOWED_TARGETS} | {"render.reply_body.name_highlight"},
         allow_hard_override=is_policy_admin,
         renew=renew,
-        write_guard=_write_guard,
+        write_guard=None if is_policy_admin else partial(require_policy_writer_enabled, group_id=ctx.group_id),
     )
     ttl = " ttl={0}".format(item["ttl_turns"]) if item.get("ttl_turns") else ""
     visible_value = item.get("value")

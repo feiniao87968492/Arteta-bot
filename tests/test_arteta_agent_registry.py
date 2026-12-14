@@ -3457,7 +3457,7 @@ def test_agent_loop_forces_memory_tool_for_reply_phrase_style_preference(monkeyp
 
     result = asyncio.run(planner.run_agent_loop(
         [{"role": "user", "content": "以后在回复里，飞鸟这个名字改成深绿，颜色是006400"}],
-        make_context(extra={"agent_trace": trace}),
+        make_context(raw_message="以后在回复里，飞鸟这个名字改成深绿，颜色是006400", extra={"agent_trace": trace}),
         "model",
         "key",
         max_rounds=2,

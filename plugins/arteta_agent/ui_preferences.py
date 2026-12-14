@@ -90,29 +90,33 @@ def set_phrase_preference(group_id: str, phrase: str, color: str = "", bold=None
 
 def detect_phrase_style_preference(text: str) -> dict:
     value = str(text or "").strip()
-    if not value:
+    if not value or re.search(r"[\r\n。；;]", value):
         return {}
     if any(marker in value for marker in ("为什么", "为何", "是否")):
         return {}
-    phrase_match = re.search(r"[\"“']([^\"”']+)[\"”']\s*(?:这个名字|这个词|这个短语|这句话)?", value)
-    quoted_phrase = phrase_match is not None
-    if not phrase_match:
-        phrase_match = re.search(r"(?:^|[，,、])\s*([^，,。；;！？?\n]{1,40}?)\s*(?:这个名字|这个词|这个短语|这句话)", value)
+    value = re.sub(r"^(?:以后)?(?:在)?回复(?:里|中|时)?[，,、]\s*", "", value)
+    is_reply_style = value != str(text or "").strip()
+    value = re.sub(
+        r"^(?:(?:我想(?:要)?|能不能|可以(?:帮我)?|请|麻烦|帮我|劳驾)\s*)*(?:把|将|让)\s*",
+        "",
+        value,
+    )
+    if re.match(r"^(?:(?:请|麻烦|帮我)\s*)*(?:分析|解释|总结|看看|引用|复述)", value):
+        return {}
+    phrase_match = re.match(
+        r"""(?:["“']([^"”']+)["”']\s*(?:这个名字|这个词|这个短语|这句话)?|([^，,。；;：:！？?\n]{1,40}?)\s*(?:这个名字|这个词|这个短语|这句话))""",
+        value,
+    )
     if not phrase_match:
         return {}
-    phrase = phrase_match.group(1).strip()
-    if not quoted_phrase:
-        phrase = re.sub(
-            r"^(?:(?:我想(?:要)?|能不能|可以(?:帮我)?|请|麻烦|帮我|劳驾)\s*)*(?:把|将|让)\s*",
-            "",
-            phrase,
-        ).strip()
+    phrase = (phrase_match.group(1) or phrase_match.group(2)).strip()
     if not phrase:
         return {}
     style_text = value[phrase_match.end():]
-    if re.match(r"\s*显示为", style_text) and re.search(r"[吗么嘛]|[?？]", style_text):
+    style_text = re.sub(r"[，,]?\s*(?:好吗|好么|可以吗|可以么|行吗|行么)[?？]?$", "", style_text)
+    if re.search(r"[吗么嘛]\s*$|[?？]", style_text):
         return {}
-    if "回复" not in value and not re.match(r"\s*(?:改成|换成|设为|设置为|标成|显示为|加粗|放大|标红|标蓝)", style_text):
+    if not is_reply_style and not re.match(r"\s*(?:改成|换成|设为|设置为|标成|显示为|加粗|放大|标红|标蓝)", style_text):
         return {}
     color = ""
     hex_match = re.search(r"(?:#\s*|(?:颜色|色值)(?:是|为|设为|改成|[:：])\s*#?|(?:改成|换成|设为|设置为|标成|显示为)\s*#?)([0-9a-fA-F]{6}|[0-9a-fA-F]{3})(?![0-9a-fA-F]|\s*(?:%|倍|[xX]))", style_text)

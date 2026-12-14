@@ -39,7 +39,9 @@ def test_retired_direct_news_helpers_have_no_backend_path(monkeypatch, query):
 ])
 def test_actual_legacy_loop_dispatches_forced_policy_updates_without_model(monkeypatch, message, key, value):
     monkeypatch.setattr(arteta_tools, "call_deepseek_tool", lambda *args, **kwargs: pytest.fail("legacy model cannot persist policies"))
-    answer = asyncio.run(arteta_tools.run_tool_loop([{"role": "user", "content": message}], ctx=context()))
+    ctx = context()
+    ctx.raw_message = message
+    answer = asyncio.run(arteta_tools.run_tool_loop([{"role": "user", "content": message}], ctx=ctx))
     assert "已更新" in answer
     if key == "render.phrase_style":
         assert policy.get_phrase_styles("one")[0]["phrase"] == value
