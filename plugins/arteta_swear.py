@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import os
@@ -50,7 +51,10 @@ def save_swears(data: dict):
 
 
 def _visible(item, group_id):
-    return isinstance(item, dict) and (not item.get("group_id") or str(item["group_id"]) == str(group_id))
+    if not isinstance(item, dict):
+        return False
+    item_group = item.get("group_id")
+    return str("" if item_group is None else item_group) == str(group_id or "")
 
 
 def export_swears(user_id, group_id=""):
@@ -74,12 +78,14 @@ export_cmd = on_command("导出誓言", aliases={"誓言导出"}, priority=5, bl
 async def handle_swear(bot: Bot, event: MessageEvent, args=CommandArg()):
     content = args.extract_plain_text().strip()
     user_id = str(event.get_user_id())
-    group_id = str(getattr(event, "group_id", ""))
+    group_id = str(getattr(event, "group_id", "") or "")
     if not content:
         await swear_cmd.finish("格式：发誓 [你的目标]；历史可用 我的誓言/导出誓言 查看。")
         return
     clearing = content.upper() == "/CLEAR"
-    if not clearing and not entertainment.capability_enabled(group_id, "oaths"):
+    if not clearing and (not group_id or not await asyncio.get_running_loop().run_in_executor(
+        None, entertainment.capability_enabled, group_id, "oaths",
+    )):
         await swear_cmd.finish(entertainment.disabled_message("oaths"))
         return
     if not clearing and not entertainment.is_bot_enabled():
@@ -91,9 +97,10 @@ async def handle_swear(bot: Bot, event: MessageEvent, args=CommandArg()):
             existing = archive.get(user_id, [])
             if clearing:
                 kept = [item for item in existing if not _visible(item, group_id)]
-                archive[user_id] = kept
-                save_swears(archive)
-                reply = "已清除你在本群的誓言及旧版个人誓言；其他群记录保留。"
+                if kept != existing:
+                    archive[user_id] = kept
+                    save_swears(archive)
+                reply = "已清除你在本群的誓言。" if group_id else "已清除你的旧版个人誓言。"
             else:
                 if sum(1 for item in existing if _visible(item, group_id)) >= MAX_OATHS_PER_GROUP_USER:
                     reply = "本群可见誓言已达100条；旧记录保留，请先履行承诺或导出后自行清理。"
@@ -118,7 +125,7 @@ async def handle_check_swear(bot: Bot, event: MessageEvent):
     try:
         records = json.loads(export_swears(event.get_user_id(), getattr(event, "group_id", "")))
         text = "\n\n".join("[{0}] {1}\n目标：{2}".format(index, item.get("time", ""), item.get("content", ""))
-                           for index, item in enumerate(records, 1)) or "暂无本群或旧版个人誓言记录。"
+                           for index, item in enumerate(records, 1)) or "当前会话范围内暂无誓言。旧版个人誓言可私聊查看。"
     except (OSError, ValueError):
         await check_swear_cmd.finish("誓言档案暂不可读，原文件已保留。")
         return

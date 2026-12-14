@@ -1,11 +1,17 @@
+import asyncio
 import os
 import inspect
+import logging
 import sqlite3
+import threading
+import time
 import uuid
+from collections import OrderedDict
 from datetime import date, timedelta
 
 from plugins.arteta_agent import behavior_policy
 from plugins.arteta_agent.permissions import policy_admin_allowed
+from plugins.arteta_agent.tool_policy import get_disabled_tools
 from plugins.arteta_power import is_bot_enabled
 
 
@@ -16,6 +22,12 @@ USAGE_DAYS = 30
 SQLITE_TIMEOUT_SECONDS = 0.2
 MAX_NORMAL = 10
 MAX_VIP = 50
+QQ_API_TIMEOUT_SECONDS = 5.0
+POKE_NOTICE_TTL = 120
+MAX_POKE_NOTICES = 4096
+_poke_notices = OrderedDict()
+_poke_lock = threading.Lock()
+logger = logging.getLogger(__name__)
 
 
 def capability_enabled(group_id, capability):
@@ -32,14 +44,21 @@ def disabled_message(capability):
     return "本群{0}功能未启用。管理员可通过 /娱乐设置 {1} true 开启；历史誓言仍可查看和导出。".format(label, capability)
 
 
+def like_blocked_message():
+    return "本群名片赞未启用，或机器人电源、群静音、工具开关或当前请求权限已阻止点赞。"
+
+
 def require_group(ctx, admin=False):
-    if not ctx.is_group or not str(ctx.group_id) or str(ctx.group_id) == "global":
+    if not ctx.is_group or not ctx.group_id or str(ctx.group_id) == "global":
         raise PermissionError("娱乐功能仅支持当前群。")
-    if ctx.event is not None and (str(getattr(ctx.event, "group_id", "")) != str(ctx.group_id)
+    if ctx.event is not None and (str(getattr(ctx.event, "group_id", "") or "") != str(ctx.group_id)
                                   or str(ctx.event.get_user_id()) != str(ctx.user_id)):
         raise PermissionError("娱乐功能不允许跨群或冒用身份。")
-    if admin and not policy_admin_allowed(ctx):
-        raise PermissionError("娱乐开关需要管理员权限。")
+    if admin:
+        sender = getattr(ctx.event, "sender", None)
+        if (not ctx.user_id or str(getattr(ctx.event, "user_id", "")) != str(ctx.user_id)
+                or str(getattr(sender, "user_id", "")) != str(ctx.user_id) or not policy_admin_allowed(ctx)):
+            raise PermissionError("娱乐开关需要管理员权限。")
 
 
 def set_enabled(ctx, capability, value):
@@ -71,7 +90,7 @@ def _connect():
     return conn
 
 
-def _record_usage(conn, group_id, capability, amount):
+def _record_usage(conn, group_id, capability, amount, usage_day=None):
     if capability not in CAPABILITIES or type(amount) is not int or amount <= 0:
         raise ValueError("invalid usage counter")
     today = date.today()
@@ -79,7 +98,7 @@ def _record_usage(conn, group_id, capability, amount):
     conn.execute("""INSERT INTO entertainment_usage (usage_date,group_id,capability,success_count)
         VALUES (?,?,?,?) ON CONFLICT(usage_date,group_id,capability)
         DO UPDATE SET success_count=MIN(?,success_count+excluded.success_count)""",
-                 (today.isoformat(), str(group_id), capability, min(amount, MAX_USAGE_COUNT), MAX_USAGE_COUNT))
+                 (usage_day or today.isoformat(), str(group_id), capability, min(amount, MAX_USAGE_COUNT), MAX_USAGE_COUNT))
     conn.execute("""DELETE FROM entertainment_usage WHERE rowid IN (
         SELECT rowid FROM entertainment_usage ORDER BY usage_date DESC,rowid DESC LIMIT -1 OFFSET ?)""", (MAX_USAGE_ROWS,))
 
@@ -132,7 +151,7 @@ def _settle_like(token, user_id, like_date, group_id):
             conn.execute("""INSERT INTO daily_likes (user_id,like_date,count) VALUES (?,?,1)
                 ON CONFLICT(user_id,like_date) DO UPDATE SET count=count+1""", (user_id, like_date))
             conn.execute("UPDATE entertainment_like_holds SET remaining=remaining-1 WHERE id=?", (token,))
-            _record_usage(conn, group_id, "likes", 1)
+            _record_usage(conn, group_id, "likes", 1, usage_day=like_date)
     finally:
         conn.close()
 
@@ -151,23 +170,31 @@ def _release_hold(token, uncertain=False):
 
 async def send_likes(ctx, user_id="", times=None):
     require_group(ctx)
-    if not capability_enabled(ctx.group_id, "likes"):
-        return disabled_message("likes")
     if not await effects_allowed(ctx):
-        return "机器人电源、群静音或当前请求权限已阻止点赞。"
+        return like_blocked_message()
     if ctx.bot is None:
         return "当前没有可用 bot，无法点赞。"
-    target = str(user_id or ctx.user_id)
-    if not target.isascii() or not target.isdigit() or int(target) <= 0:
+    target = str(user_id or ctx.user_id).lstrip("0")
+    if not target.isascii() or not target.isdigit():
         return "点赞目标必须是个人 QQ 号。"
+    own_target = target == str(ctx.user_id).lstrip("0")
     vip = False
+    member = False
     try:
-        info = await ctx.bot.call_api("get_group_member_info", group_id=int(ctx.group_id), user_id=int(target), no_cache=True)
-        vip = info.get("is_vip") is True or int(info.get("vip_level") or 0) > 0 or info.get("role") in ("admin", "owner")
+        info = await asyncio.wait_for(
+            ctx.bot.call_api("get_group_member_info", group_id=int(ctx.group_id), user_id=int(target), no_cache=True),
+            timeout=QQ_API_TIMEOUT_SECONDS,
+        )
+        member = (not _api_rejected(info) and str(info.get("user_id", "")) == target
+                  and str(info.get("group_id", "")) == str(ctx.group_id))
+        if member:
+            vip = info.get("is_vip") is True or int(info.get("vip_level") or 0) > 0 or info.get("role") in ("admin", "owner")
     except Exception:
         pass
+    if not own_target and not member:
+        return "无法确认点赞目标属于本群，未发送点赞。"
     sender = getattr(ctx.event, "sender", None)
-    if target == str(ctx.user_id) and str(getattr(sender, "user_id", "")) == target:
+    if own_target and str(getattr(sender, "user_id", "")) == target:
         vip = vip or getattr(sender, "role", "") in ("admin", "owner")
     maximum = MAX_VIP if vip else MAX_NORMAL
     requested = maximum if times is None else max(1, min(int(times), 10))
@@ -181,19 +208,31 @@ async def send_likes(ctx, user_id="", times=None):
     settled = 0
     uncertain = False
     error = ""
+
+    async def attempt_like(first):
+        nonlocal uncertain, error
+        if not await effects_allowed(ctx):
+            error = "开关、静音或当前请求权限已阻止剩余点赞"
+        elif date.today().isoformat() != like_date:
+            error = "日期已切换，未发送上一日额度的剩余点赞"
+        elif first and ctx.claim_like_confirmation is not None and not ctx.claim_like_confirmation():
+            error = "确认已使用或过期，未发送点赞"
+        if error:
+            return False
+        uncertain = True
+        if hasattr(ctx.bot, "send_like"):
+            response = await ctx.bot.send_like(user_id=int(target))
+        else:
+            response = await ctx.bot.call_api("send_like", user_id=int(target), times=1)
+        if _api_rejected(response) or isinstance(response, dict) and response.get("liked", 1) == 0:
+            uncertain = False
+            error = "协议未确认点赞成功"
+            return False
+        return True
+
     try:
-        for unused in range(amount):
-            if not await effects_allowed(ctx):
-                error = "开关、静音或当前请求权限已阻止剩余点赞"
-                break
-            uncertain = True
-            if hasattr(ctx.bot, "send_like"):
-                response = await ctx.bot.send_like(user_id=int(target))
-            else:
-                response = await ctx.bot.call_api("send_like", user_id=int(target), times=1)
-            if _api_rejected(response) or isinstance(response, dict) and response.get("liked", 1) == 0:
-                uncertain = False
-                error = "协议未确认点赞成功"
+        for index in range(amount):
+            if not await asyncio.wait_for(attempt_like(index == 0), timeout=QQ_API_TIMEOUT_SECONDS):
                 break
             liked += 1
             _settle_like(token, target, like_date, ctx.group_id)
@@ -217,26 +256,55 @@ def _api_rejected(response):
 
 
 async def effects_allowed(ctx):
-    from plugins.arteta_mute import is_muted
-
     try:
+        from plugins.arteta_mute import is_muted
+
         require_group(ctx)
+        if (ctx.extra or {}).get("public_information_only") or not is_bot_enabled() or is_muted(str(ctx.group_id)):
+            return False
+        if ctx.tool_effects_allowed is not None and not await ctx.tool_effects_allowed():
+            return False
         for key in ("effect_allowed", "send_allowed"):
             callback = (ctx.extra or {}).get(key)
             if callback is not None:
                 result = callback() if callable(callback) else callback
                 if not bool(await result if inspect.isawaitable(result) else result):
                     return False
-        return is_bot_enabled() and not is_muted(str(ctx.group_id)) and capability_enabled(ctx.group_id, "likes")
+        allowed = await asyncio.get_running_loop().run_in_executor(None, _likes_policy_enabled, ctx.group_id)
+        return allowed and is_bot_enabled() and not is_muted(str(ctx.group_id))
     except Exception:
         return False
+
+
+def _likes_policy_enabled(group_id):
+    return capability_enabled(group_id, "likes") and "send_like" not in get_disabled_tools(group_id)
+
+
+def _claim_poke_notice(bot, raw, group_id, actor, target):
+    event_id = raw.get("notice_id") or raw.get("event_id")
+    if event_id:
+        key = (str(bot.self_id), group_id, str(event_id))
+    elif raw.get("time"):
+        key = (str(bot.self_id), group_id, actor, target, raw["sub_type"], str(raw["time"]))
+    else:
+        return True
+    now = time.monotonic()
+    with _poke_lock:
+        while _poke_notices and next(iter(_poke_notices.values())) <= now:
+            _poke_notices.popitem(last=False)
+        if key in _poke_notices:
+            return False
+        if len(_poke_notices) >= MAX_POKE_NOTICES:
+            _poke_notices.popitem(last=False)
+        _poke_notices[key] = now + POKE_NOTICE_TTL
+    return True
 
 
 async def handle_poke(bot, raw, admin_qq, can_send):
     group_id = str(raw.get("group_id") or "")
     actor = str(raw.get("user_id") or "")
     target = str(raw.get("target_id") or "")
-    if raw.get("sub_type") not in ("poke", "pat") or not group_id.isascii() or not group_id.isdigit() or int(group_id) <= 0 or not capability_enabled(group_id, "poke"):
+    if raw.get("sub_type") not in ("poke", "pat") or not group_id.isascii() or not group_id.isdigit() or int(group_id) <= 0:
         return False
     if actor == str(bot.self_id):
         return False
@@ -248,15 +316,30 @@ async def handle_poke(bot, raw, admin_qq, can_send):
         return False
     if not recipient.isascii() or not recipient.isdigit() or int(recipient) <= 0:
         return False
-    if not can_send() or not is_bot_enabled() or not capability_enabled(group_id, "poke"):
+    async def allowed():
+        if not is_bot_enabled():
+            return False
+        enabled = await asyncio.get_running_loop().run_in_executor(None, capability_enabled, group_id, "poke")
+        return enabled and is_bot_enabled() and can_send()
+
+    try:
+        if not await allowed() or not _claim_poke_notice(bot, raw, group_id, actor, target):
+            return False
+        response = await asyncio.wait_for(
+            bot.send_group_msg(group_id=int(group_id), message=text), timeout=QQ_API_TIMEOUT_SECONDS,
+        )
+        if _api_rejected(response) or not await allowed():
+            return False
+        response = await asyncio.wait_for(
+            bot.call_api("group_poke", group_id=int(group_id), user_id=int(recipient)), timeout=QQ_API_TIMEOUT_SECONDS,
+        )
+        if _api_rejected(response):
+            return False
+    except Exception as exc:
+        logger.warning("Poke delivery stopped (%s)", type(exc).__name__)
         return False
-    response = await bot.send_group_msg(group_id=int(group_id), message=text)
-    if _api_rejected(response):
-        return False
-    if not can_send() or not is_bot_enabled() or not capability_enabled(group_id, "poke"):
-        return False
-    response = await bot.call_api("group_poke", group_id=int(group_id), user_id=int(recipient))
-    if _api_rejected(response):
-        return False
-    record_usage(group_id, "poke")
+    try:
+        record_usage(group_id, "poke")
+    except sqlite3.Error as exc:
+        logger.warning("Accepted poke usage could not be recorded (%s)", type(exc).__name__)
     return True

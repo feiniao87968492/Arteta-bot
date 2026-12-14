@@ -5563,10 +5563,12 @@ def test_phase4_confirm_write_tools_are_registered():
     assert tools["remember_user_preference"].permission == "safe_write"
 
 
-def test_phase4_send_like_tool_calls_bot_api(monkeypatch):
+def test_phase4_send_like_tool_calls_bot_api(monkeypatch, tmp_path):
     import sys
     from plugins.arteta_agent.tools import qq_actions
     from plugins.arteta_agent import behavior_policy
+    monkeypatch.setenv("ARTETA_DB_PATH", str(tmp_path / "quota.db"))
+    monkeypatch.setenv("ARTETA_AGENT_BEHAVIOR_POLICY_DB_PATH", str(tmp_path / "policy.db"))
     monkeypatch.setitem(sys.modules, "plugins.arteta_mute", types.SimpleNamespace(is_muted=lambda group: False))
 
     calls = []
@@ -5574,6 +5576,8 @@ def test_phase4_send_like_tool_calls_bot_api(monkeypatch):
     class FakeBot(object):
         async def call_api(self, name, **kwargs):
             calls.append((name, kwargs))
+            if name == "get_group_member_info":
+                return {"group_id": kwargs["group_id"], "user_id": kwargs["user_id"]}
             return {"ok": True}
 
     behavior_policy.set_group_policy("1", "entertainment.likes.enabled", True)

@@ -8,6 +8,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+import threading
 import types
 
 import pytest
@@ -48,7 +49,7 @@ class Bot:
     async def call_api(self, name, **kwargs):
         self.calls.append((name, kwargs))
         if name == "get_group_member_info":
-            return self.info
+            return {"group_id": kwargs["group_id"], "user_id": kwargs["user_id"], **self.info}
         if name == "send_like":
             if self.fail_at == self.likes + 1:
                 raise RuntimeError("uncertain protocol failure")
@@ -149,6 +150,8 @@ def test_settings_permissions_direct_policy_and_executor(environment):
             policy_tools.update_behavior_policy(context(), key, value="true")
         result = asyncio.run(execute_tool_call_result({"function": {"name": "update_behavior_policy", "arguments": json.dumps({"key": key, "value": "true"})}}, context()))
         assert result.status == "permission_required" and not result.pending_action_id
+    with pytest.raises(PermissionError):
+        policy_tools.update_behavior_policy(context(), "reply.style", value="short", mode=" hard ")
     for user, role in (("456", "owner"), ("444", "admin"), ("555", "member"), ("2648955710", "member")):
         with pytest.raises(Finished, match="likes=true"):
             asyncio.run(environment.like.handle_entertainment_settings(Bot(), event(user=user, role=role), argument("likes true")))
@@ -268,13 +271,102 @@ def test_vip_event_role_fallback_and_no_requester_role_for_other_target(environm
             return await super().call_api(name, **kwargs)
 
     assert "上限 50" in asyncio.run(entertainment.send_likes(context(NoInfo(), role="owner"), times=1))
-    assert "上限 10" in asyncio.run(entertainment.send_likes(context(NoInfo(), role="owner"), user_id="456", times=1))
+    bot = NoInfo()
+    assert "无法确认点赞目标属于本群" in asyncio.run(entertainment.send_likes(context(bot, role="owner"), user_id="456", times=1))
+    assert bot.likes == 0 and quota("456") == (0, 0)
+
+
+def test_like_ids_share_quota_and_tool_disable_blocks_direct_calls(environment):
+    enabled("likes")
+    bot = Bot()
+    ctx = context(bot)
+    assert "点赞 9 次" in asyncio.run(entertainment.send_likes(ctx, user_id="000123", times=9))
+    assert "点赞 1 次" in asyncio.run(entertainment.send_likes(ctx, user_id="123", times=9))
+    assert quota("123") == (10, 0) and quota("000123") == (0, 0)
+    behavior_policy.set_tool_disabled("1", "send_like")
+    seen = list(bot.calls)
+    assert "工具开关" in asyncio.run(qq_actions.send_like(ctx, user_id="456"))
+    assert bot.calls == seen
+
+
+def test_like_batch_stops_at_midnight_and_accounts_the_started_call(environment, monkeypatch):
+    enabled("likes")
+    first_day = date.today()
+    second_day = first_day + timedelta(days=1)
+    current = [first_day]
+    monkeypatch.setattr(entertainment, "date", types.SimpleNamespace(today=lambda: current[0]))
+    async def exercise():
+        first_started = asyncio.Event()
+        finish_first = asyncio.Event()
+
+        class MidnightBot(Bot):
+            async def call_api(self, name, **kwargs):
+                if name == "send_like":
+                    first_started.set()
+                    await finish_first.wait()
+                return await super().call_api(name, **kwargs)
+
+        bot = MidnightBot()
+        next_bot = Bot()
+        batch = asyncio.create_task(entertainment.send_likes(context(bot), times=10))
+        await asyncio.wait_for(first_started.wait(), timeout=2)
+        current[0] = second_day
+        assert "点赞 10 次" in await entertainment.send_likes(context(next_bot), times=10)
+        finish_first.set()
+        assert "日期已切换" in await batch
+        assert bot.likes == 1 and next_bot.likes == 10
+
+    asyncio.run(exercise())
+    conn = entertainment._connect()
+    try:
+        expected = [(first_day.isoformat(), 1), (second_day.isoformat(), 10)]
+        assert conn.execute("SELECT like_date,count FROM daily_likes ORDER BY like_date").fetchall() == expected
+        assert conn.execute("SELECT usage_date,success_count FROM entertainment_usage ORDER BY usage_date").fetchall() == expected
+    finally:
+        conn.close()
+
+
+def test_like_and_poke_read_policies_off_the_event_loop(environment, monkeypatch):
+    enabled()
+    event_thread = threading.get_ident()
+    policy_reads = []
+    read_capability = entertainment.capability_enabled
+
+    def observed(group_id, capability):
+        policy_reads.append((capability, threading.get_ident()))
+        return read_capability(group_id, capability)
+
+    monkeypatch.setattr(entertainment, "capability_enabled", observed)
+    bot = Bot()
+    notice = {"sub_type": "poke", "group_id": 1, "user_id": 123, "target_id": 999}
+    assert "点赞 1 次" in asyncio.run(entertainment.send_likes(context(bot), times=1))
+    assert asyncio.run(entertainment.handle_poke(bot, notice, "admin", lambda: True))
+    assert {name for name, _ in policy_reads} == {"likes", "poke"}
+    assert all(thread != event_thread for _, thread in policy_reads)
+
+
+def test_direct_like_timeout_keeps_only_the_uncertain_unit(environment, monkeypatch):
+    enabled("likes")
+    monkeypatch.setattr(entertainment, "QQ_API_TIMEOUT_SECONDS", 0.1)
+
+    class Stalled(Bot):
+        async def call_api(self, name, **kwargs):
+            if name == "send_like":
+                self.calls.append((name, kwargs))
+                await asyncio.Event().wait()
+            return await super().call_api(name, **kwargs)
+
+    bot = Stalled()
+    assert "未结算请求保留额度" in asyncio.run(entertainment.send_likes(context(bot), times=5))
+    assert [name for name, _ in bot.calls] == ["get_group_member_info", "send_like"]
+    assert quota() == (0, 1)
 
 
 def test_privates_forged_scope_and_power_fail_before_qq_api(environment):
     enabled("likes")
     bot = Bot()
     ctx = context(bot)
+    ctx.extra["pending_action_db_path"] = str(environment.root / "pending.db")
     ctx.group_id = "2"
     with pytest.raises(PermissionError):
         asyncio.run(entertainment.send_likes(ctx))
@@ -419,7 +511,47 @@ def test_agent_pending_confirmation_retains_gate_and_no_mutation_before_confirma
     enabled("likes")
     assert "点赞 2 次" in asyncio.run(execute_tool_call_result(call, ctx)).content
     assert bot.likes == 2
+    delivered = list(bot.calls)
     assert asyncio.run(execute_tool_call_result(call, ctx)).status != "ok"
+    assert bot.likes == 2 and bot.calls == delivered
+    clear_registry()
+
+
+def test_revocation_during_confirmation_lookup_leaves_confirmation_retryable(environment):
+    from plugins.arteta_agent.executor import execute_tool_call_result
+    from plugins.arteta_agent.pending import store_from_context
+    from plugins.arteta_agent.registry import clear_registry
+
+    clear_registry()
+    qq_actions.register_tools()
+    enabled("likes")
+    allowed = [True]
+
+    class RevokingBot(Bot):
+        async def call_api(self, name, **kwargs):
+            response = await super().call_api(name, **kwargs)
+            if name == "get_group_member_info":
+                allowed[0] = False
+            return response
+
+    async def request_allowed():
+        return allowed[0]
+
+    bot = RevokingBot()
+    ctx = context(bot)
+    ctx.tool_effects_allowed = request_allowed
+    ctx.extra["pending_action_db_path"] = str(environment.root / "pending.db")
+    call = {"function": {"name": "send_like", "arguments": '{"times":2}'}}
+    pending = asyncio.run(execute_tool_call_result(call, ctx)).pending_action_id
+    assert pending
+    ctx.extra["confirmed_action_id"] = pending
+    store = store_from_context(ctx)
+    assert "点赞 0 次" in asyncio.run(execute_tool_call_result(call, ctx)).content
+    assert not bot.likes and store.get_action(pending) is not None
+    ctx.bot = Bot()
+    allowed[0] = True
+    assert "点赞 2 次" in asyncio.run(execute_tool_call_result(call, ctx)).content
+    assert store.get_action(pending) is None
     clear_registry()
 
 
@@ -438,6 +570,7 @@ def test_poke_success_revocation_failure_and_echo_loop(environment):
     raw = {"sub_type": "poke", "group_id": 1, "user_id": 123, "target_id": 999}
     bot = Bot()
     assert asyncio.run(entertainment.handle_poke(bot, raw, "admin", lambda: True))
+    assert bot.calls == [("group_poke", {"group_id": 1, "user_id": 123})]
     assert entertainment.usage_counts("1") == {"poke": 1}
     bot = Bot(after=lambda: enabled("poke", value=False))
     assert not asyncio.run(entertainment.handle_poke(bot, raw, "admin", lambda: True))
@@ -451,11 +584,36 @@ def test_poke_rejected_or_failed_call_does_not_count_success(environment):
 
     class BadPoke(Bot):
         async def call_api(self, name, **kwargs):
+            self.calls.append((name, kwargs))
             return {"retcode": 10002, "status": "failed"}
 
     raw = {"sub_type": "poke", "group_id": 1, "user_id": 123, "target_id": 999}
-    assert not asyncio.run(entertainment.handle_poke(BadPoke(), raw, "admin", lambda: True))
+    bot = BadPoke()
+    assert not asyncio.run(entertainment.handle_poke(bot, raw, "admin", lambda: True))
+    assert bot.calls == [("group_poke", {"group_id": 1, "user_id": 123})]
     assert entertainment.usage_counts("1") == {}
+
+
+def test_poke_redelivery_does_not_repeat_after_usage_failure(environment, monkeypatch):
+    enabled("poke")
+    calls = []
+
+    def fail_usage(*args):
+        calls.append(args)
+        raise sqlite3.OperationalError()
+
+    monkeypatch.setattr(entertainment, "record_usage", fail_usage)
+    raw = {"sub_type": "poke", "group_id": 1, "user_id": 123, "target_id": 999, "time": 12345}
+    bot = Bot()
+
+    def fail_gate():
+        raise RuntimeError("gate unavailable")
+
+    assert not asyncio.run(entertainment.handle_poke(bot, raw, "admin", fail_gate))
+    assert not bot.sent and not bot.calls
+    assert asyncio.run(entertainment.handle_poke(bot, raw, "admin", lambda: True))
+    assert not asyncio.run(entertainment.handle_poke(bot, raw, "admin", lambda: True))
+    assert len(bot.sent) == 1 and len(bot.calls) == 1 and calls == [("1", "poke")]
 
 
 def test_actual_poke_handler_retains_power_mute_predicate(environment):
@@ -474,20 +632,31 @@ def test_actual_poke_handler_retains_power_mute_predicate(environment):
 
 def test_disabled_oaths_preserve_history_read_export_and_clear_scope(environment):
     swear = environment.swear
-    initial = {"123": [{"time": "old", "content": "legacy"}, {"group_id": "2", "time": "old", "content": "other-group"}],
+    local = {"group_id": "1", "time": "old", "content": "local"}
+    initial = {"123": [{"time": "old", "content": "legacy"}, {"group_id": "2", "time": "old", "content": "other-group"}, local],
                "456": [{"time": "old", "content": "other-user"}]}
     swear.save_swears(initial)
     bot = Bot()
     with pytest.raises(Finished, match="未启用"):
         asyncio.run(swear.handle_swear(bot, event(), argument("new")))
     assert swear.load_swears() == initial
-    assert json.loads(swear.export_swears("123", "1")) == [initial["123"][0]]
+    assert json.loads(swear.export_swears("123", "1")) == [local]
     with pytest.raises(Finished):
         asyncio.run(swear.handle_export_swear(bot, event()))
-    assert "legacy" in "".join(message.data["text"] for message in bot.sent)
+    assert "local" in "".join(message.data["text"] for message in bot.sent)
+    assert "legacy" not in "".join(message.data["text"] for message in bot.sent)
     assert "other-group" not in "".join(message.data["text"] for message in bot.sent)
     with pytest.raises(Finished):
         asyncio.run(swear.handle_swear(bot, event(), argument("/CLEAR")))
+    assert swear.load_swears() == {"123": initial["123"][:2], "456": initial["456"]}
+    private = types.SimpleNamespace(get_user_id=lambda: "123")
+    bot.sent.clear()
+    with pytest.raises(Finished):
+        asyncio.run(swear.handle_export_swear(bot, private))
+    assert "legacy" in "".join(message.data["text"] for message in bot.sent)
+    assert "other-group" not in "".join(message.data["text"] for message in bot.sent)
+    with pytest.raises(Finished):
+        asyncio.run(swear.handle_swear(bot, private, argument("/CLEAR")))
     assert swear.load_swears() == {"123": [initial["123"][1]], "456": initial["456"]}
 
 

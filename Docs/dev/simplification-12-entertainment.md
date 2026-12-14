@@ -35,33 +35,33 @@ the generic policy tool's direct handler and executor enforce admin policy
 writes; malformed keys, nonboolean values and missing/global group scopes are
 rejected. The service additionally verifies context/event identity and group.
 
-`send_like` keeps its existing confirm-write schema. The executor rejects a
-disabled capability before creating PendingAction or executing a confirmation;
-the handler/service rechecks the gate and quota. A disabled confirmation is not
-consumed by the early gate; it still has the normal TTL and actor/group binding.
-Enabling the feature does not grant confirmation. Command likes are explicit
-self-actions and use the same quota/service without an Agent PendingAction.
+`send_like` keeps its confirm-write schema. The executor and shared service
+both enforce the group setting and the `send_like` tool block. Confirmation
+stays pending through the member lookup and quota check. The service claims
+it atomically immediately before the first QQ like, after checking current
+authorization and the reservation date. If revocation stops the request before
+that point, the original confirmation remains available within its TTL.
+Command likes are explicit self-actions and use the same quota service.
 
 ## Preservation and failure behavior
 
 The original `daily_likes(user_id, like_date, count)` table and 10 normal / 50
 VIP or group-admin daily caps remain. They are global per target person/day as
-before, now shared by command, Agent and group entrypoints. Target membership
-lookup determines that target's VIP/role; the requester's role cannot upgrade a
-different target. A matching own-event role remains the compatibility fallback
-if membership lookup is unavailable.
+before, now shared by command, Agent and group entrypoints. Target QQ IDs use
+canonical decimal form for both quota and delivery. A like for another person
+requires a matching current-group member response. A matching own-event role
+remains the self-like fallback if member lookup is unavailable.
 
 SQLite `BEGIN IMMEDIATE` reserves available quota before QQ calls, including
 concurrent workers. A new `entertainment_like_holds` table holds the reserved
 amount; successes settle one unit into the original quota and usage in one
-transaction. Calls are one unit each and recheck policy/power before each call.
-The async `effects_allowed` guard also checks live group mute and accepts a sync
-or async `ctx.extra["effect_allowed"]` callback; `send_allowed` is a compatible
-secondary callback, and both must allow if supplied. It runs before member-info
-lookup and again immediately before every like. After awaiting a callback it
-rechecks policy/power/mute, preventing an awaited lookup or previous like from
-bypassing a newly revoked request. Callback errors fail closed. Task09 can
-inject its shared effect predicate through this contract without another store.
+transaction. Each QQ call has a deadline. A batch stops at the first check
+after local midnight. If a call finishes after midnight, its quota and usage
+remain charged to the day on which it started. The async gate checks power,
+mute, the current chat request's `ToolContext.tool_effects_allowed`, and any
+compatible `effect_allowed` / `send_allowed` callbacks supplied by other callers.
+The chat adapter supplies the request predicate. Policy reads run off the event
+loop and callback or store errors fail closed.
 Known rejection/zero likes do not count. A thrown API error or settlement error
 does not imply success and is never automatically replayed: one uncertain unit
 stays reserved until the next day, remaining unsent units are released. A process
@@ -69,6 +69,10 @@ crash conservatively retains outstanding reservations for that day. Old quota
 rows are not deleted. Protocol success with no return payload follows normal
 OneBot success semantics. QQ and SQLite cannot be transactional; unknown remote
 outcomes remain explicit rather than claiming exact delivery.
+
+Use a stop-before-start Bot cutover for deployment and rollback. Old workers
+do not account for reservations, so quota enforcement requires all concurrent
+Bot processes to use the new service.
 
 QQ-acknowledged successes and committed counts are tracked separately: if a
 settlement fails after acceptance, the result reports accepted versus recorded
@@ -80,14 +84,14 @@ of blocking the event loop for 30 seconds. Shared policy-store implementation
 remains owned by task06.
 
 The original oath JSON format/user keys remain readable. Legacy entries without
-`group_id` remain personal history visible to their owner; new entries add a
-group ID and are visible only in that group. No records are migrated, truncated
-or silently discarded. Creation requires enabled oaths/power and rejects new
+`group_id` remain private-chat history visible to their owner. Group commands
+only access that caller's records carrying the current group ID. Creation
+requires enabled oaths/power and rejects new
 entries once the current-group-visible count is 100; an already larger archive
 is retained. `/我的誓言`, `/导出誓言` (`/誓言导出`) and `/发誓 /CLEAR` remain
-available while disabled. Clear affects only that person's current-group and
-legacy entries, preserving other users and other groups' new entries. Private
-reads/export can recover legacy history; private creation is disabled.
+available while disabled. In a group, clear affects only the caller's current
+group entries. In private chat, read, export, and clear access the caller's
+legacy entries. Private creation is disabled.
 
 Archive operations use a process-local RLock and atomic adjacent temp-file
 replacement with flush/fsync; malformed JSON is preserved and reported, never
@@ -106,7 +110,11 @@ that would itself create unsolicited traffic; explicit disabled commands/tools
 return an enablement explanation. A partial text-then-failed-poke can occur and
 is not replayed. Existing task09 broader guards must be retained on integration.
 An explicit false/failed response from the preceding text message stops the
-chain before calling `group_poke`.
+chain before calling `group_poke`. A bounded per-process cache claims a notice
+before starting delivery, using the adapter's identifier or the OneBot event
+timestamp and participants. Duplicate fallback identities in the same second
+coalesce. The cache covers two minutes and is cleared on restart. An accepted
+poke remains claimed even if recording its usage fails.
 
 ## Bounded usage
 
@@ -136,12 +144,13 @@ results are recorded in the PR and primary `result-12.json`; no deployment or
 user runtime-data changes are performed. Unrelated baseline failures are outside
 scope.
 
-Final validation: `python -m pytest tests/test_entertainment_pack.py
+Review follow-up validation: `python -m pytest tests/test_entertainment_pack.py
 tests/test_arteta_agent_registry.py tests/test_arteta_help.py
-tests/test_arteta_chat_commands.py -q` passed **264 tests in 12.66s**.
+tests/test_arteta_chat_commands.py tests/test_arteta_agent_behavior_policy_store.py -q`
+passed **285 tests**.
 `python tools/verify_features.py --suite agent_registry --case
 phase4_confirm_write_tools` passed its selected case. Python 3.8 AST/annotation
-checks passed all **12 changed Python files**, and CRLF-aware diff whitespace
+checks passed all **13 changed Python files**, and CRLF-aware diff whitespace
 checks passed. These are local syntax checks on the available interpreter,
 not execution under a Python 3.8 binary. Lock-contention and settlement/release
 failure tests verify short fail-closed waits and preservation of known remote

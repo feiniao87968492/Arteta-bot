@@ -252,7 +252,7 @@ def validate_policy_key(key: str) -> str:
 
 
 def policy_requires_admin(key: str, mode: str = "soft") -> bool:
-    return str(key or "").strip().lower().startswith("entertainment.") or str(mode or "soft").lower() == "hard"
+    return str(key or "").strip().lower().startswith("entertainment.") or str(mode or "soft").strip().lower() == "hard"
 
 
 def _normalize_mode(mode: str) -> str:
