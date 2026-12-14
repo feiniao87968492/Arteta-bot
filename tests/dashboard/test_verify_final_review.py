@@ -137,10 +137,43 @@ def test_revoked_request_keeps_expired_owned_evidence(tmp_path, monkeypatch, rev
 
         monkeypatch.setattr(verify_service, "read_metadata_at", revoke)
     monkeypatch.setattr(verify_service.subprocess, "Popen", lambda *args, **kwargs: pytest.fail("revoked request spawned"))
-    with pytest.raises(VerificationCancelled if revocation == "cancelled" else PermissionError):
+    expected = VerificationCancelled if revocation == "cancelled" else verify_service.VerificationAccessDenied
+    with pytest.raises(expected):
         service.start_run(["core"], [], False, False)
     assert {path.name: path.read_bytes() for path in run.iterdir()} == before
     assert list(Path(service.runs_root).iterdir()) == [run]
+
+
+@pytest.mark.parametrize("revocation", ["cancelled", "denied"])
+def test_revocation_after_claim_records_denial_without_spawning(tmp_path, monkeypatch, revocation):
+    service = VerifyService(str(tmp_path))
+    gate = VerificationLaunchGate()
+    service.launch_gate = gate
+    allowed = [True]
+
+    def authorize():
+        if revocation == "denied" and not allowed[0]:
+            raise PermissionError("revoked")
+
+    service.before_start = authorize
+    original_create = verify_service.create_artifact_file
+
+    @contextmanager
+    def revoke_before_spawn(root, descriptor, name, **kwargs):
+        with original_create(root, descriptor, name, **kwargs) as opened:
+            if name == "output.log":
+                if revocation == "cancelled":
+                    gate.cancel()
+                else:
+                    allowed[0] = False
+            yield opened
+
+    monkeypatch.setattr(verify_service, "create_artifact_file", revoke_before_spawn)
+    monkeypatch.setattr(verify_service.subprocess, "Popen", lambda *args, **kwargs: pytest.fail("revoked child spawned"))
+    run_id = service.start_run(["core"], [], False, False)
+    status = service.get_run(run_id)["status"]
+    assert status == ("cancelled" if revocation == "cancelled" else "access_denied")
+    assert list((Path(service.runs_root) / run_id).iterdir())
 
 
 @pytest.mark.parametrize("failure", ["file", "directory"])

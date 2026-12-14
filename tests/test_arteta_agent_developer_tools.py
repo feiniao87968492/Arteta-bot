@@ -1112,6 +1112,15 @@ def test_missing_allowlisted_agent_log_returns_missing_response(ctx, tmp_path, m
     assert admin._read_logs(ctx, "arteta_bot.log", 10) == "日志为空或不存在。"
 
 
+def test_missing_agent_log_root_is_reported_unavailable(ctx, tmp_path, monkeypatch):
+    monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
+    monkeypatch.setattr(admin, "_settings", lambda: SimpleNamespace(logs_dir=str(tmp_path / "missing")))
+    monkeypatch.setattr(admin, "record_tool_audit", lambda *args, **kwargs: None)
+    ctx.extra["developer_tools_enabled"] = True
+    ctx.extra["is_admin"] = True
+    assert admin._read_logs(ctx, "arteta_bot.log", 10) == "Log storage unavailable."
+
+
 def test_known_failed_spawn_handler_preserves_id_without_claiming_started(ctx, tmp_path, monkeypatch):
     from dashboard.api.services import verify_service
 

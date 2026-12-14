@@ -1086,6 +1086,7 @@ def agent_registry_phase5_admin_tools(ctx: RunContext) -> CaseResult:
         "ARTETA_AGENT_TOOL_POLICY_PATH": ctx.run_path("agent_registry", "tools_%s.json" % unique),
     }
     denied = []
+    verify_calls = []
     with patch.dict(os.environ, isolated_environment):
         hidden = {item["function"]["name"] for item in registry.build_openai_tools(tool_context=tool_ctx)}
         for name in sorted(developer.DEVELOPER_TOOLS):
@@ -1104,10 +1105,39 @@ def agent_registry_phase5_admin_tools(ctx: RunContext) -> CaseResult:
         visible = {item["function"]["name"] for item in registry.build_openai_tools(tool_context=tool_ctx)}
         config_result = admin_tools.check_config(tool_ctx)
         log_result = asyncio.run(admin_tools.read_logs(tool_ctx))
+
+        def safe_verify_stub(*args, **kwargs):
+            verify_calls.append((args, kwargs))
+            class StubVerifyService:
+                before_start = None
+                launch_gate = None
+
+                def start_run(self, suites, cases, online, allow_side_effects):
+                    self.before_start()
+                    verify_calls.append((suites, cases, online, allow_side_effects))
+                    return "isolated-verifier-stub"
+
+                def get_run(self, run_id):
+                    return {"run_id": run_id, "status": "uncompleted"}
+
+            return StubVerifyService()
+
+        with patch.object(admin_tools, "_get_verify_service", safe_verify_stub):
+            verify_result = admin_tools.run_verify_suite(tool_ctx)
     records = audit.AuditStore(audit_db).list_records()
-    gate_ok = all(denied) and not developer.DEVELOPER_TOOLS.intersection(hidden) and developer.DEVELOPER_TOOLS.issubset(visible)
+    gate_ok = (
+        all(denied)
+        and not developer.DEVELOPER_TOOLS.intersection(hidden)
+        and developer.DEVELOPER_TOOLS.issubset(visible)
+        and "isolated-verifier-stub" in verify_result
+        and len(verify_calls) == 2
+    )
     config_audited = any(record["tool_name"] == "check_config" and record["status"] == "ok" for record in records)
     log_audited = any(record["tool_name"] == "read_logs" and record["status"] == "ok" for record in records)
+    verify_audited = any(
+        record["tool_name"] == "run_verify_suite" and record["status"] == "uncompleted"
+        for record in records
+    )
     try:
         config_values = {item["name"]: item for item in json.loads(config_result)}
         configured_entry = config_values.get("ARTETA_MAGPIE_URL", {})
@@ -1115,7 +1145,8 @@ def agent_registry_phase5_admin_tools(ctx: RunContext) -> CaseResult:
     except (TypeError, ValueError, KeyError):
         config_read_ok = False
     handlers_ok = config_read_ok and "isolated developer log" in log_result
-    if missing or wrong_permission or not handlers_ok or "update_config" in specs or not config_audited or not log_audited or not gate_ok:
+    if (missing or wrong_permission or not handlers_ok or "update_config" in specs
+            or not config_audited or not log_audited or not verify_audited or not gate_ok):
         return fail_result(
             "agent_registry",
             "phase5_admin_tools",
@@ -1130,6 +1161,7 @@ def agent_registry_phase5_admin_tools(ctx: RunContext) -> CaseResult:
                 "records": records,
                 "registered": sorted(specs.keys()),
                 "gate_ok": gate_ok,
+                "verify_calls": len(verify_calls),
             },
         )
     return pass_result(
@@ -1138,7 +1170,7 @@ def agent_registry_phase5_admin_tools(ctx: RunContext) -> CaseResult:
         "Operational tools default off; live dev admin can read isolated logs and masked config with audit",
         start,
         artifacts=[relative(env_file), relative(audit_db)],
-        details={"names": expected, "gate_ok": gate_ok, "audit_tools": ["check_config", "read_logs"]},
+        details={"names": expected, "gate_ok": gate_ok, "audit_tools": ["check_config", "read_logs", "run_verify_suite"]},
     )
 
 

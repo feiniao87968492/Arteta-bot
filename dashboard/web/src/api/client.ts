@@ -56,6 +56,13 @@ export async function apiGet<T>(path: string, headers: Record<string, string> = 
   return readApiResponse<T>(response);
 }
 
+export async function apiGetWithHeaders<T>(path: string, headers: Record<string, string> = {}): Promise<{ data: T; headers: Headers }> {
+  const response = await fetch(path, {
+    headers: { Authorization: `Bearer ${getToken()}`, ...headers }
+  });
+  return { data: await readApiResponse<T>(response), headers: response.headers };
+}
+
 export async function apiPost<T>(path: string, payload: unknown, headers: Record<string, string> = {}): Promise<T> {
   const response = await fetch(path, {
     method: 'POST',

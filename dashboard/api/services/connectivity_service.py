@@ -61,20 +61,40 @@ class ConnectivityService:
             if not _ENV_READ_SLOTS.acquire(blocking=False):
                 raise ConnectivityError("配置读取繁忙，请稍后重试")
 
+            reservation = {"started": False, "released": False}
+            reservation_lock = threading.Lock()
+
+            def release_slot():
+                if not reservation["released"]:
+                    reservation["released"] = True
+                    _ENV_READ_SLOTS.release()
+
             def parse_environment():
+                with reservation_lock:
+                    reservation["started"] = True
                 try:
                     return self.env_service._parse()
                 finally:
-                    _ENV_READ_SLOTS.release()
+                    with reservation_lock:
+                        release_slot()
 
             submitted = False
             try:
-                future = loop.run_in_executor(_ENV_READ_EXECUTOR, parse_environment)
+                worker_future = _ENV_READ_EXECUTOR.submit(parse_environment)
                 submitted = True
+                def release_if_cancelled_before_start(completed):
+                    if completed.cancelled():
+                        with reservation_lock:
+                            if not reservation["started"]:
+                                release_slot()
+
+                worker_future.add_done_callback(release_if_cancelled_before_start)
+                future = asyncio.wrap_future(worker_future, loop=loop)
                 values = await future
             except BaseException:
                 if not submitted:
-                    _ENV_READ_SLOTS.release()
+                    with reservation_lock:
+                        release_slot()
                 raise
             await self._probe(provider_id, values)
         except ConnectivityError:

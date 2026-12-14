@@ -5,7 +5,7 @@ const vm = require('node:vm');
 const test = require('node:test');
 const ts = require('typescript');
 
-function harness(streamFailure = false, postFailure = false, listFailure = false, reconnectFailure = false) {
+function harness(streamFailure = false, postFailure = false, listFailure = false, reconnectFailure = false, reportFailure = false) {
   const slots = [];
   let index = 0;
   let starts = 0;
@@ -27,7 +27,8 @@ function harness(streamFailure = false, postFailure = false, listFailure = false
     },
     'react/jsx-runtime': { jsx, jsxs: jsx },
     '../api/client': {
-      apiGet: async () => {
+      apiGet: async url => {
+        if (url === '/api/verify/latest-report' && reportFailure) throw new Error('report unavailable');
         listCalls++;
         if (listFailure) throw new Error('list unavailable');
         if (postFailure) return [{ run_id: 'unrelated-run', status: 'uncompleted' }];
@@ -145,4 +146,13 @@ test('reconnect failure keeps the selected run and reports a retryable message',
   assert.match(page.output(), /Reconnect failed; the run is still selected/);
   assert.equal(page.starts(), 1);
   assert.deepEqual(page.streams, ['/api/verify/runs/retained-run/events', '/api/verify/runs/retained-run/events']);
+});
+
+test('report loading failure does not claim that a completed output stream was interrupted', async () => {
+  const page = harness(false, false, false, false, true);
+  await page.buttonAt(0).onClick();
+  assert.match(page.output(), /accepted output/);
+  assert.match(page.output(), /latest report could not be loaded/);
+  assert.doesNotMatch(page.output(), /output connection interrupted/);
+  assert.equal(page.starts(), 1);
 });

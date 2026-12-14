@@ -201,9 +201,7 @@ def test_capacity_admission_is_serialized_across_processes(tmp_path):
 
     service = VerifyService(str(tmp_path))
     runs = Path(service.runs_root)
-    placeholder = runs / ("20260101-000000-" + "a" * 32)
-    placeholder.mkdir(parents=True)
-    (placeholder / "operator-evidence.txt").write_text("preserve", encoding="utf-8")
+    assert not runs.exists()
     gate = tmp_path / "start"
     ready_paths = [tmp_path / "ready-1", tmp_path / "ready-2"]
     code = """
@@ -211,7 +209,7 @@ import sys, time
 from pathlib import Path
 import dashboard.api.services.verify_service as module
 from dashboard.api.services.verify_service import VerifyService
-module.MAX_STORED_RUNS = 2
+module.MAX_STORED_RUNS = 1
 original_capacity = VerifyService._check_capacity
 def slow_capacity(self):
     original_capacity(self)
@@ -247,7 +245,7 @@ except ValueError:
         assert process.returncode == 0, stderr
         outcomes.append(stdout.strip())
     assert sorted(outcomes) == ["denied", "started"]
-    assert (placeholder / "operator-evidence.txt").read_text(encoding="utf-8") == "preserve"
+    assert len(list(runs.iterdir())) == 1
 
 
 @pytest.mark.parametrize("failure", ["output", "spawn"])
@@ -554,6 +552,38 @@ def test_latest_report_uses_creation_order_and_skips_incomplete_reports(tmp_path
         report.write_text(json.dumps({"number": number}) if number < 3 else '{"partial":', encoding="utf-8")
         os.utime(report, (400 - created_at, 400 - created_at))
     assert service.latest_report() == {"number": 2}
+
+
+def test_latest_report_caches_metadata_and_enforces_aggregate_metadata_budget(tmp_path, monkeypatch):
+    from dashboard.api.services import verify_service
+
+    service = VerifyService(str(tmp_path))
+    reads = []
+    original = service._read_metadata_with_size
+    for number in range(3):
+        run_id = "20261213-000000-" + str(number + 1) * 32
+        run = Path(service.runs_root) / run_id
+        run.mkdir(parents=True)
+        (run / "run.json").write_text(json.dumps({
+            "owner": verify_service.RUN_OWNER,
+            "run_id": run_id,
+            "created_at": number + 1,
+        }), encoding="utf-8")
+        (run / "report.json").write_text(json.dumps({"number": number}), encoding="utf-8")
+
+    def tracked(path):
+        if str(path).endswith("run.json"):
+            reads.append(str(path))
+        return original(path)
+
+    monkeypatch.setattr(service, "_read_metadata_with_size", tracked)
+    assert service.latest_report() == {"number": 2}
+    assert len(reads) == 3
+    assert len(set(reads)) == 3
+
+    monkeypatch.setattr(verify_service, "MAX_REPORT_METADATA_SCAN_BYTES", 1)
+    with pytest.raises(verify_service.ArtifactStorageUnavailable, match="metadata scan budget"):
+        service.latest_report()
 
 
 def test_latest_report_skips_candidate_removed_by_concurrent_pruner(tmp_path, monkeypatch):

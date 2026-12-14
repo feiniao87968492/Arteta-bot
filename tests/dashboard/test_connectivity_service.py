@@ -138,6 +138,45 @@ def test_cancelled_configuration_waiter_keeps_slot_until_blocking_read_finishes(
     assert len(calls) == 2
 
 
+def test_cancelled_queued_configuration_read_releases_its_slot(tmp_path, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from dashboard.api.services import connectivity_service
+
+    entered = threading.Event()
+    release = threading.Event()
+    worker = ThreadPoolExecutor(max_workers=1)
+    monkeypatch.setattr(connectivity_service, "_ENV_READ_EXECUTOR", worker)
+    monkeypatch.setattr(connectivity_service, "_ENV_READ_SLOTS", threading.BoundedSemaphore(1))
+    blocker = worker.submit(lambda: (entered.set(), release.wait(timeout=3)))
+    assert entered.wait(timeout=3)
+    env_file = tmp_path / ".env"
+    env_file.write_text("", encoding="utf-8")
+    service = EnvService(str(env_file), [])
+    calls = []
+
+    def parse():
+        calls.append(True)
+        return {}
+
+    monkeypatch.setattr(service, "_parse", parse)
+    connectivity = ConnectivityService(service)
+    monkeypatch.setattr(connectivity, "_probe", lambda *_args: asyncio.sleep(0))
+
+    async def exercise():
+        pending = asyncio.create_task(connectivity.test("magpie"))
+        await asyncio.sleep(0.02)
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        release.set()
+        blocker.result(timeout=3)
+        await connectivity.test("magpie")
+
+    asyncio.run(exercise())
+    worker.shutdown(wait=True)
+
+
 @pytest.mark.parametrize("provider", [
     "magpie", "vision", "image_generation", "football_data", "grok_search", "x_fetch",
 ])

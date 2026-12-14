@@ -75,9 +75,13 @@ test('shows when the bounded log listing omits files', async () => {
         return [slots[slot], value => { slots[slot] = typeof value === 'function' ? value(slots[slot]) : value; }];
       }
     },
-    '../api/client': { apiGet: async url => url === '/api/logs'
-      ? { items: [{ name: 'arteta_bot.log', size: 1, mtime: 1 }], truncated: true }
-      : { name: 'arteta_bot.log', lines: ['line'] } }
+    '../api/client': {
+      apiGet: async () => ({ name: 'arteta_bot.log', lines: ['line'] }),
+      apiGetWithHeaders: async () => ({
+        data: [{ name: 'arteta_bot.log', size: 1, mtime: 1 }],
+        headers: new Headers({ 'X-Logs-Truncated': 'true' })
+      })
+    }
   };
   vm.runInNewContext(code, { exports, require: name => modules[name] });
   function render() {
@@ -93,5 +97,5 @@ test('shows when the bounded log listing omits files', async () => {
   await effect();
   await new Promise(resolve => setImmediate(resolve));
   const notice = nodes(render()).find(node => node.props?.role === 'status');
-  assert.match(notice.props.children, /Log listing is capped/);
+  assert.match(notice.props.children, /bounded directory scan/);
 });

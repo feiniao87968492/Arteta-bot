@@ -22,6 +22,7 @@ MAX_STORED_BYTES = 256 * 1024 * 1024
 MAX_REPORT_BYTES = 16 * 1024 * 1024
 MAX_REPORT_CANDIDATES = 200
 MAX_REPORT_SCAN_BYTES = 32 * 1024 * 1024
+MAX_REPORT_METADATA_SCAN_BYTES = 8 * 1024 * 1024
 MAX_ARTIFACT_ENTRIES = 10000
 MAX_ARTIFACT_DEPTH = 64
 FINISHED_RUNS_TO_KEEP = 20
@@ -49,7 +50,7 @@ class VerificationCancelled(Exception):
     pass
 
 
-class VerificationAccessDenied(Exception):
+class VerificationAccessDenied(PermissionError):
     pass
 
 
@@ -70,10 +71,13 @@ class VerificationLaunchGate:
                 raise VerificationCancelled("Verification cancelled before launch")
 
     def cancel(self):
-        with self.lock:
-            self.cancelled = True
-            if self.phase == "preparing":
-                self.phase = "cancelled"
+        self.cancelled = True
+        if self.lock.acquire(False):
+            try:
+                if self.phase == "preparing":
+                    self.phase = "cancelled"
+            finally:
+                self.lock.release()
 
     def claim_prune(self, authorize=None):
         with self.lock:
@@ -108,8 +112,24 @@ class VerificationLaunchGate:
 
     def started(self):
         with self.lock:
-            if self.phase == "launching":
+            if self.phase == "spawning":
                 self.phase = "started"
+
+    def authorize_spawn(self, authorize=None):
+        with self.lock:
+            if self.cancelled:
+                self.phase = "cancelled"
+                raise VerificationCancelled("Verification cancelled before child launch")
+            try:
+                if authorize is not None:
+                    authorize()
+            except PermissionError as error:
+                self.phase = "access_denied"
+                raise VerificationAccessDenied("Verification access revoked before child launch") from error
+            if self.cancelled:
+                self.phase = "cancelled"
+                raise VerificationCancelled("Verification cancelled before child launch")
+            self.phase = "spawning"
 
     def snapshot(self):
         with self.lock:
@@ -175,7 +195,10 @@ class VerifyService:
         if self.launch_gate is not None:
             self.launch_gate.check_cancelled()
         if self.before_start is not None:
-            self.before_start()
+            try:
+                self.before_start()
+            except PermissionError as error:
+                raise VerificationAccessDenied("Verification access revoked before launch") from error
 
     def _start_in_root(self, options, root_descriptor):
         if os.name != "nt":
@@ -232,8 +255,18 @@ class VerifyService:
                     }
                     if os.name != "nt":
                         popen_options["pass_fds"] = (run_descriptor,)
-                    subprocess.Popen(command, **popen_options)
+                    if self.launch_gate is not None:
+                        self.launch_gate.authorize_spawn(self.before_start)
+                        subprocess.Popen(command, **popen_options)
+                    else:
+                        if self.before_start is not None:
+                            self.before_start()
+                        subprocess.Popen(command, **popen_options)
                     started = True
+                    if self.launch_gate is not None:
+                        self.launch_gate.started()
+                except (VerificationCancelled, VerificationAccessDenied):
+                    raise
                 except (OSError, ValueError) as exc:
                     self._write_terminal_receipt(run_dir, run_id, {"status": "failed_to_start", "returncode": None, "error": type(exc).__name__})
                     return run_id
@@ -241,8 +274,6 @@ class VerifyService:
                     self._write_terminal_receipt(run_dir, run_id, {"status": "unknown", "returncode": None, "error": type(exc).__name__})
                     logging.getLogger(__name__).warning("Verification launch outcome unknown for %s (%s)", run_id, type(exc).__name__)
                     return run_id
-                if self.launch_gate is not None:
-                    self.launch_gate.started()
         except VerificationCancelled:
             self._write_terminal_receipt(run_dir, run_id, {"status": "cancelled", "returncode": None})
             return run_id
@@ -444,14 +475,20 @@ class VerifyService:
         return run_dir
 
     def _read_metadata(self, path: str) -> Dict[str, object]:
+        return self._read_metadata_with_size(path)[0]
+
+    def _read_metadata_with_size(self, path: str):
         with open_artifact(self.runs_root, path) as source:
+            size = os.fstat(source.fileno()).st_size
+            if size > 65536:
+                raise ValueError("verification metadata exceeds limits")
             data = source.read(65537)
         if len(data) > 65536:
             raise ValueError("verification metadata exceeds limits")
         result = json.loads(data.decode("utf-8"))
         if not isinstance(result, dict):
             raise ValueError("invalid verification metadata")
-        return result
+        return result, len(data)
 
     def get_run(self, run_id: str) -> Dict[str, object]:
         self._require_local_artifacts()
@@ -617,6 +654,8 @@ class VerifyService:
             return None
         reports = []
         visited = [0]
+        run_metadata = {}
+        metadata_bytes = [0]
 
         def visit_entry():
             visited[0] += 1
@@ -634,14 +673,20 @@ class VerifyService:
                         run_path = os.path.join(verify_root, run_entry.name)
                         if RUN_ID_RE.fullmatch(run_entry.name):
                             try:
-                                run_metadata = self._read_metadata(os.path.join(run_path, "run.json"))
+                                metadata, metadata_size = self._read_metadata_with_size(os.path.join(run_path, "run.json"))
+                                metadata_bytes[0] += metadata_size
+                                if metadata_bytes[0] > MAX_REPORT_METADATA_SCAN_BYTES:
+                                    raise ArtifactStorageUnavailable("verification metadata scan budget reached")
+                                run_metadata[run_entry.name] = metadata
                             except FileNotFoundError:
                                 continue
+                            except ArtifactStorageUnavailable:
+                                raise
                             except (OSError, ValueError) as exc:
                                 raise ArtifactStorageUnavailable("verification run metadata unavailable") from exc
-                            if (not isinstance(run_metadata, dict)
-                                    or run_metadata.get("owner") != RUN_OWNER
-                                    or run_metadata.get("run_id") != run_entry.name):
+                            if (not isinstance(metadata, dict)
+                                    or metadata.get("owner") != RUN_OWNER
+                                    or metadata.get("run_id") != run_entry.name):
                                 continue
                         try:
                             with _child_directory(verify_root, root_descriptor, run_entry.name) as run_descriptor:
@@ -689,35 +734,36 @@ class VerifyService:
         candidates = []
         for path in reports:
             relative = os.path.relpath(path, verify_root).split(os.sep)
+            parent_name = relative[0]
             try:
-                if len(relative) > 2:
-                    created_at = self._creation_timestamp(
-                        self._read_metadata(os.path.join(verify_root, relative[0], "run.json")).get("created_at")
+                metadata = run_metadata.get(parent_name)
+                if metadata is None and os.path.lexists(os.path.join(verify_root, parent_name, "run.json")):
+                    metadata, metadata_size = self._read_metadata_with_size(
+                        os.path.join(verify_root, parent_name, "run.json")
                     )
+                    metadata_bytes[0] += metadata_size
+                    if metadata_bytes[0] > MAX_REPORT_METADATA_SCAN_BYTES:
+                        raise ArtifactStorageUnavailable("verification metadata scan budget reached")
+                    run_metadata[parent_name] = metadata
+                if metadata is not None:
+                    created_at = self._creation_timestamp(metadata.get("created_at"))
                     if created_at is None:
                         continue
                 else:
-                    try:
-                        created_at = self._creation_timestamp(
-                            self._read_metadata(os.path.join(verify_root, relative[0], "run.json")).get("created_at")
-                        )
-                        if created_at is None:
-                            continue
-                    except FileNotFoundError:
-                        name = relative[0]
-                        if re.fullmatch(r"[0-9]{13}", name):
-                            created_at = int(name) / 1000.0
-                        else:
-                            created_at = time.mktime(time.strptime(name, "%Y%m%d-%H%M%S"))
-            except FileNotFoundError:
-                if RUN_ID_RE.fullmatch(relative[0]):
-                    continue
-                name = relative[0]
-                try:
-                    if re.fullmatch(r"[0-9]{13}", name):
-                        created_at = int(name) / 1000.0
+                    if RUN_ID_RE.fullmatch(parent_name):
+                        continue
+                    if re.fullmatch(r"[0-9]{13}", parent_name):
+                        created_at = int(parent_name) / 1000.0
                     else:
-                        created_at = time.mktime(time.strptime(name, "%Y%m%d-%H%M%S"))
+                        created_at = time.mktime(time.strptime(parent_name, "%Y%m%d-%H%M%S"))
+            except FileNotFoundError:
+                if RUN_ID_RE.fullmatch(parent_name):
+                    continue
+                try:
+                    if re.fullmatch(r"[0-9]{13}", parent_name):
+                        created_at = int(parent_name) / 1000.0
+                    else:
+                        created_at = time.mktime(time.strptime(parent_name, "%Y%m%d-%H%M%S"))
                 except (ValueError, OverflowError):
                     continue
             except OSError as exc:

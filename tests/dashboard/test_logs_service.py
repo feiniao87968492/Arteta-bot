@@ -216,10 +216,26 @@ def test_per_file_io_failure_is_unavailable_not_incomplete_success(tmp_path, mon
         service.tail("arteta_bot.log")
 
 
+def test_missing_safe_read_support_is_storage_unavailable_not_bad_filename(tmp_path, monkeypatch):
+    from dashboard.api.services import logs_service
+
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    service = LogsService(str(logs))
+
+    def unsupported(*_args, **_kwargs):
+        raise ValueError("safe log reads unsupported")
+
+    monkeypatch.setattr(logs_service, "read_log_tail", unsupported)
+    with pytest.raises(LogsUnavailable, match="safe log reads unavailable"):
+        service.tail("arteta_bot.log")
+
+
 def test_logs_routes_map_storage_faults_to_service_unavailable(monkeypatch):
     from fastapi import HTTPException
     from dashboard.api.routers import logs as logs_router
     from dashboard.api.services.logs_service import LogsUnavailable
+    from starlette.responses import Response
 
     class FailingService:
         def list_logs(self):
@@ -230,7 +246,7 @@ def test_logs_routes_map_storage_faults_to_service_unavailable(monkeypatch):
 
     monkeypatch.setattr(logs_router, "_service", lambda: FailingService())
     with pytest.raises(HTTPException) as list_error:
-        logs_router.list_logs()
+        logs_router.list_logs(Response())
     with pytest.raises(HTTPException) as tail_error:
         logs_router.tail()
     assert list_error.value.status_code == 503
@@ -241,6 +257,7 @@ def test_logs_routes_map_storage_faults_to_service_unavailable(monkeypatch):
 
 def test_logs_route_exposes_truncation_without_leaking_paths(monkeypatch):
     from dashboard.api.routers import logs as logs_router
+    from starlette.responses import Response
 
     class Service:
         last_list_truncated = True
@@ -249,6 +266,7 @@ def test_logs_route_exposes_truncation_without_leaking_paths(monkeypatch):
             return [{"name": "arteta_bot.log", "size": 1, "mtime": 1}]
 
     monkeypatch.setattr(logs_router, "_service", lambda: Service())
-    response = logs_router.list_logs()
-    assert response["data"]["truncated"] is True
-    assert response["data"]["items"][0]["name"] == "arteta_bot.log"
+    headers = Response()
+    response = logs_router.list_logs(headers)
+    assert response["data"][0]["name"] == "arteta_bot.log"
+    assert headers.headers["X-Logs-Truncated"] == "true"

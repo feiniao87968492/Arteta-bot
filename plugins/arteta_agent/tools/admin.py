@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -106,6 +107,9 @@ def _read_logs(ctx: ToolContext, name: str, limit: int) -> str:
     require_developer_tools(ctx)
     logs_dir = _settings().logs_dir
     require_local_controlled_path(logs_dir)
+    if not os.path.isdir(logs_dir):
+        record_tool_audit(ctx, "read_logs", "error", "log storage unavailable")
+        return "Log storage unavailable."
     try:
         lines = read_log_tail(logs_dir, name, limit)
     except FileNotFoundError:

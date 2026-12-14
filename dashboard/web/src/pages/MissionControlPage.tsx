@@ -14,7 +14,7 @@ type Overview = {
   paths: Record<string, { path: string; exists: boolean }>;
   groups: { count: number };
   chroma: { available: boolean; count: number; collection?: string };
-  logs: { count: number };
+  logs: { count: number; truncated?: boolean; error?: string | null };
   readonly: boolean;
   bot_power: PowerState;
   sync: {
@@ -117,6 +117,13 @@ export function MissionControlPage() {
           破坏性操作均需要二次确认
         </StatusCard>
       </div>
+      {(overview.logs.error || overview.logs.truncated) && (
+        <section className="panel page-panel" role="status">
+          {overview.logs.error
+            ? 'Log storage unavailable'
+            : 'Log count is a bounded subset; newer files outside the scan may be omitted'}
+        </section>
+      )}
       {pendingToggle && (
         <ConfirmDialog
           title={powerOn ? '确认停止机器人响应？' : '确认恢复机器人响应？'}

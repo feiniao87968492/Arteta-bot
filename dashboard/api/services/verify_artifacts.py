@@ -60,12 +60,9 @@ def admission_lock(root):
     import fcntl
 
     root = os.path.abspath(root)
-    parent = os.path.dirname(root)
-    while not os.path.lexists(parent):
-        next_parent = os.path.dirname(parent)
-        if next_parent == parent:
-            raise OSError("verification admission parent is unavailable")
-        parent = next_parent
+    parent = os.path.dirname(os.path.dirname(root))
+    if not os.path.isdir(parent):
+        raise OSError("verification admission parent is unavailable")
     name = ".arteta-verify-admission-" + hashlib.sha256(root.encode("utf-8")).hexdigest() + ".lock"
     with _directory_fd(parent) as descriptor:
         lock_fd = os.open(

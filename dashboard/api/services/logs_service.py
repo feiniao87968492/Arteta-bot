@@ -1,4 +1,5 @@
 import os
+import heapq
 from typing import Dict, List
 
 from plugins.arteta_agent.developer_logs import _directory_fd, controlled_file_stat, read_log_tail, require_local_controlled_path
@@ -58,11 +59,18 @@ class LogsService:
                 continue
             except OSError as exc:
                 raise LogsUnavailable("log storage unavailable") from exc
-            candidates.append({"name": name, "size": info.st_size, "mtime": info.st_mtime})
-        candidates.sort(key=lambda item: (item["mtime"], item["name"]), reverse=True)
-        if len(candidates) > MAX_LOG_ENTRIES:
-            self.last_list_truncated = True
-        logs.extend(sorted(candidates[:MAX_LOG_ENTRIES], key=lambda item: item["name"]))
+            candidate = (info.st_mtime, name, info.st_size)
+            if len(candidates) < MAX_LOG_ENTRIES:
+                heapq.heappush(candidates, candidate)
+            elif candidate > candidates[0]:
+                heapq.heapreplace(candidates, candidate)
+                self.last_list_truncated = True
+            else:
+                self.last_list_truncated = True
+        logs.extend(
+            {"name": name, "size": size, "mtime": mtime}
+            for mtime, name, size in sorted(candidates, key=lambda item: item[1])
+        )
         return logs
 
     def tail(self, name: str, limit: int = 200) -> List[str]:
@@ -80,7 +88,9 @@ class LogsService:
             if not os.path.isdir(self.logs_dir):
                 raise LogsUnavailable("log storage unavailable")
             return []
-        except ValueError:
+        except ValueError as exc:
+            if str(exc) == "safe log reads unsupported":
+                raise LogsUnavailable("safe log reads unavailable") from exc
             raise
         except OSError as exc:
             raise LogsUnavailable("log storage unavailable") from exc

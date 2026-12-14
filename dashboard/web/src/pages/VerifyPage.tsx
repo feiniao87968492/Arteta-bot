@@ -59,7 +59,11 @@ export function VerifyPage() {
       setRunId(data.run_id);
       if (data.warning) setLines([data.warning]);
       await streamRun(data.run_id);
-      await loadReport();
+      try {
+        await loadReport();
+      } catch {
+        setLines(current => [...current, '[dashboard] Run output was received, but the latest report could not be loaded.']);
+      }
     } catch (error) {
       if (acceptedRunId) {
         setLines(current => [...current, '输出连接中断；任务 ID 已保留，可重新连接。不要重放。']);

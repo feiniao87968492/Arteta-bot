@@ -1,8 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
-import { apiGet } from '../api/client';
+import { apiGet, apiGetWithHeaders } from '../api/client';
 
 type LogFile = { name: string; size: number; mtime: number };
-type LogListResponse = { items: LogFile[]; truncated: boolean };
 type TailResponse = { name: string; lines: string[] };
 
 export function LogsPage() {
@@ -18,10 +17,10 @@ export function LogsPage() {
 
   async function loadLogs() {
     try {
-      const result = await apiGet<LogListResponse>('/api/logs');
-      const files = result.items;
+      const result = await apiGetWithHeaders<LogFile[]>('/api/logs');
+      const files = result.data;
       setLogs(files);
-      setTruncated(result.truncated);
+      setTruncated(result.headers.get('X-Logs-Truncated') === 'true');
       setUnavailable(false);
       if (!files.length) return;
       const nextSelected = files.find(file => file.name === selected)?.name || files[0].name;
@@ -53,7 +52,7 @@ export function LogsPage() {
   return (
     <div className="stack">
       {unavailable && <section className="panel page-panel" role="alert">Log storage is unavailable. Please retry later.</section>}
-      {truncated && <section className="panel page-panel" role="status">Log listing is capped; some older log files are omitted.</section>}
+      {truncated && <section className="panel page-panel" role="status">Log listing is incomplete. It shows the newest entries found within a bounded directory scan; newer files outside that scan may be omitted.</section>}
       <section className="panel page-panel toolbar">
         <select value={selected} onChange={event => { setSelected(event.target.value); void tail(event.target.value); }}>
           {logs.map(file => <option key={file.name} value={file.name}>{file.name}</option>)}

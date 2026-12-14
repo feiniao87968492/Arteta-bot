@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
 from dashboard.api.config import get_settings
 from dashboard.api.schemas import ok
@@ -13,11 +13,12 @@ def _service() -> LogsService:
 
 
 @router.get("")
-def list_logs():
+def list_logs(response: Response):
     try:
         service = _service()
         items = service.list_logs()
-        return ok({"items": items, "truncated": service.last_list_truncated})
+        response.headers["X-Logs-Truncated"] = "true" if service.last_list_truncated else "false"
+        return ok(items)
     except LogsUnavailable:
         raise HTTPException(status_code=503, detail="Log storage unavailable")
 
