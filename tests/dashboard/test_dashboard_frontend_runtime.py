@@ -41,6 +41,11 @@ function createHooks() {
   let firstRender = true;
   const effects = [];
   const react = {
+    useRef(initial) {
+      const index = cursor++;
+      if (!(index in values)) values[index] = { current: initial };
+      return values[index];
+    },
     useState(initial) {
       const index = cursor++;
       if (!(index in values)) values[index] = initial;
@@ -229,7 +234,7 @@ main().catch((error) => {
 '''
 
 
-def test_dashboard_frontend_runtime_auth_and_config_recovery():
+def _run_frontend_check(source):
     if shutil.which("node") is None:
         pytest.skip("Node.js is required for Dashboard frontend runtime checks")
     esbuild_probe = subprocess.run(
@@ -242,10 +247,69 @@ def test_dashboard_frontend_runtime_auth_and_config_recovery():
     if esbuild_probe.returncode != 0:
         pytest.skip("Dashboard frontend dependencies are required for runtime checks")
     result = subprocess.run(
-        ["node", "-e", RUNTIME_CHECK],
+        ["node", "-e", source],
         cwd=str(WEB_ROOT),
         text=True,
         capture_output=True,
         check=False,
     )
     assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_dashboard_frontend_runtime_auth_and_config_recovery():
+    _run_frontend_check(RUNTIME_CHECK)
+
+
+def test_pending_profile_save_cannot_replace_a_different_users_editor():
+    harness, _, _ = RUNTIME_CHECK.partition("async function main() {")
+    _run_frontend_check(harness + r'''
+async function main() {
+  const hooks = createHooks();
+  const requests = [];
+  let completeFirstSave;
+  const userDetail = (id, text) => ({
+    user_id: id, personality_profile: { personality: text }, recent_messages: [], nicknames: [],
+  });
+  const client = {
+    apiGet: async path => {
+      if (path === '/api/groups') return [{ group_id: 'g1' }];
+      if (path.endsWith('/users')) return [{ user_id: 'u1', nickname: 'First' }, { user_id: 'u2', nickname: 'Second' }];
+      return path.endsWith('/u1') ? userDetail('u1', 'first profile') : userDetail('u2', 'second profile');
+    },
+    apiPost: async (path, payload) => {
+      requests.push({ path, payload });
+      if (path.endsWith('/u1/profile')) {
+        return new Promise(resolve => { completeFirstSave = resolve; });
+      }
+      return userDetail('u2', 'second profile');
+    },
+  };
+  const { GroupsPage } = loadModule(compile('src/pages/GroupsPage.tsx', 'tsx'), {
+    react: hooks.react, 'react/jsx-runtime': jsxRuntime, '../api/client': client,
+  });
+  const render = () => hooks.render(GroupsPage);
+  const containsText = (node, label) => node === label ||
+    Boolean(node?.props && [node.props.children].flat(Infinity).some(child => containsText(child, label)));
+  const findNode = (node, match) => {
+    if (!node || typeof node !== 'object') return undefined;
+    if (match(node)) return node;
+    return [node.props?.children].flat(Infinity).map(child => findNode(child, match)).find(Boolean);
+  };
+  const clickRow = (tree, label) => findNode(tree, node => node.type === 'button' && containsText(node, label)).props.onClick();
+  render();
+  await tick();
+  await clickRow(render(), '群号 g1');
+  await clickRow(render(), 'First');
+  const staleSave = clickRow(render(), '保存档案');
+  await clickRow(render(), 'Second');
+  completeFirstSave(userDetail('u1', 'stale first profile'));
+  await staleSave;
+  const tree = render();
+  check(findNode(tree, node => node.type === 'textarea').props.value === 'second profile', 'stale response replaced the selected profile');
+  await clickRow(tree, '保存档案');
+  check(requests[1].path.endsWith('/u2/profile'), 'save did not target the selected user');
+  check(requests[1].payload.base_profile.personality === 'second profile', 'save used another user’s baseline');
+  check(requests[1].payload.profile.personality === 'second profile', 'save used another user’s profile');
+}
+main().catch(error => { console.error(error.stack); process.exit(1); });
+''')

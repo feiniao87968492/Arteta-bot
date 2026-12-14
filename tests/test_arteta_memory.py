@@ -6,6 +6,7 @@ import tempfile
 import time
 import types
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 
@@ -180,6 +181,7 @@ def install_chat_import_stubs(memory_module):
 
     render_mod = types.ModuleType("plugins.arteta_render")
     render_mod.text_to_tactical_board = lambda *args, **kwargs: None
+    render_mod.text_to_reply_bubble = lambda *args, **kwargs: None
     render_mod.html_to_image = lambda *args, **kwargs: None
     render_mod.needs_html_render = lambda *args, **kwargs: False
     render_mod.style_tags_to_html = lambda text: text
@@ -377,6 +379,22 @@ class ArtetaMemoryTests(unittest.TestCase):
                 self.assertEqual("2648955710", result[0]["user_id"])
                 self.assertEqual("飞鸟", result[0]["alias"])
                 self.assertEqual("今天我踢球了", result[0]["message"])
+
+                with closing(sqlite3.connect(db_path)) as conn, conn:
+                    conn.execute("UPDATE players SET profile_json = '{}'")
+                    conn.executemany(
+                        "INSERT INTO profile_updates (user_id, group_id, new_profile, timestamp) VALUES (?, ?, ?, ?)",
+                        [
+                            ("2648955710", "1104602373", '{"nicknames": ["飞鸟"]}', now),
+                            ("2648955710", "other-group", '{"nicknames": ["外群别名"]}', now + 1),
+                        ],
+                    )
+                find_messages = chat_module.find_recent_messages_by_alias
+                self.assertEqual(find_messages("1104602373", "飞鸟说了什么"), result)
+                self.assertEqual(find_messages("1104602373", "外群别名说了什么"), [])
+                with closing(sqlite3.connect(db_path)) as conn, conn:
+                    conn.execute("UPDATE players SET profile_json = ?", ('{"_profile_cleared": true}',))
+                self.assertEqual(find_messages("1104602373", "飞鸟说了什么"), [])
         finally:
             if old_db_path is not None:
                 chat_module.DB_PATH = old_db_path

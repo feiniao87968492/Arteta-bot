@@ -1,6 +1,7 @@
 import json
 import sqlite3
 
+import pytest
 from fastapi.testclient import TestClient
 
 from dashboard.api.main import app
@@ -21,7 +22,7 @@ def _make_db(path):
 def _client(monkeypatch, tmp_path, readonly=False):
     db_path = tmp_path / "arsenal_data.db"
     _make_db(str(db_path))
-    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "secret")
+    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
     monkeypatch.setenv("DASHBOARD_READONLY", "true" if readonly else "false")
     monkeypatch.setenv("ARTETA_DB_PATH", str(db_path))
     monkeypatch.setattr("dashboard.api.config.REPO_ROOT", str(tmp_path))
@@ -120,22 +121,37 @@ def test_history_detail_requires_verified_token_and_respects_readonly_and_passwo
     assert client.delete(route + "/profile", headers=headers).status_code == 403
 
 
-def test_nonlocal_unset_public_rejects_development_signed_profile_token(monkeypatch, tmp_path):
+@pytest.mark.parametrize("host,key,status", [
+    ("0.0.0.0", "", 500),
+    ("127.0.0.1", "", 401),
+    ("127.0.0.1", "a" * 43, 500),
+    ("0.0.0.0", "a" * 43, 500),
+])
+def test_dashboard_profiles_reject_known_or_weak_signing_keys(monkeypatch, tmp_path, host, key, status):
     from jose import jwt
     from dashboard.api.config import DEV_SECRET_KEY
 
     client, _headers, db_path = _client(monkeypatch, tmp_path)
-    monkeypatch.setenv("DASHBOARD_HOST", "0.0.0.0")
+    monkeypatch.setenv("DASHBOARD_HOST", host)
     monkeypatch.setenv("DASHBOARD_PUBLIC", "false")
-    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
-    forged = jwt.encode({"sub": "admin"}, DEV_SECRET_KEY, algorithm="HS256")
+    monkeypatch.setenv("DASHBOARD_SECRET_KEY", key)
+    forged = jwt.encode({"sub": "admin"}, key or DEV_SECRET_KEY, algorithm="HS256")
     headers = {"Authorization": "Bearer " + forged}
     route = "/api/groups/g1/users/u1"
-    assert client.get(route, headers=headers).status_code == 500
-    assert client.post(route + "/profile", headers=headers, json={"profile": {}, "base_profile": {}}).status_code == 500
-    assert client.delete(route + "/profile", headers=headers).status_code == 500
+    assert client.get(route, headers=headers).status_code == status
+    assert client.post(route + "/profile", headers=headers, json={"profile": {}, "base_profile": {}}).status_code == status
+    assert client.delete(route + "/profile", headers=headers).status_code == status
     with sqlite3.connect(str(db_path)) as connection:
         assert json.loads(connection.execute("SELECT profile_json FROM players").fetchone()[0]) == {"personality": "冷静"}
+
+
+def test_favor_and_group_password_changes_require_verified_login(monkeypatch, tmp_path):
+    client, _, db_path = _client(monkeypatch, tmp_path)
+    assert client.post("/api/groups/g1/users/u1/favor", json={"favor": 0}).status_code == 401
+    assert client.post("/api/groups/g1/settings/password", json={"password": "new"}).status_code == 401
+    assert client.request("DELETE", "/api/groups/g1/settings/password", json={"password": "existing"}).status_code == 401
+    with sqlite3.connect(str(db_path)) as connection:
+        assert connection.execute("SELECT favorability FROM players").fetchone()[0] == 230
 
 
 def test_default_loopback_dev_login_remains_usable_for_verified_profiles(monkeypatch, tmp_path):

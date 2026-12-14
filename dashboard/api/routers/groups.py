@@ -70,7 +70,7 @@ def set_group_name(group_id: str, request: GroupNameRequest):
     return ok(result)
 
 
-@router.post("/{group_id}/settings/password")
+@router.post("/{group_id}/settings/password", dependencies=[Depends(require_verified_auth)])
 def set_group_password(group_id: str, request: GroupPasswordRequest):
     settings = get_settings()
     if settings.readonly:
@@ -83,7 +83,7 @@ def set_group_password(group_id: str, request: GroupPasswordRequest):
     return ok(result)
 
 
-@router.delete("/{group_id}/settings/password")
+@router.delete("/{group_id}/settings/password", dependencies=[Depends(require_verified_auth)])
 def clear_group_password(group_id: str, request: GroupPasswordRequest):
     settings = get_settings()
     if settings.readonly:
@@ -133,7 +133,7 @@ def delete_user_profile(group_id: str, user_id: str, request: DeleteProfileReque
     return ok(result)
 
 
-@router.post("/{group_id}/users/{user_id}/favor")
+@router.post("/{group_id}/users/{user_id}/favor", dependencies=[Depends(require_verified_auth)])
 def update_user_favor(group_id: str, user_id: str, request: UpdateFavorRequest):
     settings = get_settings()
     if settings.readonly:

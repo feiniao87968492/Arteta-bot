@@ -92,3 +92,17 @@ and production-created indexes.
 - The refresh command moves to a dedicated thin profile plugin. Old binaries
   with unconditional writes must be drained before rollout; this requirement is
   documented explicitly instead of claiming new code can constrain old code.
+
+## Follow-up on head bc7adc5
+
+- Dashboard signs with a random process-local key when local development has no
+  explicit key. Configured keys must meet the same strength rules regardless
+  of the bind setting. The favor endpoint also requires a verified token
+  because it returns profile details, and the group access password can only
+  be changed after verified login.
+- A pending profile response is applied only to the selection that made the
+  request. Historical aliases use the latest profile update from the same
+  group when the stored profile is empty. Explicit clears suppress that
+  fallback.
+- A refresh deferred by a group lease waits through the group cooldown before
+  its single recheck, retaining the bounded fact sample.

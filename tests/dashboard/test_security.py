@@ -14,7 +14,7 @@ def test_verify_admin_password_rejects_when_unconfigured(monkeypatch):
 
 
 def test_token_round_trip(monkeypatch):
-    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "unit-test-secret")
+    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
     token = create_access_token({"sub": "admin"})
     payload = decode_access_token(token)
     assert payload["sub"] == "admin"

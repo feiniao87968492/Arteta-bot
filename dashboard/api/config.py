@@ -1,4 +1,7 @@
+import base64
+import binascii
 import os
+import re
 from dataclasses import dataclass
 from typing import List
 
@@ -77,7 +80,22 @@ def validate_public_settings(settings: DashboardSettings) -> None:
     exposed = settings.public or settings.host not in ("127.0.0.1", "localhost", "::1")
     if exposed and not settings.secret_key:
         raise RuntimeError("DASHBOARD_SECRET_KEY is required when DASHBOARD_PUBLIC=true")
-    if exposed and settings.secret_key == DEV_SECRET_KEY:
-        raise RuntimeError("DASHBOARD_SECRET_KEY must not use the development fallback when DASHBOARD_PUBLIC=true")
-    if exposed and len(settings.secret_key) < 32:
-        raise RuntimeError("DASHBOARD_SECRET_KEY must contain at least 32 characters for externally reachable sensitive operations")
+    if settings.secret_key and not _is_strong_signing_secret(settings.secret_key):
+        raise RuntimeError("DASHBOARD_SECRET_KEY must be generated with secrets.token_urlsafe(32)")
+
+
+def _is_strong_signing_secret(secret: str) -> bool:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", secret):
+        return False
+    try:
+        decoded = base64.b64decode(secret + "=" * (-len(secret) % 4), altchars=b"-_", validate=True)
+    except (ValueError, binascii.Error):
+        return False
+    return (
+        len(decoded) >= 32
+        and len(set(decoded)) >= 12
+        and not re.search(r"(.)\1{5,}", secret)
+        and decoded not in {bytes(range(32)), b"abcdefghijklmnopqrstuvwxyzABCDEF"}
+        and base64.urlsafe_b64encode(decoded).decode("ascii").rstrip("=") == secret
+        and not any(word in secret.lower() for word in ("changeme", "change-me", "secret", "password"))
+    )

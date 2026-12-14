@@ -1,13 +1,15 @@
+import secrets
 from datetime import datetime, timedelta
 from typing import Dict
 
 from fastapi import Header, HTTPException
 from jose import JWTError, jwt
 
-from dashboard.api.config import DEV_SECRET_KEY, get_settings, validate_public_settings
+from dashboard.api.config import get_settings, validate_public_settings
 
 ALGORITHM = "HS256"
 TOKEN_TTL_MINUTES = 480
+_LOCAL_SIGNING_SECRET = secrets.token_urlsafe(32)
 
 
 def verify_admin_password(password: str) -> bool:
@@ -21,7 +23,7 @@ def _secret_key() -> str:
         validate_public_settings(settings)
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc))
-    return settings.secret_key or DEV_SECRET_KEY
+    return settings.secret_key or _LOCAL_SIGNING_SECRET
 
 
 def create_access_token(payload: Dict[str, str]) -> str:

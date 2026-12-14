@@ -537,7 +537,7 @@ class ProfileRefreshService(object):
             )
             return False
 
-    def _schedule_recheck(self, user_id, group_id, generate, snapshot, now, lease_until):
+    def _schedule_recheck(self, user_id, group_id, generate, snapshot, now, available_at):
         key = (str(self.db_path), user_id, group_id)
         if not snapshot["facts"]:
             return
@@ -552,7 +552,7 @@ class ProfileRefreshService(object):
             return
         if len(_PENDING_RECHECKS) >= 256:
             return
-        delay = max(1, lease_until - now, self.policy.cooldown_seconds)
+        delay = max(1, available_at - now, self.policy.cooldown_seconds)
         pending = {"retained": snapshot["retained"]}
 
         async def recheck():
@@ -577,32 +577,35 @@ class ProfileRefreshService(object):
                 snapshot = await self._snapshot(
                     db, user_id, group_id, now, create_missing=explicit, nickname=nickname, retained=_retained,
                 )
+                async with db.execute(
+                    "SELECT last_attempt_at, lease_until FROM profile_refresh_group_state WHERE group_id = ?",
+                    (group_claim_key,),
+                ) as cursor:
+                    last_group_attempt, group_lease_until = await cursor.fetchone() or (0, 0)
+                group_available_at = max(
+                    group_lease_until,
+                    last_group_attempt + self.policy.group_cooldown_seconds if last_group_attempt else 0,
+                )
                 if not snapshot or not refresh_reason(snapshot, self.policy, now, explicit):
                     if snapshot and not explicit and _allow_recheck and snapshot["state"]["lease_until"] > now:
-                        self._schedule_recheck(user_id, group_id, generate, snapshot, now, snapshot["state"]["lease_until"])
+                        available_at = max(snapshot["state"]["lease_until"], group_available_at)
+                        self._schedule_recheck(user_id, group_id, generate, snapshot, now, available_at)
                     if snapshot and not snapshot["created_player"]:
                         await db.commit()
                     else:
                         await db.rollback()
                     return False
-                await db.execute(
-                    "INSERT OR IGNORE INTO profile_refresh_group_state (group_id) VALUES (?)", (group_claim_key,),
-                )
-                async with db.execute(
-                    "SELECT last_attempt_at, lease_until FROM profile_refresh_group_state WHERE group_id = ?",
-                    (group_claim_key,),
-                ) as cursor:
-                    group_state = await cursor.fetchone()
-                if group_state[1] > now or (
-                    group_state[0] and now - group_state[0] < self.policy.group_cooldown_seconds
-                ):
-                    if not explicit and _allow_recheck and group_state[1] > now:
-                        self._schedule_recheck(user_id, group_id, generate, snapshot, now, group_state[1])
+                if group_available_at > now:
+                    if not explicit and _allow_recheck and group_lease_until > now:
+                        self._schedule_recheck(user_id, group_id, generate, snapshot, now, group_available_at)
                     if snapshot["created_player"]:
                         await db.rollback()
                     else:
                         await db.commit()
                     return False
+                await db.execute(
+                    "INSERT OR IGNORE INTO profile_refresh_group_state (group_id) VALUES (?)", (group_claim_key,),
+                )
                 await db.execute(
                     "UPDATE profile_refresh_group_state SET last_attempt_at = ?, lease_until = ?, attempt_token = ? "
                     "WHERE group_id = ?", (now, now + self.policy.lease_seconds, token, group_claim_key),

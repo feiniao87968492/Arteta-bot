@@ -81,13 +81,15 @@ from plugins.arteta_agent.tools.qq_actions import send_pending_mood_emojis
 from plugins.arteta_agent.ui_preferences import apply_text_preferences
 from plugins.arteta_agent.behavior_policy import format_group_policies
 from plugins.arteta_agent.profile_refresh import (
+    bounded_display_profile,
+    effective_profile,
     load_effective_profile,
-bounded_display_profile,
     ProfileRefreshService,
     ProfileRefreshPolicy,
     has_displayable_profile,
     normalize_profile_nicknames,
     parse_profile,
+    profile_was_cleared,
     resolve_profile_refresh_policy,
 )
 from plugins.arteta_agent.profile_provider import generate_profile
@@ -818,6 +820,7 @@ def init_db_safely():
                  new_profile TEXT,
                  trigger_message TEXT,
                  timestamp INTEGER NOT NULL)''')
+    c.execute("CREATE INDEX IF NOT EXISTS idx_profile_updates_group_user_time ON profile_updates(group_id, user_id, timestamp DESC)")
     # 成员互动关系表
     c.execute('''CREATE TABLE IF NOT EXISTS member_relations (
                  user_id TEXT NOT NULL,
@@ -1006,6 +1009,9 @@ def find_recent_messages_by_alias(group_id: str, query_text: str, limit: int = 3
             (group_id,),
         ).fetchall()
 
+        history_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='profile_updates'"
+        ).fetchone()
         aliases_by_user = {}
         for row in player_rows:
             user_id = str(row["user_id"])
@@ -1014,12 +1020,14 @@ def find_recent_messages_by_alias(group_id: str, query_text: str, limit: int = 3
             if current_nickname:
                 aliases_by_user[user_id].append(current_nickname)
             profile_json = row["profile_json"]
-            if profile_json and profile_json != '{}':
-                try:
-                    profile = parse_profile(profile_json)
-                    aliases_by_user[user_id].extend(normalize_profile_nicknames(profile.get("nicknames")))
-                except Exception:
-                    pass
+            profile = parse_profile(profile_json)
+            if not profile and history_exists and not profile_was_cleared(profile_json):
+                historical = conn.execute(
+                    "SELECT new_profile FROM profile_updates WHERE group_id = ? AND user_id = ? "
+                    "ORDER BY timestamp DESC, rowid DESC LIMIT 1", (group_id, user_id),
+                ).fetchone()
+                profile = effective_profile(profile_json, historical[0] if historical else None)
+            aliases_by_user[user_id].extend(normalize_profile_nicknames(profile.get("nicknames")))
 
         for row in nickname_rows:
             user_id = str(row["user_id"])

@@ -1328,6 +1328,58 @@ def test_concurrent_new_fact_gets_one_bounded_recheck_after_cooldown(tmp_path, m
             assert saved["interests"] == ("音乐" if manual_change else "摄影")
 
 
+def test_retained_fact_rechecks_after_longer_group_cooldown(tmp_path, monkeypatch):
+    from plugins.arteta_agent import profile_refresh
+
+    db_path = tmp_path / "profiles.db"
+    make_db(db_path, messages=["我叫张三"])
+    with sqlite3.connect(str(db_path)) as connection:
+        connection.execute("INSERT INTO players (user_id, group_id, nickname) VALUES ('u2','g1','球员二')")
+        connection.execute("INSERT INTO messages VALUES (2,'u2','g1','我平时喜欢摄影',?)", (NOW,))
+    current = [NOW]
+    policy = ProfileRefreshPolicy(group_cooldown_seconds=1200)
+    profile_service = service(db_path, clock=lambda: current[0], policy=policy)
+
+    async def run():
+        started, release_first, timer_elapsed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        delays = []
+
+        async def wait_for_recheck(delay):
+            delays.append(delay)
+            await timer_elapsed.wait()
+
+        async def first_profile(snapshot):
+            started.set()
+            await release_first.wait()
+            return {"real_name": "张三"}
+
+        async def second_profile(snapshot):
+            assert any("摄影" in row[0] for row in snapshot["rows"])
+            return {"interests": "摄影"}
+
+        monkeypatch.setattr(profile_refresh.asyncio, "sleep", wait_for_recheck)
+        first = asyncio.create_task(profile_service.refresh("u1", "g1", first_profile))
+        await started.wait()
+        assert not await profile_service.refresh("u2", "g1", second_profile)
+        pending = next(iter(profile_refresh._PENDING_RECHECKS.values()))["task"]
+        with sqlite3.connect(str(db_path)) as connection:
+            connection.executemany(
+                "INSERT INTO messages VALUES(?,'u2','g1','普通闲聊',?)",
+                [(index, NOW) for index in range(3, 35)],
+            )
+        release_first.set()
+        assert await first
+        current[0] += 1200
+        timer_elapsed.set()
+        await pending
+        assert delays == [1200]
+
+    asyncio.run(run())
+    with sqlite3.connect(str(db_path)) as connection:
+        profile = json.loads(connection.execute("SELECT profile_json FROM players WHERE user_id='u2'").fetchone()[0])
+    assert profile["interests"] == "摄影"
+
+
 def test_dashboard_edit_during_generation_rejects_stale_refresh_and_keeps_history(tmp_path, monkeypatch):
     from dashboard.api.services.sqlite_service import SQLiteService
 

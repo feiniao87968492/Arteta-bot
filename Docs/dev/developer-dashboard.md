@@ -38,7 +38,7 @@ DASHBOARD_SECRET_KEY=<long-random-secret>
 ARTETA_PROMPTS_FILE=/opt/arteta_bot/config/prompts.json
 ```
 
-`DASHBOARD_ADMIN_PASSWORD` 用于登录校验，`DASHBOARD_SECRET_KEY` 用于签发和验证登录 JWT。在 `DASHBOARD_PUBLIC=true` 的生产环境中，两者都必须设置为非空强随机值；不要将真实值提交到仓库。
+`DASHBOARD_ADMIN_PASSWORD` 用于登录校验，`DASHBOARD_SECRET_KEY` 用于签发和验证登录 JWT。显式设置的签名密钥须由 `secrets.token_urlsafe(32)` 生成。公网和多 worker 部署使用独立的持久密钥。`start_dashboard.ps1` 在未提供 `-SecretKey` 时为此次启动生成随机密钥。档案读写、返回档案的信任度修改和群访问密码变更均需有效的登录 token。
 
 `start_dashboard.ps1 -EcsSync` 仍可用于本地只读排障，但不再是生产管理主路径。
 

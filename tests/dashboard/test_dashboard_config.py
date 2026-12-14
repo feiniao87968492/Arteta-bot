@@ -1,3 +1,5 @@
+import secrets
+
 import pytest
 
 from dashboard.api.config import ENV_WHITELIST, get_settings, validate_public_settings
@@ -71,14 +73,14 @@ def test_validate_public_settings_allows_local_dev_without_secret(monkeypatch):
 
 
 @pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.168.1.5"])
-@pytest.mark.parametrize("secret", ["", "short"])
+@pytest.mark.parametrize("secret", ["", "short", "a" * 43, "changeme" * 6])
 def test_nonloopback_bind_requires_strong_secret_even_without_public_flag(monkeypatch, host, secret):
     monkeypatch.setenv("DASHBOARD_HOST", host)
     monkeypatch.setenv("DASHBOARD_PUBLIC", "false")
     monkeypatch.setenv("DASHBOARD_SECRET_KEY", secret)
     with pytest.raises(RuntimeError, match="DASHBOARD_SECRET_KEY"):
         validate_public_settings(get_settings())
-    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "randomly-configured-test-secret-32-characters")
+    monkeypatch.setenv("DASHBOARD_SECRET_KEY", secrets.token_urlsafe(32))
     validate_public_settings(get_settings())
 
 

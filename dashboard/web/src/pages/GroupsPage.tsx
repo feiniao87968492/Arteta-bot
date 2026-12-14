@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { apiDelete, apiGet, apiPost, getToken } from '../api/client';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 
@@ -40,6 +40,7 @@ export function GroupsPage() {
   const [savingFavor, setSavingFavor] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
+  const selectionVersion = useRef(0);
 
   useEffect(() => {
     apiGet<Group[]>('/api/groups').then(setGroups).catch(err => setError(String(err)));
@@ -126,6 +127,7 @@ export function GroupsPage() {
   }
 
   function clearUnlockedGroup(groupId: string) {
+    selectionVersion.current++;
     setGroupPasswords(current => {
       const next = { ...current };
       delete next[groupId];
@@ -135,14 +137,18 @@ export function GroupsPage() {
     setSelectedUser('');
     setDetail(null);
     setProfileEntries([]);
+    setPendingDelete(false);
     setAccessPassword('');
   }
 
   async function loadUsers(groupId: string) {
+    const version = ++selectionVersion.current;
     setSelectedGroup(groupId);
+    setUsers([]);
     setSelectedUser('');
     setDetail(null);
     setProfileEntries([]);
+    setPendingDelete(false);
     setGroupPassword('');
     setAccessPassword('');
     const group = groups.find(item => item.group_id === groupId);
@@ -150,26 +156,35 @@ export function GroupsPage() {
       setUsers([]);
       return;
     }
-    setUsers(await apiGet<User[]>(`/api/groups/${groupId}/users`, groupPasswordHeader(groupId)));
+    const loadedUsers = await apiGet<User[]>(`/api/groups/${groupId}/users`, groupPasswordHeader(groupId));
+    if (version === selectionVersion.current) setUsers(loadedUsers);
   }
 
   async function unlockGroupAccess() {
     const password = accessPassword.trim();
     if (!selectedGroup || !password) return;
+    const version = selectionVersion.current;
     try {
       const loadedUsers = await apiGet<User[]>(`/api/groups/${selectedGroup}/users`, { 'X-Group-Password': password });
+      if (version !== selectionVersion.current) return;
       setGroupPasswords(current => ({ ...current, [selectedGroup]: password }));
       setUsers(loadedUsers);
       setAccessPassword('');
       setError('');
     } catch {
+      if (version !== selectionVersion.current) return;
       setUsers([]);
       setError('群组密码错误或未输入');
     }
   }
 
   async function loadDetail(userId: string) {
+    const version = ++selectionVersion.current;
+    setSelectedUser('');
+    setDetail(null);
+    setPendingDelete(false);
     const data = await apiGet<UserDetail>(`/api/groups/${selectedGroup}/users/${userId}`, groupPasswordHeader(selectedGroup));
+    if (version !== selectionVersion.current) return;
     setSelectedUser(userId);
     setDetail(data);
     setProfileEntries(profileRecordToEntries(data.personality_profile || {}));
@@ -181,15 +196,18 @@ export function GroupsPage() {
 
   async function saveProfile() {
     if (!selectedGroup || !selectedUser) return;
+    const version = selectionVersion.current;
     const profile = profileEntriesToRecord();
     setError('');
     try {
       const data = await apiPost<UserDetail>(`/api/groups/${selectedGroup}/users/${selectedUser}/profile`, { profile, base_profile: baseProfile, password: groupPasswords[selectedGroup] || '' });
+      if (version !== selectionVersion.current) return;
       setDetail(data);
       setProfileEntries(profileRecordToEntries(data.personality_profile || {}));
       setBaseProfile(data.personality_profile || {});
       setMessage('档案已保存');
     } catch (error) {
+      if (version !== selectionVersion.current) return;
       setMessage('');
       setError(String(error));
     }
@@ -210,6 +228,7 @@ export function GroupsPage() {
 
   async function saveFavorValue() {
     if (!selectedGroup || !selectedUser) return;
+    const version = selectionVersion.current;
     const trimmed = favorDraft.trim();
     if (!trimmed) {
       setError('请输入信任度数值');
@@ -227,10 +246,11 @@ export function GroupsPage() {
         `/api/groups/${selectedGroup}/users/${selectedUser}/favor`,
         { favor: parsed, nickname: detail?.current_nickname || '', password: groupPasswords[selectedGroup] || '' }
       );
+      if (version !== selectionVersion.current) return;
       applyDetailUpdate(data);
       setMessage(`信任度已设为 ${data.favorability}`);
     } catch (err) {
-      setError(String(err));
+      if (version === selectionVersion.current) setError(String(err));
     } finally {
       setSavingFavor(false);
     }
@@ -238,6 +258,7 @@ export function GroupsPage() {
 
   async function applyFavorDelta(direction: 1 | -1) {
     if (!selectedGroup || !selectedUser) return;
+    const version = selectionVersion.current;
     const trimmed = favorDelta.trim();
     if (!trimmed) {
       setError('请输入增减值');
@@ -255,10 +276,11 @@ export function GroupsPage() {
         `/api/groups/${selectedGroup}/users/${selectedUser}/favor`,
         { delta: parsed * direction, nickname: detail?.current_nickname || '', password: groupPasswords[selectedGroup] || '' }
       );
+      if (version !== selectionVersion.current) return;
       applyDetailUpdate(data);
       setMessage(`信任度已 ${direction > 0 ? '+' : '-'}${parsed}（当前 ${data.favorability}）`);
     } catch (err) {
-      setError(String(err));
+      if (version === selectionVersion.current) setError(String(err));
     } finally {
       setSavingFavor(false);
     }
@@ -290,17 +312,20 @@ export function GroupsPage() {
 
   async function deleteProfile() {
     if (!selectedGroup || !selectedUser) return;
+    const version = selectionVersion.current;
     const response = await fetch(`/api/groups/${selectedGroup}/users/${selectedUser}/profile`, {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getToken()}` },
       body: JSON.stringify({ password: groupPasswords[selectedGroup] || '' })
     });
+    if (version !== selectionVersion.current) return;
     if (!response.ok) {
       setError(`删除失败：${response.status}`);
       setPendingDelete(false);
       return;
     }
     const body = await response.json();
+    if (version !== selectionVersion.current) return;
     if (!body.ok) {
       setError(body.error?.message || '删除失败');
       setPendingDelete(false);
