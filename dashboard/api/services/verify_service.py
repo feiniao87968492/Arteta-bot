@@ -275,11 +275,9 @@ class VerifyService:
                     logging.getLogger(__name__).warning("Verification launch outcome unknown for %s (%s)", run_id, type(exc).__name__)
                     return run_id
         except VerificationCancelled:
-            self._write_terminal_receipt(run_dir, run_id, {"status": "cancelled", "returncode": None})
-            return run_id
+            raise
         except VerificationAccessDenied:
-            self._write_terminal_receipt(run_dir, run_id, {"status": "access_denied", "returncode": None})
-            return run_id
+            raise
         except (OSError, ValueError) as exc:
             if started:
                 logging.getLogger(__name__).warning("%s", type(exc).__name__)

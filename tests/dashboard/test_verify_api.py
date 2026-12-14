@@ -77,6 +77,30 @@ def test_prelaunch_storage_oserror_returns_sanitized_unavailable(verify_client, 
     assert calls == []
 
 
+@pytest.mark.parametrize(
+    "error_type,status_code,detail",
+    [
+        ("VerificationAccessDenied", 403, "Verification access was revoked before launch"),
+        ("VerificationCancelled", 409, "Verification was cancelled before launch"),
+    ],
+)
+def test_final_launch_denial_is_not_reported_as_storage_failure(verify_client, monkeypatch, error_type, status_code, detail):
+    from dashboard.api.services import verify_service
+
+    client, headers, calls = verify_client
+    error = getattr(verify_service, error_type)("private detail")
+
+    def denied(*args):
+        raise error
+
+    monkeypatch.setattr(verify_router.service, "start_run", denied)
+    response = client.post("/api/verify/runs", headers=headers, json={})
+    assert response.status_code == status_code
+    assert response.json()["detail"] == detail
+    assert "private detail" not in response.text
+    assert calls == []
+
+
 def test_latest_report_storage_error_returns_sanitized_unavailable(verify_client, monkeypatch):
     client, headers, calls = verify_client
 

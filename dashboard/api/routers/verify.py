@@ -9,7 +9,7 @@ from dashboard.api.config import REPO_ROOT, get_settings
 from dashboard.api.schemas import ok
 from dashboard.api.security import require_verified_ops_auth
 from dashboard.api.services.audit_service import AuditService
-from dashboard.api.services.verify_service import ArtifactStorageUnavailable, VerifyService
+from dashboard.api.services.verify_service import ArtifactStorageUnavailable, VerificationAccessDenied, VerificationCancelled, VerifyService
 
 router = APIRouter(prefix="/api/verify", tags=["verify"], dependencies=[Depends(require_verified_ops_auth)])
 service = VerifyService(REPO_ROOT)
@@ -28,6 +28,10 @@ def start_run(request: StartVerifyRequest):
         raise HTTPException(status_code=403, detail="readonly mode")
     try:
         run_id = service.start_run(request.suites, request.cases, request.online, request.allow_side_effects)
+    except VerificationAccessDenied:
+        raise HTTPException(status_code=403, detail="Verification access was revoked before launch")
+    except VerificationCancelled:
+        raise HTTPException(status_code=409, detail="Verification was cancelled before launch")
     except OSError:
         raise HTTPException(status_code=503, detail="Verification artifact storage unavailable")
     except ValueError as exc:

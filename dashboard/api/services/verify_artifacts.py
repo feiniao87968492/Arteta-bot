@@ -236,7 +236,7 @@ def _clear_directory_bounded(path, descriptor, metadata_only, delete, budget, de
     else:
         validated_by_name = {item[0]: item for item in validated}
         names = list(validated_by_name)
-    if metadata_only and any(name != "run.json" for name in names):
+    if metadata_only and any(name not in {"run.json", "output.log"} for name in names):
         raise ValueError("incomplete verification artifact has unexpected data")
     names.sort(key=lambda name: (name in {"result.json", "run.json", "cleanup.json"}, name == "cleanup.json", name))
     snapshot = []
