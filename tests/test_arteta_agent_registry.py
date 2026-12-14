@@ -5822,16 +5822,19 @@ def test_phase4_update_profile_tool_wraps_existing_updater(monkeypatch):
 
     calls = []
 
-    async def fake_update(user_id, group_id, nickname, level, favorability):
-        calls.append((user_id, group_id, nickname, level, favorability))
+    async def fake_update(user_id, group_id, nickname, level, favorability, response_allowed=None):
+        calls.append((user_id, group_id, nickname, level, favorability, response_allowed))
 
     monkeypatch.setattr(profile_actions, "_get_arteta_chat", lambda: types.SimpleNamespace(update_user_profile=fake_update))
     ctx = make_context(user_id="u1", group_id="g1", nickname="Nick", extra={"level": "主力", "favorability": 99})
+    async def gate():
+        return True
+    ctx.tool_effects_allowed = gate
 
     result = asyncio.run(profile_actions.update_user_profile_by_llm(ctx))
 
     assert "u1" in result
-    assert calls == [("u1", "g1", "Nick", "主力", 99)]
+    assert calls == [("u1", "g1", "Nick", "主力", 99, gate)]
 
 
 def test_audit_store_records_admin_action(tmp_path):

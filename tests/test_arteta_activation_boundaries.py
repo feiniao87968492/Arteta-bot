@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from plugins.arteta_agent import executor, planner, registry
+from plugins.arteta_agent.tools import profile_actions
 from test_arteta_chat_commands import load_arteta_chat_module, restore_modules
 from test_arteta_chat_vision import FakeEvent, FakeSegment, _load_chat_trigger_helpers
 
@@ -210,9 +211,16 @@ def test_deferred_rechecks_after_awaits(chat, switch, phase):
     assert record["models"] == (2 if phase == "retry" else 1)
 
 
-def test_preparation_revocation_stops_before_vision(chat):
+@pytest.mark.parametrize("switch", ["power", "mute", "policy"])
+@pytest.mark.parametrize("phase", [
+    "refresh_group_name", "save_message", "analyze_image", "get_player_data",
+    "get_message_count", "get_profile_section", "get_recent_group_messages",
+    "maybe_answer_football_news_directly", "maybe_search_football_news_for_prompt",
+])
+def test_preparation_revocation_stops_later_work(chat, switch, phase):
     module, event, bot, state, record = chat
     calls = []
+    logged = []
 
     class Message(list):
         def extract_plain_text(self):
@@ -224,22 +232,45 @@ def test_preparation_revocation_stops_before_vision(chat):
     ])
     module.USE_AGENT_REGISTRY = False
 
+    async def save_message(*args):
+        logged.append(args)
+
     async def analyze_image(url):
-        calls.append(url)
-        state["mute"] = True
         return "image description"
 
+    module.save_message = save_message
     module.analyze_image = analyze_image
-    run_chat(chat)
+    phases = [
+        "refresh_group_name", "save_message", "analyze_image", "get_player_data",
+        "get_message_count", "get_profile_section", "get_recent_group_messages",
+        "maybe_answer_football_news_directly", "maybe_search_football_news_for_prompt",
+    ]
 
-    assert calls == ["https://example.test/image"]
+    def wrap(name, original):
+        async def invoke(*args, **kwargs):
+            result = await original(*args, **kwargs)
+            calls.append(name)
+            if name == phase:
+                state[switch] = switch == "mute"
+            return result
+        return invoke
+
+    for name in phases:
+        setattr(module, name, wrap(name, getattr(module, name)))
+    run_chat(chat, autonomous=switch == "policy")
+
+    assert calls == phases[:max(2, phases.index(phase) + 1)]
+    assert len(logged) == 1
+    assert record["tasks"] == []
     assert record["models"] == 0
     assert record["sent"] == []
 
 
-def test_quote_revocation_stops_before_quote_vision(chat):
+@pytest.mark.parametrize("phase", ["get_msg", "get_image", "analyze_image"])
+@pytest.mark.parametrize("route", ["chat", "solver"])
+def test_quote_revocation_stops_before_later_quote_work(chat, phase, route):
     module, event, bot, state, record = chat
-    analyzed = []
+    calls = []
 
     class Message(list):
         def extract_plain_text(self):
@@ -252,25 +283,39 @@ def test_quote_revocation_stops_before_quote_vision(chat):
     module.USE_AGENT_REGISTRY = False
 
     async def get_msg(*args, **kwargs):
+        calls.append("get_msg")
+        if phase == "get_msg":
+            state["mute"] = True
         return {
             "sender": {"user_id": "30003", "nickname": "Quoted"},
-            "message": [{"type": "image", "data": {"file": "file-1"}}],
+            "message": [
+                {"type": "image", "data": {"file": "file-1"}},
+                {"type": "reply", "data": {"id": "456"}},
+            ],
         }
 
     async def get_image(*args, **kwargs):
-        state["mute"] = True
+        calls.append("get_image")
+        if phase == "get_image":
+            state["mute"] = True
         return {"url": "https://example.test/quoted-image"}
 
     async def analyze_image(url):
-        analyzed.append(url)
+        calls.append("analyze_image")
+        state["mute"] = True
         return "image description"
 
     bot.get_msg = get_msg
     bot.get_image = get_image
     module.analyze_image = analyze_image
-    run_chat(chat)
+    if route == "solver":
+        asyncio.run(module.handle_algo(bot, event))
+    else:
+        run_chat(chat)
 
-    assert analyzed == []
+    phases = ["get_msg", "get_image", "analyze_image"]
+    assert calls == phases[:phases.index(phase) + 1]
+    assert record["tasks"] == []
     assert record["models"] == 0
     assert record["sent"] == []
 
@@ -625,7 +670,7 @@ def test_blocked_turn_does_not_send_error_fallback(chat, error, switch):
     assert record["memory"] == []
 
 
-def install_async_sqlite(module, path, on_execute):
+def install_async_sqlite(module, path, on_execute, on_rollback=None):
     class Cursor:
         def __init__(self, cursor):
             self.cursor = cursor
@@ -666,8 +711,92 @@ def install_async_sqlite(module, path, on_execute):
 
         async def rollback(self):
             self.connection.rollback()
+            if on_rollback is not None:
+                on_rollback()
 
     module.aiosqlite = types.SimpleNamespace(connect=lambda *args: Connection())
+
+
+@pytest.mark.parametrize("source", ["reply", "mention"])
+@pytest.mark.parametrize("existing", [True, False])
+def test_relationship_write_rolls_back_and_stops_after_reopening(chat, tmp_path, source, existing):
+    module, event, bot, state, record = chat
+    path = tmp_path / "relations.db"
+    with sqlite3.connect(str(path)) as db:
+        db.execute("CREATE TABLE member_relations (user_id TEXT, target_user_id TEXT, group_id TEXT, interaction_count INTEGER, last_interaction_time INTEGER, UNIQUE(user_id,target_user_id,group_id))")
+        if existing:
+            db.execute("INSERT INTO member_relations VALUES ('20002','30003','10001',4,1)")
+    writes = []
+    rollbacks = []
+
+    def on_execute(sql):
+        if "INSERT INTO member_relations" in sql:
+            writes.append(sql)
+            state["mute"] = True
+
+    def reopen():
+        rollbacks.append(True)
+        state["mute"] = False
+
+    install_async_sqlite(module, path, on_execute, on_rollback=reopen)
+
+    class Message(list):
+        def extract_plain_text(self):
+            return "A explain this"
+
+    segments = [FakeSegment("text", {"text": "A explain this"})]
+    if source == "reply":
+        event.reply = types.SimpleNamespace(user_id="30003")
+    else:
+        segments.append(FakeSegment("at", {"qq": "30003"}))
+    segments.append(FakeSegment("at", {"qq": "30004"}))
+    event.get_message = lambda: Message(segments)
+    run_chat(chat)
+
+    assert len(writes) == 1
+    assert rollbacks == [True]
+    assert state["mute"] is False
+    assert record["tasks"] == []
+    assert record["models"] == 0
+    with sqlite3.connect(str(path)) as db:
+        rows = db.execute("SELECT target_user_id, interaction_count, last_interaction_time FROM member_relations").fetchall()
+    assert rows == ([("30003", 4, 1)] if existing else [])
+
+
+@pytest.mark.parametrize("admin", [True, False])
+def test_favor_real_rollback_aborts_deferred_reply_after_reopening(chat, tmp_path, admin):
+    module, event, bot, state, record = chat
+    path = tmp_path / "favor.db"
+    with sqlite3.connect(str(path)) as db:
+        db.execute("CREATE TABLE players (user_id TEXT, group_id TEXT, nickname TEXT, favorability INTEGER, level TEXT, last_seen INTEGER, UNIQUE(user_id,group_id))")
+        db.execute("INSERT INTO players VALUES ('20002','10001','Tester',10,'Academy',0)")
+    writes = []
+    rollbacks = []
+
+    def on_execute(sql):
+        if "INSERT INTO players" in sql or "UPDATE players" in sql:
+            writes.append(sql)
+            state["mute"] = True
+
+    def reopen():
+        rollbacks.append(True)
+        state["mute"] = False
+
+    install_async_sqlite(module, path, on_execute, on_rollback=reopen)
+    module.apply_favor_change = record["apply_favor_change"]
+    module.ADMIN_QQ = "20002" if admin else "other"
+    module.should_update_profile = lambda *args: pytest.fail("rolled-back favor reached profile")
+    module.format_favorability_notice = lambda *args: pytest.fail("rolled-back favor formatted")
+    run_chat(chat)
+
+    assert writes
+    assert rollbacks == [True]
+    assert record["models"] == 1
+    assert state["mute"] is False
+    assert record["memory"] == []
+    assert record["sent"] == []
+    with sqlite3.connect(str(path)) as db:
+        assert db.execute("SELECT favorability, level, last_seen FROM players").fetchone() == (10, "Academy", 0)
 
 
 @pytest.mark.parametrize("admin", [True, False])
@@ -699,7 +828,8 @@ def test_favor_transaction_rolls_back_when_blocked_during_write(chat, tmp_path, 
 
 
 @pytest.mark.parametrize("phase", ["model", "write"])
-def test_profile_transaction_discards_blocked_result(chat, tmp_path, phase):
+@pytest.mark.parametrize("route", ["direct", "tool"])
+def test_profile_transaction_discards_blocked_result(chat, monkeypatch, tmp_path, phase, route):
     module, event, bot, state, record = chat
     path = tmp_path / "profile.db"
     with sqlite3.connect(str(path)) as db:
@@ -732,7 +862,18 @@ def test_profile_transaction_discards_blocked_result(chat, tmp_path, phase):
     async def gate():
         return module.is_chat_entry_allowed(event)
 
-    asyncio.run(module.update_user_profile("20002", "10001", "Tester", "Academy", 0, response_allowed=gate))
+    if route == "tool":
+        from plugins.arteta_agent.context import ToolContext
+
+        monkeypatch.setattr(profile_actions, "_get_arteta_chat", lambda: module)
+        context = ToolContext(
+            user_id="20002", group_id="10001", nickname="Tester",
+            tool_effects_allowed=gate,
+            extra={"level": "Academy", "favorability": 0},
+        )
+        asyncio.run(profile_actions.update_user_profile_by_llm(context))
+    else:
+        asyncio.run(module.update_user_profile("20002", "10001", "Tester", "Academy", 0, response_allowed=gate))
     assert state["mute"]
     with sqlite3.connect(str(path)) as db:
         assert db.execute("SELECT profile_json FROM players").fetchone()[0] == "{}"

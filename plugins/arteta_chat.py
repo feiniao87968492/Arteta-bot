@@ -972,6 +972,8 @@ async def track_member_interaction(user_id: str, target_id: str, group_id: str, 
         return False
     now = int(time.time())
     async with aiosqlite.connect(DB_PATH) as db:
+        if response_allowed is not None and not await response_allowed():
+            return False
         await db.execute("""INSERT INTO member_relations (user_id, target_user_id, group_id, interaction_count, last_interaction_time)
             VALUES (?, ?, ?, 1, ?)
             ON CONFLICT(user_id, target_user_id, group_id)
@@ -1642,7 +1644,9 @@ async def get_known_aliases(user_id: str, group_id: str, nickname: str) -> list:
 
 
 async def apply_favor_change(user_id: str, group_id: str, nickname: str, inc: int, is_admin: bool = False, response_allowed=None):
-    """应用好感度变更并返回更新后的 (level, favorability)"""
+    """返回提交后的 (level, favorability)，参与门禁拒绝时返回 None。"""
+    if response_allowed is not None and not await response_allowed():
+        return None
     if is_admin:
         # 管理员固定满值
         async with aiosqlite.connect(DB_PATH) as db:
@@ -1694,7 +1698,7 @@ async def fetch_quoted_chain(
     document_urls: list = None,
     detected_urls: list = None,
     response_allowed=None,
-) -> str:
+) -> Optional[str]:
     """递归提取引用消息链，最多 3 层。返回由旧到新的缩进格式文本。"""
 
     async def _collect(mid: int, depth: int, chain: list):
@@ -1903,16 +1907,14 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
     nickname = event.sender.card or event.sender.nickname or "未知球员"
     if isinstance(event, GroupMessageEvent):
         await refresh_group_name(bot, group_id, getattr(event, "group_name", ""))
-        if not await response_allowed():
-            return
 
     # 保存发言记录（仅非自定义 prompt 时）
     if not custom_prompt:
         raw_message = event.get_message().extract_plain_text().strip()
         if raw_message:
             await save_message(user_id, group_id, raw_message)
-            if not await response_allowed():
-                return
+    if not await response_allowed():
+        return
 
     prompt = custom_prompt if custom_prompt else event.get_message().extract_plain_text().strip()
     if not custom_prompt:
@@ -2511,6 +2513,9 @@ async def call_algo_llm(system_prompt: str, user_text: str) -> str:
 
 @algo_cmd.handle()
 async def handle_algo(bot: Bot, event: MessageEvent):
+    async def response_allowed():
+        return is_chat_entry_allowed(event)
+
     if not is_chat_entry_allowed(event):
         return
     raw_text = event.get_message().extract_plain_text().strip()
@@ -2533,7 +2538,11 @@ async def handle_algo(bot: Bot, event: MessageEvent):
     quoted_context = ""
     if reply_id:
         try:
-            chain_text = await fetch_quoted_chain(bot, int(reply_id))
+            chain_text = await fetch_quoted_chain(
+                bot, int(reply_id), response_allowed=response_allowed
+            )
+            if chain_text is None:
+                return
             if chain_text:
                 quoted_context = "\n\n【引用消息】：\n" + chain_text
         except Exception as e:

@@ -201,8 +201,9 @@ def test_algorithm_reply_preserves_quoted_context_and_long_term_memory(quoted, g
     questions = []
     memories = []
 
-    async def quote_chain(bot, message_id):
+    async def quote_chain(bot, message_id, response_allowed=None):
         assert message_id == 123
+        assert await response_allowed()
         return quoted
 
     async def solve(ctx, question):

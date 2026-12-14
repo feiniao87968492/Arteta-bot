@@ -68,11 +68,17 @@ logging remains intact.
 Task06 owns the authoritative SQLite migration and JSON concurrency finding
 `PRRT_kwDOSXiLvM7DaHA2`, along with the bounded policy worker pool. Keep these
 dependencies open until the consolidation and its concurrent-write tests land.
+PR #8 has pushed that implementation at `1adc51a`; this branch still requires
+its integration and does not create a second policy store or worker pool.
 The live gate reads the current value. An off/on transition entirely between
 checks can let an earlier turn continue. Permanently invalidating those turns
 requires a durable opt-out revision shared across policy writers.
 The per-turn mood-emoji queue remains request-scoped. Items are discarded when
 that turn closes before delivery.
+The review on `5388385` also identifies later model rounds and safe-read tools
+in the Agent runtime, including the legacy current-information delegation, as
+remaining participation boundaries. These need runtime integration; the
+preparation and transaction fixes here do not claim to stop those rounds.
 Preserve Task08's keyed `parse_policy_value` integration with strict boolean
 validation and verified group administration. Integrate Task11's accepted
 reply memory and group history with this branch's per-send gate, including
@@ -89,6 +95,14 @@ blocked favor/profile writes roll back. Tests also exercise the real Agent
 executor with a stub model and QQ adapter, including blocked and retried
 confirmations, a policy read deadline, and late mute/power changes during poke
 responses.
+Preparation tests revoke power, mute, or opt-in at each asynchronous stage and
+assert that no later stage starts while incoming logging still completes.
+SQLite tests cover reply and mention upserts, existing and new relationships,
+and administrator/member favorability rollback followed by immediate unmute.
+The solver passes its entry gate into quoted-message preparation, and the
+confirmed profile tool passes its effect gate into the profile transaction.
+Both callers are exercised through their real helpers with revocation during
+the awaited work.
 Python 3.8 syntax compatibility is checked with `ast.parse` using the 3.8 feature
 version. The focused command is:
 
