@@ -25,6 +25,9 @@ MAX_REPORT_SCAN_BYTES = 32 * 1024 * 1024
 MAX_REPORT_METADATA_SCAN_BYTES = 8 * 1024 * 1024
 MAX_ARTIFACT_ENTRIES = 10000
 MAX_ARTIFACT_DEPTH = 64
+MAX_VERIFY_SUITES = 20
+MAX_VERIFY_CASES = 100
+MAX_VERIFY_CASE_LENGTH = 256
 FINISHED_RUNS_TO_KEEP = 20
 FINISHED_RETENTION_SECONDS = 7 * 86400
 RUN_OWNER = "arteta-verify-v1"
@@ -129,7 +132,8 @@ class VerifyService:
         self.launch_gate = None
 
     def build_args(self, suites: List[str], cases: List[str], online: bool, allow_side_effects: bool) -> List[str]:
-        if len(suites) > 20 or len(cases) > 100 or any(not isinstance(case, str) or len(case) > 256 for case in cases):
+        if (len(suites) > MAX_VERIFY_SUITES or len(cases) > MAX_VERIFY_CASES
+                or any(not isinstance(case, str) or len(case) > MAX_VERIFY_CASE_LENGTH for case in cases)):
             raise ValueError("verification arguments exceed limits")
         args = []  # type: List[str]
         for suite in suites or ["core"]:

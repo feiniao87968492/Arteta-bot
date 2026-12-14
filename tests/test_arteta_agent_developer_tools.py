@@ -1121,6 +1121,25 @@ def test_missing_agent_log_root_is_reported_unavailable(ctx, tmp_path, monkeypat
     assert admin._read_logs(ctx, "arteta_bot.log", 10) == "Log storage unavailable."
 
 
+def test_agent_log_root_that_disappears_during_read_is_audited_as_unavailable(ctx, tmp_path, monkeypatch):
+    monkeypatch.setenv(DEVELOPER_MODE_ENV, "true")
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    audits = []
+    monkeypatch.setattr(admin, "_settings", lambda: SimpleNamespace(logs_dir=str(logs)))
+    monkeypatch.setattr(admin, "record_tool_audit", lambda context, name, status, detail: audits.append((status, detail)))
+    ctx.extra["developer_tools_enabled"] = True
+    ctx.extra["is_admin"] = True
+
+    def read_tail(*args):
+        logs.rmdir()
+        raise FileNotFoundError
+
+    monkeypatch.setattr(admin, "read_log_tail", read_tail)
+    assert admin._read_logs(ctx, "arteta_bot.log", 10) == "Log storage unavailable."
+    assert audits == [("error", "log storage unavailable")]
+
+
 def test_known_failed_spawn_handler_preserves_id_without_claiming_started(ctx, tmp_path, monkeypatch):
     from dashboard.api.services import verify_service
 

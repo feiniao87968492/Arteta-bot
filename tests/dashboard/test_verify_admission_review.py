@@ -158,6 +158,20 @@ def test_active_stream_keeps_finished_run_until_completion_or_close(tmp_path, di
     assert not run.exists()
 
 
+def test_stream_pin_releases_when_closed_on_a_different_thread(tmp_path):
+    service = VerifyService(str(tmp_path))
+    run = owned_run(service)
+    (run / "output.log").write_text("first\nsecond\n", encoding="utf-8")
+    stream = service.stream_lines(run.name)
+    assert next(stream) == "first"
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        worker.submit(service._prune_finished_runs).result(timeout=5)
+        assert (run / "run.json").exists()
+        worker.submit(stream.close).result(timeout=5)
+        worker.submit(service._prune_finished_runs).result(timeout=5)
+        assert not run.exists()
+
+
 def test_stream_in_separate_process_pins_finished_evidence(tmp_path):
     service = VerifyService(str(tmp_path))
     run = owned_run(service)

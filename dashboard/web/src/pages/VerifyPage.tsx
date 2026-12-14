@@ -59,11 +59,7 @@ export function VerifyPage() {
       setRunId(data.run_id);
       if (data.warning) setLines([data.warning]);
       await streamRun(data.run_id);
-      try {
-        await loadReport();
-      } catch {
-        setLines(current => [...current, '[dashboard] Run output was received, but the latest report could not be loaded.']);
-      }
+      await loadReportAfterStream();
     } catch (error) {
       if (acceptedRunId) {
         setLines(current => [...current, '输出连接中断；任务 ID 已保留，可重新连接。不要重放。']);
@@ -92,25 +88,32 @@ export function VerifyPage() {
   async function reconnect() {
     if (!runId || running) return;
     setRunning(true);
-    setLines([]);
     try {
-      await streamRun(runId);
-      await loadReport();
+      await streamRun(runId, true);
+      await loadReportAfterStream();
     } catch {
-      setLines(current => [...current, '[dashboard] Reconnect failed; the run is still selected. Retry reconnect; do not start another run.']);
+      setLines([...lines, '[dashboard] Reconnect failed; the run is still selected. Retry reconnect; do not start another run.']);
     } finally {
       setRunning(false);
     }
   }
 
-  async function streamRun(runId: string) {
+  async function loadReportAfterStream() {
+    try {
+      await loadReport();
+    } catch {
+      setLines(current => [...current, '[dashboard] Run output was received, but the latest report could not be loaded.']);
+    }
+  }
+
+  async function streamRun(runId: string, replaceOutput = false) {
     const response = await fetch(`/api/verify/runs/${runId}/events`, {
       headers: { Authorization: `Bearer ${getToken()}` }
     });
     if (!response.ok || !response.body) {
-      setLines(current => [...current, '[dashboard] 输出流不可用']);
-      return;
+      throw new Error('输出流不可用');
     }
+    if (replaceOutput) setLines([]);
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
@@ -146,7 +149,10 @@ export function VerifyPage() {
         </div>
         {runId && <p>任务：{runId}。连接结束或中断后可重新连接；这不会启动新任务。</p>}
         {runs.length > 0 && <ul>{runs.map(run => <li key={run.run_id}>
-          {run.run_id}：{run.status} <button disabled={running} onClick={() => setRunId(run.run_id)}>选择此任务</button>
+          {run.run_id}：{run.status} <button disabled={running} onClick={() => {
+            if (run.run_id !== runId) setLines([]);
+            setRunId(run.run_id);
+          }}>选择此任务</button>
         </li>)}</ul>}
       </section>
       <section className="panel page-panel console"><pre>{lines.join('\n') || '暂无运行任务'}</pre></section>

@@ -48,6 +48,7 @@ function harness(streamFailure = false, postFailure = false, listFailure = false
     fetch: async url => {
       streams.push(url);
       if (streamFailure && streams.length === 1) throw new Error('lost connection');
+      if (reconnectFailure === 'http' && streams.length > 1) return new Response('', { status: 503 });
       if (reconnectFailure && streams.length > 1) throw new Error('reconnect lost connection');
       const line = streams.length === 1 ? '[dashboard] stream time limit reached; reconnect for output and completion status' : '[dashboard] verification exited with code 0';
       return new Response('data: accepted output\n\ndata: ' + line + '\n\n');
@@ -138,15 +139,19 @@ test('a received rejection is definitive and never discovers or replays a run', 
   assert.deepEqual(page.streams, []);
 });
 
-test('reconnect failure keeps the selected run and reports a retryable message', async () => {
-  const page = harness(false, false, false, true);
-  await page.buttonAt(0).onClick();
-  await page.buttonAt(1).onClick();
-  assert.equal(page.buttonAt(1).disabled, false);
-  assert.match(page.output(), /Reconnect failed; the run is still selected/);
-  assert.equal(page.starts(), 1);
-  assert.deepEqual(page.streams, ['/api/verify/runs/retained-run/events', '/api/verify/runs/retained-run/events']);
-});
+for (const failure of ['network', 'http']) {
+  test(`${failure} reconnect failure keeps the selected run and previous output`, async () => {
+    const page = harness(false, false, false, failure);
+    await page.buttonAt(0).onClick();
+    await page.buttonAt(1).onClick();
+    assert.equal(page.buttonAt(1).disabled, false);
+    assert.match(page.output(), /accepted output/);
+    assert.match(page.output(), /audit persistence failed/);
+    assert.match(page.output(), /Reconnect failed; the run is still selected/);
+    assert.equal(page.starts(), 1);
+    assert.deepEqual(page.streams, ['/api/verify/runs/retained-run/events', '/api/verify/runs/retained-run/events']);
+  });
+}
 
 test('report loading failure does not claim that a completed output stream was interrupted', async () => {
   const page = harness(false, false, false, false, true);

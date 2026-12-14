@@ -153,19 +153,21 @@ def artifact_reader(root, path):
     root, path = os.path.abspath(root), os.path.abspath(path)
     if os.path.dirname(path) != root or path == root:
         raise ValueError("verification artifact path not allowed")
-    with _directory_fd(path) as descriptor:
-        if os.name == "nt":
+    if os.name == "nt":
+        with ExitStack() as reader:
             with _windows_artifact_lock(root, os.path.basename(path), True):
+                descriptor = reader.enter_context(_directory_fd(path))
                 if not _same_file(os.fstat(descriptor), os.lstat(path)):
                     raise FileNotFoundError(path)
-                yield
-        else:
-            import fcntl
-
-            fcntl.flock(descriptor, fcntl.LOCK_SH)
-            if not _same_file(os.fstat(descriptor), os.lstat(path)):
-                raise FileNotFoundError(path)
             yield
+        return
+    import fcntl
+
+    with _directory_fd(path) as descriptor:
+        fcntl.flock(descriptor, fcntl.LOCK_SH)
+        if not _same_file(os.fstat(descriptor), os.lstat(path)):
+            raise FileNotFoundError(path)
+        yield
 
 
 def read_metadata_at(path, descriptor, name):
@@ -188,13 +190,13 @@ def _stat_at(path, descriptor, name):
 
 
 @contextmanager
-def _child_directory(path, descriptor, name):
+def _child_directory(path, descriptor, name, delete_access=False):
     target = os.path.join(path, name)
     expected = _stat_at(path, descriptor, name)
     if not _is_plain_file(expected, directory=True):
         raise ValueError("verification artifact directory not allowed")
     if os.name == "nt":
-        with _windows_fd(target, directory=True) as child:
+        with _windows_fd(target, directory=True, delete_access=delete_access) as child:
             if not _same_file(expected, os.fstat(child)):
                 raise ValueError("verification artifact directory changed")
             yield child
@@ -297,7 +299,7 @@ def remove_artifact_tree(root, path, expected=None, metadata_only=False, validat
     with _directory_fd(root) as parent:
         if os.name == "nt":
             with _windows_artifact_lock(root, name, False):
-                with _child_directory(root, parent, name) as child:
+                with _child_directory(root, parent, name, delete_access=True) as child:
                     _remove_artifact_tree_locked(path, child, expected, metadata_only, validate, before_delete)
                     opened = os.fstat(child)
                 _remove_empty_at(root, parent, name, opened)

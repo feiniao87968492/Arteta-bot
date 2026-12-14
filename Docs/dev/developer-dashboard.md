@@ -40,9 +40,9 @@ DASHBOARD_SECRET_KEY=<long-random-secret>
 ARTETA_PROMPTS_FILE=/opt/arteta_bot/config/prompts.json
 ```
 
-`DASHBOARD_ADMIN_PASSWORD` 用于登录校验，`DASHBOARD_SECRET_KEY` 用于签发和验证登录 JWT。在 `DASHBOARD_PUBLIC=true` 的生产环境中，两者都必须设置为非空强随机值；不要将真实值提交到仓库。
+`DASHBOARD_ADMIN_PASSWORD` 用于登录校验，`DASHBOARD_SECRET_KEY` 用于签发和验证登录 JWT。显式设置的签名密钥必须由 `secrets.token_urlsafe(32)` 生成，该要求不受绑定地址影响。`start_dashboard.ps1` 在未传入 `-SecretKey` 时为本次启动生成随机密钥。公网和多 worker 部署应使用持久密钥，避免会话在进程间失效。
 
-Verify Center 的启动、输出流和报告接口即使在 `DASHBOARD_PUBLIC=false` 的本地模式也要求显式非默认 `DASHBOARD_SECRET_KEY` 及有效登录 token。未设置或仍为内置开发密钥时返回 503，不执行验证；普通本地其他路由保留既有开发行为。在启动 API 的进程环境中设置这些值，不能假定单独写入 `.env` 就已加载。只读用户持有效 token 可查看报告/输出，启动仍受只读开关禁止。
+Verify Center 的启动、输出流和报告接口要求显式配置有效签名密钥及登录 token。在启动 API 的进程环境中设置这些值。只读用户持有效 token 可查看报告和输出。启动请求的 JSON 上限为 384 KiB，最多可提交 20 个套件和 100 个用例，每个用例名最多 256 字符。
 
 `start_dashboard.ps1 -EcsSync` 仍可用于本地只读排障，但不再是生产管理主路径。
 

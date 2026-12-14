@@ -2,6 +2,7 @@ from dataclasses import replace
 import secrets
 import os
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -74,6 +75,35 @@ def test_prelaunch_storage_oserror_returns_sanitized_unavailable(verify_client, 
     assert response.status_code == 503
     assert response.json()["detail"] == "Verification artifact storage unavailable"
     assert "private-path-secret" not in response.text
+    assert calls == []
+
+
+@pytest.mark.anyio
+async def test_verify_rejects_streamed_request_body_before_json_parsing(verify_client):
+    _, headers, calls = verify_client
+
+    async def request_body():
+        yield b"x" * verify_router.MAX_VERIFY_REQUEST_BYTES
+        yield b"x"
+        pytest.fail("request body kept reading after the limit")
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://test") as client:
+        response = await client.post(
+            "/api/verify/runs", content=request_body(), headers={**headers, "content-type": "application/json"}
+        )
+    assert response.status_code == 413
+    assert calls == []
+
+
+@pytest.mark.parametrize("payload", [
+    {"suites": ["core"] * 21},
+    {"cases": ["fixture"] * 101},
+    {"suites": ["x" * 257]},
+    {"cases": ["x" * 257]},
+])
+def test_verify_rejects_unbounded_options_before_accessing_service(verify_client, payload):
+    client, headers, calls = verify_client
+    assert client.post("/api/verify/runs", headers=headers, json=payload).status_code == 422
     assert calls == []
 
 
@@ -253,13 +283,11 @@ def test_default_key_forgery_fails_against_explicit_ops_secret(verify_client, me
                                     "0123456789abcdef" * 2, "abcdefghijklmnopqrstuvwxyzABCDEF",
                                     "A" * 32])
 @pytest.mark.parametrize("path", ["/api/verify/runs", "/api/verify/latest-report", "/api/verify/runs/injected/events"])
-def test_weak_explicit_secret_denies_sensitive_operations_after_actual_login(verify_client, monkeypatch, secret, path):
-    client, _, calls = verify_client
+def test_weak_explicit_secret_denies_sensitive_operations_and_new_login(verify_client, monkeypatch, secret, path):
+    client, headers, calls = verify_client
     monkeypatch.setenv("DASHBOARD_SECRET_KEY", secret)
     login = client.post("/api/auth/login", json={"password": os.environ["DASHBOARD_ADMIN_PASSWORD"]})
-    assert login.status_code == 200
-    token = login.json()["data"]["token"]
-    headers = {"Authorization": "Bearer " + token}
+    assert login.status_code == 503
     response = client.post(path, headers=headers, json={}) if path.endswith("/runs") else client.get(path, headers=headers)
     assert response.status_code == 503
     assert "32 bytes" in response.json()["detail"]

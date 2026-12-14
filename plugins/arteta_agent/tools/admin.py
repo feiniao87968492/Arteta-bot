@@ -112,7 +112,10 @@ def _read_logs(ctx: ToolContext, name: str, limit: int) -> str:
         return "Log storage unavailable."
     try:
         lines = read_log_tail(logs_dir, name, limit)
-    except FileNotFoundError:
+    except OSError as exc:
+        if not isinstance(exc, FileNotFoundError) or not os.path.isdir(logs_dir):
+            record_tool_audit(ctx, "read_logs", "error", "log storage unavailable")
+            return "Log storage unavailable."
         lines = []
     detail = "read log {0} ({1} lines)".format(name, len(lines))
     record_tool_audit(ctx, "read_logs", "ok", detail)

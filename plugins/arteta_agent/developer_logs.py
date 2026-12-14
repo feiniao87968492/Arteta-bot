@@ -71,7 +71,7 @@ def require_local_controlled_path(path):
 
 
 @contextmanager
-def _windows_fd(path, directory=False):
+def _windows_fd(path, directory=False, delete_access=False):
     import ctypes
     import msvcrt
     from ctypes import wintypes
@@ -84,9 +84,10 @@ def _windows_fd(path, directory=False):
     close_handle.argtypes = [wintypes.HANDLE]
     close_handle.restype = wintypes.BOOL
     flags = 0x00200000 | (0x02000000 if directory else 0)
-    handle = create_file(path, 0x80000000, 0x00000001 | 0x00000002, None, 3, flags, None)
+    access = 0x80000000 | (0x00010000 if delete_access else 0)
+    handle = create_file(path, access, 0x00000001 | 0x00000002, None, 3, flags, None)
     if handle == wintypes.HANDLE(-1).value:
-        raise OSError(ctypes.get_last_error(), "Cannot safely open log")
+        raise ctypes.WinError(ctypes.get_last_error())
     try:
         descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
     except BaseException:

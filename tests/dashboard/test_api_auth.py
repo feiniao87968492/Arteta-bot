@@ -57,7 +57,7 @@ def test_login_requires_the_configured_dashboard_password(monkeypatch):
 @pytest.mark.parametrize("authorization", [None, "Bearer invalid.jwt.token"])
 def test_dashboard_private_routes_require_a_valid_login_token(monkeypatch, method, path, payload, authorization):
     monkeypatch.setenv("DASHBOARD_ADMIN_PASSWORD", "auth-test-password")
-    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "auth-test-signing-key")
+    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
     monkeypatch.setenv("DASHBOARD_PUBLIC", "false")
     client = TestClient(create_app())
     headers = {} if authorization is None else {"Authorization": authorization}
@@ -69,7 +69,7 @@ def test_dashboard_private_routes_require_a_valid_login_token(monkeypatch, metho
 
 def test_dashboard_private_route_accepts_token_from_password_login(monkeypatch):
     monkeypatch.setenv("DASHBOARD_ADMIN_PASSWORD", "auth-test-password")
-    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "auth-test-signing-key")
+    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
     monkeypatch.setenv("DASHBOARD_PUBLIC", "false")
     client = TestClient(create_app())
     login = client.post("/api/auth/login", json={"password": "auth-test-password"})

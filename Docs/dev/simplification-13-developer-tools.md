@@ -236,7 +236,7 @@ component with a rejected API request and asserts the rendered alert.
 
 ## 62c41d6 review follow-up
 
-JWT signing on a public or non-loopback bind now rejects missing, built-in, or malformed/known-weak signing keys before issuing or verifying tokens. Loopback-only development retains its process-local fallback and accepts its existing test/local secrets. Operators should configure `DASHBOARD_SECRET_KEY` with `secrets.token_urlsafe(32)` for exposed deployments; format checks cannot prove a human-supplied value has cryptographic entropy. This is the application-level guard and does not replace network/proxy controls.
+JWT signing and verification reject explicitly configured weak keys even if `DASHBOARD_HOST` is set to loopback and Uvicorn uses a different bind address. Public and configured non-loopback deployments require a persistent `DASHBOARD_SECRET_KEY` generated with `secrets.token_urlsafe(32)`. Local development without an explicit key can still use the process-local random key for ordinary Dashboard routes. `start_dashboard.ps1` supplies a random key for the session when `-SecretKey` is omitted.
 
 The ECS installer validates a supplied Dashboard key against the same application rule before replacing Supervisor configuration. Upload the matching Dashboard source before running the installer with this key. A bot-only installation with no Dashboard key preserves any existing Dashboard Supervisor configuration.
 
@@ -275,6 +275,8 @@ Dashboard log and Verify artifact access use the same local-controlled-storage c
 Connectivity provider tests load the environment file in a two-worker bounded executor, keeping synchronous configuration I/O off the Dashboard event loop. Log listing scans at most 1,000 directory entries and returns/stats at most 200 allowlisted files; a missing log directory is reported as unavailable, while a missing individual file remains an empty tail. Tail reads seek back to the observed offset after the line-boundary probe, so the final byte is retained within the 128 KiB snapshot.
 
 `run_verify_suite` rejects case strings over 256 characters and more than 100 cases in the registered schema, before an oversized request can create a PendingAction. POSIX admission coordination locks a validated stable parent-directory lock file instead of creating `artifacts/verify` merely to acquire a lock; cancellation or authorization denial before launch therefore leaves no runs root. The fixed `verify_runner.py` argv and `shell=False` subprocess boundary remain unchanged; the static scanner warning is audited with the existing fixed-path, allowlist, bounded-argument and metacharacter tests.
+
+Verify starts through the Dashboard limit the raw request body before JSON parsing, including chunked requests, and validate suite and case limits before calling the service. On Windows, the stream retains a directory handle that blocks pruning. The named mutex covers opening the reader or pruning the run and is released on its acquiring thread. Reconnect restores the displayed output if the request fails. Agent log reads report a disappearing storage directory as unavailable and record an error audit.
 
 ## 5b9caa8 follow-up review
 
