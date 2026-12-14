@@ -218,7 +218,7 @@ def test_x_auto_detection_and_subdomain_constraints_use_only_strict_backend(monk
             {"title": "X evidence", "href": "https://" + host + "/Arsenal/status/123"},
             {"title": "non-X", "href": "https://arsenal.com/news/a"},
             {"title": "lookalike", "href": "https://x.com.fake.example/a"},
-        ]
+        ] + ([{"title": "Other X host", "href": "https://www.x.com/Arsenal/status/456"}] if domain else [])
 
     monkeypatch.setattr(web_access, "_search_web", generic)
     monkeypatch.setattr(web_access, "_groksearch_enabled", lambda: True)
@@ -228,6 +228,7 @@ def test_x_auto_detection_and_subdomain_constraints_use_only_strict_backend(monk
     assert generic_calls == [] and len(strict_calls) == 1
     assert len(result.metadata["sources"]) == 1
     assert "X evidence" in result.content and "non-X" not in result.content and "lookalike" not in result.content
+    assert "Other X host" not in result.content
 
 
 @pytest.mark.parametrize("query", ["solve x + 1", "x axis", "example x variable", "search example", "x.com.evil.example/news"])
@@ -325,6 +326,40 @@ def test_legacy_search_helpers_enforce_group_disable(monkeypatch):
     assert "ToolDisabled" in asyncio.run(arteta_tools._search_news("Arsenal", ctx=context()))
     assert "ToolDisabled" in asyncio.run(football.search_news(context(), "Arsenal"))
     assert calls == []
+
+
+def test_direct_verifier_and_search_adapters_obey_group_blocks(monkeypatch):
+    from plugins import arteta_tools
+    from plugins.arteta_agent import behavior_policy
+    from plugins.arteta_agent.tools import football_news, web_access
+
+    def unavailable(*args, **kwargs):
+        pytest.fail("blocked search reached its backend")
+
+    monkeypatch.setattr(web_access, "_search_web", unavailable)
+    monkeypatch.setattr(web_access, "_groksearch_search", unavailable)
+    monkeypatch.setattr(arteta_tools, "_search_football_news", unavailable)
+    behavior_policy.set_tool_disabled("g1", "search_football_news", turns=2)
+    ctx = context()
+    assert asyncio.run(web_access.verify_recent_claim(ctx, "Arsenal injury")).status == "disabled"
+    assert asyncio.run(web_access.grok_search(ctx, "Arsenal injury")).status == "disabled"
+    assert "ToolDisabled" in asyncio.run(football_news.search_football_news(ctx, "Arsenal injury"))
+
+
+def test_generic_search_skips_specialized_football_sources(monkeypatch):
+    from plugins.arteta_agent.tools import player_match, web_access
+
+    async def sources(query):
+        return [{"title": "Football source", "href": "https://arsenal.com/news/match"}]
+
+    async def run(backends, **options):
+        from plugins.arteta_agent.tools.web.models import SearchHit
+        return [SearchHit(title="Generic source", url="https://example.org/news")]
+
+    monkeypatch.setattr(player_match, "current_source_leads", sources)
+    monkeypatch.setattr(web_access, "run_search_backends", run)
+    assert "Football source" in asyncio.run(web_access.web_search(context(), "Arsenal", source="football")).content
+    assert "Generic source" in asyncio.run(web_access.web_search(context(), "Arsenal", source="generic")).content
 
 
 def test_legacy_public_only_context_cannot_execute_effectful_search_override_even_if_admin():

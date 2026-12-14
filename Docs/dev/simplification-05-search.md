@@ -13,9 +13,9 @@ configuration system:
 
 - `auto` recognizes X references first, then uses existing football freshness
   classification; other queries use generic search.
-- `generic` and `football` use the existing source-lead/GrokSearch pipeline and
-  bounded Bing, DuckDuckGo, Jina and optional DDGS fallback. Football source
-  leads retain their existing entity-aware behavior.
+- `football` tries existing entity-aware source leads before web search.
+  `generic` goes directly to the shared GrokSearch and bounded Bing,
+  DuckDuckGo, Jina and optional DDGS pipeline.
 - `x` queries GrokSearch only and filters results to x.com/twitter.com.
 - `grok` preserves the former strict GrokSearch behavior for callers requiring
   that provider; it never substitutes generic search.

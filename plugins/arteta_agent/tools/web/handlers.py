@@ -28,7 +28,8 @@ from ...registry import ToolArgumentError, ToolSpec, parse_and_validate_argument
 from ...routing.search_sources import is_x_domain, requests_x_source
 from .schema import SEARCH_PARAMETERS
 from ...providers.http_client import get_shared_async_client
-from ...result import TOOL_STATUS_ERROR, TOOL_STATUS_OK, TOOL_STATUS_TIMEOUT, TOOL_STATUS_UNAVAILABLE, ToolResult
+from ...result import TOOL_STATUS_DISABLED, TOOL_STATUS_ERROR, TOOL_STATUS_OK, TOOL_STATUS_TIMEOUT, TOOL_STATUS_UNAVAILABLE, ToolResult
+from ...tool_policy import search_block_status
 from .fetch import (
     PageExtractor,
     _fetch_url as _fetch_url_impl,
@@ -741,7 +742,7 @@ def _legacy_search_backends(timelimit=None) -> list:
 # 统一搜索入口（GrokSearch 优先，回退 DuckDuckGo）
 # ---------------------------------------------------------------------------
 
-async def _search_web(query: str, max_results: int = 5, freshness: str = "recent", timelimit=None) -> list:
+async def _search_web(query: str, max_results: int = 5, freshness: str = "recent", timelimit=None, source: str = "football") -> list:
     """
     统一网页搜索入口。
 
@@ -749,14 +750,15 @@ async def _search_web(query: str, max_results: int = 5, freshness: str = "recent
     若 GrokSearch 已配置，优先使用；失败或超时则回退到 DuckDuckGo。
     """
     limit = _safe_int(max_results, 5, 1, MAX_SEARCH_RESULTS)
-    from ..player_match import current_source_leads
+    if source == "football":
+        from ..player_match import current_source_leads
 
-    try:
-        direct = await current_source_leads(query)
-        if direct:
-            return direct[:limit]
-    except Exception as exc:
-        _log_web_fallback("current_source", exc, "direct_source")
+        try:
+            direct = await current_source_leads(query)
+            if direct:
+                return direct[:limit]
+        except Exception as exc:
+            _log_web_fallback("current_source", exc, "direct_source")
     grok_timeout = _web_search_grok_timeout()
     hits = await run_search_backends(
         _search_backends_for_request(
@@ -839,6 +841,15 @@ def _search_source(query: str, source: str, domain: str, ctx: ToolContext) -> st
     return selected
 
 
+async def _blocked_search_result(ctx: ToolContext, name: str):
+    status = await search_block_status(ctx, name)
+    if status == TOOL_STATUS_DISABLED:
+        return _web_tool_result(name, status, "[ToolDisabled] 搜索已被本群行为策略禁用。", "ToolDisabled")
+    if status == TOOL_STATUS_UNAVAILABLE:
+        return _web_tool_result(name, status, "行为策略暂时不可用，未执行搜索。", "PolicyUnavailable")
+    return None
+
+
 async def web_search(ctx: ToolContext, query: str, freshness: str = "recent", max_results: int = 5, source: str = "auto", domain: str = "") -> ToolResult:
     """
     通用网页搜索工具。
@@ -865,6 +876,9 @@ async def web_search(ctx: ToolContext, query: str, freshness: str = "recent", ma
     except (ValueError, UnicodeError) as exc:
         return _web_tool_result("web_search", TOOL_STATUS_ERROR, "搜索来源或域名无效。", type(exc).__name__)
 
+    blocked = await _blocked_search_result(ctx, "web_search")
+    if blocked is not None:
+        return blocked
     if scoped_domain:
         text = "{0} site:{1}".format(text, scoped_domain)
     elif selected == "x":
@@ -884,7 +898,10 @@ async def web_search(ctx: ToolContext, query: str, freshness: str = "recent", ma
             )
             results = [dict(item, _backend="grok") for item in results if isinstance(item, dict)]
         else:
-            results = await _search_web(text, max_results=limit, freshness=str(freshness or "recent"), timelimit=timelimit)
+            results = await _search_web(
+                text, max_results=limit, freshness=str(freshness or "recent"), timelimit=timelimit,
+                source="generic" if scoped_domain else selected,
+            )
     except asyncio.TimeoutError:
         return _web_tool_result("web_search", TOOL_STATUS_TIMEOUT, "[WebSearchTimeout] 搜索超时。", "TimeoutError")
     except Exception as exc:
@@ -1139,6 +1156,9 @@ async def verify_recent_claim(ctx: ToolContext, claim: str, preferred_sources: s
     if not text:
         return _web_tool_result("verify_recent_claim", TOOL_STATUS_ERROR, "请提供要核实的说法。", "EmptyClaim")
 
+    blocked = await _blocked_search_result(ctx, "verify_recent_claim")
+    if blocked is not None:
+        return blocked
     query = text
     if preferred_sources:
         query = "{0} {1}".format(text, _clean_text(preferred_sources))

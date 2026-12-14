@@ -1,5 +1,7 @@
 from ..context import ToolContext
 from ..registry import ToolSpec, ensure_tool
+from ..result import TOOL_STATUS_DISABLED, TOOL_STATUS_UNAVAILABLE
+from ..tool_policy import search_block_status
 
 
 def _get_arteta_tools():
@@ -9,6 +11,11 @@ def _get_arteta_tools():
 
 
 async def search_football_news(ctx: ToolContext, query: str, category: str = "", days: int = 14) -> str:
+    status = await search_block_status(ctx, "query_current_football_knowledge")
+    if status == TOOL_STATUS_DISABLED:
+        return "[ToolDisabled] 本地足球情报查询已被本群行为策略禁用。"
+    if status == TOOL_STATUS_UNAVAILABLE:
+        return "行为策略暂时不可用，未执行本地足球情报查询。"
     return await _get_arteta_tools()._search_football_news(query, category=category or None, days=days)
 
 

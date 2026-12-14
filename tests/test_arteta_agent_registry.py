@@ -3050,7 +3050,12 @@ def test_agent_loop_routes_recent_news_to_available_verifier(monkeypatch):
     assert trace["tools"][0]["name"] == "verify_recent_claim"
     assert trace["tools"][0]["arg_keys"] == ["claim", "max_results", "preferred_sources"]
 
-def test_agent_loop_forces_web_search_for_public_current_transfer_questions(monkeypatch):
+@pytest.mark.parametrize("question", [
+    "塔子阿森纳最近转会情况怎么样",
+    "塔子阿森纳最新新闻有什么",
+    "塔子阿森纳萨卡最近伤病怎么样",
+])
+def test_agent_loop_forces_web_search_for_public_current_transfer_questions(monkeypatch, question):
     from plugins.arteta_agent import planner
     from plugins.arteta_agent.trace import new_trace
 
@@ -3058,6 +3063,7 @@ def test_agent_loop_forces_web_search_for_public_current_transfer_questions(monk
     trace = new_trace("agent_registry")
 
     async def web_search_handler(ctx: ToolContext, query: str, freshness: str = "recent", max_results: int = 5, source: str = "auto"):
+        assert source == "grok"
         return "Arsenal transfer leads from web search: {0}".format(query)
 
     async def search_news_handler(ctx: ToolContext, q: str):
@@ -3090,7 +3096,7 @@ def test_agent_loop_forces_web_search_for_public_current_transfer_questions(monk
     monkeypatch.setattr(planner, "call_llm_with_tools", fake_call)
 
     result = asyncio.run(planner.run_agent_loop(
-        [{"role": "user", "content": "塔子阿森纳最近转会情况怎么样"}],
+        [{"role": "user", "content": question}],
         make_context(extra={"agent_trace": trace}),
         "model",
         "key",

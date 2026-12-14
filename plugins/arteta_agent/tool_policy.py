@@ -1,8 +1,11 @@
+import asyncio
 import re
+import sqlite3
 from typing import Dict, Set
 
 from . import behavior_policy
 from .behavior_policy import CHINESE_NUMBERS, _parse_turns
+from .result import TOOL_STATUS_DISABLED, TOOL_STATUS_UNAVAILABLE
 
 
 TOOL_NAME_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)")
@@ -54,6 +57,8 @@ def expand_disabled_tools(tool_names) -> Set[str]:
         disabled.add("solve_science_question")
     if disabled & {"grok_search", "search_news", "search_football_news"}:
         disabled.add("web_search")
+    if "web_search" in disabled:
+        disabled.add("verify_recent_claim")
     if "search_football_news" in disabled:
         disabled.add("query_current_football_knowledge")
     return disabled
@@ -61,6 +66,16 @@ def expand_disabled_tools(tool_names) -> Set[str]:
 
 def get_disabled_tools(group_id: str) -> Set[str]:
     return expand_disabled_tools(behavior_policy.get_disabled_tools(group_id))
+
+
+async def search_block_status(ctx, tool_name: str):
+    if not ctx.group_id and (ctx.extra or {}).get("public_information_only"):
+        return None
+    try:
+        disabled = await asyncio.get_running_loop().run_in_executor(None, get_disabled_tools, ctx.group_id)
+    except (sqlite3.Error, OSError, ValueError):
+        return TOOL_STATUS_UNAVAILABLE
+    return TOOL_STATUS_DISABLED if tool_name in disabled else None
 
 
 def consume_group_policy_turn(group_id: str) -> None:
