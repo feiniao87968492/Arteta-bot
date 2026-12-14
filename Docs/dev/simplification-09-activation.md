@@ -16,7 +16,9 @@ waiting after one second. A timed-out synchronous read may finish afterward.
 Commands, bot mentions/naming, pending-action confirmations, and explicit image
 questions remain direct request paths and do not require autonomous opt-in.
 Ordinary chatter reaches the activation judge only when that group's policy is
-enabled. The previous process-wide `ARTETA_AGENT_AUTONOMOUS_ACTIVATION`
+enabled and the bot runs with `ARTETA_USE_AGENT_REGISTRY=true`. The legacy
+tool loop serves explicit chat and rechecks power and mute between model and
+tool calls. The previous process-wide `ARTETA_AGENT_AUTONOMOUS_ACTIVATION`
 setting is no longer used.
 
 The bot power switch and group mute are checked before trigger detection and
@@ -57,13 +59,15 @@ already committed while allowed is not retroactively undone. Incoming-message
 logging remains intact.
 
 Task06 owns the authoritative SQLite migration and JSON concurrency finding
-`PRRT_kwDOSXiLvM7DaHA2`. This branch deliberately adds no second policy store or
-lock database. That review thread stays open until the consolidation lands and
-its concurrent-write tests pass. Task08's keyed `parse_policy_value` integration
-must be preserved on rebase, along with strict boolean/admin checks here.
-Task11's bounded omitted-content fallback can reuse the send predicate after it
-has built the complete image/text message. Profile transaction callbacks also
-touch shared chat helpers; preserve these when integrating the profile work.
+`PRRT_kwDOSXiLvM7DaHA2`, along with the bounded policy worker pool. Keep these
+dependencies open until the consolidation and its concurrent-write tests land.
+The live gate reads the current value. An off/on transition entirely between
+checks can let an earlier turn continue. Permanently invalidating those turns
+requires a durable opt-out revision shared across policy writers.
+Preserve Task08's keyed `parse_policy_value` integration with strict boolean
+validation and verified group administration. Integrate Task11's accepted
+reply memory and group history with this branch's per-send gate, including
+after a primary reply was accepted and participation then closed.
 
 ## Verification
 

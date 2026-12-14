@@ -2144,7 +2144,10 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
             if trace is None:
                 trace = new_trace("legacy_run_tool_loop") if show_trace else None
                 set_fallback(trace, "legacy_run_tool_loop")
-            return await asyncio.wait_for(run_tool_loop(active_messages), timeout=AGENT_RESPONSE_TIMEOUT)
+            return await asyncio.wait_for(
+                run_tool_loop(active_messages, response_allowed=response_allowed),
+                timeout=AGENT_RESPONSE_TIMEOUT,
+            )
 
         try:
             if not await response_allowed():

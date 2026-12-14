@@ -5388,7 +5388,8 @@ def test_closed_participation_blocks_pending_creation_and_confirmation(tmp_path,
     assert calls == [("send_group_msg", {"group_id": 456, "message": "test"})]
 
 
-def test_confirmed_like_stops_before_the_next_qq_call():
+@pytest.mark.parametrize("direct_api", [True, False])
+def test_confirmed_like_stops_before_the_next_qq_call(direct_api):
     from plugins.arteta_agent.tools.qq_actions import send_like
 
     calls = []
@@ -5396,10 +5397,15 @@ def test_confirmed_like_stops_before_the_next_qq_call():
     async def send(user_id):
         calls.append(user_id)
 
+    async def call_api(name, *, user_id, times):
+        assert name == "send_like" and times == 1
+        await send(user_id)
+
     async def gate():
         return not calls
 
-    ctx = make_context(bot=types.SimpleNamespace(send_like=send), user_id="456", tool_effects_allowed=gate)
+    bot = types.SimpleNamespace(send_like=send) if direct_api else types.SimpleNamespace(call_api=call_api)
+    ctx = make_context(bot=bot, user_id="456", tool_effects_allowed=gate)
     result = asyncio.run(send_like(ctx, times=3))
     assert calls == [456]
     assert "点赞 1 次" in result

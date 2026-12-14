@@ -7,7 +7,7 @@ import sqlite3
 import time
 from datetime import datetime
 
-from typing import List
+from typing import Awaitable, Callable, List, Optional
 from plugins.arteta_knowledge import query_knowledge
 from plugins.arteta_model_gateway import get_model_gateway
 from plugins.arteta_agent.response.contract import append_reply_contract, chat_temperature, effective_temperature
@@ -260,7 +260,11 @@ async def execute_tool_call(tc: dict) -> str:
         return f"未知工具: {name}"
 
 
-async def run_tool_loop(user_messages: List[dict]) -> str:
+async def run_tool_loop(
+    user_messages: List[dict],
+    *,
+    response_allowed: Optional[Callable[[], Awaitable[bool]]] = None,
+) -> str:
     """完整的 function calling 循环：
     1. 发送消息 + tools
     2. 如果返回 tool_calls，执行工具
@@ -270,7 +274,10 @@ async def run_tool_loop(user_messages: List[dict]) -> str:
     from plugins.arteta_agent.context import ToolContext
     from plugins.arteta_agent.routing.heuristic_router import route_message
 
-    ctx = ToolContext(bot=None, event=None, user_id="", group_id="", is_group=False, extra={"public_information_only": True})
+    ctx = ToolContext(
+        bot=None, event=None, user_id="", group_id="", is_group=False,
+        extra={"public_information_only": True}, tool_effects_allowed=response_allowed,
+    )
     decision = route_message(user_messages, ctx)
     if decision.constraints.get("current_information_required"):
         from plugins.arteta_agent.planner import run_agent_loop
@@ -289,6 +296,8 @@ async def run_tool_loop(user_messages: List[dict]) -> str:
     for round_index in range(6):
         if round_index >= 5 and not style_repair_pending:
             break
+        if response_allowed is not None and not await response_allowed():
+            return "[NO_REPLY]"
         style_repair_pending = False
         resp_msgs = await call_deepseek_tool(messages)
         messages.extend(resp_msgs)
@@ -310,6 +319,8 @@ async def run_tool_loop(user_messages: List[dict]) -> str:
 
         # 执行所有 tool call
         for tc in last["tool_calls"]:
+            if response_allowed is not None and not await response_allowed():
+                return "[NO_REPLY]"
             result = await execute_tool_call(tc)
             print(f"[Tool] {tc['function']['name']} -> {result[:100]}...")
             messages.append({

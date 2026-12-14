@@ -1,6 +1,8 @@
 import asyncio
 import json
 
+import pytest
+
 from plugins import arteta_tools
 
 
@@ -76,6 +78,40 @@ def test_run_tool_loop_retries_when_model_returns_empty_final_content(monkeypatc
         "role": "user",
         "content": "请直接给出最终回复，不要返回空内容。",
     }
+
+
+@pytest.mark.parametrize("close_after", ["model", "first_tool"])
+def test_run_tool_loop_checks_participation_before_each_tool(monkeypatch, close_after):
+    allowed = True
+    calls = []
+
+    async def gate():
+        return allowed
+
+    async def model(messages):
+        nonlocal allowed
+        await asyncio.sleep(0)
+        calls.append("model")
+        if close_after == "model":
+            allowed = False
+        return [{"role": "assistant", "tool_calls": [
+            {"id": name, "function": {"name": name}} for name in ("first_tool", "second_tool")
+        ]}]
+
+    async def tool(call):
+        nonlocal allowed
+        calls.append(call["id"])
+        allowed = False
+        return "result"
+
+    monkeypatch.setattr(arteta_tools, "call_deepseek_tool", model)
+    monkeypatch.setattr(arteta_tools, "execute_tool_call", tool)
+
+    result = asyncio.run(arteta_tools.run_tool_loop(
+        [{"role": "user", "content": "你好"}], response_allowed=gate,
+    ))
+    assert result == "[NO_REPLY]"
+    assert calls == (["model"] if close_after == "model" else ["model", "first_tool"])
 
 
 def test_call_deepseek_tool_uses_chat_temperature(monkeypatch):
