@@ -60,7 +60,7 @@ def test_execute_tool_call_rejects_disabled_football_news_tool():
 def test_run_tool_loop_retries_when_model_returns_empty_final_content(monkeypatch):
     calls = []
 
-    async def fake_call_deepseek_tool(messages):
+    async def fake_call_deepseek_tool(messages, temperature=None):
         calls.append(list(messages))
         if len(calls) == 1:
             return [{"role": "assistant", "content": ""}]

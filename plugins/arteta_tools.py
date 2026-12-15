@@ -3,6 +3,7 @@
 import httpx
 import asyncio
 import json
+import logging
 import sqlite3
 import time
 from datetime import datetime
@@ -26,6 +27,7 @@ DEEPSEEK_MODEL = MODEL_GATEWAY.model
 DEEPSEEK_TEMPERATURE = 1.15
 ARSENAL_ID = 57
 HAS_WEB_SEARCH = False
+LOGGER = logging.getLogger(__name__)
 
 
 def _coerce_temperature(value, default=1.15):
@@ -196,7 +198,7 @@ TOOLS = [
 
 # --- 工具执行器 ---
 
-async def call_deepseek_tool(messages: List[dict]) -> List[dict]:
+async def call_deepseek_tool(messages: List[dict], temperature=None) -> List[dict]:
     """单次调用 DeepSeek，返回完整响应 messages（含可能的 tool_calls）"""
     async with httpx.AsyncClient(timeout=80.0) as client:
         resp = await client.post(
@@ -207,7 +209,7 @@ async def call_deepseek_tool(messages: List[dict]) -> List[dict]:
                 "messages": messages,
                 "tools": TOOLS,
                 "tool_choice": "auto",
-                "temperature": DEEPSEEK_TEMPERATURE
+                "temperature": chat_temperature(temperature, DEEPSEEK_TEMPERATURE)
             }
         )
         if resp.status_code != 200:
@@ -231,15 +233,28 @@ async def call_deepseek_tool(messages: List[dict]) -> List[dict]:
 def _legacy_context(ctx=None):
     if ctx is not None:
         return ctx
-    return ToolContext(
-        bot=None, event=None, user_id="", group_id="", is_group=False,
-        extra={"public_information_only": True},
-    )
+    from plugins.arteta_agent.context import PublicInformationContext
+
+    return PublicInformationContext()
+
+
+async def _legacy_disabled_tools(ctx):
+    from functools import partial
+    from plugins.arteta_agent.tool_policy import get_disabled_tools
+    from plugins.arteta_agent.policy.io import read_policy
+    from plugins.arteta_agent.context import is_context_free_public_read
+
+    if is_context_free_public_read(ctx):
+        return set()
+    if ctx is None or not str(ctx.group_id or "").strip() or not str(ctx.user_id or "").strip():
+        raise OSError("legacy tools require server-bound conversation and user scope")
+    return await read_policy(partial(get_disabled_tools, ctx.group_id))
 
 
 async def execute_tool_call(tc: dict, ctx=None) -> str:
     """执行单个 tool call，返回结果字符串"""
     name = tc["function"]["name"]
+    ctx = _legacy_context(ctx)
     if name in {"web_search", "search_news", "grok_search"}:
         from plugins.arteta_agent.executor import execute_tool_call_result
         from plugins.arteta_agent.tools.web.registration import register_tools
@@ -262,10 +277,38 @@ async def execute_tool_call(tc: dict, ctx=None) -> str:
         canonical["function"] = function
         result = await execute_tool_call_result(canonical, _legacy_context(ctx))
         return result.content
+    if name not in {"get_arsenal_result", "get_pl_table", "get_arsenal_injuries", "get_football_knowledge", "get_group_members", "get_member_relations"}:
+        return f"未知工具: {name}"
+    from plugins.arteta_agent.context import PublicInformationContext, is_context_free_public_read
+
+    if ctx is None:
+        ctx = PublicInformationContext()
+    if (is_context_free_public_read(ctx) or (ctx.extra or {}).get("public_information_only")) and name in {"get_group_members", "get_member_relations"}:
+        return "该入口仅支持公开信息查询，不能读取群成员或关系。"
+    from plugins.arteta_agent.policy import store
+    try:
+        if name in await _legacy_disabled_tools(ctx):
+            return "该工具已被本群行为策略禁用。"
+    except (store.sqlite3.Error, OSError, asyncio.TimeoutError, ValueError):
+        return "行为策略暂时不可用，此次未执行工具。"
     try:
         args = json.loads(tc["function"]["arguments"])
     except json.JSONDecodeError:
         args = {}
+    if not isinstance(args, dict):
+        return "工具参数必须是对象。"
+    if name in {"get_group_members", "get_member_relations"}:
+        if not ctx.is_group:
+            return "该工具仅支持真实群聊上下文。"
+        if str(args.get("group_id") or ctx.group_id) != str(ctx.group_id):
+            return "不能读取其他群的数据。"
+        args["group_id"] = str(ctx.group_id)
+
+    try:
+        if name in await _legacy_disabled_tools(ctx):
+            return "该工具已被本群行为策略禁用。"
+    except (store.sqlite3.Error, OSError, asyncio.TimeoutError, ValueError):
+        return "行为策略暂时不可用，此次未执行工具。"
 
     if name == "get_arsenal_result":
         return await _get_arsenal_result()
@@ -283,7 +326,36 @@ async def execute_tool_call(tc: dict, ctx=None) -> str:
         return f"未知工具: {name}"
 
 
-async def run_tool_loop(user_messages: List[dict], ctx=None) -> str:
+async def run_tool_loop(user_messages: List[dict], ctx=None, policy_snapshot=None, policy_turn=None) -> str:
+    from plugins.arteta_agent.tools.behavior_policy import policy_write_scope
+    from plugins.arteta_agent.context import PublicInformationContext, is_context_free_public_read
+    from plugins.arteta_agent.service import (
+        PolicyTurnCompletion, load_request_policy_snapshot, prepare_agent_run, complete_agent_run,
+    )
+    from plugins.arteta_agent.policy import store
+
+    if ctx is None:
+        ctx = PublicInformationContext()
+    if policy_turn is None:
+        policy_turn = PolicyTurnCompletion(str(ctx.group_id), str(ctx.user_id))
+    ctx.extra = dict(ctx.extra or {})
+    ctx.extra["render_policy_snapshot"] = {"group_id": str(ctx.group_id), "rules": [], "body": {}}
+    try:
+        if not is_context_free_public_read(ctx) and (not str(ctx.group_id or "").strip() or not str(ctx.user_id or "").strip()):
+            raise OSError("legacy tools require server-bound conversation and user scope")
+        snapshot = await load_request_policy_snapshot(ctx, policy_snapshot, policy_turn)
+    except (store.sqlite3.Error, OSError, asyncio.TimeoutError, ValueError, TypeError, OverflowError, RecursionError):
+        ctx.extra["policy_store_status"] = "unavailable"
+        return "行为策略暂时不可用，此次未执行工具或生成回复。"
+    ctx.extra["policy_request_snapshot"] = snapshot
+    prepared = prepare_agent_run(user_messages, ctx, None, policy_snapshot=snapshot)
+    prepared.policy_turn = policy_turn
+    with policy_write_scope(ctx, policy_turn.write_actions):
+        result = await _run_legacy_tool_loop(user_messages, ctx, snapshot, policy_turn)
+    return await complete_agent_run(result, ctx, prepared)
+
+
+async def _run_legacy_tool_loop(user_messages, ctx, policy_snapshot, policy_turn):
     """完整的 function calling 循环：
     1. 发送消息 + tools
     2. 如果返回 tool_calls，执行工具
@@ -291,19 +363,27 @@ async def run_tool_loop(user_messages: List[dict], ctx=None) -> str:
     4. 重复直到 LLM 返回自然语言回复
     """
     from plugins.arteta_agent.routing.heuristic_router import route_message
+    from plugins.arteta_agent.behavior_policy import policy_read_snapshot
 
-    ctx = _legacy_context(ctx)
+    with policy_read_snapshot(policy_snapshot):
+        temperature = effective_temperature(ctx.group_id, DEEPSEEK_TEMPERATURE)
     decision = route_message(user_messages, ctx)
-    if decision.constraints.get("current_information_required"):
+    if decision is not None and (decision.constraints.get("current_information_required") or any(
+            call.forced and call.name in {"update_behavior_policy", "show_behavior_policy"}
+            for call in decision.required_tools)):
         from plugins.arteta_agent.planner import run_agent_loop
         from plugins.arteta_agent.tools import register_all_tools
 
         register_all_tools()
-        public_ctx = replace(ctx, extra=dict(ctx.extra or {}, public_information_only=True))
+        public_ctx = ctx
+        if decision.constraints.get("current_information_required"):
+            public_ctx = replace(ctx, extra=dict(ctx.extra or {}, public_information_only=True))
         return await run_agent_loop(
             user_messages, public_ctx, DEEPSEEK_MODEL, DEEPSEEK_API_KEY,
             api_url=DEEPSEEK_API_URL,
-            temperature=effective_temperature(ctx.group_id, DEEPSEEK_TEMPERATURE),
+            temperature=temperature,
+            policy_snapshot=policy_snapshot,
+            policy_turn=policy_turn,
         )
     messages = append_reply_contract(user_messages)
     style_repair_attempted = False
@@ -313,7 +393,7 @@ async def run_tool_loop(user_messages: List[dict], ctx=None) -> str:
         if round_index >= 5 and not style_repair_pending:
             break
         style_repair_pending = False
-        resp_msgs = await call_deepseek_tool(messages)
+        resp_msgs = await call_deepseek_tool(messages, temperature=temperature)
         messages.extend(resp_msgs)
 
         last = resp_msgs[-1]
@@ -446,14 +526,23 @@ async def _search_news(q: str, ctx=None) -> str:
 
 
 async def _search_football_news(query: str, category=None, days: int = 14) -> str:
+    return await asyncio.get_running_loop().run_in_executor(
+        None, lambda: _search_football_news_sync(query, category, days),
+    )
+
+
+def _search_football_news_sync(query: str, category=None, days: int = 14) -> str:
     """查询本地足球新闻向量库。"""
     try:
-        from plugins.arteta_football_news import FootballNewsChromaStore, FootballNewsSQLiteStore, CHROMA_DB_DIR, DB_PATH
+        from plugins.arteta_football_news import CHROMA_DB_DIR, DB_PATH
+        from plugins.arteta_football_intelligence.storage import FootballNewsSQLiteStore
+        from plugins.arteta_football_intelligence.vector_index import FootballNewsChromaStore
         from plugins.arteta_football_intelligence.models import FootballKnowledgeQuery
         from plugins.arteta_football_intelligence.query import query_current_football_knowledge
+        from plugins.arteta_football_intelligence.evidence import wrap_evidence
         try:
-            safe_days = int(days)
-        except (TypeError, ValueError):
+            safe_days = max(1, int(days))
+        except (TypeError, ValueError, OverflowError):
             safe_days = 14
         category_value = str(category).strip() if category else None
         sqlite_store = FootballNewsSQLiteStore(DB_PATH)
@@ -462,13 +551,13 @@ async def _search_football_news(query: str, category=None, days: int = 14) -> st
             sqlite_store,
             FootballKnowledgeQuery(
                 query=str(query or ""),
-                competitions=[category_value] if category_value else [],
-                max_age_seconds=max(1, safe_days) * 86400,
+                category=category_value or "",
                 max_results=8,
+                window_days=safe_days,
             ),
         )
         if result.items:
-            lines = []
+            lines = [] if result.status == "fresh" else ["[足球情报状态：%s；以下为保留资料，不能视为最新消息，需要联网核实。]" % result.status]
             for item in result.items:
                 date_text = datetime.fromtimestamp(int(item.fetched_at or item.published_at or 0)).strftime("%Y-%m-%d")
                 lines.append("• [%s] %s｜%s｜%s｜%s" % (
@@ -478,12 +567,12 @@ async def _search_football_news(query: str, category=None, days: int = 14) -> st
                     item.summary[:180],
                     item.canonical_url,
                 ))
-            return "\n".join(lines)
+            return wrap_evidence("\n".join(lines), verification=result.status)
         store = FootballNewsChromaStore(CHROMA_DB_DIR)
         store.initialize()
         return store.search(query=query, category=category_value, days=safe_days)
-    except Exception as e:
-        print(f"[Tool Error] _search_football_news: {e}")
+    except Exception as exc:
+        LOGGER.warning("football_news_search_failed error_code=%s", type(exc).__name__)
         return "足球新闻库暂时不可用。"
 
 

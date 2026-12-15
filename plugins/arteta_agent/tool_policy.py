@@ -4,12 +4,27 @@ import sqlite3
 from typing import Dict, Set
 
 from . import behavior_policy
-from .behavior_policy import CHINESE_NUMBERS, _parse_turns
+from .behavior_policy import CHINESE_NUMBERS, MAX_POLICY_METADATA_CHARS, _parse_turns
 from .result import TOOL_STATUS_DISABLED, TOOL_STATUS_UNAVAILABLE
 
 
 TOOL_NAME_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)")
 RETIRED_SCIENCE_TOOLS = {"solve_algorithm_problem", "solve_math_question", "solve_code_question"}
+
+
+class PolicyToolBlocked(PermissionError):
+    pass
+
+
+def require_policy_writer_enabled(connection, group_id):
+    rows = connection.execute(
+        "SELECT policy_key,value_json,mode,reason,source,remaining_turns FROM behavior_policies "
+        "WHERE group_id=? AND policy_key IN (?,?) AND (remaining_turns IS NULL OR remaining_turns>0)",
+        (str(group_id or "global"), "tool.update_behavior_policy.disabled", "tool.update_ui_preference.disabled"),
+    )
+    for row in rows:
+        if behavior_policy._policy_item_from_sqlite_row(row).get("value") is True:
+            raise PolicyToolBlocked("[ToolDisabled] tool update_behavior_policy is temporarily disabled for this group.")
 
 
 def parse_tool_block_instruction(text: str) -> Dict[str, object]:
@@ -28,7 +43,7 @@ def parse_tool_block_instruction(text: str) -> Dict[str, object]:
     return {
         "tool_name": names[-1],
         "turns": _parse_turns(value),
-        "reason": value,
+        "reason": value[:MAX_POLICY_METADATA_CHARS],
     }
 
 
@@ -61,6 +76,8 @@ def expand_disabled_tools(tool_names) -> Set[str]:
         disabled.add("verify_recent_claim")
     if "search_football_news" in disabled:
         disabled.add("query_current_football_knowledge")
+    if "update_ui_preference" in disabled:
+        disabled.add("update_behavior_policy")
     return disabled
 
 

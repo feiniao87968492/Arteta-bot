@@ -67,7 +67,7 @@ AGENT_TOOL_PRINCIPLES = """【工具使用原则】：
 - 用户询问群成员、谁说过什么、某人档案、群内关系时，调用群成员/画像/记忆工具。
 - 用户要求查看当前行为策略时，调用 show_behavior_policy。
 - 用户要求修改后续行为偏好时，优先调用 update_behavior_policy 写入可持久化策略；例如“接下来十轮别发表情”“以后 trace 不要固定显示”“回复字体放大五倍”。安全权限不能通过策略工具绕过。
-- 用户要求修改回复视觉样式、trace 字样颜色、字体放大、加粗、标红、agent 调度标题样式时，调用 update_ui_preference；长期偏好也应同步理解为行为策略。
+- 用户要求修改回复/trace 的颜色、字体倍率、加粗或短语样式时，调用 update_behavior_policy 写入受控 render.* 策略；个人事实仍使用长期记忆工具。
 - 表情由最终回复阶段的反应系统自动决定。除非用户明确要求指定表情，否则不要主动调用 send_mood_emoji。
 - 用户明确说“以后/下次/记住/记得”并表达个人偏好、触发规则或称呼时，调用 remember_user_preference 立即写入长期记忆。
 - 用户的问题明显是数学、物理、算法、代码或综合理科题时，调用 solve_science_question，subject 分别使用 math、physics、algorithm、code 或 general，需要时通过 language 指定编程语言。
