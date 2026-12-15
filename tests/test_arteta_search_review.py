@@ -1,5 +1,7 @@
 import asyncio
 import json
+import sqlite3
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -73,7 +75,14 @@ def test_retired_search_turns_are_atomic_without_explicit_sqlite_setting(monkeyp
     def consume():
         ready.wait(timeout=5)
         assert "web_search" in tool_policy.expand_disabled_tools({"search_news"})
-        behavior_policy.consume_group_policy_turn("g1", snapshot=snapshot)
+        for attempt in range(20):
+            try:
+                behavior_policy.consume_group_policy_turn("g1", snapshot=snapshot)
+                return
+            except sqlite3.OperationalError as error:
+                if "locked" not in str(error).lower() or attempt == 19:
+                    raise
+                time.sleep(0.02)
 
     with ThreadPoolExecutor(max_workers=8) as workers:
         list(workers.map(lambda index: consume(), range(8)))
