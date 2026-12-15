@@ -78,7 +78,7 @@ def register_tools() -> None:
         handler=mute_member,
         permission="admin_action",
         category="admin",
-        timeout_seconds=20.0,
+        timeout_seconds=30.0,
     ))
     ensure_tool(ToolSpec(
         name="delete_message",

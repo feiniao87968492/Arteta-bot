@@ -345,6 +345,10 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
                 group_id=ctx.group_id,
                 tool_name=spec.name,
                 arguments=args,
+                idempotency_key=(
+                    "{0}:{1}:{2}:{3}".format(ctx.user_id, ctx.group_id, spec.name, ctx.request_id)
+                    if spec.name == "mute_member" and ctx.request_id else ""
+                ),
             )
             content = "[PermissionRequired] {0} PendingAction: {1}".format(reason, action_id)
             result = _make_result(

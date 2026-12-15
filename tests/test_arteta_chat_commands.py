@@ -442,7 +442,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
 
                 def execute(self, sql, params=()):
                     if "SELECT profile_json" in sql:
-                        return FakeCursor(row=('{}', None))
+                        return FakeCursor(row=('{}', None, "一线队", "球员", 100))
                     if "SELECT COUNT" in sql:
                         return FakeCursor(row=(3,))
                     if "SELECT message, timestamp" in sql:
@@ -481,6 +481,8 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
 
             self.assertIs(result, True)
             self.assertTrue(any("UPDATE players SET profile_json" in query for query in mutations))
+            profile_update = next(query for query in mutations if "UPDATE players SET profile_json" in query)
+            self.assertIn("AND level IS ? AND nickname IS ? AND favorability IS ?", profile_update)
             self.assertTrue(any("INSERT INTO profile_updates" in query for query in mutations))
             self.assertIn("COMMIT", mutations)
             self.assertLessEqual(captured_payload["max_tokens"], 600)

@@ -398,6 +398,8 @@ class SQLiteService:
                     (new_favor, new_level, resolved_nickname, now if update_last_seen else existing["last_seen"], group_id, user_id),
                 )
             else:
+                if not update_last_seen:
+                    raise LookupError("cannot deduct favor for a user without a player record")
                 resolved_nickname = nickname or user_id
                 new_favor = int(favor) if favor is not None else int(delta or 0)
                 new_level = _level_for_favor(new_favor)

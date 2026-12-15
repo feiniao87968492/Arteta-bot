@@ -112,6 +112,23 @@ def test_management_request_has_no_mutation_and_confirmation_is_one_shot(environ
     assert "confirmed_action_id" not in env.ctx.extra
 
 
+def test_duplicate_mute_request_reuses_pending_action(environment):
+    env = environment
+    env.ctx.request_id = "onebot-message-451"
+    first = request(env, "mute_member", {"user_id": "123", "duration": 600, "deduct_favor": True})
+    second = request(env, "mute_member", {"user_id": "123", "duration": 600, "deduct_favor": True})
+
+    assert first.pending_action_id == second.pending_action_id
+    assert len(PendingActionStore(str(env.db)).list_actions()) == 1
+    assert env.calls == []
+    assert "执行纪律" in confirm(env, first.pending_action_id)
+    assert "PermissionRequired" in confirm(env, second.pending_action_id)
+    redelivered = request(env, "mute_member", {"user_id": "123", "duration": 600, "deduct_favor": True})
+    assert redelivered.pending_action_id == first.pending_action_id
+    assert "PermissionRequired" in confirm(env, redelivered.pending_action_id)
+    assert len(env.calls) == 1 and favor(env) == (195, "一线队")
+
+
 @pytest.mark.parametrize("field,value", [("user_id", "other"), ("group_id", "200")])
 def test_wrong_user_or_group_cannot_consume_confirmation(environment, field, value):
     env = environment
@@ -529,7 +546,7 @@ def test_admin_profile_update_uses_target_facts_and_failed_update_is_not_audited
         get_user_profile=get_profile, update_user_profile=update,
     ))
     env.ctx.extra.update(level="管理员", favorability=9999)
-    result = request(env, "update_user_profile_by_llm", {"user_id": "123"})
+    result = request(env, "update_user_profile_by_llm", {"user_id": "123", "nickname": "Stale"})
     assert not calls
     assert "ToolError" in confirm(env, result.pending_action_id)
     assert calls == [("123", "100", "Target", "一线队", 195)]
@@ -622,13 +639,50 @@ def test_no_bot_confirmation_fails_without_deduction(environment):
     assert favor(env) == (205, "核心首发")
 
 
+def test_discipline_does_not_create_player_record_for_unknown_member(environment):
+    env = environment
+    result = request(env, "mute_member", {"user_id": "999", "deduct_favor": True})
+    assert "ToolError" in confirm(env, result.pending_action_id) and len(env.calls) == 0
+    with sqlite3.connect(str(env.db)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM players WHERE group_id='100' AND user_id='999'").fetchone()[0] == 0
+
+
+def test_outer_mute_cancellation_returns_unknown_external_outcome(environment, monkeypatch):
+    from plugins.arteta_agent.registry import ToolSpec, register_tool
+
+    env = environment
+    monkeypatch.setattr(management, "QQ_MUTE_TIMEOUT", 0.01)
+
+    async def never_finish(**kwargs):
+        env.calls.append(kwargs)
+        await asyncio.Event().wait()
+
+    env.ctx.bot = SimpleNamespace(set_group_ban=never_finish)
+
+    async def scenario():
+        register_tool(ToolSpec(
+            name="mute_member", description="cancelled mute", parameters={
+                "type": "object", "properties": {
+                    "user_id": {"type": "string"}, "deduct_favor": {"type": "boolean"},
+                }, "required": ["user_id"],
+            }, permission="admin_action", handler=management.mute_member, timeout_seconds=30.0,
+        ))
+        pending = await request_management_action(env.ctx, "mute_member", {"user_id": "123", "deduct_favor": True})
+        return await confirm_management_action(env.ctx, pending.pending_action_id)
+
+    message = asyncio.run(scenario())
+    assert ("QQ 可能已执行" in message or "禁言可能已生效" in message) and "好感度未扣除" in message
+    assert favor(env) == (205, "核心首发") and len(env.calls) == 1
+
+
 def test_cross_group_admin_action_requires_original_group_confirmation(environment):
     env = environment
     result = request(env, "clear_group_memory", {"group_id": "200"})
     target_ctx = ToolContext(**dict(vars(env.ctx), group_id="200", extra=dict(env.ctx.extra)))
     assert "PermissionRequired" in confirm(env, result.pending_action_id, target_ctx)
     assert env.memory["200"] == ["preserved"]
-    assert "1 条" in confirm(env, result.pending_action_id)
+    message = confirm(env, result.pending_action_id)
+    assert "1 条" in message and "200" in message
     assert env.memory == {"100": ["one", "two"]}
 
 

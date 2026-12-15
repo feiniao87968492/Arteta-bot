@@ -20,9 +20,11 @@ def can_manage_group(event, user_id, admin_qq):
 def command_context(bot, event, admin_qq):
     user_id = str(event.get_user_id())
     db_path = os.environ.get("ARTETA_DB_PATH")
+    request_id = str(getattr(event, "message_id", "") or "").strip()
     return ToolContext(bot=bot, event=event, user_id=user_id,
                        group_id=str(getattr(event, "group_id", "")),
                        is_group=hasattr(event, "group_id"), is_admin=user_id == str(admin_qq),
+                       request_id=request_id,
                        extra={"pending_action_db_path": db_path, "audit_db_path": db_path} if db_path else {})
 
 
