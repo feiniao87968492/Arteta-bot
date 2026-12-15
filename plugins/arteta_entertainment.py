@@ -262,7 +262,8 @@ async def effects_allowed(ctx):
         require_group(ctx)
         if (ctx.extra or {}).get("public_information_only") or not is_bot_enabled() or is_muted(str(ctx.group_id)):
             return False
-        if ctx.tool_effects_allowed is not None and not await ctx.tool_effects_allowed():
+        allowed = await asyncio.get_running_loop().run_in_executor(None, _likes_policy_enabled, ctx.group_id)
+        if not allowed:
             return False
         for key in ("effect_allowed", "send_allowed"):
             callback = (ctx.extra or {}).get(key)
@@ -270,8 +271,9 @@ async def effects_allowed(ctx):
                 result = callback() if callable(callback) else callback
                 if not bool(await result if inspect.isawaitable(result) else result):
                     return False
-        allowed = await asyncio.get_running_loop().run_in_executor(None, _likes_policy_enabled, ctx.group_id)
-        return allowed and is_bot_enabled() and not is_muted(str(ctx.group_id))
+        if ctx.tool_effects_allowed is not None and not await ctx.tool_effects_allowed():
+            return False
+        return is_bot_enabled() and not is_muted(str(ctx.group_id))
     except Exception:
         return False
 
@@ -320,7 +322,12 @@ async def handle_poke(bot, raw, admin_qq, can_send):
         if not is_bot_enabled():
             return False
         enabled = await asyncio.get_running_loop().run_in_executor(None, capability_enabled, group_id, "poke")
-        return enabled and is_bot_enabled() and can_send()
+        if not enabled or not is_bot_enabled():
+            return False
+        permitted = can_send()
+        if inspect.isawaitable(permitted):
+            permitted = await permitted
+        return bool(permitted) and is_bot_enabled()
 
     try:
         if not await allowed() or not _claim_poke_notice(bot, raw, group_id, actor, target):

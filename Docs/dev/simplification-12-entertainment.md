@@ -167,3 +167,14 @@ Task09 owns chat power/mute predicates; preserve them around the poke adapter
 and per-API checks. Task11 owns render/delivery helpers; the oath path uses safe
 bounded text and does not modify rendering. Task14 owns integrated help/docs;
 this task changes only entertainment behavior descriptions.
+
+## PR12 closeout gates
+
+Like delivery evaluates request-effect predicates after the awaited policy read,
+so revocation during policy I/O cannot reuse a stale request authorization.
+The shared production request predicate runs last, followed by synchronous
+power/mute checks. Poke predicates support both synchronous and asynchronous
+results; errors, false results and power-off during the await fail closed before
+the next QQ effect. Tests assert zero API calls and zero counters on denial,
+including revocation between the response text and the poke. These checks do
+not change default-off policy, quota reservations, confirmation, or oath scope.

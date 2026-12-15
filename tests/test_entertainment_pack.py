@@ -745,3 +745,54 @@ assert oaths.swear_cmd.handlers and oaths.check_swear_cmd.handlers and oaths.exp
 """
     result = subprocess.run([sys.executable, "-c", script], cwd=str(ROOT), capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("predicate", ["tool_effects_allowed", "effect_allowed", "send_allowed"])
+def test_request_revoked_during_policy_read_never_sends_likes(environment, monkeypatch, predicate):
+    enabled("likes")
+    bot = Bot()
+    ctx = context(bot)
+    state = {"permitted": True}
+    evaluations = []
+
+    async def permitted():
+        evaluations.append(state["permitted"])
+        return state["permitted"]
+
+    def policy(group):
+        state["permitted"] = False
+        return True
+
+    if predicate == "tool_effects_allowed":
+        ctx.tool_effects_allowed = permitted
+    else:
+        ctx.extra[predicate] = permitted
+    monkeypatch.setattr(entertainment, "_likes_policy_enabled", policy)
+    assert "阻止" in asyncio.run(entertainment.send_likes(ctx, times=2))
+    assert evaluations == [False]
+    assert bot.calls == [] and bot.likes == 0
+    assert quota() == (0, 0)
+
+
+@pytest.mark.parametrize("result", [False, "error", "power_off", "revoke_after_text"])
+def test_poke_awaits_async_request_gate_and_fails_closed(environment, result):
+    enabled("poke")
+    bot = Bot()
+    evaluations = []
+
+    async def permitted():
+        await asyncio.sleep(0)
+        evaluations.append(len(bot.sent))
+        if result == "error":
+            raise RuntimeError("predicate failed")
+        if result == "power_off":
+            environment.state["power"] = False
+            return True
+        return result == "revoke_after_text" and not bot.sent
+
+    raw = {"sub_type": "poke", "group_id": 1, "user_id": 123, "target_id": 999}
+    assert not asyncio.run(entertainment.handle_poke(bot, raw, "admin", permitted))
+    assert evaluations == ([0, 1] if result == "revoke_after_text" else [0])
+    assert len(bot.sent) == (1 if result == "revoke_after_text" else 0)
+    assert bot.calls == []
+    assert entertainment.usage_counts("1") == {}
