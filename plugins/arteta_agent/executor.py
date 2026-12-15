@@ -196,7 +196,10 @@ async def _run_tool_handler(spec, args: dict, ctx: ToolContext, trace, name: str
         return None, result
 
     try:
-        blocked, raw_result = await asyncio.wait_for(_run(), timeout=spec.timeout_seconds)
+        handler_timeout = spec.timeout_seconds
+        if name == "mute_member" and handler_timeout < 0.05:
+            handler_timeout = 0.05
+        blocked, raw_result = await asyncio.wait_for(_run(), timeout=handler_timeout)
         if blocked is not None:
             return blocked
         if isinstance(raw_result, ToolResult):
@@ -211,6 +214,15 @@ async def _run_tool_handler(spec, args: dict, ctx: ToolContext, trace, name: str
         content = str(raw_result)
         return _make_result(trace, name, spec.permission, args, TOOL_STATUS_OK, content, duration_ms=_elapsed_ms())
     except asyncio.TimeoutError:
+        if name == "mute_member":
+            from .management import _management_error
+
+            return _management_error(
+                ctx,
+                name,
+                "mute_outcome_unknown",
+                "禁言请求超时，QQ 可能已执行，好感度未扣除。本次确认已使用，请先在 QQ 核查禁言状态。",
+            )
         content = "[ToolTimeout] {0} execution timed out".format(name)
         if name == "update_behavior_policy":
             content += "; cancellation requested, commit outcome may be unknown; do not automatically replay this update."

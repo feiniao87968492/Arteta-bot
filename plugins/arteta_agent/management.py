@@ -171,10 +171,6 @@ async def mute_member(ctx, user_id, duration=600, group_id="", deduct_favor=Fals
     for target in (target_group, target_user):
         if not target.isascii() or not target.isdigit() or target.startswith("0"):
             raise ValueError("mute requires positive decimal QQ group and user ids")
-    if deduct_favor:
-        profile = _get_sqlite_service().get_user_detail(target_group, target_user)
-        if not profile.get("user"):
-            raise LookupError("cannot discipline a user without a player record")
     safe_duration = max(1, min(int(duration or 600), 30 * 86400))
     ban_args = {"group_id": int(target_group), "user_id": int(target_user), "duration": safe_duration}
     if hasattr(ctx.bot, "set_group_ban"):

@@ -642,7 +642,7 @@ def test_no_bot_confirmation_fails_without_deduction(environment):
 def test_discipline_does_not_create_player_record_for_unknown_member(environment):
     env = environment
     result = request(env, "mute_member", {"user_id": "999", "deduct_favor": True})
-    assert "ToolError" in confirm(env, result.pending_action_id) and len(env.calls) == 0
+    assert "扣除10点信任度失败" in confirm(env, result.pending_action_id) and len(env.calls) == 1
     with sqlite3.connect(str(env.db)) as conn:
         assert conn.execute("SELECT COUNT(*) FROM players WHERE group_id='100' AND user_id='999'").fetchone()[0] == 0
 
