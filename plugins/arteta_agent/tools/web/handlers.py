@@ -902,7 +902,7 @@ async def web_search(ctx: ToolContext, query: str, freshness: str = "recent", ma
         else:
             results = await _search_web(
                 text, max_results=limit, freshness=str(freshness or "recent"), timelimit=timelimit,
-                source="generic" if scoped_domain else selected,
+                source=selected,
             )
     except asyncio.TimeoutError:
         return _web_tool_result("web_search", TOOL_STATUS_TIMEOUT, "[WebSearchTimeout] 搜索超时。", "TimeoutError")

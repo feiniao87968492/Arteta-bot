@@ -1,5 +1,6 @@
 import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -27,6 +28,52 @@ def isolated_runtime(tmp_path, monkeypatch):
     clear_registry()
     yield
     clear_registry()
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_legacy_loop_consumes_original_policy_ttl_once_on_return_or_failure(monkeypatch, failure):
+    from plugins import arteta_tools
+    from plugins.arteta_agent import behavior_policy, tool_policy
+    from plugins.arteta_agent.routing import heuristic_router
+
+    calls = []
+
+    async def model(messages):
+        calls.append(messages)
+        if failure:
+            raise RuntimeError("provider unavailable")
+        return [{"role": "assistant", "content": "We keep working together."}]
+
+    monkeypatch.setattr(heuristic_router, "route_message", lambda *values: SimpleNamespace(constraints={}))
+    monkeypatch.setattr(arteta_tools, "call_deepseek_tool", model)
+    behavior_policy.set_tool_disabled("g1", "search_news", turns=2)
+    for remaining in (1, 0):
+        if failure:
+            with pytest.raises(RuntimeError, match="provider unavailable"):
+                asyncio.run(arteta_tools.run_tool_loop([{"role": "user", "content": "hello"}], context()))
+        else:
+            assert asyncio.run(arteta_tools.run_tool_loop([{"role": "user", "content": "hello"}], context()))
+        item = behavior_policy.get_group_policy("g1", "tool.search_news.disabled")
+        assert int(item.get("ttl_turns", 0)) == remaining
+    assert len(calls) == 2
+    assert "web_search" not in tool_policy.get_disabled_tools("g1")
+
+
+def test_domain_scoped_football_preserves_source_pipeline(monkeypatch):
+    from plugins.arteta_agent.tools import web_access
+
+    calls = []
+
+    async def backend(query, **options):
+        calls.append((query, options))
+        return [{"title": "Club update", "href": "https://arsenal.com/news", "body": "club source"}]
+
+    monkeypatch.setattr(web_access, "_search_web", backend)
+    result = asyncio.run(web_access.web_search(context(), "Arsenal news", source="football", domain="arsenal.com"))
+    assert result.status == "ok"
+    assert calls[0][0] == "Arsenal news site:arsenal.com"
+    assert calls[0][1]["source"] == "football"
+    assert result.metadata["source"] == "football"
 
 
 @pytest.mark.parametrize("retired", ["grok_search", "search_news", "search_football_news"])

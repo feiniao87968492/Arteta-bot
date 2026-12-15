@@ -189,7 +189,7 @@ process_chat(bot, event, custom_prompt)
 | `get_arsenal_result` | 获取阿森纳最近比赛结果 | football-data.org API |
 | `get_pl_table` | 获取英超积分榜 | football-data.org API |
 | `get_arsenal_injuries` | 获取阿森纳伤病名单 | football-data.org API |
-| `search_news` | 搜索足球/转会新闻 | DuckDuckGo Search |
+| `web_search(query, source, domain, freshness, max_results)` | 统一网页/足球/X 搜索 | 内部来源路由，X/Grok 严格限定来源 |
 | `get_football_knowledge` | 查询本地知识库 | `knowledge_base/` .md 文件 |
 | `get_group_members` | 获取群内活跃成员列表 | SQLite players 表 |
 | `get_member_relations` | 查询成员互动关系 | SQLite member_relations 表 |
