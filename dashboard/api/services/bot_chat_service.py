@@ -369,7 +369,8 @@ class BotChatService:
         return self._image_data_url(img_bytes)
 
     def _artifacts(self, ctx: ToolContext) -> List[Dict[str, str]]:
-        root = Path(agent_artifacts.AGENT_ARTIFACT_DIR).resolve()
+        from plugins.arteta_agent.response.artifacts import resolve_image_artifact
+
         artifacts = []
         seen = set()
         for item in ctx.extra.get("trusted_artifacts", []):
@@ -384,15 +385,15 @@ class BotChatService:
             match = re.fullmatch(r"\[(?:RenderedImage|GeneratedImage|LinkSnapshotImage):\s*([^\]]+)\]", str(marker))
             if not match:
                 continue
+            path = resolve_image_artifact(match.group(1))
+            if path is None:
+                continue
             try:
-                path = Path(match.group(1)).resolve()
-                path.relative_to(root)
-                if path.is_file() and path.stat().st_size <= MAX_IMAGE_ARTIFACT_BYTES:
-                    with path.open("rb") as artifact:
-                        content = artifact.read(MAX_IMAGE_ARTIFACT_BYTES + 1)
-                    if len(content) <= MAX_IMAGE_ARTIFACT_BYTES and content.startswith(b"\x89PNG\r\n\x1a\n"):
-                        artifacts.append({"kind": "image", "data_url": self._image_data_url(content)})
-            except (OSError, ValueError):
+                with path.open("rb") as artifact:
+                    content = artifact.read(MAX_IMAGE_ARTIFACT_BYTES + 1)
+                if len(content) <= MAX_IMAGE_ARTIFACT_BYTES and content.startswith(b"\x89PNG\r\n\x1a\n"):
+                    artifacts.append({"kind": "image", "data_url": self._image_data_url(content)})
+            except OSError:
                 continue
         return artifacts
 

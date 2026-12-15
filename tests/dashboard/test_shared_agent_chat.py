@@ -272,6 +272,11 @@ def test_artifacts_require_registration_scope_and_bounded_root(isolated_chat, tm
     registration = {"marker": marker, "group_id": ctx.group_id, "user_id": ctx.user_id, "request_id": ctx.request_id}
     ctx.extra["trusted_artifacts"] = [registration]
     assert len(service._artifacts(ctx)) == 1
+    relative_marker = "[RenderedImage: artifacts/agent_tools/current.png]"
+    ctx.extra["trusted_artifacts"] = [dict(registration, marker=relative_marker)]
+    monkeypatch.chdir(tmp_path.parent)
+    assert len(service._artifacts(ctx)) == 1
+    monkeypatch.chdir(tmp_path)
     for key in ("group_id", "user_id", "request_id"):
         ctx.extra["trusted_artifacts"] = [dict(registration, **{key: "other"})]
         assert service._artifacts(ctx) == []
