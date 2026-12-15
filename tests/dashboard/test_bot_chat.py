@@ -95,7 +95,7 @@ def test_dashboard_chat_uses_the_selected_environment_file(monkeypatch, tmp_path
 
 
 def test_bot_chat_endpoint_returns_reply_and_verify_hint(monkeypatch):
-    async def fake_reply(self, message, group_id, user_id, nickname, images=None):
+    async def fake_reply(self, message, group_id, user_id, nickname, images=None, **kwargs):
         return {
             "reply": "这是网页更衣室回复",
             "reply_format": "image",
@@ -440,7 +440,7 @@ def test_bot_chat_endpoint_rejects_invalid_image(monkeypatch):
 
 
 def test_bot_chat_endpoint_accepts_image_only_request(monkeypatch):
-    async def fake_reply(self, message, group_id, user_id, nickname, images=None):
+    async def fake_reply(self, message, group_id, user_id, nickname, images=None, **kwargs):
         assert images and images[0].startswith("data:image/png;base64,")
         return {
             "reply": "图已收到",

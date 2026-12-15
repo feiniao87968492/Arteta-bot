@@ -14,7 +14,7 @@ def test_health_returns_ok():
 
 def test_login_requires_the_configured_dashboard_password(monkeypatch):
     monkeypatch.setenv("DASHBOARD_ADMIN_PASSWORD", "secret")
-    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
+    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "unit-test-shared-key")
     client = TestClient(create_app())
 
     rejected = client.post("/api/auth/login", json={"password": "wrong"})

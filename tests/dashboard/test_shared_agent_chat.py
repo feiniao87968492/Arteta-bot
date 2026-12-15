@@ -264,6 +264,7 @@ def test_artifacts_require_registration_scope_and_bounded_root(isolated_chat, tm
     external = tmp_path / "secret.png"
     external.write_bytes(image.read_bytes())
     monkeypatch.setattr(chat, "REPO_ROOT", str(tmp_path))
+    monkeypatch.setattr(chat.agent_artifacts, "AGENT_ARTIFACT_DIR", root)
     ctx = simulation()
     marker = "[RenderedImage: {}]".format(image)
     service = chat.BotChatService()
@@ -288,6 +289,7 @@ def test_generated_image_http_and_executor_register_current_artifact(isolated_ch
     png = b"\x89PNG\r\n\x1a\ncontent"
     root = tmp_path / "artifacts" / "agent_tools"
     monkeypatch.setattr(chat, "REPO_ROOT", str(tmp_path))
+    monkeypatch.setattr(chat.agent_artifacts, "AGENT_ARTIFACT_DIR", root)
     monkeypatch.setattr(image, "ARTIFACT_DIR", str(root))
     captured = {}
 
@@ -510,7 +512,7 @@ def test_encoded_image_limit_precedes_decode(monkeypatch):
 
 
 @pytest.mark.parametrize("headers", [[], [(b"content-length", b"1")], [(b"transfer-encoding", b"chunked")], [(b"content-length", b"17")]])
-def test_http_body_limit_before_downstream(monkeypatch, headers):
+def test_http_body_limit_before_downstream(isolated_chat, monkeypatch, headers):
     from dashboard.api import body_limit
 
     monkeypatch.setattr(body_limit, "MAX_BOT_CHAT_BODY_BYTES", 16)
@@ -531,7 +533,7 @@ def test_http_body_limit_before_downstream(monkeypatch, headers):
     assert sent[0]["status"] == 413
 
 
-def test_http_body_limit_replays_valid_chunks(monkeypatch):
+def test_http_body_limit_replays_valid_chunks(isolated_chat, monkeypatch):
     from dashboard.api import body_limit
 
     monkeypatch.setattr(body_limit, "MAX_BOT_CHAT_BODY_BYTES", 16)
@@ -605,17 +607,10 @@ def test_alias_failure_precedes_favor_mutation(isolated_chat, monkeypatch):
     assert isolated_chat.saved == []
 
 
-def test_concurrent_threshold_turns_report_one_atomic_transition(isolated_chat, monkeypatch):
+def test_serialized_threshold_turns_report_one_atomic_transition(isolated_chat, monkeypatch):
     notices = []
-    ready = 0
-    gate = None
 
     async def model(*args, **kwargs):
-        nonlocal ready
-        ready += 1
-        if ready == 2:
-            gate.set()
-        await gate.wait()
         return {"role": "assistant", "content": "训练继续"}
 
     async def render(self, text):
@@ -631,9 +626,7 @@ def test_concurrent_threshold_turns_report_one_atomic_transition(isolated_chat, 
         database.execute("INSERT INTO players(user_id,group_id,nickname,favorability,level) VALUES('u',?,'player',49,'青训生')", (scope,))
 
     async def run():
-        nonlocal gate
-        gate = asyncio.Event()
-        return await asyncio.gather(*[service.reply("hi", "123", "u", "player") for _ in range(2)])
+        return [await service.reply("hi", "123", "u", "player") for _ in range(2)]
 
     results = asyncio.run(run())
     assert sorted(item["favor"] for item in results) == [50, 51]
@@ -677,7 +670,228 @@ def test_image_only_total_vision_failure_never_enters_agent_or_storage(isolated_
         asyncio.run(chat.BotChatService().reply("", "123", "u", "player", images=["data:image/png;base64,YmFk"]))
     assert failed.value.status_code == 503
     assert "Image recognition unavailable" in failed.value.detail
-    assert not (tmp_path / "chat.db").exists()
+    with sqlite3.connect(str(tmp_path / "chat.db")) as database:
+        assert database.execute("SELECT name FROM sqlite_master WHERE name='players'").fetchall() == []
+
+
+def test_stable_request_replays_answer_without_any_duplicate_turn_effects(isolated_chat, monkeypatch):
+    calls = []
+
+    async def model(*args, **kwargs):
+        calls.append(True)
+        return {"role": "assistant", "content": "accepted once"}
+
+    service = chat.BotChatService(model_call=model)
+    first = asyncio.run(service.reply("垃圾教练", "123", "u", "player", request_id="stable-request-1", actor_id="admin"))
+    second = asyncio.run(chat.BotChatService(model_call=model).reply("垃圾教练", "123", "u", "player", request_id="stable-request-1", actor_id="admin"))
+    assert second == first
+    assert len(calls) == len(isolated_chat.saved) == 1
+    assert first["favor"] == first["favor_delta"] < 0
+    with pytest.raises(HTTPException) as conflict:
+        asyncio.run(service.reply("changed", "123", "u", "player", request_id="stable-request-1", actor_id="admin"))
+    assert conflict.value.status_code == 409
+    assert len(calls) == 1
+
+
+def test_concurrent_scope_turn_is_rejected_before_model_and_claim_can_retry(isolated_chat):
+    calls = []
+
+    async def model(*args, **kwargs):
+        calls.append(True)
+        entered.set()
+        await release.wait()
+        return {"role": "assistant", "content": "accepted"}
+
+    service = chat.BotChatService(model_call=model)
+
+    async def run():
+        nonlocal entered, release
+        entered, release = asyncio.Event(), asyncio.Event()
+        first = asyncio.create_task(service.reply("first", "123", "u", "player", request_id="scope-request-1"))
+        await entered.wait()
+        for message, request_id in (("first", "scope-request-1"), ("second", "scope-request-2")):
+            with pytest.raises(HTTPException) as rejected:
+                await service.reply(message, "123", "u", "player", request_id=request_id)
+            assert rejected.value.status_code == 409
+        release.set()
+        await first
+        await service.reply("second", "123", "u", "player", request_id="scope-request-2")
+
+    entered = release = None
+    asyncio.run(run())
+    assert len(calls) == len(isolated_chat.saved) == 2
+
+
+def test_unknown_outcome_is_not_reexecuted(isolated_chat, monkeypatch):
+    async def fail(*args, **kwargs):
+        raise RuntimeError("after tool side effect")
+
+    monkeypatch.setattr(chat, "run_agent_request", fail)
+    service = chat.BotChatService()
+    with pytest.raises(RuntimeError):
+        asyncio.run(service.reply("hello", "123", "u", "player", request_id="unknown-request"))
+    with pytest.raises(HTTPException) as rejected:
+        asyncio.run(service.reply("hello", "123", "u", "player", request_id="unknown-request"))
+    assert rejected.value.status_code == 409
+    assert "unknown" in rejected.value.detail
+
+
+def test_http_request_id_is_forwarded_and_replayed(isolated_chat, monkeypatch):
+    calls = []
+
+    async def model(*args, **kwargs):
+        calls.append(True)
+        return {"role": "assistant", "content": "one HTTP turn"}
+
+    monkeypatch.setattr(chat, "call_llm_with_tools", model)
+    client = TestClient(create_app())
+    headers = {"Authorization": "Bearer " + create_access_token({"sub": "admin"})}
+    payload = {"message": "垃圾教练", "request_id": "http-request-one"}
+    first = client.post("/api/bot-chat/messages", json=payload, headers=headers)
+    second = client.post("/api/bot-chat/messages", json=payload, headers=headers)
+    assert first.status_code == second.status_code == 200
+    assert first.json() == second.json()
+    assert first.json()["data"]["request_id"] == "http-request-one"
+    assert len(calls) == len(isolated_chat.saved) == 1
+
+
+def test_completion_storage_failure_does_not_reapply_committed_effects(isolated_chat, monkeypatch):
+    calls = []
+
+    async def model(*args, **kwargs):
+        calls.append(True)
+        return {"role": "assistant", "content": "persisted effects"}
+
+    def fail(*args):
+        raise sqlite3.OperationalError("private database path")
+
+    monkeypatch.setattr(chat.ChatTurnStore, "complete", fail)
+    service = chat.BotChatService(model_call=model)
+    for expected in (503, 409):
+        with pytest.raises(HTTPException) as unavailable:
+            asyncio.run(service.reply("垃圾教练", "123", "u", "player", request_id="completion-request"))
+        assert unavailable.value.status_code == expected
+        assert "private database path" not in unavailable.value.detail
+    assert len(calls) == len(isolated_chat.saved) == 1
+
+
+def test_render_uses_start_snapshot_and_raw_reply_memory_stay_unstyled(isolated_chat, monkeypatch):
+    from plugins.arteta_agent import behavior_policy
+
+    scope = "dashboard:" + hashlib.sha256(b"123").hexdigest()
+    behavior_policy.set_group_policy(scope, "render.reply_body", {"color": "red"}, source="test")
+    captured = []
+
+    async def model(*args, **kwargs):
+        behavior_policy.set_group_policy(scope, "render.reply_body", {"color": "blue"}, source="test")
+        return {"role": "assistant", "content": "plain answer"}
+
+    async def render(self, text):
+        captured.append(text)
+        return "image"
+
+    monkeypatch.setattr(chat.BotChatService, "_render_reply_image", render)
+    result = asyncio.run(chat.BotChatService(model_call=model).reply("hi", "123", "u", "player"))
+    assert result["reply"] == isolated_chat.saved[0][3] == "plain answer"
+    assert captured == ["[red]plain answer[/red]"]
+
+
+def test_upload_admission_bounds_aggregate_and_releases_after_cancellation(isolated_chat, monkeypatch):
+    from dashboard.api import body_limit
+
+    monkeypatch.setattr(body_limit, "MAX_ACTIVE_CHAT_BODIES", 1)
+    headers = [(b"authorization", ("Bearer " + create_access_token({"sub": "admin"})).encode())]
+    scope = {"type": "http", "method": "POST", "path": "/api/bot-chat/messages", "headers": headers}
+    responses = []
+
+    async def send(message):
+        responses.append(message)
+
+    async def downstream(scope, receive, send):
+        await receive()
+        entered.set()
+        await asyncio.Future()
+
+    async def receive():
+        return {"type": "http.request", "body": b"{}", "more_body": False}
+
+    async def run():
+        nonlocal entered
+        entered = asyncio.Event()
+        middleware = body_limit.BotChatBodyLimitMiddleware(downstream)
+        first = asyncio.create_task(middleware(scope, receive, send))
+        await entered.wait()
+        await middleware(scope, receive, send)
+        assert responses[0]["status"] == 503
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert body_limit._ACTIVE_CHAT_BODIES == 0
+
+    entered = None
+    asyncio.run(run())
+
+
+def test_body_budget_covers_json_unicode_escapes_for_all_fields():
+    payload = {"message": "😀" * 32000, "quoted_text": "😀" * 32000,
+               "group_id": "😀" * 128, "user_id": "😀" * 128, "nickname": "😀" * 128,
+               "request_id": "x" * 128,
+               "images": ["data:image/png;base64," + "A" * chat.MAX_IMAGE_ENCODED_BYTES] * 4}
+    assert len(json.dumps(payload, ensure_ascii=True).encode("ascii")) <= chat.MAX_BOT_CHAT_BODY_BYTES
+
+
+def test_cancelled_upload_holds_admission_until_blocked_spool_write_finishes(isolated_chat, monkeypatch):
+    import threading
+    from dashboard.api import body_limit
+
+    original = body_limit.tempfile.TemporaryFile
+    entered = threading.Event()
+    release = threading.Event()
+    closed = []
+
+    class SlowSpool:
+        def __init__(self):
+            self.stream = original()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            closed.append(True)
+            self.stream.close()
+
+        def write(self, content):
+            entered.set()
+            assert release.wait(10)
+            assert not self.stream.closed
+            return self.stream.write(content)
+
+    monkeypatch.setattr(body_limit.tempfile, "TemporaryFile", SlowSpool)
+    scope = {"type": "http", "method": "POST", "path": "/api/bot-chat/messages",
+             "headers": [(b"authorization", ("Bearer " + create_access_token({"sub": "admin"})).encode())]}
+
+    async def receive():
+        return {"type": "http.request", "body": b"{}", "more_body": False}
+
+    async def unexpected(*args):
+        pytest.fail("cancelled upload reached downstream")
+
+    async def run():
+        task = asyncio.create_task(body_limit.BotChatBodyLimitMiddleware(unexpected)(scope, receive, unexpected))
+        try:
+            assert await asyncio.get_running_loop().run_in_executor(None, entered.wait, 5)
+            task.cancel()
+            await asyncio.sleep(0.02)
+            assert body_limit._ACTIVE_CHAT_BODIES == 1
+            assert not closed
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert body_limit._ACTIVE_CHAT_BODIES == 0
+        assert closed == [True]
+
+    asyncio.run(run())
 
 
 def test_unique_artifact_writers_and_scoped_delivery_under_frozen_time(isolated_chat, monkeypatch, tmp_path):
@@ -689,6 +903,7 @@ def test_unique_artifact_writers_and_scoped_delivery_under_frozen_time(isolated_
     assert Path(link_analysis.SNAPSHOT_DIR).parent == AGENT_ARTIFACT_DIR
     root = tmp_path / "artifacts" / "agent_tools"
     monkeypatch.setattr(chat, "REPO_ROOT", str(tmp_path))
+    monkeypatch.setattr(chat.agent_artifacts, "AGENT_ARTIFACT_DIR", root)
     monkeypatch.setattr(image, "ARTIFACT_DIR", str(root))
     monkeypatch.setattr(render, "ARTIFACT_DIR", str(root))
     monkeypatch.setattr(link_analysis, "SNAPSHOT_DIR", str(root / "link_snapshots"))

@@ -153,19 +153,27 @@ The independent review fixes retain the shared Agent/capability design:
   IP while preserving the original HTTP Host and TLS certificate hostname.
   Task11's broader page fetching and rendering paths should share this
   transport behavior on integration.
-- Dashboard single-worker development sessions without a configured key use
-  a random process key. Public mode and multi-worker deployments must set
-  the same `DASHBOARD_SECRET_KEY` for all workers and restarts. The API checks
-  this requirement when worker count is configured via `WEB_CONCURRENCY`.
-- Each `POST /api/bot-chat/messages` submits a new simulated turn. The Dashboard
-  client sends it once. Clients and proxies should avoid automatically
-  retrying this POST after an ambiguous timeout.
+- Every JWT signing/verification path requires an explicit persistent
+  `DASHBOARD_SECRET_KEY`, regardless of bind address, public mode or worker-count
+  discovery. Missing keys and the development default fail closed. The local
+  launcher reuses an existing environment key or generates one for its session;
+  provide a persistent key explicitly for restarts and independent workers.
+- `POST /api/bot-chat/messages` accepts a stable `request_id` (8–128 ASCII
+  letters/digits/underscore/hyphen). The client creates one per logical turn and
+  reuses it for an explicit identical retry after response loss. It never retries
+  automatically. A synchronous ref guard rejects same-render duplicate clicks.
 - Image validation bounds encoded input before decoding. The route-specific
   ASGI middleware verifies authentication before buffering and bounds actual
   HTTP body bytes before JSON parsing even with
   absent, chunked or misleading Content-Length. Four images, each at most
-  6 MiB decoded, remain supported; the body ceiling is four encoded image
-  allowances plus 256 KiB for message/quote/JSON overhead.
+  6 MiB decoded, remain supported; the body ceiling includes four encoded image
+  allowances and worst-case escaped Unicode text (12 bytes per accepted Python
+  character, including supplementary-plane characters), identifiers and framing.
+  Authenticated bodies spool to temporary files and replay in 64 KiB chunks.
+  At most two chat requests per worker retain admission through parsing, Agent
+  execution and response completion; saturation returns 503 before body reads.
+  Each worker therefore has a bounded aggregate of parsed chat bodies; deployment
+  worker count and provider concurrency still need to fit available memory.
 - Image, render, document and link-snapshot publication uses UUID filenames and
   exclusive creation. Production writers share an absolute repository artifact
   root, independent of working directory. Delivery still requires matching
@@ -192,15 +200,33 @@ The independent review fixes retain the shared Agent/capability design:
   visible. Context parity tests compare every parsed shared field, including
   image/quote; multi-tool tests inspect the actual analyze_image observation.
 
-The web client (`dashboard/web/src/api/client.ts` and `BotChatPage.tsx`) issues
-one POST per explicit submission and implements no automatic POST retry. An
-explicit duplicate submission is a new turn. There is no exactly-once delivery
-promise across network response loss; general durable replay/idempotency is
-outside this repair. The concrete post-commit alias/audit failures are fixed.
+The durable claim/replay protocol stores `dashboard_chat_turns` and
+`dashboard_chat_active_scopes` in the configured chat SQLite database. The token
+subject binds the claim identity; request payloads are fingerprinted, not stored
+in the claim table. A payload mismatch returns 409. Completed responses replay
+without model/tool execution, favor changes, memory writes or artifact creation.
+Missing request IDs remain backward-compatible one-shot turns and cannot provide
+retry deduplication; API clients must persist and reuse their logical request ID.
+The browser retains an ambiguous request ID in memory for an identical explicit
+retry, not across page reloads. The authenticated actor is not supplied by JSON.
 
-Task06 policy concurrency, request-start snapshot TTL and lasting-preference
-routing remain integration dependencies. Their three review threads are left
-unresolved; this branch does not add another policy authority. Preserve task05
+An atomic scope claim rejects overlapping simulation turns before vision/Agent
+execution, preventing older in-flight turns from committing policy after a newer
+accepted turn. Rejected busy turns were not claimed and may be submitted later.
+Claims are never automatically stolen or expired: cancellation, process death or
+failure after side effects can leave an unknown outcome and a locked simulation
+scope. The same request returns 409 rather than replaying effects. Operators must
+inspect the recorded request, favor/memory/policy state and logs before manually
+reconciling an abandoned claim. Completion failure returns a sanitized 503 and
+keeps the claim; this is at-most-once admission with durable response replay, not
+an atomic transaction spanning SQLite, ChromaDB and provider effects. Claims and
+responses are retained; storage retention needs an operator-defined horizon that
+does not silently permit old logical requests to execute again. Back up the two
+tables with the chat database. Memory and audit persistence remain best-effort.
+
+Task06 policy concurrency and request-start snapshot TTL are integrated from
+main; lasting-preference-versus-fact routing remains an integration dependency
+and is not claimed fixed. This branch does not add another policy authority. Preserve task05
 search routing, task11 transport/render boundaries and task13 developer gates
 on integration, then rerun these Dashboard paths against the merged helpers.
 
@@ -252,3 +278,36 @@ passes. No runtime data, real provider or QQ send was used for verification.
 - No deployment, production startup or live QQ/provider effects were attempted.
   Substantive bot review on the exact integrated head remains required; skipped,
   quota-exhausted or older-head results do not satisfy that merge gate.
+
+## Live unresolved-thread audit (2026-12-15)
+
+Audited all 18 unresolved threads from `14-threads.json` in the coordinator's
+`arteta-live-audit-20261215-203803` snapshot against original branch head
+`08ae16d4` plus this repair. Thread suffixes below identify the full GitHub
+`PRRT_kwDOSXiLvM7...` IDs. No bot-authored text or thread state was rewritten.
+
+| Thread suffix | Disposition and current evidence |
+| --- | --- |
+| `Dbie4`, `Dcj9k`, `DxbTl`, `DyxyR` | Already addressed by main Task06: every policy write uses SQLite authority, `BEGIN IMMEDIATE` and revisioned rows; JSON is migration input, not a writable fallback. Existing policy concurrency/migration regressions are retained. |
+| `Dbie6`, `DyxyH` | Already addressed by main: consumption uses request-start `(key, revision)` witnesses, and simulations do not consume live policy TTL. New policies cannot be aged by an older snapshot. |
+| `DyxyN` | Already addressed by main: `complete_policy_turn`/`finish_agent_run` catch storage finalization errors and retain the generated answer; `test_policy_final_review.py` covers this failure. |
+| `DxbTb`, `Dyxxg` | Fixed: no process-local JWT fallback, even when CLI worker count is not reflected in `WEB_CONCURRENCY`; independent-process verification and missing/default-key regressions pass. |
+| `DxbTh`, `Dyxxa` | Fixed: actor-bound stable request IDs, cross-process atomic claim, completed-response replay and unknown-outcome rejection. HTTP and service tests assert one model call and one memory/favor application after duplicate delivery. |
+| `Dyxxq` | Fixed: disk-spooled request body, bounded replay chunks and two active chat requests per worker, with cancellation releasing admission only after pending spool I/O finishes. |
+| `Dyxxw` | Fixed: body budget covers four near-limit images plus maximum-length escaped non-ASCII message/quote/identifier fields; supplementary-plane Unicode witness included. |
+| `Dyxx5` | Fixed: QQ extraction and delivery share the repository artifact resolver with absolute/legacy root compatibility, extension/size bounds and resolved-root containment; traversal and symlink escapes are rejected. Dashboard delivery retains request/group/user registration and uses the same artifact root. |
+| `DyxyB` | Fixed for Dashboard turns: cross-process scope admission prevents overlapping accepted turns from running the Agent or writing policy out of order. Busy attempts return 409 without a claim; independent groups remain independent. |
+| `Dyxyd` | Already addressed by integrated main: captured render snapshot is applied only at the image boundary. New regression changes the live policy during generation and proves the image retains the old red style while API reply and memory stay plain. |
+| `Dbie7`, `DyxyV` | **Still unresolved / Task06 coordination dependency**: arbitrary ongoing behavior text can still reach `remember_user_preference` and ChromaDB. Removing the old memory-to-style side effect did not implement general preference-to-policy routing. Reported to the Task06 owner; no guessed Chinese classifier or parallel policy writer added here. |
+
+Current verification: complete Dashboard, registry/runtime/science/progress,
+routing/planning, favorability, artifact compatibility and all `test_policy_*`
+tests: **1127 passed** in 102.41s, with two existing Pydantic deprecation
+warnings. Cross-process claim/replay/crash tests and HTTP duplicate-delivery
+tests run against isolated databases without provider or QQ effects. Node client
+idempotency regressions: **2 passed** (also exercising a client without
+`crypto.randomUUID`, as on non-secure HTTP origins); Vite production build passed;
+Python 3.8 AST grammar checks passed for all **13 changed Python files** and Git
+whitespace checks passed. Exact commands and final SHA are reported to the
+coordinator. Sourcery quota exhaustion/`SKIPPED` is not
+approval. No production startup, deployment or GitHub PR/main merge is performed.

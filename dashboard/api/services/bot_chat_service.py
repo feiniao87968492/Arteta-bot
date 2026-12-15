@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import hashlib
+import json
 import logging
 import os
 import re
@@ -16,8 +17,10 @@ from fastapi import HTTPException
 
 from dashboard.api.config import REPO_ROOT, get_settings
 from dashboard.api.services.env_service import EnvService
+from dashboard.api.services.chat_turn_store import ChatTurnStore
 from dashboard.api.services.prompt_service import get_prompt
 from plugins.arteta_agent.response.artifacts import MAX_IMAGE_ARTIFACT_BYTES
+from plugins.arteta_agent.response import artifacts as agent_artifacts
 from plugins.arteta_agent.response.favorability import (
     evaluate_favorability,
     format_favorability_notice,
@@ -102,7 +105,7 @@ FAVOR_LEVEL_THRESHOLDS = [
 MAX_IMAGES_PER_REQUEST = 4
 MAX_IMAGE_DECODED_BYTES = 6 * 1024 * 1024  # 单张图片解码后体积上限
 MAX_IMAGE_ENCODED_BYTES = 4 * ((MAX_IMAGE_DECODED_BYTES + 2) // 3)
-MAX_BOT_CHAT_BODY_BYTES = MAX_IMAGES_PER_REQUEST * (MAX_IMAGE_ENCODED_BYTES + 128) + 256 * 1024
+MAX_BOT_CHAT_BODY_BYTES = MAX_IMAGES_PER_REQUEST * (MAX_IMAGE_ENCODED_BYTES + 128) + 12 * (64000 + 4 * 128) + 16384
 LOGGER = logging.getLogger(__name__)
 
 
@@ -366,7 +369,7 @@ class BotChatService:
         return self._image_data_url(img_bytes)
 
     def _artifacts(self, ctx: ToolContext) -> List[Dict[str, str]]:
-        root = (Path(REPO_ROOT) / "artifacts" / "agent_tools").resolve()
+        root = Path(agent_artifacts.AGENT_ARTIFACT_DIR).resolve()
         artifacts = []
         seen = set()
         for item in ctx.extra.get("trusted_artifacts", []):
@@ -393,7 +396,34 @@ class BotChatService:
                 continue
         return artifacts
 
-    async def reply(self, message: str, group_id: str, user_id: str, nickname: str, images: Optional[List[str]] = None, quoted_text: str = "") -> Dict[str, object]:
+    async def reply(self, message: str, group_id: str, user_id: str, nickname: str, images: Optional[List[str]] = None, quoted_text: str = "", request_id: str = "", actor_id: str = "internal") -> Dict[str, object]:
+        if self.settings.readonly:
+            raise HTTPException(status_code=403, detail="readonly mode")
+        request_id = request_id or os.urandom(16).hex()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", request_id):
+            raise HTTPException(status_code=400, detail="invalid request_id")
+        scope = "dashboard:" + hashlib.sha256(((group_id or "dashboard").strip() or "dashboard").encode("utf-8")).hexdigest()
+        fingerprint = hashlib.sha256(json.dumps(
+            [message, group_id, user_id, nickname, images or [], quoted_text],
+            ensure_ascii=False, separators=(",", ":"),
+        ).encode("utf-8")).hexdigest()
+        store = ChatTurnStore(self.db_path)
+        worker = asyncio.get_running_loop()
+        try:
+            cached = await worker.run_in_executor(None, store.claim, actor_id, request_id, fingerprint, scope)
+        except sqlite3.Error:
+            raise HTTPException(status_code=503, detail="Dashboard chat storage unavailable.") from None
+        if cached is not None:
+            return cached
+        result = await self._reply_once(message, group_id, user_id, nickname, images, quoted_text, request_id)
+        result["request_id"] = request_id
+        try:
+            await worker.run_in_executor(None, store.complete, actor_id, request_id, result)
+        except sqlite3.Error:
+            raise HTTPException(status_code=503, detail="Turn completion unavailable; outcome may be committed. Do not submit a new turn.") from None
+        return result
+
+    async def _reply_once(self, message: str, group_id: str, user_id: str, nickname: str, images: Optional[List[str]], quoted_text: str, request_id: str) -> Dict[str, object]:
         if self.settings.readonly:
             raise HTTPException(status_code=403, detail="readonly mode")
         clean_message = (message or "").strip()
@@ -422,7 +452,7 @@ class BotChatService:
             nickname=clean_nickname, raw_message=clean_message,
             reply_text=str(quoted_text or ""),
             image_analysis=image_context, is_group=True, is_admin=False,
-            request_id=os.urandom(16).hex(),
+            request_id=request_id,
             capabilities=AgentCapabilities(SIMULATION_TOOLS),
             services={"science_completion": call_algo_llm, "image_config": self.image_config,
                       "memory_store": memory_store, "db_path": self.db_path,

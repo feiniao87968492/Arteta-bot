@@ -20,13 +20,14 @@ class BotChatRequest(BaseModel):
     nickname: str = Field("Dashboard 球员", max_length=128)
     quoted_text: str = Field("", max_length=32000)
     images: List[str] = Field(default_factory=list, max_length=4)
+    request_id: str = Field("", max_length=128, pattern=r"^(?:[A-Za-z0-9_-]{8,128})?$")
 
     class Config:
         extra = "forbid"
 
 
 @router.post("/messages")
-async def send_message(request: BotChatRequest):
+async def send_message(request: BotChatRequest, identity=Depends(require_verified_auth)):
     if not request.message.strip() and not request.images:
         raise HTTPException(status_code=400, detail="message or images required")
     result = await BotChatService().reply(
@@ -35,6 +36,7 @@ async def send_message(request: BotChatRequest):
         request.user_id,
         request.nickname,
         images=request.images,
+        **({"request_id": request.request_id, "actor_id": identity["sub"]} if request.request_id else {"actor_id": identity["sub"]}),
         **({"quoted_text": request.quoted_text} if request.quoted_text else {}),
     )
     try:

@@ -1,5 +1,4 @@
 from datetime import datetime, timedelta
-from secrets import token_urlsafe
 from typing import Dict
 
 from fastapi import Header, HTTPException
@@ -9,7 +8,6 @@ from dashboard.api.config import DEV_SECRET_KEY, get_settings, validate_public_s
 
 ALGORITHM = "HS256"
 TOKEN_TTL_MINUTES = 480
-_LOCAL_SIGNING_KEY = token_urlsafe(32)
 
 
 def verify_admin_password(password: str) -> bool:
@@ -23,9 +21,9 @@ def _secret_key() -> str:
         validate_public_settings(settings)
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc))
-    if settings.secret_key and settings.secret_key != DEV_SECRET_KEY:
-        return settings.secret_key
-    return _LOCAL_SIGNING_KEY
+    if not settings.secret_key or settings.secret_key in {DEV_SECRET_KEY, "dev-secret"}:
+        raise HTTPException(status_code=500, detail="Configure a persistent DASHBOARD_SECRET_KEY shared by all workers and restarts")
+    return settings.secret_key
 
 
 def create_access_token(payload: Dict[str, str]) -> str:
