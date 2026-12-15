@@ -43,14 +43,18 @@ NON_FAILURE_STATUSES = set([STATUS_PASS, STATUS_SKIP, STATUS_MANUAL])
 UI_PREFERENCE_VERIFY_SCHEMA = {
     "type": "object",
     "properties": {
-        "target": {"type": "string"},
-        "color": {"type": "string"},
-        "bold": {"type": "boolean"},
-        "font_size": {"type": "string"},
-        "font_scale": {"type": "number"},
+        "key": {"type": "string"},
+        "value_json": {"type": "string"},
+        "reason": {"type": "string"},
     },
-    "required": ["target"],
+    "required": ["key"],
 }
+
+
+def policy_ui_handler(handler):
+    def update(ctx, key, value_json, reason=""):
+        return handler(ctx, target=key[len("render."):], **json.loads(value_json))
+    return update
 
 VERIFY_RECENT_CLAIM_VERIFY_SCHEMA = {
     "type": "object",
@@ -881,7 +885,6 @@ def agent_registry_phase3_safe_write_tools(ctx: RunContext) -> CaseResult:
         "generate_image",
         "generate_weekly_report",
         "update_behavior_policy",
-        "update_ui_preference",
     ]
     missing = [name for name in expected if name not in specs]
     wrong_permission = [name for name in expected if name in specs and specs[name].permission != "safe_write"]
@@ -893,7 +896,7 @@ def agent_registry_phase3_safe_write_tools(ctx: RunContext) -> CaseResult:
         and science_properties.get("subject", {}).get("enum") == ["general", "physics", "math", "algorithm", "code"]
         and science_properties.get("language", {}).get("type") == "string"
     )
-    if missing or wrong_permission or not science_contract_ok:
+    if missing or wrong_permission or not science_contract_ok or "update_ui_preference" in specs:
         return fail_result(
             "agent_registry",
             "phase3_safe_write_tools",
@@ -1613,10 +1616,10 @@ def agent_loop_forces_ui_preference_tool(ctx: RunContext) -> CaseResult:
         return "ui updated: {0} {1} {2} {3}".format(target, color, bold, font_size)
 
     registry.register_tool(registry.ToolSpec(
-        name="update_ui_preference",
+        name="update_behavior_policy",
         description="update ui",
         parameters=UI_PREFERENCE_VERIFY_SCHEMA,
-        handler=ui_handler,
+        handler=policy_ui_handler(ui_handler),
         permission="safe_write",
     ))
     tool_ctx = context_mod.ToolContext(bot=None, event=None, user_id="verify-user", group_id="verify-group", extra={"agent_trace": agent_trace})
@@ -1642,18 +1645,18 @@ def agent_loop_forces_ui_preference_tool(ctx: RunContext) -> CaseResult:
         planner.call_llm_with_tools = original_call
 
     tools = agent_trace.get("tools") or []
-    if llm_called or result != "ui updated: agent_trace_title red True large" or not tools or tools[0].get("name") != "update_ui_preference" or tools[0].get("status") != "ok":
+    if llm_called or result != "ui updated: agent_trace_title red True large" or not tools or tools[0].get("name") != "update_behavior_policy" or tools[0].get("status") != "ok":
         return fail_result(
             "agent_loop",
             "forces_ui_preference_tool",
-            "UI customization request did not force update_ui_preference",
+            "UI customization request did not force update_behavior_policy",
             start,
             details={"result": result, "tools": tools, "llm_called": llm_called},
         )
     return pass_result(
         "agent_loop",
         "forces_ui_preference_tool",
-        "UI customization requests force update_ui_preference and stay visible in trace",
+        "UI customization requests force update_behavior_policy and stay visible in trace",
         start,
         details={"result": result, "tools": tools, "llm_called": llm_called},
     )
@@ -1673,10 +1676,10 @@ def agent_loop_forces_reply_body_ui_preference_tool(ctx: RunContext) -> CaseResu
         return "ui updated: {0} {1} {2} {3} {4}".format(target, color, bold, font_size, font_scale)
 
     registry.register_tool(registry.ToolSpec(
-        name="update_ui_preference",
+        name="update_behavior_policy",
         description="update ui",
         parameters=UI_PREFERENCE_VERIFY_SCHEMA,
-        handler=ui_handler,
+        handler=policy_ui_handler(ui_handler),
         permission="safe_write",
     ))
     tool_ctx = context_mod.ToolContext(bot=None, event=None, user_id="verify-user", group_id="verify-group", extra={"agent_trace": agent_trace})
@@ -1702,18 +1705,18 @@ def agent_loop_forces_reply_body_ui_preference_tool(ctx: RunContext) -> CaseResu
         planner.call_llm_with_tools = original_call
 
     tools = agent_trace.get("tools") or []
-    if llm_called or result != "ui updated: reply_body red True  5.0" or not tools or tools[0].get("name") != "update_ui_preference" or tools[0].get("status") != "ok":
+    if llm_called or result != "ui updated: reply_body red True  5.0" or not tools or tools[0].get("name") != "update_behavior_policy" or tools[0].get("status") != "ok":
         return fail_result(
             "agent_loop",
             "forces_reply_body_ui_preference_tool",
-            "Reply-body UI customization request did not force update_ui_preference",
+            "Reply-body UI customization request did not force update_behavior_policy",
             start,
             details={"result": result, "tools": tools, "llm_called": llm_called},
         )
     return pass_result(
         "agent_loop",
         "forces_reply_body_ui_preference_tool",
-        "Reply-body UI customization requests force update_ui_preference with exact font_scale",
+        "Reply-body UI customization requests force update_behavior_policy with exact font_scale",
         start,
         details={"result": result, "tools": tools, "llm_called": llm_called},
     )
@@ -2383,6 +2386,10 @@ def prepare_isolated_runtime(ctx: RunContext) -> None:
     ensure_dir(runtime_dir)
     os.environ["ARTETA_DB_PATH"] = os.path.join(runtime_dir, "verification.db")
     os.environ["ARTETA_SWEARS_FILE"] = os.path.join(runtime_dir, "arteta_swears.json")
+    os.environ["ARTETA_AGENT_BEHAVIOR_POLICY_DB_PATH"] = os.path.join(runtime_dir, "behavior_policy.db")
+    os.environ["ARTETA_AGENT_BEHAVIOR_POLICY_PATH"] = os.path.join(runtime_dir, "behavior_policy.json")
+    os.environ["ARTETA_AGENT_UI_PREFS_PATH"] = os.path.join(runtime_dir, "ui_preferences.json")
+    os.environ["ARTETA_AGENT_TOOL_POLICY_PATH"] = os.path.join(runtime_dir, "tool_policy.json")
 
 
 

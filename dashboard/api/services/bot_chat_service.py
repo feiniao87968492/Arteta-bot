@@ -386,7 +386,27 @@ class BotChatService:
             raise HTTPException(status_code=400, detail="message or images required")
         level, favor = self._get_player_data(clean_user_id, clean_group_id, clean_nickname)
         messages = self._build_messages(clean_message, clean_group_id, clean_user_id, clean_nickname, level, favor, image_context=image_context)
-        answer = await run_tool_loop(messages)
+        from plugins.arteta_agent.context import ToolContext
+
+        tool_context = ToolContext(
+            bot=None, event=None, user_id=clean_user_id, group_id=clean_group_id,
+            nickname=clean_nickname, raw_message=clean_message, is_group=False,
+            is_admin=False, extra={"public_information_only": True},
+        )
+        answer = await run_tool_loop(messages, ctx=tool_context)
+
+        if tool_context.extra.get("policy_store_status") == "unavailable":
+            return {
+                "reply": answer,
+                "reply_format": "text",
+                "group_id": clean_group_id,
+                "user_id": clean_user_id,
+                "nickname": clean_nickname,
+                "favor_delta": 0,
+                "favor_level": level,
+                "favor": favor,
+                "verify_hints": ["chat"],
+            }
 
         answer, _legacy_marker = strip_legacy_favor_markers(answer)
         decision = evaluate_favorability(clean_message + (image_context or ""), answer)
@@ -400,6 +420,11 @@ class BotChatService:
         favor_notice = format_favorability_notice(favor_delta, old_level, level, favor)
         if favor_notice:
             rendered_answer += "\n\n" + favor_notice
+        from plugins.arteta_agent.ui_preferences import apply_text_preferences
+
+        render_snapshot = tool_context.extra.get("render_policy_snapshot")
+        if render_snapshot is not None:
+            rendered_answer = apply_text_preferences(rendered_answer, clean_group_id, snapshot=render_snapshot)
         reply_image = await self._render_reply_image(rendered_answer)
         return {
             "reply": answer,

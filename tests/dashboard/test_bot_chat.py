@@ -297,7 +297,7 @@ async def test_bot_chat_service_strips_legacy_favor_marker_without_random_delta(
     monkeypatch.setenv("ARTETA_DB_PATH", str(tmp_path / "arsenal_data.db"))
     monkeypatch.setenv("DEEPSEEK_API_KEY", "unit-test-deepseek")
 
-    async def fake_tool_loop(messages):
+    async def fake_tool_loop(messages, ctx=None):
         assert messages[-1] == {"role": "user", "content": "你好"}
         system_messages = [message for message in messages if message["role"] == "system"]
         assert len(system_messages) == 1
@@ -398,7 +398,7 @@ async def test_bot_chat_service_describes_uploaded_images(monkeypatch, tmp_path)
 
     captured_messages = {}
 
-    async def fake_tool_loop(messages):
+    async def fake_tool_loop(messages, ctx=None):
         captured_messages["messages"] = messages
         return "看了你这张白板，理解了。"
 
@@ -537,8 +537,6 @@ async def test_bot_chat_service_passes_deepseek_api_url_into_tool_config(monkeyp
     BotChatService()
 
     assert captured["deepseek_api_url"] == "http://127.0.0.1:3425/v1/chat/completions"
-
-
 @pytest.mark.anyio
 @pytest.mark.parametrize("failure", [PermissionError, FileNotFoundError])
 async def test_unreadable_environment_keeps_chat_and_vision_gateway_fallbacks(monkeypatch, failure):
@@ -576,3 +574,25 @@ async def test_unreadable_environment_keeps_chat_and_vision_gateway_fallbacks(mo
     assert await chat.call_algo_llm("fixture", "problem") == "offline-answer"
     assert len(requests) == 1
     assert requests[0][0] == configured["model_gateway"].chat_url
+@pytest.mark.anyio
+async def test_policy_outage_reply_is_not_counted_as_favor_or_memory(monkeypatch):
+    from dashboard.api.services import bot_chat_service
+    from dashboard.api.services.bot_chat_service import BotChatService
+
+    service = BotChatService.__new__(BotChatService)
+    service._get_player_data = lambda *args: ("青训生", 0)
+    service._build_messages = lambda *args, **kwargs: []
+    memory_calls = []
+    monkeypatch.setattr(bot_chat_service.memory_store, "add_memory", lambda *args, **kwargs: memory_calls.append(args))
+
+    async def unavailable(messages, ctx=None):
+        ctx.extra["policy_store_status"] = "unavailable"
+        return "行为策略暂时不可用，此次未执行工具或生成回复。"
+
+    monkeypatch.setattr(bot_chat_service, "run_tool_loop", unavailable)
+    monkeypatch.setattr(bot_chat_service, "evaluate_favorability", lambda *args: pytest.fail("favor processed outage"))
+    result = await service.reply("hello", "group", "user", "player")
+    assert result["reply"].startswith("行为策略暂时不可用")
+    assert result["favor_delta"] == 0
+    assert result["verify_hints"] == ["chat"]
+    assert memory_calls == []

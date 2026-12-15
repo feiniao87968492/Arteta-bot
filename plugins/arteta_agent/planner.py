@@ -35,7 +35,7 @@ async def call_llm_with_tools(messages, model: str, api_key: str, api_url: str =
     )
 
 
-async def run_agent_loop(messages, ctx: ToolContext, model: str, api_key: str, api_url: str = DEFAULT_CHAT_API_URL, max_rounds: int = 6, trace=None, temperature: float = 1.15, request_timeout: float = 80.0, model_call_timeout: float = None, max_tool_calls: int = 10, max_same_tool_call_repeats: int = 2, max_total_observation_chars: int = 80000, progress_observer=None):
+async def run_agent_loop(messages, ctx: ToolContext, model: str, api_key: str, api_url: str = DEFAULT_CHAT_API_URL, max_rounds: int = 6, trace=None, temperature: float = 1.15, request_timeout: float = 80.0, model_call_timeout: float = None, max_tool_calls: int = 10, max_same_tool_call_repeats: int = 2, max_total_observation_chars: int = 80000, progress_observer=None, policy_snapshot=None, policy_turn=None):
     # Agent loop entrypoint used by arteta_chat.py when
     # ARTETA_USE_AGENT_REGISTRY=true. It alternates LLM planning and
     # permission-checked tool execution until the model returns final text.
@@ -55,4 +55,6 @@ async def run_agent_loop(messages, ctx: ToolContext, model: str, api_key: str, a
         max_total_observation_chars=max_total_observation_chars,
         chat_model_call=call_llm_with_tools,
         progress_observer=progress_observer,
+        policy_snapshot=policy_snapshot,
+        policy_turn=policy_turn,
     ))

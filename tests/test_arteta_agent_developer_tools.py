@@ -481,9 +481,9 @@ def test_behavior_policy_cannot_enable_developer_mode(ctx, store, monkeypatch, t
 
     if store == "sqlite":
         monkeypatch.setenv("ARTETA_AGENT_BEHAVIOR_POLICY_DB_PATH", str(tmp_path / "policy.db"))
-    with pytest.raises(ValueError):
-        update_behavior_policy(ctx, key="developer.enabled", value="true")
-    update_behavior_policy(ctx, key="reply.developer_mode", value="true")
+    for key in ("developer.enabled", "reply.developer_mode"):
+        with pytest.raises(ValueError):
+            update_behavior_policy(ctx, key=key, value="true")
     update_behavior_policy(ctx, key="tool.read_logs.disabled", value="false")
     ctx.extra["developer_mode"] = True
     assert not DEVELOPER_TOOLS & schema_names(ctx)

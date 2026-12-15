@@ -10,6 +10,7 @@ from .contextual_tools import science_subject_for_text
 from .freshness import detect_current_information
 from .models import Intent, PlannedToolCall, RouteDecision
 from ..tool_policy import parse_tool_block_instruction
+from ..ui_preferences import detect_phrase_style_preference
 
 
 LOCAL_MEMORY_MARKERS = ("之前", "刚才", "上次", "昨天", "你之前", "你刚才")
@@ -161,6 +162,10 @@ def _has_any(text: str, markers) -> bool:
     return any(str(marker).lower() in lowered for marker in markers)
 
 
+def _bounded_policy_reason(text: str) -> str:
+    return str(text or "")[:behavior_policy.MAX_POLICY_METADATA_CHARS]
+
+
 def _has_x_status_url(text: str, extra: dict) -> bool:
     candidates = list((extra or {}).get("detected_urls") or [])
     candidates.extend(re.findall(r"https?://[^\s)）]+", str(text or "")))
@@ -272,19 +277,27 @@ def route_message(messages, ctx: ToolContext = None) -> RouteDecision:
         ))
         return decision
 
-    ui_args = detect_ui_preference_args(messages)
+    phrase_style = detect_phrase_style_preference(getattr(ctx, "raw_message", "") or text)
+    ui_args = detect_ui_preference_args(messages) if not phrase_style else {}
+    if phrase_style:
+        ui_args = {"target": "phrase_style", **phrase_style}
     if ui_args:
         decision.intents.append(Intent("ui_preference", 0.9, "explicit UI preference request"))
         decision.constraints["execute_single_required_tool"] = True
         decision.constraints["direct_tool_response"] = True
         _append_tool_once(decision.required_tools, PlannedToolCall(
-            name="update_ui_preference",
-            arguments=ui_args,
+            name="update_behavior_policy",
+            arguments={
+                "key": "render." + ui_args["target"],
+                "value_json": json.dumps({key: value for key, value in ui_args.items() if key != "target"}, ensure_ascii=False),
+                "reason": _bounded_policy_reason(text),
+            },
             reason="update controlled UI preference",
             forced=True,
         ))
 
-    memory_args = detect_memory_preference_args(messages)
+    memory_messages = [{"role": "user", "content": ctx.raw_message}] if ctx and ctx.reply_text else messages
+    memory_args = detect_memory_preference_args(memory_messages)
     if memory_args and not ui_args:
         decision.intents.append(Intent("memory_preference", 0.9, "explicit future/preference marker"))
         _append_tool_once(decision.required_tools, PlannedToolCall(

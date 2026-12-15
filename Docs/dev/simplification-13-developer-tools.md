@@ -332,3 +332,17 @@ Latest-report discovery validates and caches each run's metadata once and caps a
 The final launch authorization/cancellation check runs immediately before the fixed `Popen` call. That synchronized check is the launch claim: if cancellation or authorization revocation wins before it, no child starts; this call's incomplete metadata/output files are removed through the held, identity-checked run directory, and the Dashboard returns a sanitized 403/409 rather than a storage error. It does not restore the consumed confirmation. After the claim, the spawn may proceed and a later cancellation cannot safely undo it. The operation is one-shot; a caller must inspect the run list if the response is lost and must not retry automatically. Cancellation after the claim but before OS process creation remains an unavoidable narrow in-flight boundary, not a guarantee that a thread or process launch can be rolled back.
 
 The offline `phase5_admin_tools` verifier checks default-off schema, executor and direct-handler denial, then checks enabled administrator reads and the direct verification handler. For the enabled handler, it injects a stub service factory that records the admission call and reports an uncompleted synthetic run; it never launches a real verification process or performs QQ effects. Focused service tests separately exercise cancellation/revocation ordering and assert that denied pre-spawn requests do not call `Popen`.
+
+## Main integration: 466240b
+
+Integrated `origin/main` at `466240bc29b535581aca5f288ca9281401c8ae9d` into the existing PR13 branch. Conflict resolution retains the main policy snapshot, fail-closed policy-store reads and update timeout warning alongside PR13's developer-tool schema/executor gates and verification run-ID timeout diagnostics. Both Dashboard chat regressions and both command-documentation sections remain. The policy regression now expects both `developer.enabled` and `reply.developer_mode` writes to be rejected by the stricter main validator; a permitted tool preference and forged context flag still cannot enable operational tools.
+
+Post-integration verification on Windows:
+
+- Focused Dashboard/security/Verify/Agent/policy selection: **489 passed, 7 skipped**.
+- Expanded Dashboard, Agent and policy selection: **1573 passed, 14 skipped, 2 failed**. The unchanged frontend runtime harness still fails because its successful-login fetch stub omits `response.ok`. The unchanged science cancellation witness has a 10 ms budget covering asynchronous policy revalidation and can time out before entering the solver. It also fails in isolation when the exact `origin/main` executor source is loaded in memory; no other worktree or branch was modified for that comparison. Neither failure is reported as a pass.
+- VerifyPage and LogsPage Node regressions: **12 passed**; Vite production build passed.
+- Isolated `agent_registry` and `agent_permissions` `phase5_admin_tools`: **2 passed**, using the synthetic verification service rather than launching operational suites.
+- Python 3.8 AST grammar validation: **46 Python files** changed relative to main passed; Git whitespace/conflict checks passed.
+
+The prior exact-head Sourcery check was `COMPLETED/SKIPPED`; the account exhausted its trial review allowance. A skipped or older-head check is not current review approval. No GitHub PR merge, production Bot startup, QQ action or deployment is part of this integration.
