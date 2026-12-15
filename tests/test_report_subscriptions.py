@@ -134,7 +134,7 @@ def subscribe(group, kind, draft=False):
 
 
 def test_default_off_independent_persisted_group_settings(environment):
-    assert reports.report_settings("1", "daily") == {"subscribed": False, "draft_only": False}
+    assert reports.report_settings("1", "daily") == {"subscribed": False, "draft_only": True}
     reports.update_report_setting(context(), "daily", "subscribed", True)
     assert reports.report_settings("1", "daily")["subscribed"]
     assert not reports.report_settings("1", "weekly")["subscribed"]
@@ -257,7 +257,7 @@ def test_policy_tool_and_executor_deny_nonadmin_report_updates(environment):
         assert not result.pending_action_id
     assert not reports.report_settings("1", "daily")["subscribed"]
     with pytest.raises(PermissionError):
-        policy_tools.update_behavior_policy(ctx, "reply.style", value="short", mode=" HARD ")
+        policy_tools.update_behavior_policy(ctx, "reply.default_detail_mode", value="compact", mode=" HARD ")
     clear_registry()
 
 

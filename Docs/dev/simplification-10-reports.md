@@ -25,8 +25,7 @@ The canonical behavior policy API owns exactly these boolean keys:
 
 - `reports.daily.subscribed`, default false.
 - `reports.weekly.subscribed`, default false.
-- `reports.daily.draft_only`, default false.
-- `reports.weekly.draft_only`, default false.
+- `reports.daily.draft_only` and `reports.weekly.draft_only` fail closed to true until an explicit false value is stored; this prevents an incomplete or malformed policy from publishing a subscribed report.
 
 Only literal boolean true subscribes a group. Malformed stored draft-only values
 fail closed for publication. Unknown report keys and nonboolean writes are

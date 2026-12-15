@@ -41,7 +41,7 @@ def report_settings(group_id, kind):
     subscribed = behavior_policy.get_group_policy(str(group_id), "reports.{0}.subscribed".format(kind))
     draft = behavior_policy.get_group_policy(str(group_id), "reports.{0}.draft_only".format(kind))
     return {"subscribed": subscribed.get("value") is True,
-            "draft_only": bool(draft) and draft.get("value") is not False}
+            "draft_only": not draft or draft.get("value") is not False}
 
 
 def report_context(bot, event, admin_qq):
