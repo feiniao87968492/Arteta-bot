@@ -1117,6 +1117,9 @@ async def update_user_profile(user_id: str, group_id: str, nickname: str, level:
     if row is None:
         return False
     original_profile, history_id, original_level, original_nickname, original_favor = row
+    nickname = str(original_nickname or nickname)
+    level = str(original_level or "")
+    favorability = int(original_favor or 0)
     current_profile = original_profile or '{}'
 
     # 获取消息总数

@@ -145,3 +145,27 @@ task08 failure reasons or restore the old every-five-message trigger on rebase.
 Task09/task11 change chat entry/render paths: this task modifies only the
 clear-command block and profile result return
 sites there. User/help docs change only the affected management commands.
+# PR10 closeout boundaries
+
+Confirmed mute cancellation now returns an explicit unknown-QQ-outcome result,
+retains favor and consumed-confirmation semantics, and never automatically
+replays. Discipline deductions require an existing player row rather than
+creating an unobserved member with last_seen=0. Clear-memory responses name the
+actual target group for zero, positive and unknown counts. Profile refresh
+prefers the freshly read target nickname, and its commit compares nickname,
+level and favorability as well as the profile/history snapshot. The prompt uses
+that same database snapshot, not potentially stale caller-supplied player facts.
+
+The authorized audit before a QQ call is durable evidence of an attempted
+operation, not proof that QQ accepted it. A process crash between mute and favor
+commit can leave mute-only or unknown external state; consumed requests must be
+treated as terminal and manually checked in QQ/SQLite/audit, never replayed on
+restart. There is no automatic recovery journal/reconciler in this PR.
+
+The latest review's duplicate command-redelivery finding remains blocking:
+independent requests can still create independent PendingActions. Existing
+uncommitted idempotency work in the original worktree was preserved, not adopted
+or overwritten by this isolated closeout. That work needs focused verification
+before integration. Main policy/permission changes from PR8, the profile
+refresh service from PR6, and PR12 confirmation changes must also be preserved
+when resolving this branch's conflicts.

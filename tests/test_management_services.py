@@ -772,3 +772,98 @@ def test_profile_refresh_rejects_stale_snapshot_and_missing_player(environment):
         current = conn.execute("SELECT profile_json FROM players WHERE group_id='100' AND user_id='123'").fetchone()
         history = conn.execute("SELECT new_profile FROM profile_updates").fetchall()
     assert current == ('{"personality":"newer"}',) and history == [current]
+
+
+def test_outer_mute_deadline_reports_unknown_outcome_without_replaying(environment):
+    from plugins.arteta_agent.registry import get_tool
+
+    env = environment
+
+    async def stalled(**kwargs):
+        env.calls.append(kwargs)
+        await asyncio.Event().wait()
+
+    env.ctx.bot = SimpleNamespace(set_group_ban=stalled)
+    pending = request(env, "mute_member", {"user_id": "123", "deduct_favor": True})
+    get_tool("mute_member").timeout_seconds = 0.01
+    message = confirm(env, pending.pending_action_id)
+    assert "QQ 可能已执行" in message and "好感度未扣除" in message
+    assert favor(env) == (205, "核心首发")
+    assert len(env.calls) == 1
+    assert "PermissionRequired" in confirm(env, pending.pending_action_id)
+    assert len(env.calls) == 1
+
+
+def test_discipline_missing_player_preserves_table_and_reports_mute_only(environment):
+    env = environment
+    pending = request(env, "mute_member", {"user_id": "999", "deduct_favor": True})
+    message = confirm(env, pending.pending_action_id)
+    assert "禁言已执行" in message and "扣除10点信任度失败" in message
+    with sqlite3.connect(str(env.db)) as connection:
+        assert connection.execute("SELECT * FROM players WHERE user_id='999'").fetchall() == []
+    assert env.calls == [{"group_id": 100, "user_id": 999, "duration": 600}]
+    assert "PermissionRequired" in confirm(env, pending.pending_action_id)
+    assert len(env.calls) == 1
+
+
+@pytest.mark.parametrize("deleted", [None, 0, 2])
+def test_clear_confirmation_names_target_group(environment, deleted):
+    text = management.build_clear_memory_message(deleted, "200")
+    assert "200" in text and "本群" not in text
+
+
+def test_profile_refresh_prefers_live_target_nickname_over_pending_name(environment, monkeypatch):
+    calls = []
+
+    async def profile(*args):
+        return {"current_nickname": "Live Saka", "level": "一线队", "favorability": 195}
+
+    async def update(*args):
+        calls.append(args)
+        return True
+
+    monkeypatch.setattr(management, "_get_profile_runtime", lambda: SimpleNamespace(
+        get_user_profile=profile, update_user_profile=update))
+    pending = request(environment, "update_user_profile_by_llm", {"user_id": "123", "nickname": "Stale Saka"})
+    assert "已触发" in confirm(environment, pending.pending_action_id)
+    assert calls == [("123", "100", "Live Saka", "一线队", 195)]
+
+
+@pytest.mark.parametrize("field,value", [("nickname", "New name"), ("level", "一线队"), ("favorability", 194)])
+def test_profile_refresh_rejects_changed_player_facts(environment, field, value):
+    env = environment
+    with sqlite3.connect(str(env.db)) as connection:
+        connection.execute("ALTER TABLE players ADD COLUMN profile_json TEXT DEFAULT '{}'")
+        connection.execute("CREATE TABLE messages (user_id TEXT, group_id TEXT, message TEXT, timestamp INTEGER)")
+        connection.execute("INSERT INTO messages VALUES ('123','100','sample',1700000000)")
+        connection.execute("""CREATE TABLE profile_updates (
+            id INTEGER PRIMARY KEY, user_id TEXT, group_id TEXT, old_profile TEXT, new_profile TEXT,
+            trigger_message TEXT, timestamp INTEGER)""")
+    tree = ast.parse(Path("plugins/arteta_chat.py").read_text(encoding="utf-8"))
+    nodes = [node for node in tree.body if isinstance(node, ast.AsyncFunctionDef)
+             and node.name in {"update_user_profile", "get_message_count"}]
+
+    async def provider(request):
+        with sqlite3.connect(str(env.db)) as connection:
+            connection.execute("UPDATE players SET " + field + "=? WHERE user_id='123' AND group_id='100'", (value,))
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"personality":"stale"}'}}]})
+
+    prompt_inputs = []
+
+    def prompt(*args, **kwargs):
+        prompt_inputs.append(kwargs["variables"])
+        return "profile prompt"
+
+    namespace = {"DB_PATH": str(env.db), "aiosqlite": aiosqlite, "json": json, "re": re,
+                 "time": time, "datetime": datetime, "PROFILE_ANALYSIS_PROMPT": "",
+                 "get_prompt": prompt, "DEEPSEEK_API_KEY": "",
+                 "DEEPSEEK_API_URL": "https://example.test", "DEEPSEEK_MODEL": "test",
+                 "httpx": SimpleNamespace(AsyncClient=lambda **kwargs: httpx.AsyncClient(
+                     transport=httpx.MockTransport(provider), **kwargs))}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), "profile-facts", "exec"), namespace)
+    assert asyncio.run(namespace["update_user_profile"]("123", "100", "Stale", "预备队", -99)) is False
+    assert len(prompt_inputs) == 1
+    assert (prompt_inputs[0]["nickname"], prompt_inputs[0]["level"], prompt_inputs[0]["favorability"]) == ("Saka", "核心首发", 205)
+    with sqlite3.connect(str(env.db)) as connection:
+        assert connection.execute("SELECT profile_json FROM players WHERE user_id='123' AND group_id='100'").fetchone() == ('{}',)
+        assert connection.execute("SELECT COUNT(*) FROM profile_updates").fetchone() == (0,)
