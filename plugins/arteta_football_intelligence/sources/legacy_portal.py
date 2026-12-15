@@ -31,6 +31,8 @@ class LegacyPortalFootballSource(FootballSource):
             ))
             if len(candidates) >= max_items:
                 break
+        if not candidates:
+            raise RuntimeError("portal returned no parseable football news")
         return candidates
 
     async def fetch_evidence(self, candidate: RawFootballCandidate) -> FootballEvidence:

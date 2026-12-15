@@ -527,3 +527,26 @@ async def test_bot_chat_service_passes_deepseek_api_url_into_tool_config(monkeyp
     BotChatService()
 
     assert captured["deepseek_api_url"] == "http://127.0.0.1:3425/v1/chat/completions"
+@pytest.mark.anyio
+async def test_policy_outage_reply_is_not_counted_as_favor_or_memory(monkeypatch):
+    from dashboard.api.services import bot_chat_service
+    from dashboard.api.services.bot_chat_service import BotChatService
+
+    service = BotChatService()
+    service._get_player_data = lambda *args: ("青训生", 0)
+    service._known_aliases = lambda *args: []
+    service._build_messages = lambda *args, **kwargs: []
+    memory_calls = []
+    monkeypatch.setattr(bot_chat_service.memory_store, "add_memory", lambda *args, **kwargs: memory_calls.append(args))
+
+    async def unavailable(request):
+        request.ctx.extra["policy_store_status"] = "unavailable"
+        return "行为策略暂时不可用，此次未执行工具或生成回复。"
+
+    monkeypatch.setattr(bot_chat_service, "run_agent_request", unavailable)
+    monkeypatch.setattr(bot_chat_service, "evaluate_favorability", lambda *args: pytest.fail("favor processed outage"))
+    result = await service.reply("hello", "group", "user", "player")
+    assert result["reply"].startswith("行为策略暂时不可用")
+    assert result["favor_delta"] == 0
+    assert result["verify_hints"] == ["chat"]
+    assert memory_calls == []

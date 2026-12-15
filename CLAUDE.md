@@ -26,7 +26,7 @@ arteta_bot/
 │   ├── arteta_like.py     # QQ 名片赞
 │   ├── arteta_image.py    # AI 图片生成
 │   ├── arteta_admin.py    # 管理员/禁言
-│   ├── arteta_standings.py # 英超积分榜
+│   ├── arteta_standings.py # 已废弃的独立积分榜入口，现由主聊天处理
 │   ├── arteta_cmath.py    # 理科解题渲染
 │   └── arteta_help.py     # 帮助菜单
 │
@@ -52,17 +52,16 @@ arteta_bot/
     → get_player_data()          # 获取用户好感度/等级
     → 构建 base_prompt            # 角色设定 + 更衣室概况 + 相关记忆
     → run_tool_loop()            # Function Calling 最多 5 轮
-    → LLM 回复 → 提取好感度标记   # extract_favor_marker()
-    → 关键词辅助扣分              # check_keyword_penalty()
+    → LLM 回复 → 清理旧好感度标记 # strip_legacy_favor_markers()
+    → 按输入和回复文本确定性评分   # evaluate_favorability()
     → 更新数据库                 # apply_favor_change()
     → 存入 ChromaDB              # add_memory()
     → 渲染输出                   # html_to_image / PIL fallback
 ```
 
-### 好感度系统（双架构）
+### 好感度系统
 
-- **主系统**: LLM 在回复末尾输出 `【好感度+】/【好感度-】` 等 7 级标记
-- **辅助**: 关键词列表额外扣分（重度 -80~-40 / 中度 -40~-15 / 轻度 -20~-5）
+- 当前评分规则见 `Docs/dev/favorability.md`。普通互动为 0，贡献为 +2 或 +3，负面互动为 -1、-3 或 -8。
 - **等级**: 传奇队长≥500 / 核心首发≥200 / 一线队≥50 / 青训生≥0 / 预备队≥-50 / 看台内鬼<-50
 - 管理员不参与好感度变动
 

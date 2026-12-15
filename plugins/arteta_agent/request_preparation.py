@@ -35,7 +35,8 @@ def build_agent_request(messages, ctx, model, api_key, api_url, chat_model_call,
                         max_rounds=6, trace=None, temperature=1.15,
                         request_timeout=80.0, model_call_timeout=None,
                         max_tool_calls=10, max_same_tool_call_repeats=2,
-                        max_total_observation_chars=80000, progress_observer=None):
+                        max_total_observation_chars=80000, progress_observer=None,
+                        policy_snapshot=None, policy_turn=None):
     return AgentRequest(
         messages=prepare_request_messages(messages, ctx), ctx=ctx, model=model, api_key=api_key,
         api_url=api_url, max_rounds=max_rounds, trace=trace,
@@ -45,4 +46,5 @@ def build_agent_request(messages, ctx, model, api_key, api_url, chat_model_call,
         max_same_tool_call_repeats=max_same_tool_call_repeats,
         max_total_observation_chars=max_total_observation_chars,
         chat_model_call=chat_model_call, progress_observer=progress_observer,
+        policy_snapshot=policy_snapshot, policy_turn=policy_turn,
     )

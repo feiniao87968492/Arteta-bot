@@ -18,22 +18,37 @@ def load_module():
     nonebot = types.ModuleType("nonebot")
 
     class DummyMatcher(object):
+        def __init__(self, name, **options):
+            self.name = name
+            self.options = options
+            self.handlers = []
+            self.messages = []
+
         def handle(self):
             def decorator(func):
+                self.handlers.append(func)
                 return func
             return decorator
+
+        async def send(self, message):
+            self.messages.append(message)
+
+        async def finish(self, message):
+            self.messages.append(message)
 
     class DummyDriver(object):
         def __init__(self):
             self.config = types.SimpleNamespace(dict=lambda: {}, model_dump=lambda: {})
 
-    nonebot.on_command = lambda *args, **kwargs: DummyMatcher()
+    nonebot.on_command = lambda name, **kwargs: DummyMatcher(name, **kwargs)
     nonebot.get_driver = lambda: DummyDriver()
     remember("nonebot", nonebot)
 
     adapter = types.ModuleType("nonebot.adapters.onebot.v11")
     adapter.Bot = object
     adapter.GroupMessageEvent = object
+    adapter.MessageEvent = object
+    adapter.Message = object
     remember("nonebot.adapters.onebot.v11", adapter)
 
     params = types.ModuleType("nonebot.params")
@@ -195,6 +210,9 @@ class FakeFootballNewsCollection(object):
         self.added = []
         self.deleted_ids = []
 
+    def count(self):
+        return len(self.added)
+
     def add(self, documents, metadatas, ids):
         for doc, meta, doc_id in zip(documents, metadatas, ids):
             self.added.append({"document": doc, "metadata": meta, "id": doc_id})
@@ -203,19 +221,52 @@ class FakeFootballNewsCollection(object):
         self.deleted_ids.extend(ids)
         self.added = [item for item in self.added if item["id"] not in ids]
 
+    def get(self, ids=None, include=None, where=None, limit=None, offset=0):
+        items = [
+            item for item in self.added
+            if (ids is None or item["id"] in ids) and self.matches(item["metadata"], where)
+        ]
+        items = items[max(0, int(offset or 0)):]
+        if limit is not None:
+            items = items[:max(0, int(limit))]
+        return {"ids": [item["id"] for item in items], "metadatas": [item["metadata"] for item in items]}
+
+    @staticmethod
+    def matches(metadata, where):
+        if not where:
+            return True
+        if "$and" in where:
+            return all(FakeFootballNewsCollection.matches(metadata, part) for part in where["$and"])
+        if "$or" in where:
+            return any(FakeFootballNewsCollection.matches(metadata, part) for part in where["$or"])
+        for key, expected in where.items():
+            actual = metadata.get(key)
+            if isinstance(expected, dict):
+                if "$gte" in expected and (actual is None or actual < expected["$gte"]):
+                    return False
+                if "$ne" in expected and actual == expected["$ne"]:
+                    return False
+            elif actual != expected:
+                return False
+        return True
+
+    def update(self, ids, documents, metadatas):
+        for doc_id, document, metadata in zip(ids, documents, metadatas):
+            matching = [item for item in self.added if item["id"] == doc_id]
+            assert len(matching) == 1, "update must target exactly one existing vector"
+            matching[0].update(document=document, metadata=metadata)
+
     def query(self, query_texts, n_results, where=None):
+        if hasattr(self, "query_calls"):
+            self.query_calls.append((n_results, where))
+        if n_results > len(self.added):
+            raise ValueError("n_results exceeds collection size")
         docs = []
         metas = []
         ids = []
         for item in self.added:
-            if where:
-                matched = True
-                for key, expected in where.items():
-                    if item["metadata"].get(key) != expected:
-                        matched = False
-                        break
-                if not matched:
-                    continue
+            if not self.matches(item["metadata"], where):
+                continue
             docs.append(item["document"])
             metas.append(item["metadata"])
             ids.append(item["id"])
@@ -249,12 +300,103 @@ class FootballNewsChromaTests(unittest.TestCase):
         self.assertIn("新浪体育", result)
         self.assertIn("https://example.com/pl", result)
 
+    def test_chroma_search_caps_compatibility_query_to_small_collection(self):
+        module = load_module()
+        now = 1716400000
+        collection = FakeFootballNewsCollection()
+        collection.query_calls = []
+        store = module.FootballNewsChromaStore(collection=collection)
+        for index in range(12):
+            item = module.NewsItem(
+                "small collection result %s" % index,
+                "https://example.com/small/%s" % index, "source",
+                "premier_league", "summary", now, now,
+            ).with_hash()
+            store.add_item(item)
+
+        result = store.search("match", now=now, n_results=8)
+
+        self.assertIn("small collection result 0", result)
+        self.assertEqual([8, 12], [limit for limit, _where in collection.query_calls])
+        self.assertNotEqual(collection.query_calls[0][1], collection.query_calls[1][1])
+
+    def test_chroma_search_honors_portal_retention_when_structured_window_is_shorter(self):
+        module = load_module()
+        now = 1716400000
+        collection = FakeFootballNewsCollection()
+        store = module.FootballNewsChromaStore(collection=collection)
+        store.retention_days = 30
+        store.structured_retention_days = 30
+        item = module.NewsItem(
+            "retained portal item", "https://example.com/portal-retained", "portal",
+            "premier_league", "summary", now - 60 * 86400, now - 60 * 86400,
+        ).with_hash()
+        store.add_item(item)
+
+        result = store.search("portal", days=80, now=now)
+
+        self.assertIn("retained portal item", result)
+        self.assertIn("https://example.com/portal-retained", result)
+
+    def test_chroma_search_category_filter_includes_uppercase_legacy_value(self):
+        module = load_module()
+        now = 1716400000
+        collection = FakeFootballNewsCollection()
+        collection.add(
+            ["Title: uppercase league item\nSummary: summary"],
+            [{"kind": "item", "category": "PREMIER LEAGUE", "fetched_at": now}],
+            ["legacy-uppercase-category"],
+        )
+        store = module.FootballNewsChromaStore(collection=collection)
+
+        result = store.search("league", category="premier_league", now=now)
+
+        self.assertIn("uppercase league item", result)
+
     def test_chroma_store_delete_ids(self):
         module = load_module()
         collection = FakeFootballNewsCollection()
         store = module.FootballNewsChromaStore(collection=collection)
         store.delete_ids(["a", "b"])
         self.assertEqual(["a", "b"], collection.deleted_ids)
+
+    def test_chroma_search_enforces_retention_for_items_digests_and_missing_timestamps(self):
+        module = load_module()
+        now = 1716400000
+        collection = FakeFootballNewsCollection()
+        store = module.FootballNewsChromaStore(collection=collection)
+        cutoff = now - module.RETENTION_DAYS * 86400
+        for title, fetched_at in (("过期新闻", cutoff - 1), ("保留边界新闻", cutoff), ("无时间新闻", 0)):
+            item = module.NewsItem(title, "https://example.com/" + str(fetched_at), "新浪体育", "premier_league", "摘要", fetched_at, fetched_at).with_hash()
+            store.add_item(item)
+            store.add_digest([item], fetched_at)
+        before = list(collection.added)
+        result = store.search("新闻", days=3650, now=now)
+        self.assertIn("保留边界新闻", result)
+        self.assertNotIn("过期新闻", result)
+        self.assertNotIn("无时间新闻", result)
+        self.assertEqual(before, collection.added)
+
+    def test_chroma_filters_expired_and_missing_times_before_top_k_with_category(self):
+        module = load_module()
+        now = 1780000000
+        collection = FakeFootballNewsCollection()
+        store = module.FootballNewsChromaStore(collection=collection)
+        cutoff = now - 14 * 86400
+        for index in range(12):
+            metadata = {"kind": "item", "category": "premier_league"}
+            if index % 2:
+                metadata["fetched_at"] = cutoff - 1
+            collection.add(["Title: stale"], [metadata], ["stale-" + str(index)])
+        other = module.NewsItem("other league", "https://example.test/other", "source", "other", "", now, now)
+        fresh = module.NewsItem("fresh match", "https://example.test/fresh", "source", "premier_league", "fresh summary", now, now)
+        store.add_item(other)
+        store.add_item(fresh)
+        result = store.search("match", category="premier_league", now=now, n_results=1)
+        self.assertIn("fresh match", result)
+        self.assertIn("https://example.test/fresh", result)
+        self.assertNotIn("stale", result)
+        self.assertNotIn("other league", result)
 
 
 class FootballNewsParserTests(unittest.TestCase):

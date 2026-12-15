@@ -435,6 +435,18 @@ class BotChatService:
             self.gateway.chat_url, self.model_call,
             trace=trace, temperature=self.temperature,
         ))
+        if ctx.extra.get("policy_store_status") == "unavailable":
+            return {
+                "reply": answer,
+                "reply_format": "text",
+                "group_id": clean_group_id,
+                "user_id": clean_user_id,
+                "nickname": clean_nickname,
+                "favor_delta": 0,
+                "favor_level": level,
+                "favor": favor,
+                "verify_hints": ["chat"],
+            }
 
         answer, _legacy_marker = strip_legacy_favor_markers(answer)
         decision = evaluate_favorability(clean_message + (image_context or ""), answer)
@@ -457,6 +469,11 @@ class BotChatService:
         favor_notice = format_favorability_notice(favor_delta, old_level, level, favor)
         if favor_notice:
             rendered_answer += "\n\n" + favor_notice
+        from plugins.arteta_agent.ui_preferences import apply_text_preferences
+
+        render_snapshot = ctx.extra.get("render_policy_snapshot")
+        if render_snapshot is not None:
+            rendered_answer = apply_text_preferences(rendered_answer, scope, snapshot=render_snapshot)
         try:
             reply_image = await self._render_reply_image(rendered_answer)
         except Exception:

@@ -29,6 +29,16 @@ def test_favorability_quality_contribution_gets_small_deterministic_delta():
     assert "贡献" in decision.reason
 
 
+def test_favorability_value_contribution_precedes_sustained_contribution():
+    decision = evaluate_favorability(
+        "我长期整理了赛程和来源，完整复盘也整理好了",
+        "持续整理的来源和分析都在这里。",
+    )
+
+    assert decision.delta == 2
+    assert decision.reason == "有价值的群体贡献"
+
+
 def test_favorability_abuse_gets_small_deterministic_penalty():
     decision = evaluate_favorability("你这个废物教练下课吧", "保持尊重。")
 

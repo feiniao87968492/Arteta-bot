@@ -202,13 +202,13 @@ def test_policy_and_memory_stay_simulation_scoped(isolated_chat):
     from plugins.arteta_agent.tools.behavior_policy import update_behavior_policy
     from plugins.arteta_agent.tools.memory_actions import remember_user_preference
     ctx = simulation(services={"memory_store": isolated_chat})
-    assert "PermissionDenied" not in update_behavior_policy(ctx, "reply.detail", "expanded")
-    assert behavior_policy.get_group_policy(ctx.group_id, "reply.detail")["value"] == "expanded"
-    assert not behavior_policy.get_group_policy("group", "reply.detail")
+    assert "PermissionDenied" not in update_behavior_policy(ctx, "reply.default_detail_mode", "expanded")
+    assert behavior_policy.get_group_policy(ctx.group_id, "reply.default_detail_mode")["value"] == "expanded"
+    assert not behavior_policy.get_group_policy("group", "reply.default_detail_mode")
     remember_user_preference(ctx, "likes training")
     assert isolated_chat.saved[0][0] == ctx.group_id
     ctx.group_id = "123"
-    assert "PermissionDenied" in update_behavior_policy(ctx, "reply.detail", "brief")
+    assert "PermissionDenied" in update_behavior_policy(ctx, "reply.default_detail_mode", "concise")
     assert "PermissionDenied" in remember_user_preference(ctx, "never")
 
 

@@ -1,4 +1,5 @@
 import os
+import asyncio
 
 from ..context import ToolContext
 from ..registry import ToolSpec, ensure_tool
@@ -30,35 +31,37 @@ async def query_current_football_knowledge(
     min_source_level: str = "",
     max_results: int = 6,
 ) -> str:
+    from plugins.arteta_football_intelligence.storage import FootballNewsSQLiteStore
+
     if ctx.capabilities is not None:
-        from plugins.arteta_football_intelligence.storage import FootballNewsSQLiteStore
         db_path = ctx.services.get("db_path")
         if not db_path or not os.path.isfile(db_path):
             return '{"status":"unavailable","requires_web_refresh":true}'
     else:
-        from plugins.arteta_football_news import DB_PATH, FootballNewsSQLiteStore
+        from plugins.arteta_football_news import DB_PATH
         db_path = DB_PATH
     from plugins.arteta_football_intelligence.models import FootballKnowledgeQuery
     from plugins.arteta_football_intelligence.query import query_current_football_knowledge as query_service
     from plugins.arteta_football_intelligence.query import result_to_json
 
-    store = FootballNewsSQLiteStore(db_path)
-    if ctx.capabilities is None:
-        store.initialize()
-    result = query_service(
-        store,
-        FootballKnowledgeQuery(
-            query=str(query or ""),
-            event_types=list(event_types or []),
-            teams=list(teams or []),
-            players=list(players or []),
-            competitions=list(competitions or []),
-            max_age_seconds=int(max_age_seconds or 0),
-            min_source_level=str(min_source_level or ""),
-            max_results=max(1, min(int(max_results or 6), 10)),
-        ),
+    request = FootballKnowledgeQuery(
+        query=str(query or ""),
+        event_types=list(event_types or []),
+        teams=list(teams or []),
+        players=list(players or []),
+        competitions=list(competitions or []),
+        max_age_seconds=int(max_age_seconds or 0),
+        min_source_level=str(min_source_level or ""),
+        max_results=max(1, min(int(max_results or 6), 10)),
     )
-    return result_to_json(result)
+
+    def read_knowledge():
+        store = FootballNewsSQLiteStore(db_path)
+        if ctx.capabilities is None:
+            store.initialize()
+        return result_to_json(query_service(store, request))
+
+    return await asyncio.get_running_loop().run_in_executor(None, read_knowledge)
 
 
 def register_tools() -> None:

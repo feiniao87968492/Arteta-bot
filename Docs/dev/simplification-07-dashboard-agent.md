@@ -229,3 +229,26 @@ and `test_recent_messages_match_profile_alias_without_nickname_row`, both missin
 `text_to_reply_bubble`. Task11 owns those stubs. They are not attributed to the
 new memory persistence contract, whose unavailable/failure/success regression
 passes. No runtime data, real provider or QQ send was used for verification.
+
+## Main integration (2026-12-15)
+
+- Integrated main `466240b`, retaining Task 06's unified SQLite policy authority,
+  bounded policy IO, cancellation guards, request-start render snapshot and
+  one-turn TTL completion. The shared request builder now forwards the policy
+  snapshot and outer-turn completion object from QQ instead of dropping them.
+- Capability checks remain enforced on direct/confirmed execution and handler
+  paths. Public-information contexts coexist with simulation capabilities;
+  read-only simulation does not consume TTL. Dashboard policies render only in
+  the hashed simulation scope, while policy-store outages skip favor and memory
+  mutations. Football reads preserve request-local storage and worker offloading.
+- Removed the conflicting legacy memory-to-style side effect; explicit memory
+  persistence succeeds only on literal `True`. Legacy UI compatibility delegates
+  to the unified policy writer and retains simulation denials.
+- Current complete Dashboard, registry/runtime/science/progress, routing/planning,
+  favorability and `test_policy_*` selection: **1108 passed** in 103.77s. Two
+  existing Pydantic class-config deprecation warnings remain. The cancellation
+  regression isolates the shared solver from policy-IO admission latency while
+  still verifying that the in-flight coroutine is cancelled.
+- No deployment, production startup or live QQ/provider effects were attempted.
+  Substantive bot review on the exact integrated head remains required; skipped,
+  quota-exhausted or older-head results do not satisfy that merge gate.

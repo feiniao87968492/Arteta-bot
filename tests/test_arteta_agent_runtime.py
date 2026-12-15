@@ -200,13 +200,13 @@ def test_runtime_runner_can_return_after_initial_tool_calls_without_model_call()
         initial_tool_calls=[{
             "id": "forced-update-ui-1",
             "type": "function",
-            "function": {"name": "update_ui_preference", "arguments": "{}"},
+            "function": {"name": "update_behavior_policy", "arguments": "{}"},
         }],
     ))
 
     assert result.stop_reason == "initial_tools_complete"
     assert result.content == "updated preference"
-    assert executed == ["update_ui_preference"]
+    assert executed == ["update_behavior_policy"]
     assert state.messages[-1]["role"] == "tool"
 
 
