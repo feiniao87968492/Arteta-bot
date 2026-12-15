@@ -194,6 +194,22 @@ once in `finally`, including provider failures and early final answers, with
 policy I/O off the event loop. Current-information delegation remains owned by
 the shared Agent runtime and is not double-counted. Tests assert exact source
 arguments and original two-turn expiry on both successful and failed requests.
-Transactional policy concurrency remains a dependency on PR8 in main, not a
-second implementation in this branch. Integrating must retain search/science
-alias expansion and PR3's write-through evidence validation.
+Main `466240b` is integrated: transactional policy storage comes from its
+authoritative SQLite store, retaining search/science alias expansion and PR3's
+write-through evidence validation. No parallel policy backend is introduced.
+
+## Live unresolved-thread audit (2026-12-15)
+
+The snapshot contains six unresolved threads, including outdated threads. These
+are author evidence classifications, not bot approval or thread resolution.
+
+| Thread | Classification | Final evidence |
+| --- | --- | --- |
+| PRRT_kwDOSXiLvM7Da4cD / PRRT_kwDOSXiLvM7DyxJA | Fixed | SQLite `BEGIN IMMEDIATE` serializes TTL consumption; `test_retired_search_turns_are_atomic_without_explicit_sqlite_setting` consumes eight concurrent turns with the explicit DB setting absent. |
+| PRRT_kwDOSXiLvM7DyxIr | Fixed | `test_domain_scoped_football_preserves_source_pipeline` checks selected football source survives a domain constraint. |
+| PRRT_kwDOSXiLvM7DyxI5 | Fixed | `test_legacy_loop_consumes_original_policy_ttl_once_on_return_or_failure` covers success and provider failure; importing the real service before router monkeypatching prevents isolated-suite contamination. |
+| PRRT_kwDOSXiLvM7DyxJK | Fixed | Search-surface assertions include the canonical source argument; required current-fact routing remains fail closed. |
+| PRRT_kwDOSXiLvM7DyxJQ | Fixed | Active `chat-llm.md`, overview and science guides use `web_search`; old names are documented only as unregistered compatibility adapters. |
+
+Sourcery quota is exhausted: a skipped exact-head check is not a substantive
+review. No additional review request is made while that condition persists.

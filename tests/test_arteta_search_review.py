@@ -33,7 +33,7 @@ def isolated_runtime(tmp_path, monkeypatch):
 @pytest.mark.parametrize("failure", [False, True])
 def test_legacy_loop_consumes_original_policy_ttl_once_on_return_or_failure(monkeypatch, failure):
     from plugins import arteta_tools
-    from plugins.arteta_agent import behavior_policy, tool_policy
+    from plugins.arteta_agent import behavior_policy, service, tool_policy
     from plugins.arteta_agent.routing import heuristic_router
 
     calls = []
@@ -45,6 +45,7 @@ def test_legacy_loop_consumes_original_policy_ttl_once_on_return_or_failure(monk
         return [{"role": "assistant", "content": "We keep working together."}]
 
     monkeypatch.setattr(heuristic_router, "route_message", lambda *values: SimpleNamespace(constraints={}, required_tools=[]))
+    monkeypatch.setattr(service, "route_message", heuristic_router.route_message)
     monkeypatch.setattr(arteta_tools, "call_deepseek_tool", model)
     behavior_policy.set_tool_disabled("g1", "search_news", turns=2)
     for remaining in (1, 0):
@@ -57,6 +58,27 @@ def test_legacy_loop_consumes_original_policy_ttl_once_on_return_or_failure(monk
         assert int(item.get("ttl_turns", 0)) == remaining
     assert len(calls) == 2
     assert "web_search" not in tool_policy.get_disabled_tools("g1")
+
+
+def test_retired_search_turns_are_atomic_without_explicit_sqlite_setting(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from plugins.arteta_agent import behavior_policy, tool_policy
+
+    monkeypatch.delenv("ARTETA_AGENT_BEHAVIOR_POLICY_DB_PATH")
+    behavior_policy.set_tool_disabled("g1", "search_news", turns=8)
+    snapshot = behavior_policy.snapshot_expiring_policies("g1")
+    ready = Barrier(8)
+
+    def consume():
+        ready.wait(timeout=5)
+        assert "web_search" in tool_policy.expand_disabled_tools({"search_news"})
+        behavior_policy.consume_group_policy_turn("g1", snapshot=snapshot)
+
+    with ThreadPoolExecutor(max_workers=8) as workers:
+        list(workers.map(lambda index: consume(), range(8)))
+    assert "web_search" not in tool_policy.get_disabled_tools("g1")
+    assert behavior_policy.get_group_policy("g1", "tool.search_news.disabled") == {}
 
 
 def test_domain_scoped_football_preserves_source_pipeline(monkeypatch):
