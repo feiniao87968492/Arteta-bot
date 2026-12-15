@@ -162,10 +162,31 @@ commit can leave mute-only or unknown external state; consumed requests must be
 treated as terminal and manually checked in QQ/SQLite/audit, never replayed on
 restart. There is no automatic recovery journal/reconciler in this PR.
 
-The latest review's duplicate command-redelivery finding remains blocking:
-independent requests can still create independent PendingActions. Existing
-uncommitted idempotency work in the original worktree was preserved, not adopted
-or overwritten by this isolated closeout. That work needs focused verification
-before integration. Main policy/permission changes from PR8, the profile
-refresh service from PR6, and PR12 confirmation changes must also be preserved
-when resolving this branch's conflicts.
+Main `466240b` and the preserved original-worktree idempotency work are now
+integrated. Mute requests with a OneBot message ID reuse one pending action per
+actor/group/tool/message. SQLite serializes creation, and a separate receipt
+survives consumption and process restart until the original five-minute expiry.
+Redelivery does not change arguments or extend expiry. This is bounded dedup,
+not permanent exactly-once execution: callers without a message ID or delivery
+after expiry require operator care. No confirmation or effect is replayed
+automatically after an uncertain QQ result.
+
+## Live unresolved-thread audit (2026-12-15)
+
+All eight unresolved threads, including outdated threads, are classified below.
+This is author evidence, not independent approval or thread resolution.
+
+| Thread | Classification | Final evidence |
+| --- | --- | --- |
+| PRRT_kwDOSXiLvM7DaxlI | Fixed | Confirmed clear uses strict `collection.delete(where=group)` in one call, not a get/ID snapshot; the strict legacy-Chroma test asserts this. New messages after deletion are outside the clear operation, not lost deletes. |
+| PRRT_kwDOSXiLvM7Dy3k0 | Fixed within bounded receipt window | Duplicate-mute test confirms one QQ effect/one deduction before and after confirmation; concurrent-store and restarted-store receipt tests cover contention, original arguments and expiry. |
+| PRRT_kwDOSXiLvM7Dy3k8 | Real residual / accepted terminal manual reconciliation | Durable pre-call audit is not a QQ acknowledgment. Process crash between QQ and SQLite may leave mute-only/unknown; no automatic recovery or replay is claimed. Operators must inspect QQ and audit before further action. |
+| PRRT_kwDOSXiLvM7Dy3lA | Fixed | Outer deadline and QQ timeout/cancellation tests assert explicit unknown-outcome warning, preserved favor, consumed confirmation and no replay. |
+| PRRT_kwDOSXiLvM7Dy3lF | Fixed | Profile refresh prefers the live database nickname over the pending request nickname. |
+| PRRT_kwDOSXiLvM7Dy3lK | Fixed | Parametrized profile tests reject changed nickname/level/favorability; the same DB snapshot feeds the prompt and guarded commit. |
+| PRRT_kwDOSXiLvM7Dy3lO | Fixed | Unknown-member discipline tests leave players unchanged and expose a mute-only partial outcome. |
+| PRRT_kwDOSXiLvM7Dy3lT | Fixed | Clear response tests cover zero, positive and unknown counts with the actual target group. |
+
+The SQLite policy/permission integration is retained. Cross-PR profile-service
+changes must still preserve prompt/commit snapshot checks. Sourcery remains
+quota-skipped; no exact-head substantive review is implied.

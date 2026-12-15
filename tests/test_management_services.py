@@ -10,7 +10,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from threading import Event
+from threading import Barrier, Event
 from types import SimpleNamespace
 
 import aiosqlite
@@ -127,6 +127,52 @@ def test_duplicate_mute_request_reuses_pending_action(environment):
     assert redelivered.pending_action_id == first.pending_action_id
     assert "PermissionRequired" in confirm(env, redelivered.pending_action_id)
     assert len(env.calls) == 1 and favor(env) == (195, "一线队")
+
+
+def test_pending_redelivery_is_atomic_across_store_instances(environment):
+    db_path = str(environment.db)
+    stores = [PendingActionStore(db_path) for index in range(8)]
+    ready = Barrier(len(stores))
+
+    def create(store):
+        ready.wait(timeout=5)
+        return store.create_action("admin", "100", "mute_member", {"user_id": "123"},
+                                   idempotency_key="admin:100:mute_member:message-451")
+
+    with ThreadPoolExecutor(max_workers=len(stores)) as workers:
+        action_ids = list(workers.map(create, stores))
+    assert len(set(action_ids)) == 1
+    assert len(stores[0].list_actions()) == 1
+    assert stores[0].consume_matching_action(action_ids[0], "admin", "100", "mute_member")
+    assert stores[1].create_action("admin", "100", "mute_member", {"user_id": "other"},
+                                   idempotency_key="admin:100:mute_member:message-451") == action_ids[0]
+    assert stores[1].list_actions() == []
+
+
+def test_pending_receipts_survive_restart_until_original_expiry(environment, monkeypatch):
+    from plugins.arteta_agent import pending
+
+    clock = [1000]
+    monkeypatch.setattr(pending.time, "time", lambda: clock[0])
+    db_path = str(environment.db)
+    store = PendingActionStore(db_path)
+    original = store.create_action("admin", "100", "mute_member", {"user_id": "123"},
+                                   ttl_seconds=300, idempotency_key="message-451")
+    clock[0] = 1299
+    restarted = PendingActionStore(db_path)
+    assert restarted.create_action("admin", "100", "mute_member", {"user_id": "other"},
+                                    idempotency_key="message-451") == original
+    assert restarted.get_action(original)["arguments"] == {"user_id": "123"}
+    assert restarted.get_action(original)["expires_at"] == 1300
+    assert restarted.consume_matching_action(original, "admin", "100", "mute_member")
+    clock[0] = 1300
+    assert PendingActionStore(db_path).create_action("admin", "100", "mute_member", {},
+                                                    idempotency_key="message-451") == original
+    clock[0] = 1301
+    fresh = restarted.create_action("admin", "100", "mute_member", {"user_id": "other"},
+                                    idempotency_key="message-451")
+    assert fresh != original
+    assert restarted.get_action(fresh)["arguments"] == {"user_id": "other"}
 
 
 @pytest.mark.parametrize("field,value", [("user_id", "other"), ("group_id", "200")])
