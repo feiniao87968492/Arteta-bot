@@ -153,7 +153,8 @@ replays. Discipline deductions require an existing player row rather than
 creating an unobserved member with last_seen=0. Clear-memory responses name the
 actual target group for zero, positive and unknown counts. Profile refresh
 prefers the freshly read target nickname, and its commit compares nickname,
-level and favorability as well as the profile/history snapshot.
+level and favorability as well as the profile/history snapshot. The prompt uses
+that same database snapshot, not potentially stale caller-supplied player facts.
 
 The authorized audit before a QQ call is durable evidence of an attempted
 operation, not proof that QQ accepted it. A process crash between mute and favor

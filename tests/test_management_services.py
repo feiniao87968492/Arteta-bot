@@ -794,14 +794,22 @@ def test_profile_refresh_rejects_changed_player_facts(environment, field, value)
             connection.execute("UPDATE players SET " + field + "=? WHERE user_id='123' AND group_id='100'", (value,))
         return httpx.Response(200, json={"choices": [{"message": {"content": '{"personality":"stale"}'}}]})
 
+    prompt_inputs = []
+
+    def prompt(*args, **kwargs):
+        prompt_inputs.append(kwargs["variables"])
+        return "profile prompt"
+
     namespace = {"DB_PATH": str(env.db), "aiosqlite": aiosqlite, "json": json, "re": re,
                  "time": time, "datetime": datetime, "PROFILE_ANALYSIS_PROMPT": "",
-                 "get_prompt": lambda *args, **kwargs: "profile prompt", "DEEPSEEK_API_KEY": "",
+                 "get_prompt": prompt, "DEEPSEEK_API_KEY": "",
                  "DEEPSEEK_API_URL": "https://example.test", "DEEPSEEK_MODEL": "test",
                  "httpx": SimpleNamespace(AsyncClient=lambda **kwargs: httpx.AsyncClient(
                      transport=httpx.MockTransport(provider), **kwargs))}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "profile-facts", "exec"), namespace)
-    assert asyncio.run(namespace["update_user_profile"]("123", "100", "Saka", "核心首发", 205)) is False
+    assert asyncio.run(namespace["update_user_profile"]("123", "100", "Stale", "预备队", -99)) is False
+    assert len(prompt_inputs) == 1
+    assert (prompt_inputs[0]["nickname"], prompt_inputs[0]["level"], prompt_inputs[0]["favorability"]) == ("Saka", "核心首发", 205)
     with sqlite3.connect(str(env.db)) as connection:
         assert connection.execute("SELECT profile_json FROM players WHERE user_id='123' AND group_id='100'").fetchone() == ('{}',)
         assert connection.execute("SELECT COUNT(*) FROM profile_updates").fetchone() == (0,)
