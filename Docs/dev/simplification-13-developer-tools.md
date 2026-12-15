@@ -1,5 +1,41 @@
 # Task 13：开发运维 Agent 工具边界
 
+## PR13 final review: signing-key lifecycle
+
+This section supersedes the historical process-local fallback behavior below.
+All Dashboard JWT signing and verification now require an explicitly configured
+`DASHBOARD_SECRET_KEY` that passes the existing generated-secret validation.
+Missing keys return 503 even when `DASHBOARD_HOST` is unset or loopback: an ASGI
+application cannot reliably infer the effective Uvicorn bind address, worker
+count, or reverse-proxy exposure from that setting. Requiring the key uniformly
+prevents independently generated worker keys and invalid sessions after restart.
+`start_dashboard.ps1` already passes its generated session key to reload children;
+production and multi-worker launchers must retain the same protected key across
+workers and restarts. No new environment variable, policy write, or deployment
+change is introduced. Health remains available when authentication is unconfigured.
+
+Tests cover missing keys for unset, loopback and external host settings, weak-key
+denial, login/API behavior, and tokens issued and verified by independent Python
+processes with the same explicit key. Existing metadata short-read/report error
+repairs are retained. The subprocess audit remains list-argv with `shell=False`;
+request values cannot select an executable or repository script. Shared-helper
+relocation is deferred: supported Dashboard deployments include this repository's
+pure Agent helper modules, and splitting their package is outside this correctness
+repair. No NoneBot matcher initialization is added to Dashboard imports.
+
+Closeout validation: Dashboard plus Agent developer-tools/registry/verifier tests
+reported `715 passed, 14 skipped, 1 failed`. The remaining failure is the existing
+`test_dashboard_frontend_runtime_auth_and_config_recovery`: its fetch stub omits
+the successful response's `ok` field, so the current API client rejects it before
+saving a token. Neither that harness nor the API client is changed in this repair;
+the same failure is documented in the earlier review notes below. VerifyPage's
+10 Node tests, LogsPage's 2 Node tests, Vite production build, both isolated
+`phase5_admin_tools` verifier cases, Python 3.8 grammar checks on 12 changed Python
+files, and whitespace checks pass. The pytest environment provides an ephemeral
+explicit signing key and restores the original environment on exit; negative
+key tests still clear or replace it explicitly. No production Bot startup, QQ
+effects, merge or deployment was performed.
+
 ## 8b31421 后复审
 
 未配置 Dashboard 签名密钥的非公网开发进程使用进程内随机临时密钥，密码登录仍可用，公开的旧开发密钥不能伪造会话。显式设置旧开发密钥会被拒绝。重启或不同 worker 不共享临时会话；部署、多 worker 和 Verify 运维入口仍须设置独立生成的持久 `DASHBOARD_SECRET_KEY`。不新增可写策略授权。

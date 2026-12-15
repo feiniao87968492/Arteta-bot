@@ -8,7 +8,6 @@ from dashboard.api.security import create_access_token
 
 
 def _auth_headers(monkeypatch):
-    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
     monkeypatch.setenv("DEEPSEEK_API_KEY", "unit-test-deepseek")
     token = create_access_token({"sub": "admin"})
     return {"Authorization": "Bearer " + token}

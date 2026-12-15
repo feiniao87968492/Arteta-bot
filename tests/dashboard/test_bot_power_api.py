@@ -9,7 +9,6 @@ def _client(monkeypatch, tmp_path, readonly=False):
     monkeypatch.setenv("DASHBOARD_WEB_DIST", str(tmp_path / "dist"))
     monkeypatch.setenv("DASHBOARD_READONLY", "true" if readonly else "false")
     monkeypatch.setenv("DASHBOARD_ADMIN_PASSWORD", "power-test-password")
-    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
     client = TestClient(create_app())
     login = client.post("/api/auth/login", json={"password": "power-test-password"})
     client.headers.update({"Authorization": "Bearer " + login.json()["data"]["token"]})
@@ -71,8 +70,6 @@ def test_overview_includes_bot_power(monkeypatch, tmp_path):
     monkeypatch.setenv("DASHBOARD_LOGS_DIR", str(tmp_path / "logs"))
     monkeypatch.setenv("DASHBOARD_WEB_DIST", str(tmp_path / "dist"))
     monkeypatch.setenv("DASHBOARD_ADMIN_PASSWORD", "power-test-password")
-    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
-
     client = TestClient(create_app())
     login = client.post("/api/auth/login", json={"password": "power-test-password"})
     response = client.get("/api/overview", headers={"Authorization": "Bearer " + login.json()["data"]["token"]})

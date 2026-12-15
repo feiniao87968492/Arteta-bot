@@ -83,7 +83,6 @@ def _install_fake_chromadb(monkeypatch):
 
 
 def _auth_headers(monkeypatch):
-    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
     token = create_access_token({"sub": "admin"})
     return {"Authorization": "Bearer " + token}
 

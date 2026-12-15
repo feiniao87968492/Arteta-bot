@@ -9,7 +9,6 @@ def _client(monkeypatch, tmp_path, readonly=False):
     monkeypatch.setenv("DASHBOARD_LOGS_DIR", str(tmp_path / "logs"))
     monkeypatch.setenv("DASHBOARD_WEB_DIST", str(tmp_path / "dist"))
     monkeypatch.setenv("DASHBOARD_ADMIN_PASSWORD", "prompt-test-password")
-    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
     client = TestClient(create_app())
     login = client.post("/api/auth/login", json={"password": "prompt-test-password"})
     client.headers.update({"Authorization": "Bearer " + login.json()["data"]["token"]})

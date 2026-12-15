@@ -54,6 +54,15 @@ Verify Center 的启动、输出流和报告接口要求显式配置有效签名
 python -m uvicorn dashboard.api.main:app --reload --port 8765
 ```
 
+Before running Uvicorn directly, set `DASHBOARD_ADMIN_PASSWORD` and an explicit
+`DASHBOARD_SECRET_KEY` generated with `python -c "import secrets; print(secrets.token_urlsafe(32))"`
+in the API process environment. Authentication returns 503 if the signing key is
+missing, regardless of `DASHBOARD_HOST` or the actual Uvicorn bind address. There
+is no process-local fallback key. Reuse the same protected key across workers and
+restarts; the local PowerShell launcher already supplies a random session key,
+and the ECS launcher requires an operator-provided persistent key. Do not commit
+real keys or passwords.
+
 启动前端：
 
 ```bash

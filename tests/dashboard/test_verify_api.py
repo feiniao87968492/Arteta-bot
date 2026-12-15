@@ -253,13 +253,7 @@ def test_sensitive_verify_routes_reject_development_signing_key_even_when_not_pu
     assert calls == []
     assert client.get("/api/health").status_code == 200
     login = client.post("/api/auth/login", json={"password": "verify-test-password"})
-    if secret == DEV_SECRET_KEY:
-        assert login.status_code == 503
-        assert calls == []
-        return
-    assert login.status_code == 200
-    response = client.request(method, path, headers={"Authorization": "Bearer " + login.json()["data"]["token"]}, json={} if method == "POST" else None)
-    assert response.status_code == 503
+    assert login.status_code == 503
     assert calls == []
 
 

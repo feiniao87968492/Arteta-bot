@@ -9,7 +9,6 @@ def _client(monkeypatch, tmp_path):
     env_file = tmp_path / ".env"
     env_file.write_text("DEEPSEEK_API_KEY=old-secret\nOTHER=keep\n", encoding="utf-8")
     monkeypatch.setenv("DASHBOARD_ADMIN_PASSWORD", "secret")
-    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
     monkeypatch.setenv("DASHBOARD_ENV_FILE", str(env_file))
     client = TestClient(create_app())
     login = client.post("/api/auth/login", json={"password": "secret"})

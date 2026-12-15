@@ -38,7 +38,6 @@ def test_overview_returns_mission_control_summary_without_real_chroma(monkeypatc
     env_file.write_text("DEEPSEEK_API_KEY=sk-abcdef123456\n", encoding="utf-8")
 
     monkeypatch.setenv("DASHBOARD_ADMIN_PASSWORD", "secret")
-    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
     monkeypatch.setenv("ARTETA_DB_PATH", str(db_path))
     monkeypatch.setenv("ARTETA_CHROMA_DIR", str(chroma_dir))
     monkeypatch.setenv("DASHBOARD_ENV_FILE", str(env_file))
@@ -65,7 +64,6 @@ def test_overview_redacts_credentials_in_allowlisted_url(monkeypatch, tmp_path):
     _make_db(str(db_path))
     env_file.write_text("ARTETA_MAGPIE_URL=https://viewer:overview-secret@example.test/v1\n", encoding="utf-8")
     monkeypatch.setenv("DASHBOARD_ADMIN_PASSWORD", "secret")
-    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
     monkeypatch.setenv("ARTETA_DB_PATH", str(db_path))
     monkeypatch.setenv("DASHBOARD_ENV_FILE", str(env_file))
     client = TestClient(create_app())
@@ -87,7 +85,6 @@ def test_overview_keeps_summary_when_environment_file_exceeds_read_limit(monkeyp
     env_file.write_text("X" * 32, encoding="utf-8")
     monkeypatch.setattr(env_service, "MAX_ENV_FILE_BYTES", 4)
     monkeypatch.setenv("DASHBOARD_ADMIN_PASSWORD", "secret")
-    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
     monkeypatch.setenv("ARTETA_DB_PATH", str(db_path))
     monkeypatch.setenv("ARTETA_CHROMA_DIR", str(tmp_path / "absent-chroma"))
     monkeypatch.setenv("DASHBOARD_ENV_FILE", str(env_file))
@@ -121,7 +118,6 @@ def test_overview_returns_ecs_sync_status(monkeypatch, tmp_path):
     )
 
     monkeypatch.setenv("DASHBOARD_ADMIN_PASSWORD", "secret")
-    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
     monkeypatch.setenv("ARTETA_DB_PATH", str(db_path))
     monkeypatch.setenv("DASHBOARD_ENV_FILE", str(env_file))
     monkeypatch.setenv("DASHBOARD_SYNC_STATUS_PATH", str(status_path))
@@ -149,7 +145,6 @@ def test_overview_never_reads_or_exposes_verification_reports(monkeypatch, tmp_p
     db_path = tmp_path / "arsenal.db"
     _make_db(str(db_path))
     monkeypatch.setenv("DASHBOARD_ADMIN_PASSWORD", "secret")
-    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
     monkeypatch.setenv("DASHBOARD_PUBLIC", "false")
     monkeypatch.setenv("ARTETA_DB_PATH", str(db_path))
     monkeypatch.setenv("ARTETA_CHROMA_DIR", str(tmp_path / "absent-chroma"))

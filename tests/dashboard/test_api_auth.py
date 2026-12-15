@@ -23,16 +23,13 @@ def test_unconfigured_key_cannot_authenticate_a_forged_development_token(monkeyp
     monkeypatch.setenv("DASHBOARD_ADMIN_PASSWORD", "fixture-password")
     client = TestClient(create_app())
     forged = jwt.encode({"sub": "admin"}, DEV_SECRET_KEY, algorithm=ALGORITHM)
-    assert client.get("/api/auth/me", headers={"Authorization": "Bearer " + forged}).status_code == 401
+    assert client.get("/api/auth/me", headers={"Authorization": "Bearer " + forged}).status_code == 503
     login = client.post("/api/auth/login", json={"password": "fixture-password"})
-    assert login.status_code == 200
-    token = login.json()["data"]["token"]
-    assert client.get("/api/auth/me", headers={"Authorization": "Bearer " + token}).status_code == 200
+    assert login.status_code == 503
 
 
 def test_login_requires_the_configured_dashboard_password(monkeypatch):
     monkeypatch.setenv("DASHBOARD_ADMIN_PASSWORD", "secret")
-    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
     client = TestClient(create_app())
 
     rejected = client.post("/api/auth/login", json={"password": "wrong"})
@@ -57,7 +54,6 @@ def test_login_requires_the_configured_dashboard_password(monkeypatch):
 @pytest.mark.parametrize("authorization", [None, "Bearer invalid.jwt.token"])
 def test_dashboard_private_routes_require_a_valid_login_token(monkeypatch, method, path, payload, authorization):
     monkeypatch.setenv("DASHBOARD_ADMIN_PASSWORD", "auth-test-password")
-    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
     monkeypatch.setenv("DASHBOARD_PUBLIC", "false")
     client = TestClient(create_app())
     headers = {} if authorization is None else {"Authorization": authorization}
@@ -69,7 +65,6 @@ def test_dashboard_private_routes_require_a_valid_login_token(monkeypatch, metho
 
 def test_dashboard_private_route_accepts_token_from_password_login(monkeypatch):
     monkeypatch.setenv("DASHBOARD_ADMIN_PASSWORD", "auth-test-password")
-    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
     monkeypatch.setenv("DASHBOARD_PUBLIC", "false")
     client = TestClient(create_app())
     login = client.post("/api/auth/login", json={"password": "auth-test-password"})

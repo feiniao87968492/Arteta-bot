@@ -1,5 +1,3 @@
-import ipaddress
-import secrets
 from datetime import datetime, timedelta
 from typing import Dict
 
@@ -10,7 +8,6 @@ from dashboard.api.config import DEV_SECRET_KEY, get_settings, is_generated_sign
 
 ALGORITHM = "HS256"
 TOKEN_TTL_MINUTES = 480
-_LOCAL_SECRET_KEY = secrets.token_urlsafe(32)
 
 
 def verify_admin_password(password: str) -> bool:
@@ -33,17 +30,10 @@ def _secret_key() -> str:
                 detail="Dashboard authentication requires DASHBOARD_SECRET_KEY generated with secrets.token_urlsafe(32)",
             )
         return settings.secret_key
-    host = str(settings.host or "").strip().strip("[]").lower()
-    try:
-        loopback = ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        loopback = host == "localhost"
-    if not loopback:
-        raise HTTPException(
-            status_code=503,
-            detail="Externally reachable Dashboard authentication requires DASHBOARD_SECRET_KEY generated with secrets.token_urlsafe(32)",
-        )
-    return _LOCAL_SECRET_KEY
+    raise HTTPException(
+        status_code=503,
+        detail="Dashboard authentication requires an explicit DASHBOARD_SECRET_KEY generated with secrets.token_urlsafe(32)",
+    )
 
 
 def create_access_token(payload: Dict[str, str]) -> str:
