@@ -1,31 +1,7 @@
-import json
-import os
 import re
-from pathlib import Path
 
 from . import behavior_policy
-
-
-ALLOWED_TARGETS = {
-    # Whole rendered reply body; used for requests like "把回复文字放大五倍".
-    "reply_body",
-    "agent_trace_title",
-    "agent_trace_tool_label",
-    "agent_trace_detail",
-}
-
-NAMED_COLORS = {
-    "black": "#111827",
-    "white": "#ffffff",
-    "red": "#db0007",
-    "blue": "#0284c7",
-    "green": "#16a34a",
-    "gold": "#d7bf6a",
-    "yellow": "#ca8a04",
-    "orange": "#ea580c",
-    "purple": "#9333ea",
-    "pink": "#db2777",
-}
+from .policy.styles import ALLOWED_TARGETS, NAMED_COLORS, normalize_color, normalize_font_scale, normalize_font_size
 
 COLOR_MARKERS = {
     "blue": ("[blue]", "[/blue]"),
@@ -53,46 +29,6 @@ CHINESE_NUMBERS = {
 }
 
 
-def normalize_color(color: str) -> str:
-    value = str(color or "").strip().lower()
-    if not value:
-        return ""
-    if value == "none":
-        return "none"
-    if value in NAMED_COLORS:
-        return value
-    if len(value) in (3, 6) and all(ch in "0123456789abcdef" for ch in value):
-        return "#{0}".format(value)
-    if value.startswith("#"):
-        raw = value[1:]
-        if len(raw) in (3, 6) and all(ch in "0123456789abcdef" for ch in raw):
-            return value
-    raise ValueError("unsupported ui color: {0}".format(color))
-
-
-def normalize_font_scale(font_scale) -> float:
-    value = str(font_scale or "").strip().lower()
-    if not value:
-        return 0.0
-    if value.endswith("x"):
-        value = value[:-1]
-    elif value.endswith("%"):
-        value = str(float(value[:-1]) / 100.0)
-    scale = float(value)
-    if scale <= 0:
-        raise ValueError("unsupported ui font_scale: {0}".format(font_scale))
-    return scale
-
-
-def normalize_font_size(font_size: str):
-    value = str(font_size or "").strip().lower()
-    if not value:
-        return "", 0.0
-    if value in FONT_SIZE_MARKERS:
-        return value, 0.0
-    return "", normalize_font_scale(value)
-
-
 def extract_font_scale_from_text(text: str) -> float:
     value = str(text or "")
     compact = value.replace(" ", "").lower()
@@ -108,36 +44,7 @@ def extract_font_scale_from_text(text: str) -> float:
     return 0.0
 
 
-def _preferences_path() -> Path:
-    configured = os.environ.get("ARTETA_AGENT_UI_PREFS_PATH")
-    if configured:
-        return Path(configured)
-    return Path(os.getcwd()) / "config" / "agent_ui_preferences.json"
-
-
-def _load_preferences() -> dict:
-    path = _preferences_path()
-    if not path.exists():
-        return {"groups": {}}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return {"groups": {}}
-    if not isinstance(data, dict):
-        return {"groups": {}}
-    data.setdefault("groups", {})
-    return data
-
-
-def _save_preferences(data: dict) -> None:
-    path = _preferences_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
-
-
-def set_group_preference(group_id: str, target: str, color: str = "", bold=None, font_size: str = "", font_scale=None) -> dict:
+def set_group_preference(group_id: str, target: str, color: str = "", bold=None, font_size: str = "", font_scale=None, allow_hard_override=False) -> dict:
     target = str(target or "").strip()
     color = normalize_color(color)
     font_size, parsed_scale = normalize_font_size(font_size)
@@ -145,22 +52,21 @@ def set_group_preference(group_id: str, target: str, color: str = "", bold=None,
     scale = explicit_scale or parsed_scale
     if target not in ALLOWED_TARGETS:
         raise ValueError("unsupported ui target: {0}".format(target))
-    current = behavior_policy.get_render_preference(group_id, target)
+    current = {}
     if color:
         current["color"] = color
     if bold is not None:
-        current["bold"] = bool(bold)
+        current["bold"] = bold
     if font_size:
         current["font_size"] = font_size
         current.pop("font_scale", None)
     if scale:
         current["font_scale"] = scale
         current.pop("font_size", None)
-    behavior_policy.set_render_preference(group_id, target, current)
-    return current
+    return behavior_policy.set_render_preference(group_id, target, current, allow_hard_override=allow_hard_override)["value"]
 
 
-def set_phrase_preference(group_id: str, phrase: str, color: str = "", bold=None, font_size: str = "", font_scale=None) -> dict:
+def set_phrase_preference(group_id: str, phrase: str, color: str = "", bold=None, font_size: str = "", font_scale=None, allow_hard_override=False) -> dict:
     phrase = str(phrase or "").strip()
     if not phrase:
         raise ValueError("empty ui phrase")
@@ -168,53 +74,70 @@ def set_phrase_preference(group_id: str, phrase: str, color: str = "", bold=None
     font_size, parsed_scale = normalize_font_size(font_size)
     explicit_scale = normalize_font_scale(font_scale)
     scale = explicit_scale or parsed_scale
-    rule = dict(behavior_policy.set_phrase_style(group_id, phrase, {}))
+    rule = {}
     if color:
         rule["color"] = color
     if bold is not None:
-        rule["bold"] = bool(bold)
+        rule["bold"] = bold
     if font_size:
         rule["font_size"] = font_size
         rule.pop("font_scale", None)
     if scale:
         rule["font_scale"] = scale
         rule.pop("font_size", None)
-    behavior_policy.set_phrase_style(group_id, phrase, rule)
-    return rule
+    return behavior_policy.set_phrase_style(group_id, phrase, rule, allow_hard_override=allow_hard_override)
 
 
 def detect_phrase_style_preference(text: str) -> dict:
     value = str(text or "").strip()
-    if not value or "回复" not in value:
+    if not value or re.search(r"[\r\n。；;]", value):
         return {}
-    phrase_match = re.search(r"[，,、]\s*([^，,。；;]+?)\s*(?:这个名字|这个词|这个短语|这句话)", value)
-    if not phrase_match:
-        phrase_match = re.search(r"[\"“']([^\"”']+)[\"”']\s*(?:这个名字|这个词|这个短语|这句话)?", value)
+    if any(marker in value for marker in ("为什么", "为何", "是否")):
+        return {}
+    value = re.sub(r"^(?:以后)?(?:在)?回复(?:里|中|时)?[，,、]\s*", "", value)
+    is_reply_style = value != str(text or "").strip()
+    value = re.sub(
+        r"^(?:(?:我想(?:要)?|能不能|可以(?:帮我)?|请|麻烦|帮我|劳驾)\s*)*(?:把|将|让)\s*",
+        "",
+        value,
+    )
+    if re.match(r"^(?:(?:请|麻烦|帮我)\s*)*(?:分析|解释|总结|看看|引用|复述)", value):
+        return {}
+    phrase_match = re.match(
+        r"""(?:["“']([^"”']+)["”']\s*(?:这个名字|这个词|这个短语|这句话)?|([^，,。；;：:！？?\n]{1,40}?)\s*(?:这个名字|这个词|这个短语|这句话))""",
+        value,
+    )
     if not phrase_match:
         return {}
-    phrase = phrase_match.group(1).strip()
+    phrase = (phrase_match.group(1) or phrase_match.group(2)).strip()
     if not phrase:
         return {}
+    style_text = value[phrase_match.end():]
+    style_text = re.sub(r"[，,]?\s*(?:好吗|好么|可以吗|可以么|行吗|行么)[?？]?$", "", style_text)
+    if re.search(r"[吗么嘛]\s*$|[?？]", style_text):
+        return {}
+    if not is_reply_style and not re.match(r"\s*(?:改成|换成|设为|设置为|标成|显示为|加粗|放大|标红|标蓝)", style_text):
+        return {}
     color = ""
-    hex_match = re.search(r"(?:#|颜色是|色值是|换成|改成)?\s*([0-9a-fA-F]{6}|[0-9a-fA-F]{3})(?![0-9a-fA-F])", value)
+    hex_match = re.search(r"(?:#\s*|(?:颜色|色值)(?:是|为|设为|改成|[:：])\s*#?|(?:改成|换成|设为|设置为|标成|显示为)\s*#?)([0-9a-fA-F]{6}|[0-9a-fA-F]{3})(?![0-9a-fA-F]|\s*(?:%|倍|[xX]))", style_text)
     if hex_match:
         color = "#{0}".format(hex_match.group(1).lower())
-    if "标红" in value or "红色" in value or "紅色" in value:
+    if "标红" in style_text or "红色" in style_text or "紅色" in style_text:
         color = "red"
-    elif "标蓝" in value or "蓝色" in value or "藍色" in value:
+    elif "标蓝" in style_text or "蓝色" in style_text or "藍色" in style_text:
         color = "blue"
-    elif "深绿" in value or "深綠" in value or "dark green" in value.lower():
+    elif "深绿" in style_text or "深綠" in style_text or "dark green" in style_text.lower():
         color = "#006400"
-    elif "浅绿" in value or "淺綠" in value or "light green" in value.lower():
+    elif "浅绿" in style_text or "淺綠" in style_text or "light green" in style_text.lower():
         color = "#86efac"
-    elif "亮绿" in value or "亮綠" in value:
+    elif "亮绿" in style_text or "亮綠" in style_text:
         color = "#22c55e"
-    elif "绿色" in value or "綠色" in value:
+    elif "绿色" in style_text or "綠色" in style_text:
         color = "green"
-    elif "金色" in value:
+    elif "金色" in style_text:
         color = "gold"
-    bold = True if ("加粗" in value or "粗体" in value or "粗體" in value) else None
-    scale = extract_font_scale_from_text(value)
+    bold = True if ("加粗" in style_text or "粗体" in style_text or "粗體" in style_text) else None
+    scale = extract_font_scale_from_text(style_text)
     if not color and bold is None and not scale:
         return {}
     out = {"phrase": phrase}
@@ -256,7 +179,8 @@ def _name_highlight_rules(group_id: str) -> list:
     raw_pref = _policy_value(group_id, "render.reply_body.name_highlight")
     if isinstance(raw_pref, dict):
         pref = dict(raw_pref)
-        names = _split_target_names(pref.get("target_names"))
+        names_policy = behavior_policy.get_group_policy(group_id, "render.reply_body.target_names")
+        names = _split_target_names(names_policy.get("value") if names_policy else pref.get("target_names"))
     else:
         pref = {"color": raw_pref}
         names = _split_target_names(_policy_value(group_id, "render.reply_body.target_names"))
@@ -296,9 +220,21 @@ def _wrap_with_preference(text: str, pref: dict) -> str:
     return styled
 
 
-def apply_text_preferences(text: str, group_id: str) -> str:
+def snapshot_text_preferences(group_id: str, policy_snapshot=None) -> dict:
+    policy_snapshot = policy_snapshot or behavior_policy.snapshot_policy_state(group_id)
+    with behavior_policy.policy_read_snapshot(policy_snapshot):
+        return {
+            "group_id": str(group_id),
+            "rules": get_phrase_preferences(group_id) + _name_highlight_rules(group_id),
+            "body": get_group_preference(group_id, "reply_body"),
+        }
+
+
+def apply_text_preferences(text: str, group_id: str, snapshot=None) -> str:
     result = str(text or "")
-    rules = get_phrase_preferences(group_id) + _name_highlight_rules(group_id)
+    if not isinstance(snapshot, dict) or snapshot.get("group_id") != str(group_id):
+        snapshot = snapshot_text_preferences(group_id)
+    rules = snapshot["rules"]
     rules = sorted(rules, key=lambda item: len(str(item.get("phrase") or "")), reverse=True)
     for rule in rules:
         phrase = str(rule.get("phrase") or "").strip()
@@ -308,7 +244,7 @@ def apply_text_preferences(text: str, group_id: str) -> str:
         result = result.replace(phrase, styled)
     # Apply group-level reply styling after phrase rules so explicit phrase
     # styles still stay inside the final whole-reply wrapper.
-    result = apply_group_style(result, group_id, "reply_body")
+    result = _wrap_with_preference(result, snapshot["body"])
     return result
 
 

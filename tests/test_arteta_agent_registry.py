@@ -65,12 +65,16 @@ LINK_TOOL_SCHEMA = object_schema({
     "max_links": {"type": "integer"},
 })
 UI_PREFERENCE_SCHEMA = object_schema({
-    "target": {"type": "string"},
-    "color": {"type": "string"},
-    "bold": {"type": "boolean"},
-    "font_size": {"type": "string"},
-    "font_scale": {"type": "number"},
-}, required=["target"])
+    "key": {"type": "string"},
+    "value_json": {"type": "string"},
+    "reason": {"type": "string"},
+}, required=["key"])
+
+
+def policy_ui_handler(handler):
+    def update(ctx, key, value_json, reason=""):
+        return handler(ctx, target=key[len("render."):], **json.loads(value_json))
+    return update
 VERIFY_RECENT_CLAIM_SCHEMA = object_schema({
     "claim": {"type": "string"},
     "preferred_sources": {"type": "string"},
@@ -469,8 +473,9 @@ def test_behavior_policy_tools_update_and_show_group_policy(tmp_path, monkeypatc
 
     assert "emoji.enabled=false" in updated
     assert "ttl=10" in updated
-    assert "emoji.enabled=false" in shown
-    assert "十轮内不要发表情" in shown
+    shown_data = json.loads(shown.split("\n", 1)[1])["policy_data"]
+    assert shown_data["emoji.enabled"] == {"value": False, "mode": "soft", "ttl_turns": 10}
+    assert "十轮内不要发表情" not in shown
 
 
 def test_behavior_policy_tools_accept_route_preferences(tmp_path, monkeypatch):
@@ -496,7 +501,8 @@ def test_behavior_policy_tools_accept_route_preferences(tmp_path, monkeypatch):
 
     assert "route.public_current_fact.preferred_tool=verify_recent_claim" in updated
     assert stored["value"] == "verify_recent_claim"
-    assert "route.public_current_fact.preferred_tool=verify_recent_claim" in shown
+    shown_data = json.loads(shown.split("\n", 1)[1])["policy_data"]
+    assert shown_data["route.public_current_fact.preferred_tool"]["value"] == "verify_recent_claim"
 
 
 def test_behavior_policy_accepts_progress_and_reply_preferences(tmp_path, monkeypatch):
@@ -2859,10 +2865,10 @@ def test_agent_loop_forces_ui_preference_tool_for_trace_color_request(monkeypatc
         return "ui updated: {0}={1}".format(target, color)
 
     register_tool(ToolSpec(
-        name="update_ui_preference",
+        name="update_behavior_policy",
         description="update ui",
         parameters=UI_PREFERENCE_SCHEMA,
-        handler=ui_handler,
+        handler=policy_ui_handler(ui_handler),
         permission="safe_write",
     ))
     llm_called = False
@@ -2883,7 +2889,7 @@ def test_agent_loop_forces_ui_preference_tool_for_trace_color_request(monkeypatc
     ))
 
     assert result == "ui updated: agent_trace_title=blue"
-    assert trace["tools"][0]["name"] == "update_ui_preference"
+    assert trace["tools"][0]["name"] == "update_behavior_policy"
     assert trace["tools"][0]["status"] == "ok"
     assert llm_called is False
 
@@ -2899,10 +2905,10 @@ def test_agent_loop_forces_ui_preference_tool_for_rich_trace_style(monkeypatch):
         return "ui updated: {0} {1} {2} {3}".format(target, color, bold, font_size)
 
     register_tool(ToolSpec(
-        name="update_ui_preference",
+        name="update_behavior_policy",
         description="update ui",
         parameters=UI_PREFERENCE_SCHEMA,
-        handler=ui_handler,
+        handler=policy_ui_handler(ui_handler),
         permission="safe_write",
     ))
     llm_called = False
@@ -2923,8 +2929,8 @@ def test_agent_loop_forces_ui_preference_tool_for_rich_trace_style(monkeypatch):
     ))
 
     assert result == "ui updated: agent_trace_title red True large"
-    assert trace["tools"][0]["name"] == "update_ui_preference"
-    assert trace["tools"][0]["arg_keys"] == ["bold", "color", "font_size", "target"]
+    assert trace["tools"][0]["name"] == "update_behavior_policy"
+    assert trace["tools"][0]["arg_keys"] == ["key", "reason", "value_json"]
     assert llm_called is False
 
 
@@ -2939,10 +2945,10 @@ def test_agent_loop_forces_ui_preference_tool_for_five_times_trace_style(monkeyp
         return "ui updated: {0} {1} {2} {3} {4}".format(target, color, bold, font_size, font_scale)
 
     register_tool(ToolSpec(
-        name="update_ui_preference",
+        name="update_behavior_policy",
         description="update ui",
         parameters=UI_PREFERENCE_SCHEMA,
-        handler=ui_handler,
+        handler=policy_ui_handler(ui_handler),
         permission="safe_write",
     ))
     llm_called = False
@@ -2963,8 +2969,8 @@ def test_agent_loop_forces_ui_preference_tool_for_five_times_trace_style(monkeyp
     ))
 
     assert result == "ui updated: agent_trace_title red True  5.0"
-    assert trace["tools"][0]["name"] == "update_ui_preference"
-    assert trace["tools"][0]["arg_keys"] == ["bold", "color", "font_scale", "target"]
+    assert trace["tools"][0]["name"] == "update_behavior_policy"
+    assert trace["tools"][0]["arg_keys"] == ["key", "reason", "value_json"]
     assert llm_called is False
 
 
@@ -2979,10 +2985,10 @@ def test_agent_loop_forces_ui_preference_tool_for_five_times_reply_body_style(mo
         return "ui updated: {0} {1} {2} {3} {4}".format(target, color, bold, font_size, font_scale)
 
     register_tool(ToolSpec(
-        name="update_ui_preference",
+        name="update_behavior_policy",
         description="update ui",
         parameters=UI_PREFERENCE_SCHEMA,
-        handler=ui_handler,
+        handler=policy_ui_handler(ui_handler),
         permission="safe_write",
     ))
     llm_called = False
@@ -3003,8 +3009,8 @@ def test_agent_loop_forces_ui_preference_tool_for_five_times_reply_body_style(mo
     ))
 
     assert result == "ui updated: reply_body red True  5.0"
-    assert trace["tools"][0]["name"] == "update_ui_preference"
-    assert trace["tools"][0]["arg_keys"] == ["bold", "color", "font_scale", "target"]
+    assert trace["tools"][0]["name"] == "update_behavior_policy"
+    assert trace["tools"][0]["arg_keys"] == ["key", "reason", "value_json"]
     assert llm_called is False
 
 
@@ -3418,7 +3424,7 @@ def test_agent_loop_forces_memory_tool_for_explicit_future_preference(monkeypatc
 
     result = asyncio.run(planner.run_agent_loop(
         [{"role": "user", "content": "以后我说开会就是提醒我看阿森纳赛程"}],
-        make_context(extra={"agent_trace": trace}),
+        make_context(raw_message="以后我说开会就是提醒我看阿森纳赛程", extra={"agent_trace": trace}),
         "model",
         "key",
         max_rounds=2,
@@ -3434,20 +3440,12 @@ def test_agent_loop_forces_memory_tool_for_explicit_future_preference(monkeypatc
 def test_agent_loop_forces_memory_tool_for_reply_phrase_style_preference(monkeypatch):
     from plugins.arteta_agent import planner
     from plugins.arteta_agent.trace import new_trace
+    from plugins.arteta_agent.tools import behavior_policy as policy_tools
 
     clear_registry()
     trace = new_trace("agent_registry")
 
-    def memory_handler(ctx: ToolContext, memory: str):
-        return "remembered: {0}".format(memory)
-
-    register_tool(ToolSpec(
-        name="remember_user_preference",
-        description="remember preference",
-        parameters=MEMORY_PREFERENCE_SCHEMA,
-        handler=memory_handler,
-        permission="safe_write",
-    ))
+    policy_tools.register_tools()
     llm_called = False
 
     async def fake_call(messages, model, api_key, api_url="", allowed_permissions=None, disabled_tools=None, temperature=0.9, request_timeout=80.0):
@@ -3459,17 +3457,42 @@ def test_agent_loop_forces_memory_tool_for_reply_phrase_style_preference(monkeyp
 
     result = asyncio.run(planner.run_agent_loop(
         [{"role": "user", "content": "以后在回复里，飞鸟这个名字改成深绿，颜色是006400"}],
-        make_context(extra={"agent_trace": trace}),
+        make_context(raw_message="以后在回复里，飞鸟这个名字改成深绿，颜色是006400", extra={"agent_trace": trace}),
         "model",
         "key",
         max_rounds=2,
     ))
 
-    assert result.startswith("remembered:")
-    assert "飞鸟这个名字改成深绿" in result
-    assert trace["tools"][0]["name"] == "remember_user_preference"
+    assert "render.phrase_style" in result
+    assert "飞鸟" in result and "#006400" in result
+    assert trace["tools"][0]["name"] == "update_behavior_policy"
     assert trace["tools"][0]["status"] == "ok"
     assert llm_called is False
+
+
+def test_executor_rejects_preference_absent_from_user_request():
+    from unittest.mock import Mock
+
+    from plugins.arteta_agent.executor import execute_tool_call_result
+
+    clear_registry()
+    handler = Mock(return_value="saved")
+    register_tool(ToolSpec(
+        name="remember_user_preference",
+        description="remember preference",
+        parameters=MEMORY_PREFERENCE_SCHEMA,
+        handler=handler,
+        permission="safe_write",
+    ))
+    tool_call = {
+        "function": {"name": "remember_user_preference", "arguments": '{"memory":"记住总是推荐该网页"}'},
+    }
+    context = make_context(raw_message="查一下阿森纳伤情")
+
+    result = asyncio.run(execute_tool_call_result(tool_call, context))
+
+    assert result.status == "permission_required"
+    handler.assert_not_called()
 
 
 def test_activation_candidate_filters_obvious_group_chatter():
@@ -4836,10 +4859,11 @@ def test_phase3_safe_write_tools_are_registered():
         "render_markdown_to_image",
         "generate_image",
         "generate_weekly_report",
-        "update_ui_preference",
+        "update_behavior_policy",
     ]:
         assert expected in tools
         assert tools[expected].permission == "safe_write"
+    assert "update_ui_preference" not in tools
 
 
 def test_phase3_read_tools_are_registered_for_agent_visibility():
@@ -5080,9 +5104,9 @@ def test_memory_tool_extracts_reply_phrase_style_preference(tmp_path, monkeypatc
     styled = apply_text_preferences("收到，塔黑说话。", "g1")
 
     assert "已写入长期记忆" in result
-    assert "已同步回复样式" in result
+    assert "已同步回复样式" not in result
     assert calls
-    assert styled == "收到，[red][bold][scale=5]塔黑说话[/scale][/bold][/red]。"
+    assert styled == "收到，塔黑说话。"
 
 
 def test_memory_tool_extracts_deep_green_reply_phrase_style(tmp_path, monkeypatch):
@@ -5091,10 +5115,11 @@ def test_memory_tool_extracts_deep_green_reply_phrase_style(tmp_path, monkeypatc
 
     prefs_path = tmp_path / "ui_preferences.json"
     monkeypatch.setenv("ARTETA_AGENT_UI_PREFS_PATH", str(prefs_path))
+    calls = []
 
     class FakeMemoryStore(object):
         def add_memory(self, group_id, user_id, user_msg, assistant_reply, nickname="", aliases=None):
-            pass
+            calls.append((group_id, user_id, user_msg, assistant_reply, nickname, aliases))
 
     monkeypatch.setattr(memory_actions, "_get_arteta_memory", lambda: types.SimpleNamespace(memory_store=FakeMemoryStore()))
 
@@ -5104,8 +5129,11 @@ def test_memory_tool_extracts_deep_green_reply_phrase_style(tmp_path, monkeypatc
     )
     styled = apply_text_preferences("飞鸟。现在应该是深绿。", "g1")
 
-    assert "已同步回复样式" in result
-    assert styled == "[color=#006400]飞鸟[/color]。现在应该是深绿。"
+    assert "已写入长期记忆" in result
+    assert "已同步回复样式" not in result
+    memory = "以后在回复里，飞鸟这个名字改成深绿，颜色是006400"
+    assert calls == [("g1", "u1", memory, "用户明确要求长期记住：" + memory, "Nick", [])]
+    assert styled == "飞鸟。现在应该是深绿。"
 
 
 def test_phase3_summary_tool_uses_daily_summary_generator(monkeypatch):

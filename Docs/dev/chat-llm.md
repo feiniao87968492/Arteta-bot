@@ -96,11 +96,13 @@ box_cmd    = on_command("盒", priority=8, block=True)                    # 查�
 fav_cmd    = on_command("好感度", priority=5, block=True)                 # 查看自己的好感度
 rank_cmd   = on_command("好感度排行", aliases={"排行", "ranking", "信任度排行"}, priority=5, block=True)
 profile_cmd= on_command("档案", aliases={"profile", "个人档案"}, priority=6, block=True)  # 个人详细档案
-refresh_cmd= on_command("刷新情报", priority=4, block=True)               # 清除缓存强制刷新
 
 # @机器人触发（无前缀的被动唤醒）
 at_cmd = on_message(rule=_message_mentions_bot, priority=11, block=True)
 ```
+
+`刷新情报` 由 `arteta_football_news.py` 注册为 `同步足球情报` 的别名，与
+`刷新足球新闻` 共用管理员校验和规范同步服务；不清空聊天战术或本地知识库缓存。
 
 **指令路由规则**：
 

@@ -2,12 +2,15 @@ import asyncio
 import inspect
 import json
 import time
+from functools import partial
 from dataclasses import replace
 
 from .audit import record_tool_audit
 from .context import ToolContext
+from .policy import store as policy_store
 from .pending import store_from_context
-from .permissions import check_permission, group_scope_allowed
+from .policy.io import read_policy
+from .permissions import check_permission, group_scope_allowed, policy_tool_context_denied, policy_tool_recovery_allowed
 from .registry import ToolArgumentError, get_tool, parse_and_validate_arguments
 from .response.artifacts import legacy_artifacts_for_tool
 from .result import (
@@ -20,7 +23,7 @@ from .result import (
     TOOL_STATUS_UNAVAILABLE,
     ToolResult,
 )
-from .tool_policy import get_disabled_tools
+from .tool_policy import PolicyToolBlocked, get_disabled_tools
 from .trace import record_tool
 
 
@@ -183,13 +186,18 @@ async def _run_tool_handler(spec, args: dict, ctx: ToolContext, trace, name: str
         return max(0, int((time.monotonic() - started) * 1000))
 
     async def _run():
+        blocked = await _recheck_disabled_tool(ctx, spec, trace, name)
+        if blocked is not None:
+            return blocked, None
         result = spec.handler(ctx=ctx, **args)
         if inspect.isawaitable(result):
             result = await result
-        return result
+        return None, result
 
     try:
-        raw_result = await asyncio.wait_for(_run(), timeout=spec.timeout_seconds)
+        blocked, raw_result = await asyncio.wait_for(_run(), timeout=spec.timeout_seconds)
+        if blocked is not None:
+            return blocked
         if isinstance(raw_result, ToolResult):
             return _normalize_handler_tool_result(
                 trace,
@@ -203,6 +211,8 @@ async def _run_tool_handler(spec, args: dict, ctx: ToolContext, trace, name: str
         return _make_result(trace, name, spec.permission, args, TOOL_STATUS_OK, content, duration_ms=_elapsed_ms())
     except asyncio.TimeoutError:
         content = "[ToolTimeout] {0} execution timed out".format(name)
+        if name == "update_behavior_policy":
+            content += "; cancellation requested, commit outcome may be unknown; do not automatically replay this update."
         return _make_result(
             trace,
             name,
@@ -213,6 +223,16 @@ async def _run_tool_handler(spec, args: dict, ctx: ToolContext, trace, name: str
             duration_ms=_elapsed_ms(),
             error_code="TimeoutError",
         )
+    except PolicyToolBlocked as exc:
+        return _make_result(trace, name, spec.permission, args, TOOL_STATUS_DISABLED, str(exc), duration_ms=_elapsed_ms())
+    except PermissionError:
+        if name != "update_behavior_policy":
+            return _make_result(trace, name, spec.permission, args, TOOL_STATUS_ERROR,
+                                "[ToolError] {0} failed: PermissionError".format(name),
+                                duration_ms=_elapsed_ms(), error_code="PermissionError")
+        return _make_result(trace, name, spec.permission, args, TOOL_STATUS_PERMISSION_REQUIRED,
+                            "[PermissionRequired] This policy update requires administrator permission.",
+                            duration_ms=_elapsed_ms(), error_code="policy_permission_denied")
     except Exception as exc:
         content = "[ToolError] {0} failed: {1}".format(name, exc.__class__.__name__)
         return _make_result(
@@ -241,14 +261,6 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
         _record_executor_audit(ctx, name, result.status, "unknown_tool", "", {})
         return result
 
-    if name == "send_like":
-        from plugins.arteta_entertainment import effects_allowed, like_blocked_message
-
-        if not await effects_allowed(ctx):
-            result = _make_result(trace, name, spec.permission, {}, TOOL_STATUS_DISABLED, like_blocked_message())
-            _record_executor_audit(ctx, name, result.status, "entertainment_disabled", spec.permission, {})
-            return result
-
     if (ctx.extra or {}).get("public_information_only") and (
         spec.permission != "safe_read" or spec.category not in {"web", "football"}
     ):
@@ -256,11 +268,33 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
         _record_executor_audit(ctx, name, result.status, "permission_denied", spec.permission, {})
         return result
 
-    if name != "send_like" and name in get_disabled_tools(ctx.group_id):
+    if policy_tool_context_denied(ctx, name):
+        result = _make_result(trace, name, spec.permission, {}, TOOL_STATUS_ERROR,
+                              "[PermissionDenied] Current context cannot access group behavior policies.",
+                              error_code="policy_context_denied")
+        _record_executor_audit(ctx, name, result.status, "permission_denied", spec.permission, {})
+        return result
+
+    from .context import is_context_free_public_read
+
+    try:
+        disabled = set() if is_context_free_public_read(ctx) else await read_policy(partial(get_disabled_tools, ctx.group_id))
+    except (policy_store.sqlite3.Error, OSError, asyncio.TimeoutError, ValueError):
+        result = _make_result(trace, name, spec.permission, {}, TOOL_STATUS_UNAVAILABLE,
+                              "[ToolUnavailable] Policy store unavailable; no tool executed.", error_code="policy_store_unavailable")
+        _record_executor_audit(ctx, name, result.status, "policy_store_unavailable", spec.permission, {})
+        return result
+    if name in disabled and not policy_tool_recovery_allowed(ctx, name):
         content = "[ToolDisabled] tool {0} is temporarily disabled for this group.".format(name)
         result = _make_result(trace, name, spec.permission, {}, TOOL_STATUS_DISABLED, content)
         _record_executor_audit(ctx, name, result.status, "disabled_tool", spec.permission, {})
         return result
+
+    if name == "send_like":
+        from plugins.arteta_entertainment import effects_allowed, like_blocked_message
+
+        if not await effects_allowed(ctx):
+            return _make_result(trace, name, spec.permission, {}, TOOL_STATUS_DISABLED, like_blocked_message())
 
     confirmed_action_id = str((getattr(ctx, "extra", {}) or {}).get("confirmed_action_id") or "").strip()
     if confirmed_action_id:
@@ -272,7 +306,7 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
             ):
                 action = None
         else:
-            action = pending.consume_matching_action(confirmed_action_id, ctx.user_id, ctx.group_id, name)
+            action = pending.consume_matching_action(confirmed_action_id, ctx.user_id, ctx.group_id, spec.name)
         if not action:
             content = (
                 "[PermissionRequired] PendingAction {0} expired or already consumed, "
@@ -339,16 +373,36 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
 
     try:
         args = parse_and_validate_arguments(spec, function.get("arguments") or "{}")
+        if name == "update_behavior_policy":
+            from .behavior_policy import parse_policy_value, validate_policy_key, validate_policy_value
+
+            args["key"] = validate_policy_key(args.get("key"))
+            value = parse_policy_value(args.get("value", ""), args.get("value_json", ""), key=args["key"])
+            validate_policy_value(args["key"], value)
     except ToolArgumentError as exc:
         content = "[InvalidArguments] {0}: {1}".format(name, exc)
         audit_args = _audit_args_from_raw(function.get("arguments") or "{}")
         result = _make_result(trace, name, spec.permission, {}, TOOL_STATUS_INVALID_ARGUMENTS, content)
         _record_executor_audit(ctx, name, result.status, "invalid_arguments", spec.permission, audit_args)
         return result
+    except (ValueError, TypeError, OverflowError) as exc:
+        content = "[InvalidArguments] {0}: invalid policy value: {1}".format(name, exc)
+        result = _make_result(trace, name, spec.permission, {}, TOOL_STATUS_INVALID_ARGUMENTS, content)
+        _record_executor_audit(ctx, name, result.status, "invalid_arguments", spec.permission, {})
+        return result
 
     # Permission checks happen before the handler runs. Confirm/admin tools
     # return a pending/denied result instead of performing side effects.
-    allowed, reason = check_permission(spec, ctx, args)
+    try:
+        if name == "update_behavior_policy":
+            allowed, reason = await read_policy(partial(check_permission, spec, ctx, args))
+        else:
+            allowed, reason = check_permission(spec, ctx, args)
+    except (policy_store.sqlite3.Error, OSError, asyncio.TimeoutError, ValueError):
+        result = _make_result(trace, name, spec.permission, args, TOOL_STATUS_UNAVAILABLE,
+                              "[ToolUnavailable] Policy authorization unavailable; no update executed.", error_code="policy_store_unavailable")
+        _record_executor_audit(ctx, name, result.status, "policy_store_unavailable", spec.permission, args)
+        return result
     if not allowed:
         if spec.permission in ("confirm_write", "admin_action") and (
             spec.permission != "admin_action" or ctx.is_admin
@@ -402,6 +456,24 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
             error_code=result.error_code,
         )
     return result
+
+
+async def _recheck_disabled_tool(ctx, spec, trace, name):
+    from .context import is_context_free_public_read
+
+    try:
+        disabled = set() if is_context_free_public_read(ctx) else await read_policy(partial(get_disabled_tools, ctx.group_id))
+    except (policy_store.sqlite3.Error, OSError, asyncio.TimeoutError, ValueError):
+        result = _make_result(trace, name, spec.permission, {}, TOOL_STATUS_UNAVAILABLE,
+                              "[ToolUnavailable] Policy store unavailable; no tool executed.", error_code="policy_store_unavailable")
+        _record_executor_audit(ctx, name, result.status, "policy_store_unavailable", spec.permission, {})
+        return result
+    if name in disabled and not policy_tool_recovery_allowed(ctx, name):
+        result = _make_result(trace, name, spec.permission, {}, TOOL_STATUS_DISABLED,
+                              "[ToolDisabled] tool {0} is temporarily disabled for this group.".format(name))
+        _record_executor_audit(ctx, name, result.status, "disabled_tool", spec.permission, {})
+        return result
+    return None
 
 
 async def execute_tool_call(tool_call: dict, ctx: ToolContext) -> str:

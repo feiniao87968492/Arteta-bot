@@ -1,62 +1,37 @@
 """Global football news sync and vector search."""
 
+import asyncio
 import html
 import logging
 import os
 import re
-import sqlite3
-import time
+import threading
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
-try:
-    import pysqlite3  # type: ignore
-    import sys
-except ImportError:
-    pysqlite3 = None
-
-if pysqlite3 is not None and callable(getattr(pysqlite3, "connect", None)) and all(
-    hasattr(pysqlite3, name)
-    for name in (
-        "DatabaseError",
-        "Error",
-        "IntegrityError",
-        "NotSupportedError",
-        "OperationalError",
-        "ProgrammingError",
-        "Row",
-        "Warning",
-        "sqlite_version_info",
-    )
-):
-    sys.modules["sqlite3"] = pysqlite3
-
-import chromadb
-from chromadb.config import Settings
 from nonebot import get_driver, on_command
-from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent
+from nonebot.adapters.onebot.v11 import Bot, Message, MessageEvent
+from nonebot.params import CommandArg
 from nonebot_plugin_apscheduler import scheduler
 
 from plugins.arteta_football_intelligence.storage import FootballNewsSQLiteStore as BaseFootballNewsSQLiteStore
 from plugins.arteta_football_intelligence.storage import build_content_hash, normalize_title
+from plugins.arteta_football_intelligence.config import FOOTBALL_NEWS_RETENTION_DAYS, load_settings, storage_paths
 from plugins.arteta_football_intelligence.vector_index import (
     FootballNewsChromaStore as BaseFootballNewsChromaStore,
-    build_item_chroma_id,
-    rebuild_index_from_sqlite,
-    repair_pending_indexes,
 )
 from plugins.arteta_football_intelligence.scheduler import format_sync_status
+from plugins.arteta_football_intelligence.sync_service import FootballSyncService, SyncResult
 
 logger = logging.getLogger(__name__)
 
 REPO_ROOT = os.path.dirname(os.path.dirname(__file__))
-DB_PATH = os.environ.get("ARTETA_DB_PATH", os.path.join(REPO_ROOT, "arsenal_data.db"))
-CHROMA_DB_DIR = os.environ.get("ARTETA_CHROMA_DIR", os.path.join(REPO_ROOT, "chroma_db"))
+DB_PATH, CHROMA_DB_DIR = storage_paths()
 COLLECTION_NAME = "football_news"
-RETENTION_DAYS = 90
+RETENTION_DAYS = FOOTBALL_NEWS_RETENTION_DAYS
 SEARCH_DEFAULT_DAYS = 14
-SEARCH_MAX_DAYS = 90
+SEARCH_MAX_DAYS = FOOTBALL_NEWS_RETENTION_DAYS
 ADMIN_QQ = "2648955710"
 
 try:
@@ -188,18 +163,6 @@ class NewsItem:
         )
 
 
-@dataclass
-class SyncResult:
-    sources_attempted: int = 0
-    sources_succeeded: int = 0
-    fetched_items: int = 0
-    inserted_items: int = 0
-    duplicate_items: int = 0
-    digest_written: bool = False
-    cleanup_deleted: int = 0
-    cleanup_warning: str = ""
-
-
 def clean_text(text: str) -> str:
     value = html.unescape(text or "")
     value = re.sub(r"<[^>]+>", "", value)
@@ -284,10 +247,13 @@ def is_relevant_news_link(title: str, url: str, category: str, fetched_at: Optio
 
 def parse_source_html(html_text: str, base_url: str, source: str, category: str,
                       fetched_at: int, max_items: int) -> List[NewsItem]:
-    matches = re.findall(r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', html_text or "", re.I | re.S)
+    if max_items <= 0:
+        return []
+    matches = re.finditer(r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', html_text or "", re.I | re.S)
     items = []
     seen = set()
-    for href, raw_title in matches:
+    for match in matches:
+        href, raw_title = match.groups()
         title = extract_link_title(raw_title)
         if len(title) < 6:
             continue
@@ -358,7 +324,8 @@ def build_digest_document(items: List[NewsItem], fetched_at: int) -> str:
 
 
 class FootballNewsSQLiteStore(BaseFootballNewsSQLiteStore):
-    pass
+    def __init__(self, db_path: str):
+        super(FootballNewsSQLiteStore, self).__init__(db_path, retention_days=RETENTION_DAYS)
 
 
 class FootballNewsChromaStore(BaseFootballNewsChromaStore):
@@ -367,6 +334,7 @@ class FootballNewsChromaStore(BaseFootballNewsChromaStore):
             chroma_dir=chroma_dir,
             collection=collection,
             collection_name=COLLECTION_NAME,
+            retention_days=RETENTION_DAYS,
         )
 
 
@@ -382,57 +350,30 @@ async def fetch_source_html(source: Dict[str, object]) -> str:
 async def sync_football_news(sources: List[Dict[str, object]], sqlite_store: FootballNewsSQLiteStore,
                              chroma_store: FootballNewsChromaStore, fetcher=fetch_source_html,
                              now: Optional[int] = None) -> SyncResult:
-    fetched_at = int(now or time.time())
-    result = SyncResult(sources_attempted=len(sources))
-    all_items = []
-    for source in sources:
-        try:
-            html_text = await fetcher(source)
-            parsed = parse_source_html(
-                html_text=html_text,
-                base_url=str(source["base_url"]),
-                source=str(source["source"]),
-                category=str(source["category"]),
-                fetched_at=fetched_at,
-                max_items=int(source.get("max_items", 10)),
-            )
-            if parsed:
-                result.sources_succeeded += 1
-                all_items.extend(parsed)
-        except Exception as e:
-            logger.warning("[FootballNews] source failed %s: %s", source.get("name"), e)
-    selected_items = apply_category_quotas(all_items, CATEGORY_QUOTAS)
-    result.fetched_items = len(selected_items)
-    indexed_items = []
-    for item in selected_items:
-        hashed = item.with_hash()
-        chroma_id = build_item_chroma_id(hashed)
-        if not sqlite_store.insert_pending_item(hashed, chroma_id):
-            result.duplicate_items += 1
-            continue
-        result.inserted_items += 1
-        try:
-            chroma_store.add_item(hashed)
-        except Exception as e:
-            sqlite_store.mark_index_status(chroma_id, "failed")
-            logger.warning("[FootballNews] chroma add failed for %s: %s", hashed.title, e)
-            continue
-        sqlite_store.mark_index_status(chroma_id, "ready")
-        indexed_items.append(hashed)
-    if indexed_items:
-        try:
-            chroma_store.add_digest(indexed_items, fetched_at)
-            result.digest_written = True
-        except Exception as e:
-            logger.warning("[FootballNews] digest write failed: %s", e)
-    try:
-        old_ids = sqlite_store.delete_older_than(RETENTION_DAYS, now=fetched_at)
-        result.cleanup_deleted = len(old_ids)
-        chroma_store.delete_ids(old_ids)
-    except Exception as e:
-        result.cleanup_warning = "%s: %s" % (type(e).__name__, e)
-        logger.warning("[FootballNews] cleanup failed: %s", result.cleanup_warning)
-    return result
+    service = build_sync_service(sources, sqlite_store, chroma_store, fetcher)
+    return await service.run_sync(now=now)
+
+
+def build_sync_service(sources, sqlite_store, chroma_store, fetcher=fetch_source_html):
+    async def discover(source, request, fetched_at):
+        items = parse_source_html(
+            html_text=await fetcher(source),
+            base_url=str(source["base_url"]),
+            source=str(source["source"]),
+            category=str(source["category"]),
+            fetched_at=fetched_at,
+            max_items=min(int(source.get("max_items", 10)), request.max_candidates),
+        )
+        if not items:
+            raise RuntimeError("portal returned no parseable football news")
+        return items
+
+    return FootballSyncService(
+        sqlite_store, chroma_store, sources, discover,
+        select_items=lambda items: apply_category_quotas(items, CATEGORY_QUOTAS),
+        retention_days=RETENTION_DAYS, write_digest=True,
+        max_candidates=load_settings().max_candidates,
+    )
 
 
 def get_default_stores() -> Tuple[FootballNewsSQLiteStore, FootballNewsChromaStore]:
@@ -444,14 +385,30 @@ def get_default_stores() -> Tuple[FootballNewsSQLiteStore, FootballNewsChromaSto
 
 
 def get_default_sqlite_store() -> FootballNewsSQLiteStore:
-    sqlite_store = FootballNewsSQLiteStore(DB_PATH)
-    sqlite_store.initialize()
-    return sqlite_store
+    with _default_sqlite_store_lock:
+        sqlite_store = FootballNewsSQLiteStore(DB_PATH)
+        sqlite_store.initialize()
+        return sqlite_store
 
 
-async def run_default_sync() -> SyncResult:
-    sqlite_store, chroma_store = get_default_stores()
-    return await sync_football_news(NEWS_SOURCES, sqlite_store, chroma_store)
+_default_sync_service = None
+_default_sqlite_store_lock = threading.Lock()
+_default_sync_service_lock = threading.Lock()
+
+
+def get_default_sync_service() -> FootballSyncService:
+    global _default_sync_service
+    with _default_sync_service_lock:
+        if _default_sync_service is None:
+            sqlite_store = get_default_sqlite_store()
+            chroma_store = FootballNewsChromaStore(CHROMA_DB_DIR)
+            _default_sync_service = build_sync_service(NEWS_SOURCES, sqlite_store, chroma_store)
+        return _default_sync_service
+
+
+async def run_default_sync(job_type: str = "manual") -> SyncResult:
+    service = await asyncio.get_running_loop().run_in_executor(None, get_default_sync_service)
+    return await service.run_sync(job_type)
 
 
 def get_football_intelligence_status_text() -> str:
@@ -459,21 +416,57 @@ def get_football_intelligence_status_text() -> str:
     return format_sync_status(sqlite_store)
 
 
-def retry_football_news_index() -> str:
-    sqlite_store, chroma_store = get_default_stores()
-    result = repair_pending_indexes(sqlite_store, chroma_store)
-    return "足球新闻索引重试完成：尝试 {attempted}，修复 {repaired}，失败 {failed}".format(**result)
+MAINTENANCE_ACTIONS = {
+    "status": "status", "状态": "status",
+    "retry": "retry", "重试": "retry",
+    "rebuild": "rebuild", "重建": "rebuild",
+}
+MAINTENANCE_USAGE = "用法：足球情报维护 status|retry|rebuild（状态/重试/重建）"
 
 
-def rebuild_football_news_index() -> str:
-    sqlite_store, chroma_store = get_default_stores()
-    result = rebuild_index_from_sqlite(sqlite_store, chroma_store)
-    return "足球新闻索引重建完成：尝试 {attempted}，重建 {rebuilt}，失败 {failed}".format(**result)
+class MaintenancePermissionError(PermissionError):
+    pass
+
+
+class MaintenanceActionError(ValueError):
+    pass
+
+
+async def run_authenticated_football_maintenance(action: str, user_id: str) -> str:
+    if str(user_id) != ADMIN_QQ:
+        raise MaintenancePermissionError("只有教练组可以维护足球情报。")
+    validated_action = MAINTENANCE_ACTIONS.get(str(action).strip().lower())
+    if validated_action is None:
+        raise MaintenanceActionError(MAINTENANCE_USAGE)
+    if validated_action == "status":
+        return await asyncio.get_running_loop().run_in_executor(None, get_football_intelligence_status_text)
+    service = await asyncio.get_running_loop().run_in_executor(None, get_default_sync_service)
+    result = await service.maintain_index(validated_action)
+    if result is None:
+        return "足球情报同步或维护正在运行，请稍后重试。"
+    errors = list(result.get("errors", [])) + list(result.get("digest_errors", []))
+    detail = "\n诊断：" + "; ".join(errors[:5]) if errors else ""
+    if validated_action == "retry":
+        return "足球新闻索引重试完成：尝试 {attempted}，修复 {repaired}，失败 {failed}".format(**result) + detail
+    return "足球新闻索引重建完成：尝试 {attempted}，重建 {rebuilt}，失败 {failed}".format(**result) + detail
+
+
+run_football_maintenance = run_authenticated_football_maintenance
+
+
+async def retry_football_news_index(user_id: str = "") -> str:
+    return await run_football_maintenance("retry", user_id)
+
+
+async def rebuild_football_news_index(user_id: str = "") -> str:
+    return await run_football_maintenance("rebuild", user_id)
 
 
 def format_sync_result(result: SyncResult) -> str:
     lines = [
-        "足球新闻刷新完成",
+        "足球情报同步%s" % ("完成" if result.run is None else {
+            "success": "完成", "partial": "部分完成", "failed": "失败", "skipped": "跳过（已有任务运行）",
+        }.get(result.run.status, result.run.status)),
         "源：%s/%s 成功" % (result.sources_succeeded, result.sources_attempted),
         "新增：%s 条" % result.inserted_items,
         "重复：%s 条" % result.duplicate_items,
@@ -482,6 +475,12 @@ def format_sync_result(result: SyncResult) -> str:
     ]
     if result.cleanup_warning:
         lines.append("清理警告：%s" % result.cleanup_warning)
+    if result.failed_index_items:
+        lines.append("索引失败：%s 条；可用「足球情报维护 retry」修复。" % result.failed_index_items)
+    if result.digest_warning:
+        lines.append("总览写入失败；原始新闻已保存在 SQLite。")
+    if result.run and result.run.failed_source_count:
+        lines.append("失败来源：%s 个" % result.run.failed_source_count)
     return "\n".join(lines)
 
 
@@ -490,7 +489,7 @@ async def football_news_morning_job():
     if not FOOTBALL_NEWS_ENABLED:
         logger.info("[FootballNews] football news sync disabled")
         return
-    result = await run_default_sync()
+    result = await run_default_sync("morning")
     logger.info("[FootballNews] morning sync finished: %s", format_sync_result(result).replace("\n", " | "))
 
 
@@ -499,64 +498,70 @@ async def football_news_evening_job():
     if not FOOTBALL_NEWS_ENABLED:
         logger.info("[FootballNews] football news sync disabled")
         return
-    result = await run_default_sync()
+    result = await run_default_sync("evening")
     logger.info("[FootballNews] evening sync finished: %s", format_sync_result(result).replace("\n", " | "))
 
 
-refresh_football_news_cmd = on_command("刷新足球新闻", aliases={"足球新闻刷新"}, priority=5, block=True)
+sync_football_intelligence_cmd = on_command(
+    "同步足球情报",
+    aliases={"刷新情报", "刷新足球新闻", "足球新闻刷新", "/同步足球情报"},
+    priority=5, block=True,
+)
+refresh_football_news_cmd = sync_football_intelligence_cmd
+football_maintenance_cmd = on_command("足球情报维护", priority=5, block=True)
 football_intelligence_status_cmd = on_command("足球情报同步状态", aliases={"/足球情报同步状态"}, priority=5, block=True)
-sync_football_intelligence_cmd = on_command("同步足球情报", aliases={"/同步足球情报"}, priority=5, block=True)
 retry_football_index_cmd = on_command("重试足球索引", aliases={"/重试足球索引"}, priority=5, block=True)
 rebuild_football_index_cmd = on_command("重建足球新闻索引", aliases={"/重建足球新闻索引"}, priority=5, block=True)
 
 
-@refresh_football_news_cmd.handle()
-async def handle_refresh_football_news(bot: Bot, event: GroupMessageEvent):
-    user_id = event.get_user_id()
-    if str(user_id) != ADMIN_QQ:
-        await refresh_football_news_cmd.finish("只有教练组可以刷新足球新闻。")
-    await refresh_football_news_cmd.send("开始刷新足球新闻，请稍候...")
-    try:
-        result = await run_default_sync()
-    except Exception as e:
-        logger.exception("[FootballNews] manual refresh failed: %s", e)
-        await refresh_football_news_cmd.finish("足球新闻刷新失败，请检查日志。")
-    await refresh_football_news_cmd.finish(format_sync_result(result))
-
-
-@football_intelligence_status_cmd.handle()
-async def handle_football_intelligence_status(bot: Bot, event: GroupMessageEvent):
-    user_id = event.get_user_id()
-    if str(user_id) != ADMIN_QQ:
-        await football_intelligence_status_cmd.finish("只有教练组可以查看足球情报同步状态。")
-    await football_intelligence_status_cmd.finish(get_football_intelligence_status_text())
-
-
 @sync_football_intelligence_cmd.handle()
-async def handle_sync_football_intelligence(bot: Bot, event: GroupMessageEvent):
+async def handle_sync_football_intelligence(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
     user_id = event.get_user_id()
     if str(user_id) != ADMIN_QQ:
         await sync_football_intelligence_cmd.finish("只有教练组可以同步足球情报。")
+        return
+    if args.extract_plain_text().strip():
+        await sync_football_intelligence_cmd.finish("同步足球情报不接受参数；维护请使用「足球情报维护 status|retry|rebuild」。")
+        return
     await sync_football_intelligence_cmd.send("开始同步足球情报，请稍候...")
     try:
         result = await run_default_sync()
-    except Exception as e:
-        logger.exception("[FootballNews] manual intelligence sync failed: %s", e)
+    except Exception as exc:
+        logger.warning("[FootballNews] manual intelligence sync failed cause=%s", type(exc).__name__)
         await sync_football_intelligence_cmd.finish("足球情报同步失败，请检查日志。")
+        return
     await sync_football_intelligence_cmd.finish(format_sync_result(result))
 
 
+handle_refresh_football_news = handle_sync_football_intelligence
+
+
+async def finish_maintenance_action(matcher, event, action):
+    try:
+        message = await run_football_maintenance(action, event.get_user_id())
+    except (MaintenancePermissionError, MaintenanceActionError) as exc:
+        message = str(exc)
+    except Exception as exc:
+        logger.warning("[FootballNews] maintenance failed cause=%s", type(exc).__name__)
+        message = "足球情报维护失败，请检查日志；SQLite 原始数据保留。"
+    await matcher.finish(message)
+
+
+@football_maintenance_cmd.handle()
+async def handle_football_maintenance(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
+    await finish_maintenance_action(football_maintenance_cmd, event, args.extract_plain_text())
+
+
+@football_intelligence_status_cmd.handle()
+async def handle_football_intelligence_status(bot: Bot, event: MessageEvent):
+    await finish_maintenance_action(football_intelligence_status_cmd, event, "status")
+
+
 @retry_football_index_cmd.handle()
-async def handle_retry_football_index(bot: Bot, event: GroupMessageEvent):
-    user_id = event.get_user_id()
-    if str(user_id) != ADMIN_QQ:
-        await retry_football_index_cmd.finish("只有教练组可以重试足球索引。")
-    await retry_football_index_cmd.finish(retry_football_news_index())
+async def handle_retry_football_index(bot: Bot, event: MessageEvent):
+    await finish_maintenance_action(retry_football_index_cmd, event, "retry")
 
 
 @rebuild_football_index_cmd.handle()
-async def handle_rebuild_football_index(bot: Bot, event: GroupMessageEvent):
-    user_id = event.get_user_id()
-    if str(user_id) != ADMIN_QQ:
-        await rebuild_football_index_cmd.finish("只有教练组可以重建足球新闻索引。")
-    await rebuild_football_index_cmd.finish(rebuild_football_news_index())
+async def handle_rebuild_football_index(bot: Bot, event: MessageEvent):
+    await finish_maintenance_action(rebuild_football_index_cmd, event, "rebuild")

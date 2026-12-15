@@ -24,3 +24,14 @@ class ToolContext:
     extra: Dict[str, Any] = field(default_factory=dict)
     tool_effects_allowed: Optional[Callable[[], Awaitable[bool]]] = None
     claim_like_confirmation: Optional[Callable[[], bool]] = None
+
+
+class PublicInformationContext(ToolContext):
+    def __init__(self):
+        super().__init__(bot=None, event=None, user_id="", group_id="", is_group=False,
+                         is_admin=False, extra={"public_information_only": True})
+
+
+def is_context_free_public_read(ctx):
+    return (isinstance(ctx, PublicInformationContext) and ctx.bot is None and ctx.event is None
+            and not ctx.user_id and not ctx.group_id and not ctx.is_group and not ctx.is_admin)

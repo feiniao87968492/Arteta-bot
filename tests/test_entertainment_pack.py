@@ -151,7 +151,7 @@ def test_settings_permissions_direct_policy_and_executor(environment):
         result = asyncio.run(execute_tool_call_result({"function": {"name": "update_behavior_policy", "arguments": json.dumps({"key": key, "value": "true"})}}, context()))
         assert result.status == "permission_required" and not result.pending_action_id
     with pytest.raises(PermissionError):
-        policy_tools.update_behavior_policy(context(), "reply.style", value="short", mode=" hard ")
+        policy_tools.update_behavior_policy(context(), "reply.default_detail_mode", value="compact", mode=" hard ")
     for user, role in (("456", "owner"), ("444", "admin"), ("555", "member"), ("2648955710", "member")):
         with pytest.raises(Finished, match="likes=true"):
             asyncio.run(environment.like.handle_entertainment_settings(Bot(), event(user=user, role=role), argument("likes true")))
