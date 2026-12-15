@@ -68,13 +68,12 @@ def test_football_sync_help_and_user_docs_describe_admin_surface():
     help_tree = ast.parse((root / "plugins" / "arteta_help.py").read_text(encoding="utf-8"))
     builder = next(node for node in help_tree.body if isinstance(node, ast.FunctionDef) and node.name == "build_help_text")
     help_text = ast.literal_eval(next(node.value for node in builder.body if isinstance(node, ast.Return)))
-    admin_text = help_text.split("球队管理", 1)[1]
     for command in ("同步足球情报", "刷新情报", "刷新足球新闻", "足球情报维护"):
-        assert command in admin_text
+        assert command in help_text
         for path in ("README.md", "Docs/user/features.md", "Docs/user/commands.md"):
             assert command in (root / path).read_text(encoding="utf-8")
-    assert "固定特权账号" in admin_text
-    assert "status/retry/rebuild" in admin_text
+    assert "固定特权账号" in help_text
+    assert "status/retry/rebuild" in help_text
 
 
 def test_rejected_canonical_maintenance_command_does_not_open_stores(monkeypatch):

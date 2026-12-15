@@ -178,3 +178,48 @@ All seven verifier cases ran, with zero failed or skipped cases. The commands
 verifier initializes NoneBot and imports 16 main plugins in an isolated local
 environment. No production bot/NapCat session, model API or deployment was
 started for this closeout.
+
+## 2026-12-15 Task04 integration follow-up
+
+After the PR7 closeout commit, the coordinator explicitly authorized integrating
+`origin/main=466240bc29b535581aca5f288ca9281401c8ae9d` on this branch. Task04's
+football-sync command migration is preserved: `刷新情报` is now an alias of the
+admin-only global football sync, and `足球情报维护 status/retry/rebuild` is the
+bounded maintenance interface. The old PR1 audit row was marked historical;
+README, user docs, help and their contract tests now describe the current
+semantics. Autonomous activation remains controlled only by the group policy;
+the retired process-level setting is not documented as an active switch.
+
+Task06 remains the only policy persistence implementation. Its transactional
+SQLite store is authoritative; JSON documents are migration inputs, not a
+concurrent fallback backend. Writes serialize through SQLite transactions,
+`write_guard` cancellation and the shared participation lock. Activation reads
+use the bounded policy worker pool; a timed-out read keeps its slot until the
+underlying synchronous read completes. The autonomous request retains the live
+policy revision, so off/on invalidates an older request even if the final value
+is true. No duplicate policy database or executor was added.
+
+The supplied live-comment snapshot contains 45 threads, including 27 unresolved
+threads on the old `601e401` head. Their current-code disposition was checked
+against the actual callers and tests, rather than applying comments blindly:
+SQLite replaces the cited JSON write fallback; bounded reads, revision-based
+off/on invalidation, model/safe-read/tool/artifact gates, profile/quote/relationship
+guards, commit ordering, and accepted-send history/memory are implemented and
+covered by the current suites. Participation state is encapsulated in the
+dedicated `participation.py` gate; `arteta_chat.py` supplies its event-specific
+power/mute adapter. Unsent mood emojis are intentionally discarded when the
+request gate closes and are not replayed after reopening; this is the documented
+request-scoped behavior, not an unnoticed queue-preservation failure. Already
+in-flight external calls cannot be withdrawn, and writes made while authorized
+are not retroactively undone.
+
+After Task04 integration, validation passed:
+
+- Activation/chat/runtime plus all `test_policy_*.py` suites: **1064 passed**.
+- Task04 football-intelligence selection: **197 passed**, one Pydantic
+  deprecation warning.
+- Combined activation, docs/help and football-sync regression selection:
+  **868 passed**.
+- Live GitHub PR head before this follow-up was `852455a`; its merge state was
+  `CONFLICTING`/`DIRTY`. Sourcery was `SKIPPED` due to exhausted quota; this is
+  not approval, and no green state from an earlier SHA is treated as current.
