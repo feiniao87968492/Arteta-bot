@@ -305,6 +305,19 @@ async def run_tool_loop(user_messages: List[dict], ctx=None) -> str:
             api_url=DEEPSEEK_API_URL,
             temperature=effective_temperature(ctx.group_id, DEEPSEEK_TEMPERATURE),
         )
+    from plugins.arteta_agent.policy.service import consume_policy_turn_if_needed, should_consume_policy_turn
+    from plugins.arteta_agent.tool_policy import get_disabled_tools
+
+    loop = asyncio.get_running_loop()
+    disabled = await loop.run_in_executor(None, get_disabled_tools, ctx.group_id)
+    consume_turn = await loop.run_in_executor(None, should_consume_policy_turn, ctx.group_id, disabled)
+    try:
+        return await _run_legacy_tool_loop(user_messages, ctx)
+    finally:
+        await loop.run_in_executor(None, consume_policy_turn_if_needed, ctx.group_id, consume_turn)
+
+
+async def _run_legacy_tool_loop(user_messages: List[dict], ctx) -> str:
     messages = append_reply_contract(user_messages)
     style_repair_attempted = False
     style_repair_pending = False

@@ -185,3 +185,15 @@ expansion and original policy TTLs. The small shared `service.py` change is the
 required-plan fail-closed guard and enabled/permission availability check.
 Final SHA, exact commands, AST validation and pending review state are recorded
 in the ignored coordinator `result-05.json` artifact.
+# PR9 closeout
+
+Domain filtering preserves the selected football pipeline, including local
+source leads; returned URLs still pass the same domain/public-host checks.
+The non-current-information legacy loop now consumes an existing policy TTL
+once in `finally`, including provider failures and early final answers, with
+policy I/O off the event loop. Current-information delegation remains owned by
+the shared Agent runtime and is not double-counted. Tests assert exact source
+arguments and original two-turn expiry on both successful and failed requests.
+Transactional policy concurrency remains a dependency on PR8 in main, not a
+second implementation in this branch. Integrating must retain search/science
+alias expansion and PR3's write-through evidence validation.
