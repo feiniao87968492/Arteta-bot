@@ -1,3 +1,5 @@
+import copy
+import hashlib
 from dataclasses import dataclass
 from typing import Optional
 
@@ -8,6 +10,7 @@ from .entities import extract_entities
 from .models import FootballNewsItem
 from .normalize import normalize_published_time, normalize_url
 from .source_ranking import confidence_for_source, source_level_for_url
+from .storage import DuplicateIdentityConflict
 from .vector_index import build_item_chroma_id
 
 
@@ -72,20 +75,63 @@ class FootballIngestionService(object):
         self.sqlite_store = sqlite_store
         self.chroma_store = chroma_store
 
-    def ingest_item(self, item: FootballNewsItem) -> IngestionResult:
-        chroma_id = build_item_chroma_id(item)
-        inserted = self.sqlite_store.insert_pending_item(item, chroma_id)
+    def ingest_item(self, item: FootballNewsItem, replacing=None) -> IngestionResult:
+        base_chroma_id = build_item_chroma_id(item)
+        identity = "%s\n%s" % (
+            str(getattr(item, "canonical_url", "") or getattr(item, "url", "") or ""),
+            str(getattr(item, "content_hash", "") or ""),
+        )
+        collision_suffix = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+        chroma_id = base_chroma_id
+        indexed_item = item
+        inserted = False
+        for attempt in range(17):
+            if attempt:
+                chroma_id = "%s_collision_%s_%d" % (base_chroma_id, collision_suffix, attempt)
+            inserted = (self.sqlite_store.replace_expired_pending_item(item, chroma_id, replacing)
+                        if replacing is not None else self.sqlite_store.insert_pending_item(item, chroma_id))
+            if inserted:
+                indexed_item = copy.copy(item)
+                indexed_item.stored_chroma_id = chroma_id
+                break
+            try:
+                existing = self.sqlite_store.find_existing_item(item)
+            except DuplicateIdentityConflict as exc:
+                return IngestionResult(
+                    inserted=False, duplicate=True, index_status="conflict",
+                    error_summary=type(exc).__name__,
+                )
+            replacing_same_row = (
+                existing is not None and replacing is not None
+                and int(existing.get("id") or 0) == int(replacing.get("id") or 0)
+            )
+            if existing and not replacing_same_row:
+                index_status = str(existing.get("index_status") or "pending")
+                return IngestionResult(
+                    inserted=False, duplicate=True,
+                    chroma_id=str(existing.get("chroma_id") or chroma_id),
+                    index_status=index_status,
+                    error_summary="duplicate item remains %s" % index_status if index_status != "ready" else "",
+                )
+            if not self.sqlite_store.chroma_id_exists(chroma_id):
+                return IngestionResult(
+                    inserted=False, index_status="failed", chroma_id=chroma_id,
+                    error_summary="football item insert was rejected",
+                )
         if not inserted:
-            return IngestionResult(inserted=False, duplicate=True, chroma_id=chroma_id)
+            return IngestionResult(
+                inserted=False, index_status="failed", chroma_id=chroma_id,
+                error_summary="football vector identity collision limit reached",
+            )
         try:
-            self.chroma_store.add_item(item)
+            self.chroma_store.add_item(indexed_item)
         except Exception as exc:
             self.sqlite_store.mark_index_status(chroma_id, "failed")
             return IngestionResult(
                 inserted=True,
                 index_status="failed",
                 chroma_id=chroma_id,
-                error_summary="%s: %s" % (type(exc).__name__, exc),
+                error_summary=type(exc).__name__,
             )
         self.sqlite_store.mark_index_status(chroma_id, "ready")
         return IngestionResult(inserted=True, index_status="ready", chroma_id=chroma_id)

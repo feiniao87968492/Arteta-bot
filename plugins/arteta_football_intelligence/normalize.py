@@ -33,6 +33,28 @@ def normalize_url(url: str) -> str:
     return urlunparse((scheme, netloc, path, "", query, ""))
 
 
+def normalize_category(value: object) -> str:
+    key = re.sub(r"[\s-]+", "_", str(value or "").strip().casefold())
+    aliases = {
+        "epl": "premier_league",
+        "ucl": "champions_league",
+        "la_liga": "laliga",
+        "ligue_1": "ligue1",
+    }
+    return aliases.get(key, key)
+
+
+def category_search_keys(value: object) -> Tuple[str, ...]:
+    key = normalize_category(value)
+    aliases = {
+        "premier_league": ("epl",),
+        "champions_league": ("ucl",),
+        "laliga": ("la_liga",),
+        "ligue1": ("ligue_1",),
+    }
+    return (key,) + aliases.get(key, ())
+
+
 def normalize_published_time(value: object, fetched_at: int) -> Tuple[int, List[str]]:
     reasons = []
     timestamp = _parse_timestamp(value)

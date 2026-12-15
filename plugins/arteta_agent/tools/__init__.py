@@ -24,7 +24,7 @@ def register_phase2_tools():
 def register_phase3_tools():
     # Phase 3 tools generate content or images but should not directly mutate
     # QQ/group state.
-    from . import behavior_policy, image, render, science, summary, trace, ui_preferences
+    from . import behavior_policy, image, render, science, summary, trace
 
     science.register_tools()
     summary.register_tools()
@@ -32,7 +32,6 @@ def register_phase3_tools():
     image.register_tools()
     trace.register_tools()
     behavior_policy.register_tools()
-    ui_preferences.register_tools()
 
 
 def register_phase4_tools():

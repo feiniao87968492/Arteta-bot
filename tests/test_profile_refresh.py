@@ -580,8 +580,12 @@ def test_profile_refresh_policy_updates_use_shared_persisted_policy_store(tmp_pa
     policy = resolve_profile_refresh_policy("g1")
     assert (policy.interval_seconds, policy.cooldown_seconds) == (172800, 1200)
     assert policy.group_cooldown_seconds == 300
-    stored = json.loads((tmp_path / "policy.json").read_text(encoding="utf-8"))
-    assert stored["groups"]["g1"]["policies"]["reply.profile_refresh.interval_seconds"]["value"] == 172800
+    with sqlite3.connect(str(tmp_path / "policy.db")) as connection:
+        stored = connection.execute(
+            "SELECT value_json FROM behavior_policies WHERE group_id=? AND policy_key=?",
+            ("g1", "reply.profile_refresh.interval_seconds"),
+        ).fetchone()
+    assert json.loads(stored[0]) == 172800
 
 
 def test_refresh_policy_changes_require_admin(monkeypatch):
@@ -595,15 +599,13 @@ def test_refresh_policy_changes_require_admin(monkeypatch):
         lambda *args, **kwargs: calls.append((args, kwargs)) or {"key": args[1], "value": args[2]},
     )
     member = ToolContext(bot=None, event=None, user_id="u1", group_id="g1", is_admin=False, extra={})
-    assert "仅限管理员" in policy_tools.update_behavior_policy(
-        member, "reply.profile_refresh.interval_seconds", value="3600",
-    )
-    assert "仅限管理员" in policy_tools.update_behavior_policy(
-        member, "reply.profile_refresh.cooldown_seconds", value="60",
-    )
-    assert "仅限管理员" in policy_tools.update_behavior_policy(
-        member, "reply.profile_refresh.group_cooldown_seconds", value="60",
-    )
+    for key, value in (
+        ("reply.profile_refresh.interval_seconds", "3600"),
+        ("reply.profile_refresh.cooldown_seconds", "60"),
+        ("reply.profile_refresh.group_cooldown_seconds", "60"),
+    ):
+        with pytest.raises(PermissionError):
+            policy_tools.update_behavior_policy(member, key, value=value)
     assert not calls
 
     admin = ToolContext(bot=None, event=None, user_id="admin", group_id="g1", is_admin=True, extra={})

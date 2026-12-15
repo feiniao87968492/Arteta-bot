@@ -223,3 +223,19 @@ Review-fix verification (2026-12-14):
   bound as the chat and Agent readers.
 - Readonly profile-delete verification supplies the group password so it
   reaches the readonly guard rather than relying on the separate password gate.
+
+## Main integration (2026-12-15)
+
+- Integrated main `466240b` without restoring the retired JSON policy writer.
+  Profile interval, per-user cooldown and shared-group cooldown use the same
+  validated SQLite policy store, administrator checks, TTL and write guards as
+  the already-merged Task 06 implementation.
+- Preserved main's command documentation and added only the explicit profile
+  refresh command. Chat import fixtures and the extracted outer-turn TTL test
+  now supply the shared-service interfaces and profile refresh callback.
+- Current focused profile, chat-command, registry, policy-store, complete
+  Dashboard and `test_policy_*` regression selection: **1046 passed** in 97.00s.
+  One existing Pydantic class-config deprecation warning remains.
+- No production startup, QQ side effects or deployment was performed. Exact-head
+  substantive bot review remains a merge gate; skipped or old-head checks are
+  not approval.

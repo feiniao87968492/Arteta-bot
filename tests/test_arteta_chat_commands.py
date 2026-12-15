@@ -4,6 +4,7 @@ import os
 import sys
 import types
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 
 
@@ -161,6 +162,7 @@ def install_chat_import_stubs(memory_module, config_values=None):
             self.__dict__.update(kwargs)
 
     context_mod.ToolContext = FakeToolContext
+    context_mod.is_context_free_public_read = lambda ctx: False
     remember("plugins.arteta_agent.context", context_mod)
 
     activation_mod = types.ModuleType("plugins.arteta_agent.activation")
@@ -195,11 +197,17 @@ def install_chat_import_stubs(memory_module, config_values=None):
     trace_mod.format_trace_block = fake_format_trace_block
     trace_mod.new_trace = lambda *args, **kwargs: {}
     trace_mod.set_fallback = lambda *args, **kwargs: None
+    trace_mod.record_tool = lambda *args, **kwargs: None
+    trace_mod.record_round = lambda *args, **kwargs: None
     remember("plugins.arteta_agent.trace", trace_mod)
 
     agent_tools_mod = types.ModuleType("plugins.arteta_agent.tools")
     agent_tools_mod.register_all_tools = lambda *args, **kwargs: None
     remember("plugins.arteta_agent.tools", agent_tools_mod)
+
+    policy_tools_mod = types.ModuleType("plugins.arteta_agent.tools.behavior_policy")
+    policy_tools_mod.policy_write_scope = lambda *args, **kwargs: nullcontext()
+    remember("plugins.arteta_agent.tools.behavior_policy", policy_tools_mod)
 
     qq_actions_mod = types.ModuleType("plugins.arteta_agent.tools.qq_actions")
     async def fake_send_pending_mood_emojis(*args, **kwargs):
@@ -208,12 +216,21 @@ def install_chat_import_stubs(memory_module, config_values=None):
     remember("plugins.arteta_agent.tools.qq_actions", qq_actions_mod)
 
     ui_preferences_mod = types.ModuleType("plugins.arteta_agent.ui_preferences")
-    ui_preferences_mod.apply_text_preferences = lambda text, group_id: text
+    ui_preferences_mod.apply_text_preferences = lambda text, group_id, snapshot=None: text
+    ui_preferences_mod.detect_phrase_style_preference = lambda *args, **kwargs: None
+    ui_preferences_mod.snapshot_text_preferences = lambda group_id, policy_snapshot=None: {"group_id": str(group_id), "rules": [], "body": {}}
     remember("plugins.arteta_agent.ui_preferences", ui_preferences_mod)
 
     behavior_policy_mod = types.ModuleType("plugins.arteta_agent.behavior_policy")
+    behavior_policy_mod.MAX_POLICY_METADATA_CHARS = 2000
+    behavior_policy_mod.CHINESE_NUMBERS = {}
+    behavior_policy_mod._parse_turns = lambda value: 0
+    behavior_policy_mod.validate_policy_key = lambda key: key
+    behavior_policy_mod.validate_policy_value = lambda key, value: value
     behavior_policy_mod.format_group_policies = lambda group_id: ""
     behavior_policy_mod.get_group_policy = lambda group_id, key: {}
+    behavior_policy_mod.snapshot_policy_state = lambda group_id: {"group_id": str(group_id), "items": {}, "phrase_styles": [], "expiring": {"policies": [], "phrases": []}}
+    behavior_policy_mod.policy_read_snapshot = lambda snapshot: nullcontext()
     remember("plugins.arteta_agent.behavior_policy", behavior_policy_mod)
 
     return previous
