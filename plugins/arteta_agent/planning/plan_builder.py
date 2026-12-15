@@ -150,7 +150,7 @@ def _rewrite_public_current_fact_tools(
     disabled_tools=None,
     is_tool_available=None,
 ) -> list:
-    has_current_fact = any(intent.name == "public_current_fact" for intent in decision.intents or [])
+    has_current_fact = any(intent.name == "public_current_fact" for intent in getattr(decision, "intents", []) or [])
     if not has_current_fact:
         return list(decision.required_tools or [])
     freshness_intent = str(getattr(getattr(decision, "freshness", None), "intent", "") or "")
@@ -204,33 +204,33 @@ def build_plan(
 ) -> AgentPlan:
     disabled_tools = expand_disabled_tools(disabled_tools)
     constraints = dict(decision.constraints or {})
-    if any(intent.name == "public_current_fact" for intent in decision.intents or []):
+    if any(intent.name == "public_current_fact" for intent in getattr(decision, "intents", []) or []):
         constraints["execute_single_required_tool"] = True
         constraints["current_information_required"] = bool(
             constraints.get("current_information_required")
             or getattr(getattr(decision, "freshness", None), "mode", "") == "required"
         )
     if (
-        any(intent.name == "memory_preference" for intent in decision.intents or [])
+        any(intent.name == "memory_preference" for intent in getattr(decision, "intents", []) or [])
         and len(decision.required_tools or []) == 1
         and decision.required_tools[0].name == "remember_user_preference"
     ):
         constraints["execute_single_required_tool"] = True
         constraints["direct_tool_response"] = True
     if (
-        any(intent.name == "link_analysis" for intent in decision.intents or [])
+        any(intent.name == "link_analysis" for intent in getattr(decision, "intents", []) or [])
         and len(decision.required_tools or []) == 1
         and decision.required_tools[0].name == "analyze_links"
     ):
         constraints["execute_single_required_tool"] = True
     if (
-        any(intent.name == "document_read" for intent in decision.intents or [])
+        any(intent.name == "document_read" for intent in getattr(decision, "intents", []) or [])
         and len(decision.required_tools or []) == 1
         and decision.required_tools[0].name == "read_document"
     ):
         constraints["execute_single_required_tool"] = True
     if (
-        any(intent.name == "science" for intent in decision.intents or [])
+        any(intent.name == "science" for intent in getattr(decision, "intents", []) or [])
         and len(decision.required_tools or []) == 1
         and decision.required_tools[0].name in DIRECT_TECHNICAL_TOOLS
     ):
@@ -260,8 +260,8 @@ def build_plan(
         constraints["football_knowledge_refresh_on_miss"] = True
     dependencies = {}
     if (
-        any(intent.name == "document_read" for intent in decision.intents or [])
-        and any(intent.name == "public_current_fact" for intent in decision.intents or [])
+        any(intent.name == "document_read" for intent in getattr(decision, "intents", []) or [])
+        and any(intent.name == "public_current_fact" for intent in getattr(decision, "intents", []) or [])
         and any(planned.name == "read_document" for planned in required_tools)
     ):
         for planned in required_tools:
@@ -281,7 +281,7 @@ def build_plan(
                 dependencies.setdefault(planned.name, []).append("get_player_recent_match")
     return AgentPlan(
         required_tools=required_tools,
-        excluded_tools=set(decision.excluded_tools or set()),
+        excluded_tools=set(getattr(decision, "excluded_tools", set()) or set()),
         constraints=constraints,
         dependencies=dependencies,
     )

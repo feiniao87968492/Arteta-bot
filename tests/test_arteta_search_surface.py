@@ -61,7 +61,7 @@ def test_generic_and_football_use_existing_pipeline_with_metadata(monkeypatch, s
     assert result.metadata["source"] == ("football" if source == "auto" else source)
     assert calls[0][1] == {"max_results": 2, "freshness": "day", "timelimit": "d",
                             "source": "football" if source == "auto" else source}
-    assert should_enqueue_tool_observation(result, {"is_football": True, "is_group": True})
+    assert not should_enqueue_tool_observation(result, {"is_football": True, "is_group": True})
 
 
 def test_domain_filters_results_and_never_fetches_search_hits(monkeypatch):

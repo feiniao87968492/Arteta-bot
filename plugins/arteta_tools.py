@@ -350,8 +350,15 @@ async def run_tool_loop(user_messages: List[dict], ctx=None, policy_snapshot=Non
     ctx.extra["policy_request_snapshot"] = snapshot
     prepared = prepare_agent_run(user_messages, ctx, None, policy_snapshot=snapshot)
     prepared.policy_turn = policy_turn
-    with policy_write_scope(ctx, policy_turn.write_actions):
-        result = await _run_legacy_tool_loop(user_messages, ctx, snapshot, policy_turn)
+    from plugins.arteta_agent.service import complete_policy_turn
+
+    try:
+        with policy_write_scope(ctx, policy_turn.write_actions):
+            result = await _run_legacy_tool_loop(user_messages, ctx, snapshot, policy_turn)
+    except BaseException:
+        if not policy_turn.deferred:
+            await complete_policy_turn(ctx, snapshot, policy_turn)
+        raise
     return await complete_agent_run(result, ctx, prepared)
 
 
@@ -385,19 +392,6 @@ async def _run_legacy_tool_loop(user_messages, ctx, policy_snapshot, policy_turn
             policy_snapshot=policy_snapshot,
             policy_turn=policy_turn,
         )
-    from plugins.arteta_agent.policy.service import consume_policy_turn_if_needed, should_consume_policy_turn
-    from plugins.arteta_agent.tool_policy import get_disabled_tools
-
-    loop = asyncio.get_running_loop()
-    disabled = await loop.run_in_executor(None, get_disabled_tools, ctx.group_id)
-    consume_turn = await loop.run_in_executor(None, should_consume_policy_turn, ctx.group_id, disabled)
-    try:
-        return await _run_legacy_tool_loop(user_messages, ctx)
-    finally:
-        await loop.run_in_executor(None, consume_policy_turn_if_needed, ctx.group_id, consume_turn)
-
-
-async def _run_legacy_tool_loop(user_messages: List[dict], ctx) -> str:
     messages = append_reply_contract(user_messages)
     style_repair_attempted = False
     style_repair_pending = False

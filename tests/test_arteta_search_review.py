@@ -38,13 +38,13 @@ def test_legacy_loop_consumes_original_policy_ttl_once_on_return_or_failure(monk
 
     calls = []
 
-    async def model(messages):
+    async def model(messages, temperature=None):
         calls.append(messages)
         if failure:
             raise RuntimeError("provider unavailable")
         return [{"role": "assistant", "content": "We keep working together."}]
 
-    monkeypatch.setattr(heuristic_router, "route_message", lambda *values: SimpleNamespace(constraints={}))
+    monkeypatch.setattr(heuristic_router, "route_message", lambda *values: SimpleNamespace(constraints={}, required_tools=[]))
     monkeypatch.setattr(arteta_tools, "call_deepseek_tool", model)
     behavior_policy.set_tool_disabled("g1", "search_news", turns=2)
     for remaining in (1, 0):
@@ -162,7 +162,7 @@ def test_legacy_loop_passes_real_context_to_dispatch_and_blocks_backend(monkeypa
     calls = []
     responses = []
 
-    async def model(messages):
+    async def model(messages, temperature=None):
         responses.append(list(messages))
         if len(responses) == 1:
             return [{"role": "assistant", "content": "", "tool_calls": [tool_call()]}]
@@ -197,8 +197,11 @@ def test_legacy_current_fact_delegation_preserves_scope_and_public_only_boundary
     ))
     assert result == "delegated" and len(captured) == 1
     assert captured[0].group_id == "g1" and captured[0].user_id == "actual-user"
-    assert captured[0].extra == {"dashboard_simulation": True, "public_information_only": True}
-    assert original.extra == {"dashboard_simulation": True}
+    assert captured[0].extra["dashboard_simulation"] is True
+    assert captured[0].extra["public_information_only"] is True
+    assert "policy_request_snapshot" in captured[0].extra
+    assert original.extra["dashboard_simulation"] is True
+    assert "public_information_only" not in original.extra
 
 
 def test_contextless_legacy_search_keeps_public_only_context(monkeypatch):
@@ -334,7 +337,7 @@ def test_required_fact_without_available_verification_fails_before_model_or_back
 
     monkeypatch.setattr(planner, "call_llm_with_tools", model)
     result = asyncio.run(planner.run_agent_loop(
-        [{"role": "user", "content": "塔子阿森纳最近转会情况怎么样"}], context(), "model", "key",
+        [{"role": "user", "content": "Arsenal latest transfer news"}], context(), "model", "key",
     ))
     assert result == "这次实时数据没取到，比分和近况先不乱报。"
     assert calls == []
