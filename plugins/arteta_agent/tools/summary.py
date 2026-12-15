@@ -84,7 +84,7 @@ async def generate_today_group_summary(ctx: ToolContext, limit: int = 300) -> st
     reports.require_current_group(ctx)
     if not reports.is_bot_enabled():
         return "机器人电源已关闭。"
-    started_at = datetime.now()
+    started_at = datetime.now().astimezone()
     messages = _get_today_group_messages(ctx.group_id, limit, started_at.date())
     if not messages:
         return "今天本群暂无可总结的聊天记录。"
@@ -120,7 +120,7 @@ async def generate_weekly_report(ctx: ToolContext, articles=None) -> str:
     reports.require_current_group(ctx)
     if not reports.is_bot_enabled():
         return "机器人电源已关闭。"
-    started_at = datetime.now()
+    started_at = datetime.now().astimezone()
     normalized = _normalize_weekly_articles(articles)
     if not normalized:
         return "No weekly report articles provided."

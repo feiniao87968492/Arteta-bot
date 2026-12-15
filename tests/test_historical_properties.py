@@ -209,6 +209,7 @@ def test_weekly_publish_targets_and_text_fallback(groups, manual, fallback, body
         if fallback:
             assert "".join(message.data["text"] for message in messages) == reports.format_report("weekly", body)
         else:
+            assert len(messages) == 1
             assert all(message.type == "image" for message in messages)
 
 

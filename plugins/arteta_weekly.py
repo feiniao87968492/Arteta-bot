@@ -84,13 +84,9 @@ async def fetch_bbc_news() -> list:
     """抓取 BBC Sport Arsenal 页面，提取新闻标题和链接"""
     results = []
     try:
-        async with httpx.AsyncClient(verify=False, timeout=15.0) as client:
-            resp = await client.get(SOURCES["bbc"]["url"], headers=HEADERS, follow_redirects=True)
-            if resp.status_code != 200:
-                logger.warning(f"[WeeklyNews] BBC 返回状态码 {resp.status_code}")
-                return results
-
-            html = resp.text
+        page = await _fetch_url(SOURCES["bbc"]["url"], timeout_seconds=15.0, url_allowed=is_weekly_article_url)
+        if page:
+            html = page["text"]
             # BBC 可能有多链接 URL
             articles = re.findall(
                 r'<a[^>]*href="(https?://[^"]*bbc[^"]*)"[^>]*>(.*?)</a>',
@@ -119,13 +115,9 @@ async def fetch_sky_news() -> list:
     """抓取 Sky Sports Arsenal 页面，提取新闻标题和链接"""
     results = []
     try:
-        async with httpx.AsyncClient(verify=False, timeout=15.0) as client:
-            resp = await client.get(SOURCES["sky"]["url"], headers=HEADERS, follow_redirects=True)
-            if resp.status_code != 200:
-                logger.warning(f"[WeeklyNews] Sky 返回状态码 {resp.status_code}")
-                return results
-
-            html = resp.text
+        page = await _fetch_url(SOURCES["sky"]["url"], timeout_seconds=15.0, url_allowed=is_weekly_article_url)
+        if page:
+            html = page["text"]
             articles = re.findall(r'<h3[^>]*>(.*?)</h3>', html, re.DOTALL)
             for a in articles:
                 link = re.search(r'<a[^>]*href="(/football/news/[^"]+)"[^>]*>(.*?)</a>', a, re.DOTALL)
@@ -178,13 +170,9 @@ async def fetch_guardian_news() -> list:
     """抓取 The Guardian Arsenal 页面，提取新闻标题和链接"""
     results = []
     try:
-        async with httpx.AsyncClient(verify=False, timeout=15.0) as client:
-            resp = await client.get(SOURCES["guardian"]["url"], headers=HEADERS, follow_redirects=True)
-            if resp.status_code != 200:
-                logger.warning(f"[WeeklyNews] Guardian 返回状态码 {resp.status_code}")
-                return results
-
-            html = resp.text
+        page = await _fetch_url(SOURCES["guardian"]["url"], timeout_seconds=15.0, url_allowed=is_weekly_article_url)
+        if page:
+            html = page["text"]
             articles = re.findall(
                 r'<a[^>]*href="(/football/[0-9]+/[^"]+)"[^>]*>(.*?)</a>',
                 html, re.DOTALL,
@@ -317,6 +305,8 @@ async def generate_weekly_report(articles: list) -> str:
 
 def save_to_knowledge_base(draft: reports.ReportDraft) -> bool:
     """将周报写入 knowledge_base/weekly-news.md"""
+    if isinstance(draft, str):
+        draft = reports.ReportDraft(draft, datetime.now().astimezone())
     if not draft.body:
         return False
     temporary_path = None
@@ -324,21 +314,22 @@ def save_to_knowledge_base(draft: reports.ReportDraft) -> bool:
         year, week_num, _ = draft.started_at.isocalendar()
         content = (
             f"# 阿森纳周报 ({year}年第{week_num}周)\n\n"
-            f"> 生成时间：{draft.started_at.isoformat()}\n\n"
+            f"> 生成时间：{reports.report_timestamp(draft.started_at)}\n\n"
             f"## 本周新闻\n{draft.body}\n"
         )
         os.makedirs(KNOWLEDGE_BASE_DIR, exist_ok=True)
         path = os.path.join(KNOWLEDGE_BASE_DIR, "weekly-news.md")
-        with closing(reports._draft_connection(timeout=0)) as conn, conn:
+        with closing(reports._draft_connection(timeout=0.2)) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             if os.path.exists(path):
                 with open(path, encoding="utf-8") as previous:
                     for _ in range(3):
                         line = previous.readline()
                         if line.startswith("> 生成时间："):
-                            previous_run = datetime.fromisoformat(line.split("：", 1)[1].strip())
-                            if previous_run >= draft.started_at:
-                                return previous_run == draft.started_at and previous.read() == "\n## 本周新闻\n" + draft.body + "\n"
+                            previous_run = reports.report_timestamp(datetime.fromisoformat(line.split("：", 1)[1].strip()))
+                            current_run = reports.report_timestamp(draft.started_at)
+                            if previous_run >= current_run:
+                                return previous_run == current_run and previous.read() == "\n## 本周新闻\n" + draft.body + "\n"
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=KNOWLEDGE_BASE_DIR,
                                              prefix=".weekly-news-", suffix=".tmp", delete=False) as target:
                 temporary_path = target.name
@@ -405,7 +396,7 @@ async def publish_to_groups(report: str, group_ids: list = None, ctx=None, route
 
 
 async def generate_weekly_draft(group_id):
-    started_at = datetime.now()
+    started_at = datetime.now().astimezone()
     if not is_bot_enabled():
         return None
     articles = await fetch_arsenal_news()
@@ -415,7 +406,8 @@ async def generate_weekly_draft(group_id):
     if not report or not is_bot_enabled():
         return None
     draft = reports.ReportDraft(report, started_at)
-    return draft if reports.save_report_drafts([group_id], "weekly", draft) else None
+    saved = await reports.report_io(reports.save_report_drafts, [group_id], "weekly", draft)
+    return draft if saved else None
 
 
 # ===== 定时任务 =====
@@ -431,7 +423,7 @@ async def weekly_news_job():
         logger.info("[WeeklyNews] 机器人电源已关闭，跳过")
         return
 
-    started_at = datetime.now()
+    started_at = datetime.now().astimezone()
     routes = await reports.member_routes(nonebot.get_bots())
     targets = {}
     for group, bot in routes.items():
@@ -450,7 +442,7 @@ async def weekly_news_job():
     if not subscribed or not is_bot_enabled():
         return
     draft = reports.ReportDraft(report, started_at)
-    saved = reports.save_report_drafts(subscribed, "weekly", draft)
+    saved = await reports.report_io(reports.save_report_drafts, subscribed, "weekly", draft, scheduled=True)
     eligible_routes = {group: bot for group, bot in targets.items() if group in saved}
     await publish_to_groups(
         report, routes=eligible_routes, report_date=started_at.date(), before_send=WeeklyKnowledgePublication(draft),

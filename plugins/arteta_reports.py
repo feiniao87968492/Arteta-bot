@@ -2,8 +2,9 @@ import asyncio
 import logging
 import os
 import sqlite3
+import inspect
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from functools import partial
 
 from plugins.arteta_agent import behavior_policy
@@ -93,7 +94,11 @@ def _draft_connection(timeout=30):
     return conn
 
 
-def save_report_drafts(group_ids, kind, draft):
+def report_timestamp(value):
+    return value.astimezone(timezone.utc).isoformat()
+
+
+def save_report_drafts(group_ids, kind, draft, scheduled=False):
     report_kind(kind)
     groups = [str(group) for group in group_ids if group]
     if not draft.body or len(groups) != len(group_ids) or "global" in groups:
@@ -102,14 +107,20 @@ def save_report_drafts(group_ids, kind, draft):
     saved = set()
     try:
         with conn:
+            conn.execute("BEGIN IMMEDIATE")
             for group in groups:
-                cursor = conn.execute("""INSERT INTO report_drafts (group_id, kind, body, created_at)
+                if scheduled and (not is_bot_enabled() or not report_settings(group, kind)["subscribed"]):
+                    continue
+                previous = conn.execute("SELECT created_at FROM report_drafts WHERE group_id=? AND kind=?",
+                                        (group, kind)).fetchone()
+                created_at = report_timestamp(draft.started_at)
+                if previous and report_timestamp(datetime.fromisoformat(previous[0])) >= created_at:
+                    continue
+                conn.execute("""INSERT INTO report_drafts (group_id, kind, body, created_at)
                     VALUES (?, ?, ?, ?)
-                    ON CONFLICT(group_id, kind) DO UPDATE SET body=excluded.body, created_at=excluded.created_at
-                    WHERE excluded.created_at > report_drafts.created_at""",
-                    (group, kind, draft.body, draft.started_at.isoformat()))
-                if cursor.rowcount:
-                    saved.add(group)
+                    ON CONFLICT(group_id, kind) DO UPDATE SET body=excluded.body, created_at=excluded.created_at""",
+                    (group, kind, draft.body, created_at))
+                saved.add(group)
     finally:
         conn.close()
     return saved
@@ -126,7 +137,7 @@ def get_report_draft(group_id, kind):
     try:
         row = conn.execute("SELECT body, created_at FROM report_drafts WHERE group_id=? AND kind=?",
                            (str(group_id), kind)).fetchone()
-        return ReportDraft(row[0], datetime.fromisoformat(row[1])) if row else None
+        return ReportDraft(row[0], datetime.fromisoformat(row[1]).astimezone()) if row else None
     finally:
         conn.close()
 
@@ -168,6 +179,25 @@ def publication_allowed(group_id, kind, ctx=None):
     return settings["subscribed"] and not settings["draft_only"]
 
 
+async def manual_publication_allowed(ctx):
+    if ctx.is_admin:
+        return True
+    try:
+        from nonebot import get_driver
+
+        if str(ctx.user_id) in {str(user) for user in get_driver().config.superusers}:
+            return True
+        info = await asyncio.wait_for(ctx.bot.call_api(
+            "get_group_member_info", group_id=int(ctx.group_id), user_id=int(ctx.user_id), no_cache=True,
+        ), timeout=5.0)
+        return (isinstance(info, dict) and info.get("status") != "failed" and info.get("retcode", 0) == 0
+                and str(info.get("group_id", "")) == str(ctx.group_id)
+                and str(info.get("user_id", "")) == str(ctx.user_id)
+                and info.get("role") in ("admin", "owner"))
+    except Exception:
+        return False
+
+
 async def send_report(bot, group_id, kind, body, ctx=None, before_send=None):
     report_kind(kind)
     if ctx is not None and ctx.bot is not bot:
@@ -180,6 +210,8 @@ async def send_report(bot, group_id, kind, body, ctx=None, before_send=None):
         permitted = publication_allowed(group_id, kind, ctx) if ctx is not None else await report_io(
             publication_allowed, group_id, kind,
         )
+        if permitted and ctx is not None:
+            permitted = await manual_publication_allowed(ctx)
         return permitted and is_bot_enabled()
 
     async def sender(message):
@@ -187,8 +219,12 @@ async def send_report(bot, group_id, kind, body, ctx=None, before_send=None):
         if not await allowed():
             raise _ReportDeliveryRevoked()
         if before_send is not None:
-            before_send()
+            prepared = await report_io(before_send)
+            if inspect.isawaitable(prepared):
+                await prepared
             before_send = None
+            if not await allowed():
+                raise _ReportDeliveryRevoked()
         await bot.call_api("send_group_msg", group_id=int(group_id), message=message)
 
     if not await allowed():

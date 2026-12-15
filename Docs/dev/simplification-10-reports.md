@@ -140,3 +140,28 @@ retain its pure runtime preparation alongside current-group draft persistence.
 User/help edits affect only report behavior; task14
 owns the integrated documentation audit. Baseline unrelated memory-render and
 historical-witness failures are not changed.
+# PR11 closeout review
+
+Manual publication refreshes the actor's current group role before each chunk;
+trusted server admins and configured superusers retain their explicit override.
+Role lookup errors, mismatched identities and revoked roles fail closed. The
+post-render/pre-publication callback runs off the event loop, followed by a new
+power/subscription/authorization check before the QQ API call. A callback may
+already have updated shared knowledge when permission is revoked; it does not
+replay or send the report in that case.
+
+News listing and article requests both use the bounded public-HTTPS fetcher and
+the configured source allowlist at every redirect. Report timestamps are stored
+as UTC instants, while calendar windows and display dates remain local. Legacy
+naive timestamps are interpreted in the server's local timezone; their missing
+historical DST offset cannot be reconstructed. String knowledge-helper callers
+remain supported. The shared knowledge lock tolerates 0.2 seconds of contention
+off the event loop, then fails without sending or replacing old knowledge.
+
+Scheduled draft writes recheck power and subscription after acquiring the draft
+transaction, immediately before each group write. Policy and draft stores are
+separate: this is not an atomic unsubscribe-and-draft transaction. A concurrent
+unsubscribe can still race the final write, but publication independently
+rechecks policy and never treats a retained draft as subscription consent.
+The authoritative policy store/concurrency fix remains PR8's integration
+dependency; this branch does not introduce another policy store.

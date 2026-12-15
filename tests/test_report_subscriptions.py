@@ -207,6 +207,10 @@ def test_manual_admin_current_group_and_draft_publish(environment, kind, action)
         asyncio.run(module.handle_manual_summary(bot, event(), args(action)) if kind == "daily"
                     else module.handle_weekly_manual(bot, event(), args(action)))
     assert [message["group_id"] for message in bot.sent] == ([] if action == "草稿" else [1])
+    delivered = "".join(message["message"].data["text"] for message in bot.sent)
+    if action != "草稿":
+        assert ("saved-body" if action == "发布" else kind + "-body") in delivered
+    assert "other-group-secret" not in delivered
     assert all(not other.sent for name, other in environment.bots.items() if name != "first")
     assert reports.load_report_draft("2", kind) == "other-group-secret"
     assert reports.load_report_draft("1", kind) == ("saved-body" if action == "发布" else kind + "-body")
@@ -686,3 +690,124 @@ def test_agent_drops_provider_result_when_power_closes(environment, monkeypatch,
         call = summary.generate_weekly_report(ctx, [{"title": "news", "url": "https://www.bbc.com/story"}])
     assert asyncio.run(call) == "机器人电源已关闭。"
     assert not reports.load_report_draft("1", kind)
+
+
+@pytest.mark.parametrize("source", ["bbc", "sky", "guardian"])
+def test_weekly_listing_redirects_cannot_escape_sources(environment, monkeypatch, source):
+    import httpx
+    from plugins.arteta_agent.tools.web import fetch
+
+    requested = []
+
+    async def respond(request):
+        requested.append(str(request.url))
+        return httpx.Response(302, headers={"location": "https://outside.example/private"})
+
+    async def exercise():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            monkeypatch.setattr(fetch, "_http_client", lambda: client)
+            monkeypatch.setattr(fetch, "_validate_public_http_url", lambda url: types.SimpleNamespace(url=url))
+            assert await getattr(environment.weekly, "fetch_" + source + "_news")() == []
+
+    asyncio.run(exercise())
+    assert requested == [environment.weekly.SOURCES[source]["url"]]
+
+
+@pytest.mark.parametrize("change", ["power", "subscription", "draft_only"])
+def test_delivery_rechecks_after_preparation_off_event_loop(environment, change):
+    subscribe(1, "weekly")
+    loop_thread = threading.get_ident()
+    preparation_threads = []
+
+    def prepare():
+        preparation_threads.append(threading.get_ident())
+        if change == "power":
+            environment.state["power"] = False
+        else:
+            reports.update_report_setting(context(), "weekly", "subscribed" if change == "subscription" else "draft_only",
+                                          change == "draft_only")
+
+    assert not asyncio.run(reports.send_report(environment.bots["first"], "1", "weekly", "body", before_send=prepare))
+    assert not environment.bots["first"].sent
+    assert preparation_threads and all(thread != loop_thread for thread in preparation_threads)
+
+
+@pytest.mark.parametrize("failure", ["revoked", "wrong_group", "unavailable"])
+def test_manual_chunks_refresh_current_group_role(environment, monkeypatch, failure):
+    bot = environment.bots["first"]
+    ctx = context(bot=bot, user="123", admin=False)
+    ctx.event.sender.role = "admin"
+    calls = []
+    original = bot.call_api
+
+    async def lookup(name, **kwargs):
+        if name != "get_group_member_info":
+            return await original(name, **kwargs)
+        calls.append(kwargs)
+        assert kwargs == {"group_id": 1, "user_id": 123, "no_cache": True}
+        if bot.sent and failure == "unavailable":
+            raise RuntimeError("membership unavailable")
+        return {"group_id": 2 if bot.sent and failure == "wrong_group" else 1, "user_id": 123,
+                "role": "member" if bot.sent else "admin"}
+
+    monkeypatch.setattr(bot, "call_api", lookup)
+    assert not asyncio.run(reports.send_report(bot, "1", "daily", "body" * 200, ctx=ctx))
+    assert len(bot.sent) == 1
+    assert len(calls) >= 3
+
+
+@pytest.mark.parametrize("kind", ["daily", "weekly"])
+def test_scheduled_draft_checks_subscription_after_lock_acquisition(environment, monkeypatch, kind):
+    subscribe(1, kind)
+    connect = reports._draft_connection
+
+    def revoked_connection(*values, **options):
+        connection = connect(*values, **options)
+        reports.update_report_setting(context(), kind, "subscribed", False)
+        return connection
+
+    monkeypatch.setattr(reports, "_draft_connection", revoked_connection)
+    draft = reports.ReportDraft("not subscribed anymore", datetime.now().astimezone())
+    assert not reports.save_report_drafts(["1"], kind, draft, scheduled=True)
+    assert not reports.load_report_draft("1", kind)
+
+
+def test_draft_and_knowledge_order_use_instants_across_clock_rollback(environment):
+    from datetime import timezone
+
+    first = reports.ReportDraft("earlier instant", datetime(2026, 11, 1, 1, 50, tzinfo=timezone(timedelta(hours=-4))))
+    later = reports.ReportDraft("later instant", datetime(2026, 11, 1, 1, 10, tzinfo=timezone(timedelta(hours=-5))))
+    assert reports.save_report_drafts(["1"], "weekly", first) == {"1"}
+    assert reports.save_report_drafts(["1"], "weekly", later) == {"1"}
+    assert not reports.save_report_drafts(["1"], "weekly", first)
+    assert reports.load_report_draft("1", "weekly") == later.body
+    assert environment.weekly.save_to_knowledge_base(first)
+    assert environment.weekly.save_to_knowledge_base(later)
+    assert not environment.weekly.save_to_knowledge_base(first)
+
+
+def test_weekly_knowledge_legacy_string_and_short_write_contention(environment):
+    import time
+
+    connection = reports._draft_connection()
+    connection.close()
+    locked = threading.Event()
+
+    def briefly_lock():
+        connection = sqlite3.connect(os.environ["ARTETA_DB_PATH"])
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            locked.set()
+            time.sleep(0.05)
+            connection.commit()
+        finally:
+            connection.close()
+
+    worker = threading.Thread(target=briefly_lock)
+    worker.start()
+    assert locked.wait(timeout=2)
+    try:
+        assert environment.weekly.save_to_knowledge_base("legacy report body")
+    finally:
+        worker.join(timeout=2)
+    assert "legacy report body" in (environment.root / "knowledge" / "weekly-news.md").read_text(encoding="utf-8")

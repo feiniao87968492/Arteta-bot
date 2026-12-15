@@ -189,7 +189,7 @@ async def daily_summary_job():
         logger.info("[DailySummary] 机器人电源已关闭，跳过")
         return
 
-    started_at = datetime.now()
+    started_at = datetime.now().astimezone()
     today = started_at.date()
     today_start, today_end = reports.day_window(today)
     routes = await reports.member_routes(nonebot.get_bots())
@@ -239,7 +239,7 @@ settings_cmd = on_command("报告设置", aliases={"报表设置"}, priority=5, 
 async def generate_daily_draft(group_id, *, started_at=None, window=None, scheduled=False):
     if not is_bot_enabled():
         return None
-    started_at = started_at or datetime.now()
+    started_at = started_at or datetime.now().astimezone()
     today_start, today_end = window or reports.day_window(started_at.date())
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute(
@@ -258,7 +258,8 @@ async def generate_daily_draft(group_id, *, started_at=None, window=None, schedu
     if not is_bot_enabled():
         return None
     draft = reports.ReportDraft(summary, started_at)
-    return draft if reports.save_report_drafts([group_id], "daily", draft) else None
+    saved = await reports.report_io(reports.save_report_drafts, [group_id], "daily", draft, scheduled=scheduled)
+    return draft if saved else None
 
 
 @settings_cmd.handle()
