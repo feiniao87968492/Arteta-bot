@@ -187,16 +187,31 @@ above. No deployment script is executed by this task.
 ### Authentication configuration
 
 Default `DASHBOARD_HOST=127.0.0.1`, `DASHBOARD_PUBLIC=false` development keeps
-the existing verified login/token behavior without requiring a new secret.
+verified login/token behavior using a process-local cryptographically random
+signing key when no secret is configured. The known historical development key
+is never a signing fallback. Tokens from a previous process or a different
+worker are not valid with this local fallback; configure a shared secret before
+using multiple workers or requiring tokens to survive a restart.
 Configured nonloopback binding, or `DASHBOARD_PUBLIC=true`, reuses the existing
-settings validation and requires a configured non-development secret of at
-least 32 characters. Starting uvicorn with a separate `--host` argument does
+settings validation and requires a freshly generated shared signing secret.
+Generate it locally with `python -c "import secrets; print(secrets.token_urlsafe(32))"`
+and provision the result through `DASHBOARD_SECRET_KEY` without placing it in
+source control, logs, or review comments. Do not choose a password or a patterned
+string. The format and common-pattern checks are input validation only: they
+cannot prove the entropy or provenance of an arbitrary configured value.
+Starting uvicorn with a separate `--host` argument does
 not rewrite Dashboard settings. A reverse proxy or externally bound server
 must set `DASHBOARD_PUBLIC=true` (or the matching nonloopback DASHBOARD_HOST)
 and a strong signing secret; leaving loopback settings while publishing through
 a proxy violates this configuration contract. Client forwarding headers do not
 grant trust or change this contract. Profile detail remains verified in readonly
 mode; readonly denies edits/deletes and group passwords remain additional gates.
+
+The historical external-bind finding relied on the former known development
+signing fallback. A regression now verifies that even with loopback settings a
+token signed using that historical key is rejected by the verified-auth gate.
+The deployment exposure contract still requires explicit public settings and a
+fresh shared random key; no command-line worker or bind discovery is implied.
 
 ## Verification
 
@@ -239,3 +254,16 @@ Review-fix verification (2026-12-14):
 - No production startup, QQ side effects or deployment was performed. Exact-head
   substantive bot review remains a merge gate; skipped or old-head checks are
   not approval.
+
+## Review-thread follow-up (2026-12-15)
+
+- Rechecked the existing group-lease heartbeat and ownership rejection,
+  supported-field Dashboard projection, and password-independent readonly
+  deletion regressions against the integrated branch.
+- Added a verified-auth regression rejecting a token signed with the historical
+  development key, while still accepting a newly issued local token.
+- Clarified random signing-key provisioning and the limits of source-side key
+  heuristics. No runtime secrets were generated, printed, or changed.
+- Current profile, Dashboard authentication, settings, and groups selection:
+  **162 passed** in 19.59s. The follow-up changes only regression coverage and
+  documentation; it does not change production authentication behavior.
