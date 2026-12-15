@@ -218,6 +218,7 @@ def _page_source_metadata(page: dict, source_url: str, tool_name: str, backend: 
             "published_time": _clean_text(page.get("published_time") or ""),
             "source_name": "",
             "backend": _clean_text(backend),
+            "fetched": not backend and bool(_clean_text(page.get("text") or "")),
         })
     return {"tool": str(tool_name or ""), "sources": sources}
 
@@ -234,6 +235,7 @@ def _x_post_source_metadata(data: dict, source_url: str, provenance: str, backen
             "published_time": _clean_text(data.get("created_at") or data.get("published_time") or ""),
             "source_name": source_name,
             "backend": _clean_text(backend or provenance),
+            "fetched": provenance in {X_PROVENANCE_CONFIGURED_BRIDGE, X_PROVENANCE_OFFICIAL_EMBED, "third_party_mirror"},
         })
     return {"tool": "fetch_x_post", "sources": sources, "provenance": _clean_text(provenance)}
 
@@ -1039,13 +1041,14 @@ async def web_fetch(ctx: ToolContext, url: str, max_chars: int = MAX_EXCERPT_CHA
     local_error = ""
     try:
         fetched = await asyncio.wait_for(_fetch_url(safe_url), timeout=12.0)
-        page = _parse_page(fetched.get("final_url") or safe_url, fetched.get("text") or "")
+        final_url = fetched.get("final_url") or safe_url
+        page = _parse_page(final_url, fetched.get("text") or "")
         page["text"] = page.get("text", "")[:max_chars]
         return _web_tool_result(
             "web_fetch",
             TOOL_STATUS_OK,
             _format_page_evidence(page, safe_url),
-            metadata=_page_source_metadata(page, safe_url, "web_fetch"),
+            metadata=_page_source_metadata(dict(page, url=final_url), safe_url, "web_fetch"),
         )
     except asyncio.TimeoutError:
         local_error = "[WebFetchTimeout] 抓取超时。"
@@ -1149,12 +1152,13 @@ async def verify_recent_claim(ctx: ToolContext, claim: str, preferred_sources: s
         source_level = _source_level(selected_url)
         try:
             fetched = await asyncio.wait_for(_fetch_url(selected_url), timeout=12.0)
-            page = _parse_page(fetched.get("final_url") or selected_url, fetched.get("text") or "")
+            final_url = fetched.get("final_url") or selected_url
+            page = _parse_page(final_url, fetched.get("text") or "")
             page_text = _clean_text(page.get("text") or "")
             evidence_items.append(_VerificationEvidence(
-                url=page.get("url") or selected_url,
-                title=page.get("title") or title,
-                source_level=_source_level(page.get("url") or selected_url),
+                url=final_url,
+                title=page.get("title") or "",
+                source_level=_source_level(final_url),
                 stance=_classify_evidence_stance(text, page_text),
                 excerpt=page_text[:MAX_EXCERPT_CHARS],
                 fetched=True,

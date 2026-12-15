@@ -93,18 +93,28 @@ The final focused suite for Task 11 and its adjacent delivery/history/security
 callers:
 
 ```powershell
-python -m pytest tests/test_arteta_render.py tests/test_render_link_review.py tests/test_render_delivery_followup.py tests/test_render_current_review.py tests/test_render_snapshot_followup.py tests/test_reply_delivery.py tests/test_chat_historical_properties.py tests/test_arteta_chat_commands.py tests/test_arteta_agent_web_security.py tests/test_arteta_agent_registry.py tests/test_arteta_agent_tool_result_protocol.py tests/dashboard/test_bot_chat.py -q
+python -m pytest tests/test_arteta_render.py tests/test_render_link_review.py tests/test_render_delivery_followup.py tests/test_render_current_review.py tests/test_render_snapshot_followup.py tests/test_render_process_review.py tests/test_render_final_review.py tests/test_render_review_fixes.py tests/test_render_integration_review.py tests/test_reply_delivery.py tests/test_chat_historical_properties.py tests/test_arteta_chat_commands.py tests/test_arteta_memory.py tests/test_recent_group_context.py tests/test_arteta_agent_web_security.py tests/test_arteta_agent_registry.py tests/test_arteta_agent_tool_result_protocol.py tests/test_arteta_agent_routing.py tests/test_arteta_help.py tests/dashboard/test_bot_chat.py tests/dashboard/test_sqlite_service.py -q -ra
 ```
 
-Result at the reviewed implementation: **539 passed, 2 skipped**. The cross-
-midnight daily-report partial-send regression also passes independently:
+Result after integrating origin/main at `466240b`: **682 passed, 2 skipped**.
+The integration retains the shared Cream sender and accepted-content history
+flow while leaving the retired per-chat `刷新情报` entry point removed. Added
+regressions cover external snapshot mounts, assistant-ID backfill before
+Dashboard membership reads, complete text recovery after explicit image
+rejection, deterministic same-second summary ordering, and the unchanged PR5
+rendering/delivery boundaries. The merged football-sync documentation test
+checks the command details in the canonical user docs and checks that README
+links those docs rather than duplicating their full command inventory. The
+cross-midnight daily-report partial-send regression also passes independently:
 
 ```powershell
 python -m pytest tests/test_reply_delivery.py::test_daily_report_partial_send_never_replays_body -q
 ```
 
-Result: **6 passed**. The full-PR Python 3.8 grammar/annotation audit covers 42
-Python files using host Python 3.10; native Python 3.8 execution is not claimed.
+Result: **6 passed**. The integration additionally runs all football-sync and
+football-news tests: **375 passed**. The full-PR Python 3.8 grammar/annotation
+audit covers 44 Python files using host Python 3.10; native Python 3.8
+execution is not claimed.
 `py_compile` and `git diff --check` pass. The Dashboard frontend build was not
 available in this checkout because Vite dependencies are absent. Offline render
 verification uses local stubs; Chromium-dependent browser execution is skipped

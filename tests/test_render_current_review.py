@@ -203,7 +203,7 @@ def test_completed_sender_then_cancel_records_only_known_accepted_reply(image_se
     assert saved == memories == ([body] if accepted else [])
 
 
-@pytest.mark.parametrize("command", ["help", "refresh", "profile"])
+@pytest.mark.parametrize("command", ["help", "profile"])
 def test_actual_private_command_adapters_use_distinct_user_delivery_keys(command, monkeypatch):
     from plugins.arteta_reply_delivery import command_delivery_key, finish_cream_reply
 
@@ -233,10 +233,6 @@ def test_actual_private_command_adapters_use_distinct_user_delivery_keys(command
         shared.update(help_cmd=matcher, build_help_text=lambda: "help")
         namespace = selected_functions("plugins/arteta_help.py", ["handle_help"], shared)
         handler = namespace["handle_help"]
-    elif command == "refresh":
-        shared.update(refresh_cmd=matcher, tactical_cache={}, fetch_global_intel=AsyncMock(return_value="news"))
-        namespace = selected_functions("plugins/arteta_chat.py", ["handle_refresh"], shared)
-        handler = namespace["handle_refresh"]
     else:
         profile = {
             "current_nickname": "player", "level": "academy", "favorability": 1,

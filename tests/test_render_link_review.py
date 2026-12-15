@@ -219,7 +219,7 @@ def test_analyzed_text_snapshot_preserves_recovery_registration(tmp_path, monkey
     assert artifacts.resolve_render_text_artifact(ctx, recovery[1]).read_text(encoding="utf-8") == "omitted tail"
 
 
-@pytest.mark.parametrize("command", ["refresh", "box", "fav", "profile", "help"])
+@pytest.mark.parametrize("command", ["box", "fav", "profile", "help"])
 @pytest.mark.parametrize("phase", ["initial", "render", "between", "enabled"])
 @pytest.mark.parametrize("guard", ["power", "mute"])
 def test_actual_command_callers_recheck_permission_during_render_and_each_part(monkeypatch, tmp_path, command, phase, guard):
