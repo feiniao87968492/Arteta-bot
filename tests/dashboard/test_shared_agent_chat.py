@@ -775,6 +775,88 @@ def test_completion_storage_failure_does_not_reapply_committed_effects(isolated_
     assert len(calls) == len(isolated_chat.saved) == 1
 
 
+@pytest.mark.parametrize("cancel_twice,cleanup_failure", [(False, False), (True, False), (False, True)])
+def test_cancellation_during_claim_releases_only_unstarted_request(isolated_chat, monkeypatch, cancel_twice, cleanup_failure):
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+    original = chat.ChatTurnStore.claim
+    calls = []
+
+    def slow_claim(store, *args):
+        result = original(store, *args)
+        entered.set()
+        assert release.wait(10)
+        return result
+
+    async def model(*args, **kwargs):
+        calls.append(True)
+        return {"role": "assistant", "content": "unexpected"}
+
+    monkeypatch.setattr(chat.ChatTurnStore, "claim", slow_claim)
+    if cleanup_failure:
+        def fail_release(*args):
+            raise sqlite3.OperationalError("private storage path")
+
+        monkeypatch.setattr(chat.ChatTurnStore, "release_unstarted", fail_release)
+    service = chat.BotChatService(model_call=model)
+
+    async def run():
+        request = asyncio.create_task(service.reply("hello", "123", "u", "player", request_id="cancel-claim-request"))
+        assert await asyncio.get_running_loop().run_in_executor(None, entered.wait, 5)
+        request.cancel()
+        if cancel_twice:
+            await asyncio.sleep(0)
+            request.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+
+    asyncio.run(run())
+    assert calls == []
+    store = chat.ChatTurnStore(service.db_path)
+    fingerprint = hashlib.sha256(json.dumps(["hello", "123", "u", "player", [], ""], ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+    scope = "dashboard:" + hashlib.sha256(b"123").hexdigest()
+    if cleanup_failure:
+        with pytest.raises(HTTPException) as blocked:
+            store.claim("internal", "cancel-claim-request", fingerprint, scope)
+        assert blocked.value.status_code == 409
+    else:
+        assert store.claim("internal", "cancel-claim-request", fingerprint, scope) is None
+
+
+@pytest.mark.parametrize("failure", ["vision", "invalid-image", "empty", "cancel"])
+def test_preflight_failure_releases_scope_before_agent_or_storage(isolated_chat, monkeypatch, failure):
+    calls = []
+
+    async def describe(images):
+        if failure == "cancel":
+            raise asyncio.CancelledError()
+        if failure == "invalid-image":
+            raise HTTPException(status_code=400, detail="invalid image")
+        return ["[VisionUnavailable]"] if images else []
+
+    async def model(*args, **kwargs):
+        calls.append(True)
+        return {"role": "assistant", "content": "retry accepted"}
+
+    monkeypatch.setattr(chat, "_describe_images", describe)
+    service = chat.BotChatService(model_call=model)
+    expected = asyncio.CancelledError if failure == "cancel" else HTTPException
+    with pytest.raises(expected):
+        asyncio.run(service.reply("", "123", "u", "player", images=["image"] if failure != "empty" else [], request_id="preflight-request"))
+    assert calls == []
+    assert isolated_chat.saved == []
+
+    async def available(images):
+        return ["recognized image"]
+
+    monkeypatch.setattr(chat, "_describe_images", available)
+    asyncio.run(service.reply("hello", "123", "u", "player", request_id="following-request"))
+    assert len(calls) == len(isolated_chat.saved) == 1
+
+
 def test_render_uses_start_snapshot_and_raw_reply_memory_stay_unstyled(isolated_chat, monkeypatch):
     from plugins.arteta_agent import behavior_policy
 

@@ -292,7 +292,7 @@ Audited all 18 unresolved threads from `14-threads.json` in the coordinator's
 | `Dbie6`, `DyxyH` | Already addressed by main: consumption uses request-start `(key, revision)` witnesses, and simulations do not consume live policy TTL. New policies cannot be aged by an older snapshot. |
 | `DyxyN` | Already addressed by main: `complete_policy_turn`/`finish_agent_run` catch storage finalization errors and retain the generated answer; `test_policy_final_review.py` covers this failure. |
 | `DxbTb`, `Dyxxg` | Fixed: no process-local JWT fallback, even when CLI worker count is not reflected in `WEB_CONCURRENCY`; independent-process verification and missing/default-key regressions pass. |
-| `DxbTh`, `Dyxxa` | Fixed: actor-bound stable request IDs, cross-process atomic claim, completed-response replay and unknown-outcome rejection. HTTP and service tests assert one model call and one memory/favor application after duplicate delivery. |
+| `DxbTh`, `Dyxxa` | Fixed: actor-bound stable request IDs, cross-process atomic claim, completed-response replay and unknown-outcome rejection. HTTP and service tests assert one model call and one memory/favor application after duplicate delivery. Cancellation during an in-flight SQLite claim waits for the worker and releases only a claim that has not started Agent work; image preflight validation/vision failure releases its unused claim so a retry is possible. |
 | `Dyxxq` | Fixed: disk-spooled request body, bounded replay chunks and two active chat requests per worker, with cancellation releasing admission only after pending spool I/O finishes. |
 | `Dyxxw` | Fixed: body budget covers four near-limit images plus maximum-length escaped non-ASCII message/quote/identifier fields; supplementary-plane Unicode witness included. |
 | `Dyxx5` | Fixed: QQ extraction and delivery share the repository artifact resolver with absolute/legacy root compatibility, extension/size bounds and resolved-root containment; traversal and symlink escapes are rejected. Dashboard delivery retains request/group/user registration and uses the same artifact root. |
@@ -300,12 +300,14 @@ Audited all 18 unresolved threads from `14-threads.json` in the coordinator's
 | `Dyxyd` | Already addressed by integrated main: captured render snapshot is applied only at the image boundary. New regression changes the live policy during generation and proves the image retains the old red style while API reply and memory stay plain. |
 | `Dbie7`, `DyxyV` | **Still unresolved / Task06 coordination dependency**: arbitrary ongoing behavior text can still reach `remember_user_preference` and ChromaDB. Removing the old memory-to-style side effect did not implement general preference-to-policy routing. Reported to the Task06 owner; no guessed Chinese classifier or parallel policy writer added here. |
 
-Current verification: complete Dashboard, registry/runtime/science/progress,
-routing/planning, favorability, artifact compatibility and all `test_policy_*`
-tests: **1127 passed** in 102.41s, with two existing Pydantic deprecation
-warnings. Cross-process claim/replay/crash tests and HTTP duplicate-delivery
-tests run against isolated databases without provider or QQ effects. Node client
-idempotency regressions: **2 passed** (also exercising a client without
+Final verification after claim-cancellation refinement: complete Dashboard,
+registry/runtime/science/progress, routing/planning, favorability, artifact
+compatibility and all `test_policy_*` tests: **1135 passed** in 110.82s, with
+two existing Pydantic deprecation warnings. The targeted claim-store and
+shared-chat regressions: **75 passed**, including repeated cancellation, cleanup
+failure, safe removal of an unstarted claim, and vision/invalid/empty preflight retry. Cross-process claim/replay/crash
+tests and HTTP duplicate-delivery tests run against isolated databases without
+provider or QQ effects. Node client idempotency regressions: **2 passed** (also exercising a client without
 `crypto.randomUUID`, as on non-secure HTTP origins); Vite production build passed;
 Python 3.8 AST grammar checks passed for all **13 changed Python files** and Git
 whitespace checks passed. Exact commands and final SHA are reported to the

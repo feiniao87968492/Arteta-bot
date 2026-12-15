@@ -62,3 +62,18 @@ os._exit(0)
         with pytest.raises(HTTPException) as unknown:
             ChatTurnStore(path).claim("admin", request_id, "payload", "scope")
         assert unknown.value.status_code == 409
+
+
+def test_release_unstarted_preserves_completed_replay_and_other_scopes(tmp_path):
+    store = ChatTurnStore(str(tmp_path / "turns.db"))
+    store.claim("admin", "request-done", "payload", "scope-one")
+    store.complete("admin", "request-done", {"reply": "saved"})
+    store.claim("admin", "request-live", "payload", "scope-one")
+    store.claim("other", "request-live", "payload", "scope-two")
+    assert not store.release_unstarted("admin", "request-done")
+    assert not store.release_unstarted("admin", "missing")
+    assert store.claim("admin", "request-done", "payload", "scope-one") == {"reply": "saved"}
+    assert store.release_unstarted("admin", "request-live")
+    assert store.claim("admin", "request-next", "payload", "scope-one") is None
+    with pytest.raises(HTTPException):
+        store.claim("other", "request-next", "payload", "scope-two")

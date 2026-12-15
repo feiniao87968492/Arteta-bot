@@ -63,3 +63,16 @@ class ChatTurnStore:
             if changed != 1:
                 raise sqlite3.OperationalError("chat turn completion claim missing")
             database.execute("DELETE FROM dashboard_chat_active_scopes WHERE actor=? AND request_id=?", (actor, request_id))
+
+    def release_unstarted(self, actor, request_id):
+        with self._connect() as database:
+            database.execute("BEGIN IMMEDIATE")
+            row = database.execute(
+                "SELECT response_json FROM dashboard_chat_turns WHERE actor=? AND request_id=?",
+                (actor, request_id),
+            ).fetchone()
+            if row is None or row[0] is not None:
+                return False
+            database.execute("DELETE FROM dashboard_chat_active_scopes WHERE actor=? AND request_id=?", (actor, request_id))
+            database.execute("DELETE FROM dashboard_chat_turns WHERE actor=? AND request_id=? AND response_json IS NULL", (actor, request_id))
+            return True

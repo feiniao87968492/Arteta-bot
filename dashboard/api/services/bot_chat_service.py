@@ -409,13 +409,44 @@ class BotChatService:
         ).encode("utf-8")).hexdigest()
         store = ChatTurnStore(self.db_path)
         worker = asyncio.get_running_loop()
+        claim_future = worker.run_in_executor(None, store.claim, actor_id, request_id, fingerprint, scope)
+
+        async def finish_unstarted_claim():
+            async def release_claim():
+                cached = await claim_future
+                if cached is None:
+                    await worker.run_in_executor(None, store.release_unstarted, actor_id, request_id)
+
+            cleanup = asyncio.create_task(release_claim())
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    continue
+                except (sqlite3.Error, HTTPException):
+                    break
+
         try:
-            cached = await worker.run_in_executor(None, store.claim, actor_id, request_id, fingerprint, scope)
+            cached = await asyncio.shield(claim_future)
+        except asyncio.CancelledError:
+            await finish_unstarted_claim()
+            raise
         except sqlite3.Error:
             raise HTTPException(status_code=503, detail="Dashboard chat storage unavailable.") from None
         if cached is not None:
             return cached
-        result = await self._reply_once(message, group_id, user_id, nickname, images, quoted_text, request_id)
+        try:
+            descriptions = await _describe_images(images or [])
+            successful_descriptions = [item for item in descriptions if not item.startswith("[VisionUnavailable]")]
+            if not (message or "").strip():
+                if descriptions and not successful_descriptions:
+                    raise HTTPException(status_code=503, detail="Image recognition unavailable; please retry or include a text question.")
+                if not descriptions:
+                    raise HTTPException(status_code=400, detail="message or images required")
+        except (Exception, asyncio.CancelledError):
+            await finish_unstarted_claim()
+            raise
+        result = await self._reply_once(message, group_id, user_id, nickname, images, quoted_text, request_id, descriptions)
         result["request_id"] = request_id
         try:
             await worker.run_in_executor(None, store.complete, actor_id, request_id, result)
@@ -423,20 +454,14 @@ class BotChatService:
             raise HTTPException(status_code=503, detail="Turn completion unavailable; outcome may be committed. Do not submit a new turn.") from None
         return result
 
-    async def _reply_once(self, message: str, group_id: str, user_id: str, nickname: str, images: Optional[List[str]], quoted_text: str, request_id: str) -> Dict[str, object]:
+    async def _reply_once(self, message: str, group_id: str, user_id: str, nickname: str, images: Optional[List[str]], quoted_text: str, request_id: str, descriptions: List[str]) -> Dict[str, object]:
         if self.settings.readonly:
             raise HTTPException(status_code=403, detail="readonly mode")
         clean_message = (message or "").strip()
         clean_group_id = (group_id or "dashboard").strip() or "dashboard"
         clean_user_id = (user_id or "dashboard-user").strip() or "dashboard-user"
         clean_nickname = (nickname or "Dashboard 球员").strip() or "Dashboard 球员"
-        descriptions = await _describe_images(images or [])
-        successful_descriptions = [item for item in descriptions if not item.startswith("[VisionUnavailable]")]
-        if not clean_message and descriptions and not successful_descriptions:
-            raise HTTPException(status_code=503, detail="Image recognition unavailable; please retry or include a text question.")
         image_context = "\n\n【用户发送的图片内容】：" + "；".join(descriptions) if descriptions else ""
-        if not clean_message and not image_context:
-            raise HTTPException(status_code=400, detail="message or images required")
         scope = "dashboard:" + hashlib.sha256(clean_group_id.encode("utf-8")).hexdigest()
         worker = asyncio.get_running_loop()
         try:
