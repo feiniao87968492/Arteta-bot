@@ -178,3 +178,26 @@ results; errors, false results and power-off during the await fail closed before
 the next QQ effect. Tests assert zero API calls and zero counters on denial,
 including revocation between the response text and the poke. These checks do
 not change default-off policy, quota reservations, confirmation, or oath scope.
+
+## Live unresolved-thread audit (2026-12-15)
+
+`PRRT_kwDOSXiLvM7DbIj2` (mixed legacy/new workers exceed like quota) is a **real
+operational rollout gate**, not a fixed algorithm or a harmless deferred issue.
+`test_quota_reservation_is_atomic_across_workers` covers cooperating new-service
+workers only. A legacy binary sends before accounting and ignores reservations;
+neither new-worker reservations nor default-off settings can constrain that
+already-running old process. Updating `daily_likes` after the remote effect
+cannot undo excess likes.
+
+Deployment and rollback therefore require stop-before-start for **every Bot
+worker sharing the QQ identity/quota database**, including alternate launchers
+and scheduled workers. Verify all old worker processes are stopped before any
+replacement starts; never perform a mixed-version rolling cutover. Do not
+discard reservations for unknown remote outcomes. If that topology/process
+inventory cannot be verified, deployment remains blocked. This audit did not
+deploy, stop processes, or claim that the production inventory was verified.
+
+The earlier resolved duplicate thread's cutover documentation remains applicable;
+the remaining thread is not silently resolved. Source integration may proceed
+only after the independent review gate is met; it must not be mistaken for
+rollout authorization. Current Sourcery quota-skipped status is not approval.
