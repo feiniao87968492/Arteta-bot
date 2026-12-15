@@ -133,6 +133,28 @@ def subscribe(group, kind, draft=False):
     reports.update_report_setting(context(str(group)), kind, "draft_only", draft)
 
 
+def test_concurrent_report_settings_without_explicit_sqlite_setting(environment, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.delenv("ARTETA_AGENT_BEHAVIOR_POLICY_DB_PATH")
+    monkeypatch.setenv("ARTETA_AGENT_BEHAVIOR_POLICY_PATH", str(environment.root / "policies.json"))
+    writes = [(group, kind, setting) for group in (1, 2) for kind in ("daily", "weekly")
+              for setting in ("subscribed", "draft_only")]
+    ready = threading.Barrier(len(writes))
+
+    def update(target):
+        group, kind, setting = target
+        ready.wait(timeout=5)
+        reports.update_report_setting(context(str(group)), kind, setting, True)
+
+    with ThreadPoolExecutor(max_workers=len(writes)) as workers:
+        list(workers.map(update, writes))
+    for group in (1, 2):
+        for kind in ("daily", "weekly"):
+            assert reports.report_settings(str(group), kind) == {"subscribed": True, "draft_only": True}
+    assert not (environment.root / "policies.json").exists()
+
+
 def test_default_off_independent_persisted_group_settings(environment):
     assert reports.report_settings("1", "daily") == {"subscribed": False, "draft_only": True}
     reports.update_report_setting(context(), "daily", "subscribed", True)

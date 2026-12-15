@@ -162,5 +162,31 @@ transaction, immediately before each group write. Policy and draft stores are
 separate: this is not an atomic unsubscribe-and-draft transaction. A concurrent
 unsubscribe can still race the final write, but publication independently
 rechecks policy and never treats a retained draft as subscription consent.
-The authoritative policy store/concurrency fix remains PR8's integration
-dependency; this branch does not introduce another policy store.
+Main `466240b` is integrated, including PR8's authoritative SQLite policy store
+and concurrency fix. This branch does not introduce another policy store.
+
+## Live unresolved-thread audit (2026-12-15)
+
+All thirteen unresolved threads, including outdated threads, are covered below.
+These are author classifications, not bot approval or automatic resolution.
+
+| Thread | Classification | Final evidence |
+| --- | --- | --- |
+| PRRT_kwDOSXiLvM7Da8xM | Fixed | `test_scheduled_delivery_reads_subscription_off_the_event_loop` observes all scheduled policy reads on worker threads. |
+| PRRT_kwDOSXiLvM7Da8xR | Fixed | SQLite-only main integration; concurrent report-settings test writes eight independent keys with the explicit DB setting absent, retaining every update. |
+| PRRT_kwDOSXiLvM7Da8zs | Fixed | `test_old_run_cannot_replace_a_newer_draft_or_shared_knowledge` preserves both newer stores when an older run finishes last. |
+| PRRT_kwDOSXiLvM7Da80A | Fixed | Historical manual-report fixture supplies the real actor/group context and checks it in the publishing stub. |
+| PRRT_kwDOSXiLvM7DyMbT | Fixed | Three listing redirect tests reject off-allowlist destinations before making the redirected request. |
+| PRRT_kwDOSXiLvM7DyMbW | Fixed | Per-chunk live `no_cache` role/identity lookup fails closed on revocation, wrong group or lookup failure; explicit trusted server-admin/superuser overrides remain. |
+| PRRT_kwDOSXiLvM7DyMbd | Fixed | Preparation runs offloop; power/subscription/draft-only changes during it prevent publication in all three tests. |
+| PRRT_kwDOSXiLvM7DyMbl | Fixed narrowing; deferred low-risk draft-only race | Subscription is checked after draft-lock acquisition immediately before each write. Separate policy/draft DBs still permit a final-write race; a retained draft is never publication consent and send rechecks independently. |
+| PRRT_kwDOSXiLvM7DyMbw | Fixed | Legacy-string/short-contention test exercises bounded knowledge-lock waiting; prolonged contention fails without overwrite/send. |
+| PRRT_kwDOSXiLvM7DyMb3 | Fixed | UTC-instant draft and knowledge ordering is tested across clock rollback; display/calendar remain local. |
+| PRRT_kwDOSXiLvM7DyMcD | Fixed | Knowledge helper still accepts a legacy string; covered with actual file persistence. |
+| PRRT_kwDOSXiLvM7DyMcM | Fixed | Historical weekly assertions require exactly one nonfallback delivery per target. |
+| PRRT_kwDOSXiLvM7DyMcR | Fixed | Manual publication test reconstructs the delivered body and excludes the other group's secret. |
+
+No newly identified cross-group disclosure or authorization bypass remains in
+these paths. This does not make QQ role lookup plus remote send transactional:
+revocation after the final check cannot recall an already-started QQ operation.
+Sourcery remains quota-skipped, not substantive exact-head approval.
