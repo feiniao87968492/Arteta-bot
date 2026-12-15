@@ -1,7 +1,6 @@
 from ..context import ToolContext
 from .. import management
 from ..registry import ToolSpec, ensure_tool
-from ..ui_preferences import detect_phrase_style_preference, set_phrase_preference
 
 
 def _get_arteta_memory():
@@ -26,10 +25,6 @@ def remember_user_preference(ctx: ToolContext, memory: str) -> str:
         nickname=ctx.nickname or ctx.user_id,
         aliases=[],
     )
-    phrase_style = detect_phrase_style_preference(text)
-    if phrase_style:
-        set_phrase_preference(ctx.group_id, **phrase_style)
-        return "已写入长期记忆：{0}\n已同步回复样式：{1}".format(text, phrase_style["phrase"])
     return "已写入长期记忆：{0}".format(text)
 
 
@@ -51,7 +46,7 @@ def register_tools() -> None:
     ))
     ensure_tool(ToolSpec(
         name="remember_user_preference",
-        description="把用户明确要求以后、下次、记住的偏好或规则立即写入当前群当前用户的长期记忆。",
+        description="把用户明确要求记住的个人事实和偏好写入当前群当前用户的长期记忆；可执行的渲染/工具行为请用 update_behavior_policy。",
         parameters={
             "type": "object",
             "properties": {
