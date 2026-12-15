@@ -12,7 +12,7 @@
 
 - 数据结构：`muted_groups: Dict[str, bool]`，key = group_id
 - 默认值：`False`（未静音）
-- 不写磁盘，不依赖 SQLite 或文件
+- 静音值不写磁盘；修改状态时使用共享 `data/participation.lock`，与受保护的事务提交串行化
 
 ## 3. 指令
 
@@ -65,7 +65,9 @@
 | 文件 | 说明 |
 |------|------|
 | `plugins/arteta_mute.py` | 指令注册、当前群权限检查、内存状态管理 |
-| `plugins/arteta_chat.py` | 共享参与门禁和异步边界复查 |
+| `plugins/arteta_chat.py` | 事件适配和异步边界复查 |
+| `plugins/arteta_agent/participation.py` | 请求级参与许可、撤销代际和事务提交 |
+| `plugins/arteta_agent/participation_lock.py` | 跨线程/进程写入与提交锁 |
 
 ---
 

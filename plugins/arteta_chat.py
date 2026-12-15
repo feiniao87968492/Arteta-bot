@@ -19,6 +19,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 import asyncio
 import json
+from functools import partial
 from typing import Dict, Optional, Tuple
 from loguru import logger
 from dashboard.api.services.prompt_service import get_prompt
@@ -56,10 +57,11 @@ from plugins.arteta_vision import (
     detect_image_format as _detect_image_format,
 )
 from plugins.arteta_agent.context import ToolContext
+from plugins.arteta_agent.policy import store as policy_store
+from plugins.arteta_agent.participation import ParticipationGate, autonomous_policy_token, commit_participating
 from plugins.arteta_agent.activation import (
     decide_activation_with_agent,
     is_activation_candidate,
-    is_autonomous_activation_enabled,
 )
 from plugins.arteta_agent.planner import run_agent_loop
 from plugins.arteta_agent.prompts import ARTETA_DEFAULT_PROMPT
@@ -82,8 +84,9 @@ from plugins.arteta_agent.prompts import AGENT_TOOL_PRINCIPLES
 from plugins.arteta_agent.trace import format_trace_block, new_trace, set_fallback
 from plugins.arteta_agent.tools import register_all_tools
 from plugins.arteta_agent.tools.qq_actions import send_pending_mood_emojis
-from plugins.arteta_agent.ui_preferences import apply_text_preferences
-from plugins.arteta_agent.behavior_policy import format_group_policies
+from plugins.arteta_agent.ui_preferences import apply_text_preferences, snapshot_text_preferences
+from plugins.arteta_agent.behavior_policy import format_group_policies, snapshot_policy_state, policy_read_snapshot
+from plugins.arteta_agent.policy.io import read_policy
 try:
     from duckduckgo_search import DDGS
     HAS_WEB_SEARCH = True
@@ -238,9 +241,9 @@ async def send_agent_answer_message(
         img_bytes = await asyncio.get_running_loop().run_in_executor(None, text_to_reply_bubble, answer)
     if send_allowed is not None:
         if not await send_allowed():
-            return decision
+            return None
     elif not is_chat_entry_allowed(event):
-        return decision
+        return None
     await bot.send(event, MessageSegment.image(img_bytes))
     return decision
 
@@ -492,23 +495,21 @@ def is_chat_entry_allowed(event) -> bool:
 
 
 async def is_chat_response_allowed(event, autonomous: bool = False) -> bool:
-    if not is_chat_entry_allowed(event):
-        return False
-    if autonomous:
-        group_id = str(getattr(event, "group_id", "") or "")
-        if not group_id:
-            return False
-        try:
-            enabled = await asyncio.wait_for(
-                asyncio.get_running_loop().run_in_executor(None, is_autonomous_activation_enabled, group_id),
-                timeout=ACTIVATION_POLICY_READ_TIMEOUT,
-            )
-        except asyncio.TimeoutError:
-            logger.warning("[AgentActivation] group opt-in policy read timed out")
-            return False
-        if not enabled:
-            return False
-    return is_chat_entry_allowed(event)
+    gate = getattr(event, "_arteta_participation_gate", None) if autonomous else None
+    if gate is None:
+        gate = new_chat_participation_gate(event, autonomous)
+        if autonomous:
+            event.__dict__["_arteta_participation_gate"] = gate
+    return await gate()
+
+
+def new_chat_participation_gate(event, autonomous=False):
+    group_id = str(getattr(event, "group_id", "") or "")
+    return ParticipationGate(
+        lambda: is_chat_entry_allowed(event),
+        (lambda: autonomous_policy_token(group_id) if group_id else None) if autonomous else None,
+        timeout=ACTIVATION_POLICY_READ_TIMEOUT,
+    )
 
 
 async def _message_should_trigger_agent(event) -> bool:
@@ -525,6 +526,7 @@ async def _message_should_trigger_agent(event) -> bool:
         return False
     if not is_activation_candidate(raw_text, has_image=has_image):
         return False
+    event.__dict__["_arteta_participation_gate"] = new_chat_participation_gate(event, autonomous=True)
     if not await is_chat_response_allowed(event, autonomous=True):
         return False
     decision = await decide_activation_with_agent(
@@ -982,7 +984,8 @@ async def track_member_interaction(user_id: str, target_id: str, group_id: str, 
         if response_allowed is not None and not await response_allowed():
             await db.rollback()
             return False
-        await db.commit()
+        if not await commit_participating(db, response_allowed):
+            return False
     if response_allowed is not None and not await response_allowed():
         return False
     return True
@@ -1247,7 +1250,8 @@ async def update_user_profile(user_id: str, group_id: str, nickname: str, level:
                         if response_allowed is not None and not await response_allowed():
                             await db.rollback()
                             return
-                        await db.commit()
+                        if not await commit_participating(db, response_allowed):
+                            return
 
                     print(f"[Profile] ✅ 已成功更新 {nickname}({user_id}) 的人格画像")
                 else:
@@ -1658,7 +1662,8 @@ async def apply_favor_change(user_id: str, group_id: str, nickname: str, inc: in
             if response_allowed is not None and not await response_allowed():
                 await db.rollback()
                 return None
-            await db.commit()
+            if not await commit_participating(db, response_allowed):
+                return None
         if response_allowed is not None and not await response_allowed():
             return None
         return ("传奇队长", 999999)
@@ -1683,7 +1688,8 @@ async def apply_favor_change(user_id: str, group_id: str, nickname: str, inc: in
         if response_allowed is not None and not await response_allowed():
             await db.rollback()
             return None
-        await db.commit()
+        if not await commit_participating(db, response_allowed):
+            return None
     if response_allowed is not None and not await response_allowed():
         return None
     return new_level, current_fav
@@ -1875,8 +1881,9 @@ async def fetch_quoted_chain(
 
 # --- 7. 核心引擎与路由 ---
 async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None, allow_no_reply: bool = False):
-    async def response_allowed():
-        return await is_chat_response_allowed(event, autonomous=allow_no_reply)
+    response_allowed = getattr(event, "_arteta_participation_gate", None) if allow_no_reply else None
+    if response_allowed is None:
+        response_allowed = new_chat_participation_gate(event, autonomous=allow_no_reply)
 
     if not await response_allowed():
         return
@@ -2072,9 +2079,17 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
         f"如果他说话风格粗鲁，你可以严厉一些；如果他礼貌认真，你也可以更温和。"
         f"表现出你记得和这名球员之间的过往互动。"
     )
+    try:
+        initial_policy_snapshot = await read_policy(partial(snapshot_policy_state, group_id))
+    except (policy_store.sqlite3.Error, OSError, asyncio.TimeoutError, ValueError) as error:
+        logger.warning("Policy snapshot unavailable ({}); chat stopped before execution", type(error).__name__)
+        if await response_allowed():
+            await bot.send(event, Message("行为策略暂时不可用，请稍后重试。此次未执行工具或生成回复。"))
+        return
     if USE_AGENT_REGISTRY:
         runtime_context += "\n\n" + AGENT_TOOL_PRINCIPLES
-        runtime_context += "\n\n【当前群行为策略】：\n" + format_group_policies(group_id)
+        with policy_read_snapshot(initial_policy_snapshot):
+            runtime_context += "\n\n【当前群行为策略】：\n" + format_group_policies(group_id)
 
     # 构建用户消息
     user_message = prompt
@@ -2166,6 +2181,8 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
             "image_urls": img_urls,
             "document_urls": document_urls,
             "detected_urls": detected_urls,
+            "policy_request_snapshot": initial_policy_snapshot,
+            "render_policy_snapshot": snapshot_text_preferences(group_id, initial_policy_snapshot),
         },
     )
 
@@ -2174,6 +2191,9 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
         nonlocal lvl, fav
         if not await response_allowed():
             return
+        from plugins.arteta_agent.service import PolicyTurnCompletion, complete_policy_turn
+
+        policy_turn = PolicyTurnCompletion(str(group_id), str(user_id), snapshot=initial_policy_snapshot, deferred=True)
         print(f"[delayed_response] 后台任务开始 group={group_id} user={user_id}")
         trace = None
         show_trace = agent_visual_trace_enabled(group_id)
@@ -2201,6 +2221,8 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                         temperature=DEEPSEEK_TEMPERATURE,
                         request_timeout=AGENT_RESPONSE_TIMEOUT,
                         model_call_timeout=AGENT_MODEL_CALL_TIMEOUT,
+                        policy_snapshot=initial_policy_snapshot,
+                        policy_turn=policy_turn,
                     ),
                     timeout=AGENT_RESPONSE_TIMEOUT,
                 )
@@ -2211,7 +2233,9 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                 trace = new_trace("legacy_run_tool_loop") if show_trace else None
                 set_fallback(trace, "legacy_run_tool_loop")
             return await asyncio.wait_for(
-                run_tool_loop(active_messages, response_allowed=response_allowed),
+                run_tool_loop(active_messages, ctx=tool_context,
+                              policy_snapshot=initial_policy_snapshot, policy_turn=policy_turn,
+                              response_allowed=response_allowed),
                 timeout=AGENT_RESPONSE_TIMEOUT,
             )
 
@@ -2233,6 +2257,8 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                 if not await response_allowed():
                     return
                 answer = await call_answer_model(retry_messages)
+            if policy_turn.snapshot is not None:
+                await complete_policy_turn(tool_context, policy_turn.snapshot, policy_turn)
             if not await response_allowed():
                 return
         except asyncio.TimeoutError:
@@ -2307,20 +2333,12 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                 known_aliases = await get_known_aliases(user_id, group_id, nickname)
                 if not await response_allowed():
                     return
-                memory_store.add_memory(
-                    group_id,
-                    user_id,
-                    user_message,
-                    answer,
-                    nickname=nickname,
-                    aliases=known_aliases,
-                )
 
                 favor_notice = format_favorability_notice(inc, old_level, lvl, fav)
                 if favor_notice:
                     answer += "\n\n" + favor_notice
 
-                answer = apply_text_preferences(answer, group_id)
+                answer = apply_text_preferences(answer, group_id, snapshot=tool_context.extra.get("render_policy_snapshot"))
                 agent_image_artifacts = extract_agent_image_artifacts(answer)
                 if agent_image_artifacts:
                     answer = strip_agent_image_artifact_markers(answer)
@@ -2328,9 +2346,10 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
 
                 trace_block = ""
                 if show_trace:
-                    trace_block = format_trace_block(trace)
-                    if trace_block:
-                        answer = append_agent_visual_trace(answer, trace)
+                    with policy_read_snapshot(tool_context.extra.get("policy_request_snapshot", initial_policy_snapshot)):
+                        trace_block = format_trace_block(trace)
+                        if trace_block:
+                            answer = append_agent_visual_trace(answer, trace)
 
                 if not await response_allowed():
                     return
@@ -2341,8 +2360,15 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                     agent_image_artifacts,
                     send_allowed=response_allowed,
                 )
-                if not await response_allowed():
+                if transport_decision is None:
                     return
+                await save_bot_reply_to_daily_messages(
+                    str(getattr(bot, "self_id", "arteta_bot")), group_id, "Arteta", context_answer,
+                )
+                memory_store.add_memory(
+                    group_id, user_id, user_message, context_answer,
+                    nickname=nickname, aliases=known_aliases,
+                )
                 print(
                     "[delayed_response] 发送回复成功 "
                     f"mode={transport_decision.mode} reason={transport_decision.reason} "
@@ -2360,17 +2386,6 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                         print(f"[AgentArtifact] sent image artifact={resolved_artifact}")
                     except Exception as artifact_exc:
                         print(f"[AgentArtifact] send failed artifact={artifact_path}: {artifact_exc}")
-                try:
-                    if not await response_allowed():
-                        return
-                    await save_bot_reply_to_daily_messages(
-                        str(getattr(bot, "self_id", "arteta_bot")),
-                        group_id,
-                        "Arteta",
-                        context_answer,
-                    )
-                except Exception as save_exc:
-                    print(f"[RecentContext] save bot reply failed group={group_id}: {save_exc}")
                 if not await response_allowed():
                     return
                 sent_emojis = await send_pending_mood_emojis(tool_context, send_allowed=response_allowed)

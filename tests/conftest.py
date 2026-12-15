@@ -22,6 +22,7 @@ def pytest_configure(config):
         "ARTETA_AGENT_BEHAVIOR_POLICY_PATH": root / "policy.json",
         "ARTETA_AGENT_UI_PREFS_PATH": root / "ui.json",
         "ARTETA_AGENT_TOOL_POLICY_PATH": root / "tools.json",
+        "ARTETA_PARTICIPATION_LOCK_PATH": root / "participation.lock",
     }
     config._arteta_test_environment = {key: os.environ.get(key) for key in paths}
     for key, path in paths.items():
@@ -42,6 +43,7 @@ def isolated_behavior_policies(tmp_path, monkeypatch):
         ("ARTETA_AGENT_BEHAVIOR_POLICY_PATH", "policy.json"),
         ("ARTETA_AGENT_UI_PREFS_PATH", "ui.json"),
         ("ARTETA_AGENT_TOOL_POLICY_PATH", "tools.json"),
+        ("ARTETA_PARTICIPATION_LOCK_PATH", "participation.lock"),
     ):
         monkeypatch.setenv(key, str(tmp_path / filename))
     monkeypatch.delenv("ARTETA_AGENT_BEHAVIOR_POLICY_DB_PATH", raising=False)

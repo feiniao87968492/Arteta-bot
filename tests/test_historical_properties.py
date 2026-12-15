@@ -575,7 +575,7 @@ def test_verifier_schemas_accept_the_arguments_used_by_smoke_tools(text, value, 
 
     for schema, arguments in (
         (MEMORY_PREFERENCE_VERIFY_SCHEMA, {"memory": text}),
-        (UI_PREFERENCE_VERIFY_SCHEMA, {"target": text, "bold": value, "font_scale": scale}),
+        (UI_PREFERENCE_VERIFY_SCHEMA, {"key": "render.reply_body", "value_json": json.dumps({"bold": value, "font_scale": scale}), "reason": text}),
         (VERIFY_RECENT_CLAIM_VERIFY_SCHEMA, {"claim": text, "preferred_sources": text, "max_results": 3}),
     ):
         spec = ToolSpec("verify", "verify", schema, lambda **kwargs: "")
@@ -604,6 +604,8 @@ def test_logger_is_explicitly_imported_and_declared_as_a_dependency(source, mess
 
 @given(group=st.integers(1, 1000), actions=st.lists(st.booleans(), min_size=1, max_size=30))
 def test_mute_toggle_removes_stale_keys_and_preserves_other_groups(group, actions):
+    from plugins.arteta_agent.participation_lock import participation_write_lock
+
     class Finished(Exception):
         pass
 
@@ -615,6 +617,7 @@ def test_mute_toggle_removes_stale_keys_and_preserves_other_groups(group, action
         "can_manage_group_participation", "is_muted", "handle_mute", "handle_unmute",
     ], {
         "GroupMessageEvent": object, "muted_groups": muted,
+        "participation_write_lock": participation_write_lock,
         "get_driver": lambda: SimpleNamespace(config=SimpleNamespace(superusers=set())),
         "mute_cmd": SimpleNamespace(finish=finish), "unmute_cmd": SimpleNamespace(finish=finish),
         "logger": logging.getLogger("mute-property"),
@@ -649,7 +652,11 @@ class PolicyTurnsMachine(RuleBasedStateMachine):
     @rule(group=st.integers(0, 2), ttl=st.one_of(st.none(), st.integers(1, 8)), value=st.booleans())
     def set_policy(self, group, ttl, value):
         behavior_policy.set_group_policy(str(group), "emoji.enabled", value, ttl_turns=ttl)
-        self.expected[group] = (ttl, value)
+        previous_ttl, previous_value = self.expected.get(group, (None, None))
+        remaining = previous_ttl if ttl is None else ttl
+        if previous_value is value and previous_ttl is not None and remaining is not None:
+            remaining = min(previous_ttl, remaining)
+        self.expected[group] = (remaining, value)
 
     @rule(group=st.integers(0, 2))
     def consume(self, group):

@@ -27,15 +27,21 @@ def wrapped_body(name, body, arguments=(), asynchronous=False):
     ))
 
 
+@pytest.mark.parametrize("score_text,expected_delta", [
+    ("", 0), ("来源", 2), ("长期整理", 3), ("废物教练", -8),
+])
 @given(
     old_level=st.sampled_from(["青训生", "核心首发", "看台内鬼"]),
     new_level=st.sampled_from(["青训生", "核心首发", "传奇队长"]),
     favor=st.integers(-100, 1000), progress_enabled=st.booleans(),
     body=st.text(alphabet="abc中文 ", min_size=1, max_size=100),
 )
-def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_level, favor, progress_enabled, body):
+def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_level, favor, progress_enabled, body, score_text, expected_delta):
+    body += score_text + "【好感度+++】"
     events = []
     notices = []
+    applied_deltas = []
+    delivered_answers = []
 
     class Reporter:
         def __init__(self, *args, **kwargs):
@@ -58,9 +64,11 @@ def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_
         return []
 
     async def apply_favor(*args, **kwargs):
+        applied_deltas.append(args[3])
         return new_level, favor
 
     async def send_answer(*args, **kwargs):
+        delivered_answers.append(args[2])
         events.append("final")
         return SimpleNamespace(mode="image", reason="default_ui_image")
 
@@ -77,6 +85,7 @@ def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_
         "prompt": "hello", "user_message": "hello", "messages": [],
         "event": None, "bot": SimpleNamespace(send=unexpected_send),
         "tool_context": SimpleNamespace(extra={}), "ADMIN_QQ": "admin",
+        "initial_policy_snapshot": None,
         "agent_visual_trace_enabled": lambda group: False,
         "agent_progress_enabled": lambda group: progress_enabled,
         "USE_AGENT_REGISTRY": True, "AGENT_PROGRESS_RECALL_ENABLED": True,
@@ -89,7 +98,7 @@ def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_
         "evaluate_favorability": evaluate_favorability, "apply_favor_change": apply_favor,
         "should_update_profile": dont_update, "get_known_aliases": aliases,
         "memory_store": SimpleNamespace(add_memory=lambda *args, **kwargs: None),
-        "format_favorability_notice": notice, "apply_text_preferences": lambda text, group: text,
+        "format_favorability_notice": notice, "apply_text_preferences": lambda text, group, **kwargs: text,
         "extract_agent_image_artifacts": lambda text: [], "send_agent_answer_message": send_answer,
         "save_bot_reply_to_daily_messages": no_op, "send_pending_mood_emojis": no_op,
         "response_allowed": response_allowed,
@@ -108,8 +117,13 @@ def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_
     ], arguments=("lvl", "fav"))
     exec(compile(ast.Module(body=[wrapper], type_ignores=[]), str(CHAT_PATH), "exec"), namespace)
     asyncio.run(namespace["make_reply"](old_level, favor)())
+    clean_body, _marker = strip_legacy_favor_markers(body)
+    assert evaluate_favorability("hello", clean_body).delta == expected_delta
+    assert applied_deltas == [expected_delta]
     assert notices == [(old_level, new_level, favor)]
     assert events == ["final"]
+    assert delivered_answers == [clean_body]
+    assert "【好感度" not in delivered_answers[0]
 
 
 @given(html=st.booleans(), fallback=st.booleans(), answer=st.text(min_size=1))

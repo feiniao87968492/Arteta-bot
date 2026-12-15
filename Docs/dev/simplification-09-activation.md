@@ -65,24 +65,50 @@ request already in flight. Each later side effect is checked afresh; state
 already committed while allowed is not retroactively undone. Incoming-message
 logging remains intact.
 
-Task06 owns the authoritative SQLite migration and JSON concurrency finding
-`PRRT_kwDOSXiLvM7DaHA2`, along with the bounded policy worker pool. Keep these
-dependencies open until the consolidation and its concurrent-write tests land.
-PR #8 has pushed that implementation at `1adc51a`; this branch still requires
-its integration and does not create a second policy store or worker pool.
-The live gate reads the current value. An off/on transition entirely between
-checks can let an earlier turn continue. Permanently invalidating those turns
-requires a durable opt-out revision shared across policy writers.
+Task06's authoritative SQLite migration, bounded policy worker pool,
+transactional write guard and request-scoped TTL completion are integrated from
+`2053bd7` (including Task06 `1adc51a`). JSON files are migration sources, not a
+concurrent fallback backend. No second policy store or executor is introduced.
+Activation reads use the dedicated bounded pool; timed-out underlying reads
+retain their capacity until actual completion. A request captures the live
+SQLite activation revision, bypassing its request-start policy snapshot.
+Off/on, delete/recreate or renewal changes invalidate the old autonomous turn;
+an unchanged finite policy retains Task06's remaining-TTL/revision semantics.
 The per-turn mood-emoji queue remains request-scoped. Items are discarded when
 that turn closes before delivery.
-The review on `5388385` also identifies later model rounds and safe-read tools
-in the Agent runtime, including the legacy current-information delegation, as
-remaining participation boundaries. These need runtime integration; the
-preparation and transaction fixes here do not claim to stop those rounds.
-Preserve Task08's keyed `parse_policy_value` integration with strict boolean
-validation and verified group administration. Integrate Task11's accepted
-reply memory and group history with this branch's per-send gate, including
-after a primary reply was accepted and participation then closed.
+The Agent runtime checks participation before/after model calls, before tool
+batches and finalization. The executor checks all tool permissions, including
+safe reads and delegated legacy current-information tools, immediately before
+the handler. Image/Markdown/link/document tools recheck after awaited work and
+before artifact persistence. A timed-out external request already in flight
+cannot be withdrawn.
+
+`participation.py` owns sticky request gates and guarded database commit.
+`participation_lock.py` supplies a bounded cross-thread/process file lock shared
+by power writes, mute mutations, policy transactions and guarded commits. On
+the aiosqlite worker, live gate validation and SQLite commit occur inside that
+lock without an intervening await; a queued commit rolls back if revocation
+won the lock. Completed commits are ordered before a later revocation, not
+retroactively undone. Unknown arbitrary async predicates are denied at commit
+rather than pretending their check is atomic. Policy writes retain Task06's
+cancel-before-commit guard and check request participation inside the same lock.
+The lock defaults to `data/participation.lock`; optional
+`ARTETA_PARTICIPATION_LOCK_PATH` must identify the same lock across cooperating
+processes. Direct SQL/file edits bypassing project APIs are unsupported.
+
+Main reply delivery returns no receipt when the send gate rejects it. Only a
+successfully accepted primary send is followed by daily-history then vector
+memory persistence, independently of later participation closure. Secondary
+artifacts/emojis still require a fresh gate. A history-write error stops later
+side effects and does not claim a successful history write; durable delivery
+outbox/reconciliation remains outside this patch. Request-scoped unsent emojis
+are intentionally discarded on revocation, not replayed after reopening.
+
+Task08 still needs to preserve keyed strict boolean parsing, canonical admin
+authorization and this gate interface. Task11's receipt/outbox improvements
+must preserve accepted-main-only memory and history ordering. Power/mute
+off/on entirely between checks is not represented by the activation revision;
+observed closure is sticky, while autonomous policy off/on is durable.
 
 ## Verification
 
@@ -109,3 +135,46 @@ version. The focused command is:
 ```text
 python -m pytest tests/test_arteta_activation_boundaries.py tests/test_arteta_chat_vision.py tests/test_arteta_chat_commands.py tests/test_arteta_agent_behavior_policy_store.py tests/test_arteta_agent_registry.py -q
 ```
+
+## 2026-12-15 PR7 closeout
+
+The inherited merge had `HEAD=601e401`, `MERGE_HEAD=2053bd7`, nine unmerged
+index paths and already edited marker-free working files. The staged merge
+content was retained; no reset/abort, other-worktree edits or deployment was
+performed. `origin/main=466240b` additionally contains Task04; this merge does
+not silently substitute a different second parent. Coordinator must account
+for that base difference before merging the PR.
+
+Latest Sourcery findings on `5388385`/`601e401` were read directly from GitHub,
+not inferred from check color. The current check on `601e401` is SKIPPED due to
+quota; neither that nor earlier green SHAs is current-head approval.
+
+Review coverage includes concurrent migration/update, bounded reads, strict
+operational authorization, cross-group denial, request snapshots, write guard
+cancellation, TTL preservation/renewal, off/on revision invalidation, queued
+commit revocation, later model/safe-read suppression, artifact persistence,
+quoted/profile callers, accepted history/memory and intentional emoji discard.
+The new focused suite is `tests/test_activation_integration_review.py`.
+
+Validation before merge completion:
+
+- Combined activation/registry/runtime/routing/chat/help/docs/Dashboard-chat
+  and all 17 `test_policy_*.py` files: **1019 passed**.
+- After adding the real subprocess lock regression, focused integration,
+  activation, chat commands and vision: **165 passed** (4.52 seconds).
+- Historical/property regression `tests/test_chat_historical_properties.py`
+  and `tests/test_historical_properties.py`: **39 passed, 1 skipped**.
+- Python 3.8 AST: **67 changed Python files passed**; `git diff --check` passed;
+  no conflict markers remained in working source, tests or command docs.
+- Commands verifier: **2 passed**,
+  `artifacts/verify/20261215-121210/report.json`.
+- Activation candidate and judge fail-closed verifiers: **1 passed each**,
+  `artifacts/verify/20261215-121217/report.json` and
+  `artifacts/verify/20261215-121218/report.json`.
+- Agent permissions verifier: **3 passed**,
+  `artifacts/verify/20261215-121220/report.json`.
+
+All seven verifier cases ran, with zero failed or skipped cases. The commands
+verifier initializes NoneBot and imports 16 main plugins in an isolated local
+environment. No production bot/NapCat session, model API or deployment was
+started for this closeout.

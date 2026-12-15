@@ -1,29 +1,40 @@
+import asyncio
+import json
+from functools import partial
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 from .. import behavior_policy
+from ..policy import store
+from ..policy.io import read_policy
+from ..policy.write_guard import PolicyWriteCancelled, WriteGuard, guarded_write
+from ..participation import ParticipationGate, context_participation_allowed
+from ..participation_lock import participation_write_lock
 from ..context import ToolContext
+from ..permissions import policy_admin_allowed, policy_tool_context_denied
 from ..registry import ToolSpec, ensure_tool
+from ..tool_policy import require_policy_writer_enabled
 
 
-AUTONOMOUS_ACTIVATION_POLICY_KEY = "reply.autonomous_activation.enabled"
+_WRITE_SCOPE = ContextVar("behavior_policy_write_scope", default=None)
 
 
-def _is_group_admin(ctx: ToolContext) -> bool:
-    if not ctx.is_group or ctx.event is None:
-        return False
-    sender = getattr(ctx.event, "sender", None)
-    sender_id = str(getattr(sender, "user_id", ""))
-    role = str(getattr(sender, "role", "")).lower()
-    event_group = str(getattr(ctx.event, "group_id", ""))
-    event_user = str(getattr(ctx.event, "user_id", ""))
-    if not (
-        event_group and event_user and event_group == str(ctx.group_id)
-        and event_user == str(ctx.user_id) and sender_id == event_user
-    ):
-        return False
-    superusers = getattr(getattr(ctx.bot, "config", None), "superusers", ())
-    return ctx.is_admin or role in ("admin", "owner") or event_user in {str(user) for user in superusers}
+@contextmanager
+def policy_write_scope(ctx, actions):
+    token = _WRITE_SCOPE.set((ctx, actions))
+    try:
+        yield
+    finally:
+        _WRITE_SCOPE.reset(token)
+
+
+def _require_policy_context(ctx):
+    if policy_tool_context_denied(ctx, "show_behavior_policy"):
+        raise PermissionError("read-only public context cannot access scoped behavior policy tools")
 
 
 def show_behavior_policy(ctx: ToolContext) -> str:
+    _require_policy_context(ctx)
     return behavior_policy.format_group_policies(ctx.group_id)
 
 
@@ -34,11 +45,17 @@ def update_behavior_policy(
     value_json: str = "",
     ttl_turns=None,
     reason: str = "",
-    mode: str = "soft",
+    mode=None,
+    renew: bool = False,
+    _return_item: bool = False,
 ) -> str:
-    parsed_value = behavior_policy.parse_policy_value(value=value, value_json=value_json)
-    if str(key or "").strip().lower() == AUTONOMOUS_ACTIVATION_POLICY_KEY and not _is_group_admin(ctx):
-        return "自主参与开关仅限机器人管理员或本群管理员/群主修改。"
+    _require_policy_context(ctx)
+    key = behavior_policy.validate_policy_key(key)
+    is_policy_admin = policy_admin_allowed(ctx)
+    parsed_value = behavior_policy.parse_policy_value(value=value, value_json=value_json, key=key)
+    behavior_policy.validate_policy_renewal(renew, ttl_turns)
+    if behavior_policy.policy_update_requires_admin(ctx.group_id, key, mode=mode, ttl_turns=ttl_turns, value=parsed_value) and not is_policy_admin:
+        raise PermissionError("operational, hard and permanent tool-disable policies require administrator permission")
     item = behavior_policy.set_group_policy(
         ctx.group_id,
         key,
@@ -47,13 +64,78 @@ def update_behavior_policy(
         ttl_turns=ttl_turns,
         reason=reason,
         source="agent_tool",
+        merge=isinstance(parsed_value, dict) and key in {"render." + target for target in behavior_policy.ALLOWED_TARGETS} | {"render.reply_body.name_highlight"},
+        allow_hard_override=is_policy_admin,
+        renew=renew,
+        write_guard=None if is_policy_admin else partial(require_policy_writer_enabled, group_id=ctx.group_id),
     )
     ttl = " ttl={0}".format(item["ttl_turns"]) if item.get("ttl_turns") else ""
-    return "已更新本群行为策略：{0}={1}{2}".format(
+    visible_value = item.get("value")
+    if key == "render.phrase_style":
+        visible_value = {name: field for name, field in visible_value.items() if name not in {"reason", "source"}}
+    response = "已更新本群行为策略：{0}={1}{2}".format(
         item["key"],
-        behavior_policy.format_policy_value(item.get("value")),
+        behavior_policy.format_policy_value(visible_value),
         ttl,
     )
+    return item if _return_item else response
+
+
+def _guarded_update(ctx, arguments, guard):
+    with participation_write_lock(), guarded_write(guard):
+        gate = getattr(ctx, "tool_effects_allowed", None)
+        if isinstance(gate, ParticipationGate) and not gate.sync_allowed():
+            guard.cancelled.set()
+            raise PolicyWriteCancelled("participation revoked before policy update")
+        return update_behavior_policy(ctx, **arguments)
+
+
+async def _update_with_retry(ctx, arguments, guard):
+    guard.check()
+    if not await context_participation_allowed(ctx):
+        guard.cancelled.set()
+        raise PolicyWriteCancelled("participation revoked before policy update")
+    try:
+        return await read_policy(partial(_guarded_update, ctx, arguments, guard))
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        guard.cancelled.set()
+        raise
+    except store.sqlite3.OperationalError as error:
+        if not store.is_busy_error(error):
+            raise
+        raise RuntimeError("behavior policy store busy; retry later") from None
+
+
+async def update_behavior_policy_with_retry(ctx: ToolContext, **arguments) -> str:
+    identity = (str(ctx.request_id or ""), json.dumps(arguments, sort_keys=True, ensure_ascii=False))
+    scope = _WRITE_SCOPE.get()
+    scoped = scope is not None and scope[0] is ctx
+    if scoped:
+        actions = scope[1]
+    else:
+        request_id, actions = getattr(ctx, "_unscoped_policy_writes", (None, {}))
+        if request_id != identity[0]:
+            actions = {}
+            ctx._unscoped_policy_writes = (identity[0], actions)
+    ctx._policy_write_actions = actions
+    if identity not in actions:
+        guard = WriteGuard()
+        task = asyncio.create_task(_update_with_retry(ctx, arguments, guard))
+        task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+        actions[identity] = (guard, task)
+    guard, task = actions[identity]
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        guard.cancelled.set()
+        raise
+    finally:
+        if not scoped and task.done() and not guard.cancelled.is_set() and actions.get(identity) == (guard, task):
+            actions.pop(identity, None)
+
+
+async def show_behavior_policy_async(ctx: ToolContext) -> str:
+    return await read_policy(partial(show_behavior_policy, ctx))
 
 
 def register_tools() -> None:
@@ -61,7 +143,7 @@ def register_tools() -> None:
         name="show_behavior_policy",
         description="查看当前群已生效的可持久化行为策略，例如表情、回复风格、trace、渲染样式和临时工具偏好。",
         parameters={"type": "object", "properties": {}, "required": []},
-        handler=show_behavior_policy,
+        handler=show_behavior_policy_async,
         permission="safe_read",
         category="behavior_policy",
         timeout_seconds=5.0,
@@ -69,16 +151,17 @@ def register_tools() -> None:
     ensure_tool(ToolSpec(
         name="update_behavior_policy",
         description=(
-            "更新当前群的可持久化行为策略。只用于软行为偏好，不用于绕过权限。"
+            "更新当前群的可持久化行为策略。普通成员可更新软行为偏好；管理员可更新 hard 策略及运营开关，所有更新均受权限校验。"
             "例如 emoji.enabled=false、progress.enabled=true、reply.default_detail_mode=expanded、"
-            "tool.send_mood_emoji.disabled=true、render.reply_body={...}。"
+            "tool.send_mood_emoji.disabled=true、render.reply_body={...}、"
+            "render.phrase_style={phrase,color,bold,font_scale}。运营开关、hard 模式和永久禁用工具仅管理员可改。"
         ),
         parameters={
             "type": "object",
             "properties": {
                 "key": {
                     "type": "string",
-                    "description": "策略键；允许 emoji.*、progress.*、render.*、reply.*、trace.*、tool.* 这类软行为策略",
+                    "description": "策略键；UI 使用 render.reply_body、render.agent_trace_title、render.agent_trace_tool_label、render.agent_trace_detail；短语使用 render.phrase_style；运营键需要管理员。",
                 },
                 "value": {
                     "type": "string",
@@ -90,7 +173,12 @@ def register_tools() -> None:
                 },
                 "ttl_turns": {
                     "type": "integer",
-                    "description": "可选：策略保留的对话轮数，最多 100；不传表示长期保留",
+                    "description": "可选：策略保留的对话轮数，最多 100；普通成员禁用工具必须指定有限轮数，不传的永久禁用仅管理员可设。",
+                },
+                "renew": {
+                    "type": "boolean",
+                    "description": "显式续期：true 时必须提供正数 ttl_turns，并开始新的有效期；默认 false 保留同值策略的剩余轮数。不能绕过 hard/运营/工具禁用权限。",
+                    "default": False,
                 },
                 "reason": {
                     "type": "string",
@@ -100,12 +188,11 @@ def register_tools() -> None:
                     "type": "string",
                     "enum": ["soft", "hard"],
                     "description": "策略模式；普通行为偏好用 soft",
-                    "default": "soft",
                 },
             },
             "required": ["key"],
         },
-        handler=update_behavior_policy,
+        handler=update_behavior_policy_with_retry,
         permission="safe_write",
         category="behavior_policy",
         timeout_seconds=5.0,

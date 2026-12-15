@@ -73,6 +73,7 @@ def chat(monkeypatch):
     module.is_bot_enabled = lambda: state["power"]
     module.is_muted = lambda group: state["mute"]
     module.is_autonomous_activation_enabled = lambda group: state["policy"]
+    module.autonomous_policy_token = lambda group: "enabled" if state["policy"] else None
     module.MessageSegment = types.SimpleNamespace(image=lambda data: data)
     module.refresh_group_name = nothing
     module.save_message = nothing
@@ -116,17 +117,39 @@ def run_chat(chat, autonomous=False):
     asyncio.run(exercise())
 
 
+def test_accepted_reply_history_and_memory_finish_after_send_revocation(chat):
+    module, event, bot, state, record = chat
+    history = []
+
+    async def send(event, message):
+        record["sent"].append(message)
+        state["mute"] = True
+
+    async def save(*args):
+        history.append(args)
+
+    bot.send = send
+    module.save_bot_reply_to_daily_messages = save
+    run_chat(chat)
+    assert len(record["sent"]) == 1
+    assert len(history) == 1
+    assert len(record["memory"]) == 1
+    assert history[0][3] == record["memory"][0][3]
+
+
 @pytest.mark.parametrize("switch", ["power", "mute", "policy"])
 def test_chat_runtime_blocks_tool_effect_after_model_wait(chat, monkeypatch, tmp_path, switch):
     module, event, bot, state, record = chat
     observed = []
     effects = []
+    model_calls = []
 
     async def effect(ctx):
         effects.append(ctx.group_id)
         return "effect"
 
     async def model(messages, *args, **kwargs):
+        model_calls.append(True)
         if messages[-1]["role"] == "tool":
             observed.append(messages[-1]["content"])
             return {"role": "assistant", "content": "answer"}
@@ -149,8 +172,8 @@ def test_chat_runtime_blocks_tool_effect_after_model_wait(chat, monkeypatch, tmp
 
     run_chat(chat, autonomous=switch == "policy")
 
-    assert len(observed) == 1
-    assert "no longer permits tool effects" in observed[0]
+    assert len(model_calls) == 1
+    assert observed == []
     assert effects == []
     assert record["sent"] == []
 
@@ -204,8 +227,7 @@ def test_deferred_rechecks_after_awaits(chat, switch, phase):
         module.apply_favor_change = favor
     run_chat(chat, autonomous=switch == "policy")
     assert record["sent"] == []
-    if phase != "render":
-        assert record["memory"] == []
+    assert record["memory"] == []
     if phase in ("model", "retry"):
         assert record["favor"] == []
     assert record["models"] == (2 if phase == "retry" else 1)
@@ -491,7 +513,7 @@ def test_slow_activation_policy_read_times_out_without_judging(caplog):
             event = FakeEvent([FakeSegment("text", {"text": "最近阿森纳怎么样"})])
             assert not await namespace["_message_should_trigger_agent"](event)
             assert started_reading.is_set()
-            assert "policy read timed out" in caplog.text
+            assert "Participation read unavailable (TimeoutError)" in caplog.text
         finally:
             release_reader.set()
 
@@ -633,6 +655,7 @@ def test_emoji_queue_rechecks_before_every_send(tmp_path):
     ctx = types.SimpleNamespace(extra={"pending_mood_emojis": [{"path": str(image)}] * 2},
                                 event=object(), bot=types.SimpleNamespace(send=send))
     assert asyncio.run(namespace["send_pending_mood_emojis"](ctx, send_allowed=gate)) == 1
+    assert ctx.extra["pending_mood_emojis"] == []
     assert sent == [b"emoji"]
 
 

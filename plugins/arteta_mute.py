@@ -4,6 +4,7 @@ from nonebot import get_driver
 from nonebot.adapters.onebot.v11 import GroupMessageEvent
 from typing import Dict
 from loguru import logger
+from plugins.arteta_agent.participation_lock import participation_write_lock
 
 # 全局群静音状态（内存，重启重置）
 muted_groups: Dict[str, bool] = {}
@@ -38,7 +39,8 @@ async def handle_mute(event: GroupMessageEvent):
     group_id = str(event.group_id)
     if muted_groups.get(group_id):
         await mute_cmd.finish("我已经闭嘴了，别喊了。")
-    muted_groups[group_id] = True
+    with participation_write_lock():
+        muted_groups[group_id] = True
     logger.info(f"[Mute] 群 {group_id} 已闭嘴")
     await mute_cmd.finish("好的，我闭嘴了。")
 
@@ -54,7 +56,8 @@ async def handle_unmute(event: GroupMessageEvent):
     group_id = str(event.group_id)
     if not muted_groups.get(group_id):
         await unmute_cmd.finish("我不是正在说着吗？")
-    if group_id in muted_groups:
-        del muted_groups[group_id]
+    with participation_write_lock():
+        if group_id in muted_groups:
+            del muted_groups[group_id]
     logger.info(f"[Mute] 群 {group_id} 恢复说话")
     await unmute_cmd.finish("我回来了。")

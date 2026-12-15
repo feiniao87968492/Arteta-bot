@@ -62,7 +62,7 @@ def test_execute_tool_call_rejects_disabled_football_news_tool():
 def test_run_tool_loop_retries_when_model_returns_empty_final_content(monkeypatch):
     calls = []
 
-    async def fake_call_deepseek_tool(messages):
+    async def fake_call_deepseek_tool(messages, temperature=None):
         calls.append(list(messages))
         if len(calls) == 1:
             return [{"role": "assistant", "content": ""}]
@@ -88,7 +88,7 @@ def test_run_tool_loop_checks_participation_before_each_tool(monkeypatch, close_
     async def gate():
         return allowed
 
-    async def model(messages):
+    async def model(messages, temperature=None):
         nonlocal allowed
         await asyncio.sleep(0)
         calls.append("model")
@@ -98,7 +98,7 @@ def test_run_tool_loop_checks_participation_before_each_tool(monkeypatch, close_
             {"id": name, "function": {"name": name}} for name in ("first_tool", "second_tool")
         ]}]
 
-    async def tool(call):
+    async def tool(call, ctx=None):
         nonlocal allowed
         calls.append(call["id"])
         allowed = False

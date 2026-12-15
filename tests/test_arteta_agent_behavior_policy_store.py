@@ -131,8 +131,8 @@ def test_autonomous_activation_policy_tool_requires_group_admin(tmp_path, monkey
             is_admin=False,
         )
 
-    denied = update_behavior_policy(context("member"), "reply.autonomous_activation.enabled", "true")
-    assert "仅限" in denied
+    with pytest.raises(PermissionError):
+        update_behavior_policy(context("member"), "reply.autonomous_activation.enabled", "true")
     assert behavior_policy.get_group_policy("g1", "reply.autonomous_activation.enabled") == {}
 
     allowed = update_behavior_policy(context("admin"), "reply.autonomous_activation.enabled", "true")
@@ -146,12 +146,14 @@ def test_autonomous_activation_policy_tool_requires_group_admin(tmp_path, monkey
     assert behavior_policy.get_group_policy("g1", "reply.autonomous_activation.enabled")["value"] is False
 
     superuser.event.sender.user_id = "someone-else"
-    assert "仅限" in update_behavior_policy(superuser, "reply.autonomous_activation.enabled", "true")
+    with pytest.raises(PermissionError):
+        update_behavior_policy(superuser, "reply.autonomous_activation.enabled", "true")
     assert behavior_policy.get_group_policy("g1", "reply.autonomous_activation.enabled")["value"] is False
 
     forged = context("owner")
     forged.event.group_id = "other-group"
-    assert "仅限" in update_behavior_policy(forged, "reply.autonomous_activation.enabled", "true")
+    with pytest.raises(PermissionError):
+        update_behavior_policy(forged, "reply.autonomous_activation.enabled", "true")
     assert behavior_policy.get_group_policy("g1", "reply.autonomous_activation.enabled")["value"] is False
 
 
@@ -198,7 +200,7 @@ def test_behavior_policy_sqlite_does_not_remigrate_when_db_has_data(tmp_path, mo
     }), encoding="utf-8")
 
     assert behavior_policy.get_group_policy("group-1", "emoji.enabled")["value"] is True
-    assert not (tmp_path / "agent_behavior_policy.json.bak").exists()
+    assert (tmp_path / "agent_behavior_policy.json.bak").exists()
 
 
 def test_behavior_policy_sqlite_phrase_style_updates_do_not_lose_concurrent_fields(tmp_path, monkeypatch):
@@ -210,7 +212,7 @@ def test_behavior_policy_sqlite_phrase_style_updates_do_not_lose_concurrent_fiel
     monkeypatch.delenv("ARTETA_AGENT_UI_PREFS_PATH", raising=False)
     monkeypatch.delenv("ARTETA_AGENT_TOOL_POLICY_PATH", raising=False)
 
-    behavior_policy.set_phrase_style("group-1", "focus", {"base": True})
+    behavior_policy.set_phrase_style("group-1", "focus", {"bold": True})
 
     barrier = threading.Barrier(2)
     original_connect = behavior_policy._connect_sqlite
@@ -250,16 +252,16 @@ def test_behavior_policy_sqlite_phrase_style_updates_do_not_lose_concurrent_fiel
     with ThreadPoolExecutor(max_workers=2) as executor:
         list(executor.map(
             lambda item: behavior_policy.set_phrase_style("group-1", "focus", item),
-            [{"color": "red"}, {"font_weight": 700}],
+            [{"color": "red"}, {"font_scale": 2}],
         ))
 
     monkeypatch.setattr(behavior_policy, "_connect_sqlite", original_connect)
 
     assert behavior_policy.get_phrase_styles("group-1") == [
         {
-            "base": True,
+            "bold": True,
             "color": "red",
-            "font_weight": 700,
+            "font_scale": 2.0,
             "phrase": "focus",
         }
     ]

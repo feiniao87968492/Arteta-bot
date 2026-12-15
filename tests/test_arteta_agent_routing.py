@@ -465,9 +465,9 @@ def test_plan_builder_routes_ui_preference_requests_as_required_tool():
     plan = build_plan(decision, make_context())
 
     assert any(intent.name == "ui_preference" for intent in decision.intents)
-    assert tool_names(plan) == ["update_ui_preference"]
-    assert plan.required_tools[0].arguments == {
-        "target": "reply_body",
+    assert tool_names(plan) == ["update_behavior_policy"]
+    assert plan.required_tools[0].arguments["key"] == "render.reply_body"
+    assert json.loads(plan.required_tools[0].arguments["value_json"]) == {
         "color": "red",
         "bold": True,
         "font_scale": 5.0,

@@ -22,6 +22,7 @@ from datetime import datetime
 from typing import Dict, Optional
 
 from loguru import logger
+from plugins.arteta_agent.participation_lock import participation_write_lock
 
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
 _DEFAULT_PATH = os.path.join(_REPO_ROOT, "data", "bot_power.json")
@@ -57,6 +58,8 @@ def _load_locked() -> Dict:
             return _cache
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
+        if not isinstance(data, dict) or type(data.get("enabled")) is not bool:
+            raise ValueError("invalid power state")
         state = _default_state()
         state.update({k: data.get(k, state[k]) for k in state.keys()})
         state["enabled"] = bool(state["enabled"])
@@ -64,8 +67,9 @@ def _load_locked() -> Dict:
         _cache_mtime = mtime
         return _cache
     except (OSError, ValueError) as exc:
-        logger.warning(f"[Power] 读取 {path} 失败，按开启处理: {exc}")
+        logger.warning("[Power] State unavailable ({}); fail closed", type(exc).__name__)
         _cache = _default_state()
+        _cache["enabled"] = False
         _cache_mtime = 0.0
         return _cache
 
@@ -94,7 +98,7 @@ def set_state(enabled: bool, actor: str = "", reason: str = "") -> Dict:
         "actor": actor or "",
         "reason": reason or "",
     }
-    with _lock:
+    with participation_write_lock(), _lock:
         tmp_path = path + ".tmp"
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(new_state, f, ensure_ascii=False, indent=2)

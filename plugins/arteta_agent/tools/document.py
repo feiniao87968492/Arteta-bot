@@ -188,6 +188,10 @@ async def read_document(ctx: ToolContext, url: str = "", document_index: int = 0
     except Exception as exc:
         return "[DocumentError] 文档下载失败：{0}: {1}".format(exc.__class__.__name__, exc)
 
+    from ..participation import context_participation_allowed
+
+    if not await context_participation_allowed(ctx):
+        return "[NO_REPLY]"
     final_url = fetched.get("final_url") or safe_url
     content_type = fetched.get("content_type") or ""
     content = fetched.get("content") or b""

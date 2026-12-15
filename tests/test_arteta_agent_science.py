@@ -398,19 +398,22 @@ def test_required_solver_failure_returns_visible_error_without_second_model_call
 
 def test_science_timeout_still_cancels_shared_solver(monkeypatch):
     cancelled = []
+    started = []
 
     async def wait(*args):
+        started.append(True)
         try:
             await asyncio.Future()
         finally:
             cancelled.append(True)
 
     monkeypatch.setattr(science, "_get_arteta_chat", lambda: SimpleNamespace(call_algo_llm=wait))
-    registry.get_tool(TOOL_NAME).timeout_seconds = 0.01
+    registry.get_tool(TOOL_NAME).timeout_seconds = 0.2
     result = asyncio.run(execute_tool_call_result(
         tool_call({"question": "物理题", "subject": "physics"}), context(),
     ))
     assert result.status == "timeout"
+    assert started == [True]
     assert cancelled == [True]
 
 

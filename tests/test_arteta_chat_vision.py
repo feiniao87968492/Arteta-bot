@@ -16,9 +16,11 @@ def _load_chat_trigger_helpers():
     start = source.index("def _segment_mentions_bot")
     end = source.index("# --- 2. 指令定义区 ---")
     from plugins.arteta_agent.activation import is_activation_candidate
+    from plugins.arteta_agent.participation import ParticipationGate
 
     namespace = {
         "asyncio": asyncio,
+        "ParticipationGate": ParticipationGate,
         "USE_AGENT_REGISTRY": True,
         "AGENT_ACTIVATION_TIMEOUT": 4.0,
         "DEEPSEEK_MODEL": "model",
@@ -32,6 +34,7 @@ def _load_chat_trigger_helpers():
         "is_muted": lambda group_id: False,
         "logger": logging.getLogger(__name__),
     }
+    namespace["autonomous_policy_token"] = lambda group: "enabled" if namespace["is_autonomous_activation_enabled"](group) else None
     exec(source[start:end], namespace)
     return namespace
 
