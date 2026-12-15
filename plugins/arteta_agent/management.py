@@ -75,12 +75,13 @@ def _get_profile_runtime():
     return arteta_chat
 
 
-def build_clear_memory_message(deleted_count):
+def build_clear_memory_message(deleted_count, group_id=""):
+    target_group = str(group_id or "本群")
     if deleted_count is None:
-        return "已清除目标群的长期对话记忆。"
+        return "已清除 {0} 的长期对话记忆。".format(target_group)
     if deleted_count <= 0:
-        return "本群当前没有可清除的长期对话记忆。"
-    return "已清除本群 %d 条长期对话记忆。" % deleted_count
+        return "{0} 当前没有可清除的长期对话记忆。".format(target_group)
+    return "已清除 {0} {1} 条长期对话记忆。".format(target_group, deleted_count)
 
 
 def _report_completed(ctx, tool_name, detail, message):
@@ -103,7 +104,7 @@ def clear_group_memory(ctx, group_id="", *, deadline=None):
     detail = "cleared group {0}: {1} memories".format(
         target_group, deleted_count if deleted_count is not None else "unknown count",
     )
-    return _report_completed(ctx, "clear_group_memory", detail, build_clear_memory_message(deleted_count))
+    return _report_completed(ctx, "clear_group_memory", detail, build_clear_memory_message(deleted_count, target_group))
 
 
 async def clear_group_memory_async(ctx, group_id=""):
@@ -181,6 +182,11 @@ async def mute_member(ctx, user_id, duration=600, group_id="", deduct_favor=Fals
             ctx, "mute_member", "mute_outcome_unknown",
             "未收到 QQ 的禁言确认，禁言可能已生效，好感度未扣除。本次确认已使用，请先在 QQ 核查禁言状态。",
         )
+    except asyncio.CancelledError:
+        return _management_error(
+            ctx, "mute_member", "mute_outcome_unknown",
+            "禁言请求因执行超时而取消，QQ 可能已执行，好感度未扣除。本次确认已使用，请先在 QQ 核查禁言状态。",
+        )
     try:
         record_tool_audit(ctx, "mute_member", "ok",
                           "muted user {0} in group {1} for {2}s".format(target_user, target_group, safe_duration))
@@ -214,7 +220,7 @@ async def update_user_profile(ctx, user_id="", group_id="", nickname=""):
 
     profile = await arteta_chat.get_user_profile(target_user, target_group)
     own_nick = ctx.nickname if target_user == str(ctx.user_id) else ""
-    target_nick = str(nickname or profile.get("current_nickname") or own_nick or target_user)
+    target_nick = str(profile.get("current_nickname") or nickname or own_nick or target_user)
     level = str(profile.get("level") or "")
     favorability = int(profile.get("favorability") or 0)
     updated = await arteta_chat.update_user_profile(target_user, target_group, target_nick, level, favorability)

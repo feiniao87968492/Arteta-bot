@@ -1108,14 +1108,14 @@ async def update_user_profile(user_id: str, group_id: str, nickname: str, level:
         async with db.execute(
             """SELECT profile_json, (
                    SELECT MAX(id) FROM profile_updates WHERE user_id = ? AND group_id = ?
-               ) FROM players WHERE user_id = ? AND group_id = ?""",
+               ), level, nickname, favorability FROM players WHERE user_id = ? AND group_id = ?""",
             (user_id, group_id, user_id, group_id)
         ) as cursor:
             row = await cursor.fetchone()
 
     if row is None:
         return False
-    original_profile, history_id = row
+    original_profile, history_id, original_level, original_nickname, original_favor = row
     current_profile = original_profile or '{}'
 
     # 获取消息总数
@@ -1188,8 +1188,10 @@ async def update_user_profile(user_id: str, group_id: str, nickname: str, level:
                         async with db.execute(
                             """UPDATE players SET profile_json = ?
                                WHERE user_id = ? AND group_id = ? AND profile_json IS ?
+                               AND level IS ? AND nickname IS ? AND favorability IS ?
                                AND (SELECT MAX(id) FROM profile_updates WHERE user_id = ? AND group_id = ?) IS ?""",
-                            (new_profile, user_id, group_id, original_profile, user_id, group_id, history_id)
+                            (new_profile, user_id, group_id, original_profile, original_level, original_nickname,
+                             original_favor, user_id, group_id, history_id)
                         ) as cursor:
                             if cursor.rowcount != 1:
                                 return False

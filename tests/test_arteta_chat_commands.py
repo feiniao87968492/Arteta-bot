@@ -442,7 +442,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
 
                 def execute(self, sql, params=()):
                     if "SELECT profile_json" in sql:
-                        return FakeCursor(row=('{}', None))
+                        return FakeCursor(row=('{}', None, '一线队', '球员', 100))
                     if "SELECT COUNT" in sql:
                         return FakeCursor(row=(3,))
                     if "SELECT message, timestamp" in sql:
