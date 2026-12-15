@@ -296,7 +296,8 @@ def route_message(messages, ctx: ToolContext = None) -> RouteDecision:
             forced=True,
         ))
 
-    memory_args = detect_memory_preference_args(messages)
+    memory_messages = [{"role": "user", "content": ctx.raw_message}] if ctx and ctx.reply_text else messages
+    memory_args = detect_memory_preference_args(memory_messages)
     if memory_args and not ui_args:
         decision.intents.append(Intent("memory_preference", 0.9, "explicit future/preference marker"))
         _append_tool_once(decision.required_tools, PlannedToolCall(

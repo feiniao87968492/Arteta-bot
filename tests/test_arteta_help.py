@@ -143,7 +143,7 @@ class BuildHelpTextTests(unittest.TestCase):
             self.assertIn("周报每周一 09:00 目标为机器人加入的所有群", text)
             self.assertIn("已实现不代表当前已启用", text)
             self.assertIn("塔闭嘴/塔说话：仅机器人管理员或本群管理员/群主", text)
-            self.assertIn("不更新后续聊天上下文或全局新闻索引", text)
+            self.assertIn("同步全局足球资料，仅固定特权账号", text)
             self.assertIn("Cream PIL", text)
             self.assertIn("确定性规则", text)
             self.assertIn("https://github.com/feiniao87968492/Arteta-bot/blob/main/Docs/user/commands.md", text)
