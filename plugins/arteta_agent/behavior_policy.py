@@ -20,11 +20,13 @@ FORBIDDEN_KEY_PARTS = ("api_key", "apikey", "secret", "token", "cookie", "passwo
 PROFILE_REFRESH_POLICY_BOUNDS = {
     "reply.profile_refresh.interval_seconds": (3600, 2592000),
     "reply.profile_refresh.cooldown_seconds": (60, 86400),
+    "reply.profile_refresh.group_cooldown_seconds": (60, 86400),
 }
 PROFILE_REFRESH_POLICY_KEYS = frozenset(PROFILE_REFRESH_POLICY_BOUNDS)
 OPERATIONAL_KEYS = {
     "reply.autonomous_activation.enabled", "reply.profile_refresh.interval_seconds",
-    "reply.profile_refresh.cooldown_seconds", "reports.daily.subscribed", "reports.weekly.subscribed",
+    "reply.profile_refresh.cooldown_seconds", "reply.profile_refresh.group_cooldown_seconds",
+    "reports.daily.subscribed", "reports.weekly.subscribed",
     "reports.daily.draft_only", "reports.weekly.draft_only", "entertainment.enabled",
     "entertainment.oaths.enabled", "entertainment.likes.enabled", "entertainment.poke.enabled",
 }

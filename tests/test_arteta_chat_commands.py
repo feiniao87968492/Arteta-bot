@@ -162,6 +162,7 @@ def install_chat_import_stubs(memory_module, config_values=None):
             self.__dict__.update(kwargs)
 
     context_mod.ToolContext = FakeToolContext
+    context_mod.is_context_free_public_read = lambda ctx: False
     remember("plugins.arteta_agent.context", context_mod)
 
     activation_mod = types.ModuleType("plugins.arteta_agent.activation")
@@ -196,11 +197,17 @@ def install_chat_import_stubs(memory_module, config_values=None):
     trace_mod.format_trace_block = fake_format_trace_block
     trace_mod.new_trace = lambda *args, **kwargs: {}
     trace_mod.set_fallback = lambda *args, **kwargs: None
+    trace_mod.record_tool = lambda *args, **kwargs: None
+    trace_mod.record_round = lambda *args, **kwargs: None
     remember("plugins.arteta_agent.trace", trace_mod)
 
     agent_tools_mod = types.ModuleType("plugins.arteta_agent.tools")
     agent_tools_mod.register_all_tools = lambda *args, **kwargs: None
     remember("plugins.arteta_agent.tools", agent_tools_mod)
+
+    policy_tools_mod = types.ModuleType("plugins.arteta_agent.tools.behavior_policy")
+    policy_tools_mod.policy_write_scope = lambda *args, **kwargs: nullcontext()
+    remember("plugins.arteta_agent.tools.behavior_policy", policy_tools_mod)
 
     qq_actions_mod = types.ModuleType("plugins.arteta_agent.tools.qq_actions")
     async def fake_send_pending_mood_emojis(*args, **kwargs):
@@ -210,11 +217,18 @@ def install_chat_import_stubs(memory_module, config_values=None):
 
     ui_preferences_mod = types.ModuleType("plugins.arteta_agent.ui_preferences")
     ui_preferences_mod.apply_text_preferences = lambda text, group_id, snapshot=None: text
+    ui_preferences_mod.detect_phrase_style_preference = lambda *args, **kwargs: None
     ui_preferences_mod.snapshot_text_preferences = lambda group_id, policy_snapshot=None: {"group_id": str(group_id), "rules": [], "body": {}}
     remember("plugins.arteta_agent.ui_preferences", ui_preferences_mod)
 
     behavior_policy_mod = types.ModuleType("plugins.arteta_agent.behavior_policy")
+    behavior_policy_mod.MAX_POLICY_METADATA_CHARS = 2000
+    behavior_policy_mod.CHINESE_NUMBERS = {}
+    behavior_policy_mod._parse_turns = lambda value: 0
+    behavior_policy_mod.validate_policy_key = lambda key: key
+    behavior_policy_mod.validate_policy_value = lambda key, value: value
     behavior_policy_mod.format_group_policies = lambda group_id: ""
+    behavior_policy_mod.get_group_policy = lambda group_id, key: {}
     behavior_policy_mod.snapshot_policy_state = lambda group_id: {"group_id": str(group_id), "items": {}, "phrase_styles": [], "expiring": {"policies": [], "phrases": []}}
     behavior_policy_mod.policy_read_snapshot = lambda snapshot: nullcontext()
     remember("plugins.arteta_agent.behavior_policy", behavior_policy_mod)
@@ -412,47 +426,24 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
         try:
             captured_payload = {}
 
-            class FakeCursor:
-                def __init__(self, rows=None, row=None):
-                    self.rows = rows or []
-                    self.row = row
-
-                async def __aenter__(self):
-                    return self
-
-                async def __aexit__(self, exc_type, exc, tb):
-                    return False
-
-                async def fetchone(self):
-                    return self.row
-
-                async def fetchall(self):
-                    return self.rows
-
-            class FakeDb:
-                async def __aenter__(self):
-                    return self
-
-                async def __aexit__(self, exc_type, exc, tb):
-                    return False
-
-                def execute(self, sql, params=()):
-                    if "SELECT profile_json" in sql:
-                        return FakeCursor(row=('{}',))
-                    if "SELECT COUNT" in sql:
-                        return FakeCursor(row=(3,))
-                    if "SELECT message, timestamp" in sql:
-                        return FakeCursor(rows=[("最近阿森纳怎么样", 1700000000)])
-                    return FakeCursor()
-
-                async def commit(self):
-                    return None
-
             class FakeResponse:
                 status_code = 200
 
                 def json(self):
                     return {"choices": [{"message": {"content": '{"personality":"test"}'}}]}
+
+            class FakeProfileRefreshService:
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                async def refresh(self, user_id, group_id, generate, explicit=False, nickname=""):
+                    result = await generate({
+                        "rows": [("最近阿森纳怎么样", 1700000000)],
+                        "raw_profile": "{}",
+                        "prompt_profile": "{}",
+                        "message_count": 3,
+                    })
+                    return bool(explicit and result)
 
             class FakeClient:
                 def __init__(self, timeout=None):
@@ -468,13 +459,215 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
                     captured_payload.update(kwargs.get("json") or {})
                     return FakeResponse()
 
-            arteta_chat.aiosqlite.connect = lambda *args, **kwargs: FakeDb()
+            arteta_chat.ProfileRefreshService = FakeProfileRefreshService
+            arteta_chat.resolve_profile_refresh_policy = lambda group_id: None
             arteta_chat.httpx.AsyncClient = FakeClient
 
-            asyncio.run(arteta_chat.update_user_profile("u1", "g1", "球员", "一线队", 100))
+            self.assertTrue(asyncio.run(arteta_chat.update_user_profile(
+                "u1", "g1", "球员", "一线队", 100, explicit=True,
+            )))
 
             self.assertLessEqual(captured_payload["max_tokens"], 600)
             self.assertEqual("json_object", captured_payload["response_format"]["type"])
+        finally:
+            restore_modules(previous)
+
+    def test_malformed_profile_aliases_render_in_context_and_profile_command(self):
+        import json
+        import sqlite3
+        import tempfile
+        import aiosqlite
+
+        real_aiosqlite = aiosqlite
+        arteta_chat, previous = load_arteta_chat_module()
+        try:
+            arteta_chat.aiosqlite = real_aiosqlite
+            captured = []
+            arteta_chat.text_to_tactical_board = lambda text: captured.append(text) or b"image"
+            arteta_chat.MessageSegment = types.SimpleNamespace(image=lambda image: image)
+            event = arteta_chat.GroupMessageEvent()
+            event.group_id = "g1"
+            event.get_user_id = lambda: "u1"
+            event.get_message = lambda: []
+            with tempfile.TemporaryDirectory() as temp_dir:
+                arteta_chat.DB_PATH = str(Path(temp_dir) / "profiles.db")
+                with sqlite3.connect(arteta_chat.DB_PATH) as connection:
+                    connection.execute("CREATE TABLE players(user_id TEXT, group_id TEXT, profile_json TEXT)")
+                    connection.execute("INSERT INTO players VALUES ('u1', 'g1', '{}')")
+                connection.close()
+                for malformed in (None, 123, "not-a-list", {"unexpected": True}, [None, {"unexpected": True}, 7, "有效别名"]):
+                    legacy = {"real_name": "张三", "nicknames": malformed}
+                    with sqlite3.connect(arteta_chat.DB_PATH) as connection:
+                        connection.execute("UPDATE players SET profile_json=?", (json.dumps(legacy),))
+                    connection.close()
+
+                    context = asyncio.run(arteta_chat.get_profile_section("u1", "g1"))
+                    self.assertIn("张三", context)
+                    self.assertNotIn("not-a-list", context)
+                    for invalid in ("123", "None", "{}", "7", "unexpected"):
+                        self.assertNotIn(invalid, context)
+
+                    async def fake_profile(*args):
+                        return {
+                            "current_nickname": "球员", "nicknames": [], "recent_messages": [],
+                            "last_seen": 0, "personality_profile": legacy, "level": "青训生",
+                            "favorability": 0, "message_count": 1,
+                        }
+
+                    arteta_chat.get_user_profile = fake_profile
+                    asyncio.run(arteta_chat.handle_profile(None, event))
+                    self.assertIn("张三", captured[-1])
+                    self.assertNotIn("not-a-list", captured[-1])
+                    for invalid in ("123", "None", "{}", "7", "unexpected"):
+                        self.assertNotIn(invalid, captured[-1])
+        finally:
+            restore_modules(previous)
+
+    def test_profile_policy_store_failure_falls_back_to_defaults(self):
+        arteta_chat, previous = load_arteta_chat_module()
+        try:
+            def fail_policy_lookup(group_id):
+                raise RuntimeError("policy store unavailable")
+
+            arteta_chat.resolve_profile_refresh_policy = fail_policy_lookup
+            service = arteta_chat._get_profile_refresh_service("g1")
+
+            self.assertEqual(86400, service.policy.interval_seconds)
+            self.assertEqual(600, service.policy.cooldown_seconds)
+        finally:
+            restore_modules(previous)
+
+    def test_chat_context_and_agent_reader_share_history_profile_without_metadata(self):
+        import json
+        import sqlite3
+        import tempfile
+        import aiosqlite
+
+        real_aiosqlite = aiosqlite
+        arteta_chat, previous = load_arteta_chat_module()
+        try:
+            arteta_chat.aiosqlite = real_aiosqlite
+            with tempfile.TemporaryDirectory() as temp_dir:
+                arteta_chat.DB_PATH = str(Path(temp_dir) / "profiles.db")
+                with sqlite3.connect(arteta_chat.DB_PATH) as connection:
+                    connection.execute("CREATE TABLE players(user_id TEXT,group_id TEXT,nickname TEXT,level TEXT,favorability INTEGER,last_seen INTEGER,profile_json TEXT)")
+                    connection.execute("CREATE TABLE profile_updates(user_id TEXT,group_id TEXT,new_profile TEXT,timestamp INTEGER)")
+                    connection.execute("CREATE TABLE nicknames(user_id TEXT,group_id TEXT,nickname TEXT,first_seen INTEGER,last_seen INTEGER)")
+                    connection.execute("CREATE TABLE messages(user_id TEXT,group_id TEXT,message TEXT,timestamp INTEGER)")
+                    connection.execute("INSERT INTO players VALUES('u1','g1','球员','青训生',0,0,'{}')")
+                    connection.execute("INSERT INTO profile_updates VALUES('u1','g1',?,1)", (json.dumps({"real_name": "张三", "nicknames": [123, None, "有效别名"], "_profile_revision": "private"}),))
+                connection.close()
+                context = asyncio.run(arteta_chat.get_profile_section("u1", "g1"))
+                profile = asyncio.run(arteta_chat.get_user_profile("u1", "g1"))
+                self.assertIn("张三", context)
+                self.assertIn("有效别名", context)
+                self.assertNotIn("123", context)
+                self.assertEqual({"real_name": "张三", "nicknames": ["有效别名"]}, profile["personality_profile"])
+                with sqlite3.connect(arteta_chat.DB_PATH) as connection:
+                    connection.execute("UPDATE players SET profile_json='{\"_profile_cleared\":true}'")
+                connection.close()
+                self.assertEqual("", asyncio.run(arteta_chat.get_profile_section("u1", "g1")))
+                self.assertEqual({}, asyncio.run(arteta_chat.get_user_profile("u1", "g1"))["personality_profile"])
+        finally:
+            restore_modules(previous)
+
+    def test_cleared_and_large_profiles_are_normalized_for_chat_and_display(self):
+        import json
+        import sqlite3
+        import tempfile
+        import aiosqlite
+
+        real_aiosqlite = aiosqlite
+        arteta_chat, previous = load_arteta_chat_module()
+        try:
+            arteta_chat.aiosqlite = real_aiosqlite
+            captured = []
+            arteta_chat.text_to_tactical_board = lambda text: captured.append(text) or b"image"
+            arteta_chat.MessageSegment = types.SimpleNamespace(image=lambda image: image)
+            event = arteta_chat.GroupMessageEvent()
+            event.group_id = "g1"
+            event.get_user_id = lambda: "u1"
+            event.get_message = lambda: []
+            with tempfile.TemporaryDirectory() as temp_dir:
+                arteta_chat.DB_PATH = str(Path(temp_dir) / "profiles.db")
+                with sqlite3.connect(arteta_chat.DB_PATH) as connection:
+                    connection.execute(
+                        "CREATE TABLE players(user_id TEXT,group_id TEXT,nickname TEXT,level TEXT,"
+                        "favorability INTEGER,last_seen INTEGER,profile_json TEXT)"
+                    )
+                    connection.execute("INSERT INTO players VALUES('u1','g1','球员','青训生',0,0,'{}')")
+                    connection.execute("CREATE TABLE nicknames(user_id TEXT,group_id TEXT,nickname TEXT,first_seen INTEGER,last_seen INTEGER)")
+                    connection.execute("CREATE TABLE messages(user_id TEXT,group_id TEXT,message TEXT,timestamp INTEGER)")
+                connection.close()
+                for payload in ({"_profile_cleared": True}, {"background": "长" * 50000, "notable_events": "事" * 50000}):
+                    raw = json.dumps(payload, ensure_ascii=False)
+                    with sqlite3.connect(arteta_chat.DB_PATH) as connection:
+                        connection.execute("UPDATE players SET profile_json=?", (raw,))
+                    connection.close()
+                    profile = asyncio.run(arteta_chat.get_user_profile("u1", "g1"))
+                    context = asyncio.run(arteta_chat.get_profile_section("u1", "g1"))
+                    asyncio.run(arteta_chat.handle_profile(None, event))
+                    self.assertNotIn("_profile_cleared", json.dumps(profile, ensure_ascii=False))
+                    self.assertLess(len(context), 4500)
+                    self.assertLess(len(captured[-1]), 5000)
+                    if payload.get("_profile_cleared"):
+                        self.assertEqual({}, profile["personality_profile"])
+                        self.assertEqual("", context)
+                    else:
+                        self.assertEqual(500, len(profile["personality_profile"]["background"]))
+                        self.assertIn("长", context)
+                    with sqlite3.connect(arteta_chat.DB_PATH) as connection:
+                        self.assertEqual(raw, connection.execute("SELECT profile_json FROM players").fetchone()[0])
+                    connection.close()
+        finally:
+            restore_modules(previous)
+
+    def test_explicit_profile_command_distinguishes_service_failure_and_cooldown(self):
+        from plugins.arteta_agent.profile_refresh import ProfileRefreshError
+
+        arteta_chat, previous = load_arteta_chat_module()
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "arteta_profile_for_command_test", CHAT_MODULE_PATH.with_name("arteta_profile.py"),
+            )
+            profile_plugin = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(profile_plugin)
+            profile_plugin._get_arteta_chat = lambda: arteta_chat
+            replies = []
+            outcome = [False]
+
+            class ReplyFinished(Exception):
+                pass
+
+            async def finish(message):
+                replies.append(message)
+                raise ReplyFinished()
+
+            async def player_data(*args):
+                return "青训生", 0
+
+            async def refresh(*args, **kwargs):
+                self.assertTrue(kwargs["explicit"])
+                if isinstance(outcome[0], Exception):
+                    raise outcome[0]
+                return outcome[0]
+
+            profile_plugin.update_profile_cmd.finish = finish
+            arteta_chat.get_player_data = player_data
+            arteta_chat.update_user_profile = refresh
+            event = arteta_chat.GroupMessageEvent()
+            event.group_id = "g1"
+            event.get_user_id = lambda: "u1"
+            event.sender = types.SimpleNamespace(card="球员", nickname="球员")
+            for value in (False, ProfileRefreshError("provider"), True):
+                outcome[0] = value
+                with self.assertRaises(ReplyFinished):
+                    asyncio.run(profile_plugin.handle_update_profile(None, event))
+            self.assertIn("本群", replies[0])
+            self.assertIn("冷却", replies[0])
+            self.assertIn("更新失败", replies[1])
+            self.assertNotIn("冷却", replies[1])
+            self.assertIn("已更新", replies[2])
         finally:
             restore_modules(previous)
 

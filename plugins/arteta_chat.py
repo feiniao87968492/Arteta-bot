@@ -83,6 +83,19 @@ from plugins.arteta_agent.tools.qq_actions import send_pending_mood_emojis
 from plugins.arteta_agent.ui_preferences import apply_text_preferences, snapshot_text_preferences
 from plugins.arteta_agent.behavior_policy import format_group_policies, snapshot_policy_state, policy_read_snapshot
 from plugins.arteta_agent.policy.io import read_policy
+from plugins.arteta_agent.profile_refresh import (
+    bounded_display_profile,
+    effective_profile,
+    load_effective_profile,
+    ProfileRefreshService,
+    ProfileRefreshPolicy,
+    has_displayable_profile,
+    normalize_profile_nicknames,
+    parse_profile,
+    profile_was_cleared,
+    resolve_profile_refresh_policy,
+)
+from plugins.arteta_agent.profile_provider import generate_profile
 try:
     from duckduckgo_search import DDGS
     HAS_WEB_SEARCH = True
@@ -794,6 +807,7 @@ def init_db_safely():
                  group_id TEXT NOT NULL,
                  message TEXT NOT NULL,
                  timestamp INTEGER NOT NULL)''')
+    c.execute("CREATE INDEX IF NOT EXISTS idx_messages_user_group_id ON messages(user_id, group_id, id)")
     # 迁移：添加 profile_json 列（存储人格画像 JSON）
     try:
         c.execute("ALTER TABLE players ADD COLUMN profile_json TEXT DEFAULT '{}'")
@@ -808,6 +822,7 @@ def init_db_safely():
                  new_profile TEXT,
                  trigger_message TEXT,
                  timestamp INTEGER NOT NULL)''')
+    c.execute("CREATE INDEX IF NOT EXISTS idx_profile_updates_group_user_time ON profile_updates(group_id, user_id, timestamp DESC)")
     # 成员互动关系表
     c.execute('''CREATE TABLE IF NOT EXISTS member_relations (
                  user_id TEXT NOT NULL,
@@ -996,6 +1011,9 @@ def find_recent_messages_by_alias(group_id: str, query_text: str, limit: int = 3
             (group_id,),
         ).fetchall()
 
+        history_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='profile_updates'"
+        ).fetchone()
         aliases_by_user = {}
         for row in player_rows:
             user_id = str(row["user_id"])
@@ -1004,15 +1022,14 @@ def find_recent_messages_by_alias(group_id: str, query_text: str, limit: int = 3
             if current_nickname:
                 aliases_by_user[user_id].append(current_nickname)
             profile_json = row["profile_json"]
-            if profile_json and profile_json != '{}':
-                try:
-                    profile = json.loads(profile_json)
-                    for alias in profile.get("nicknames", []):
-                        alias_text = str(alias or "").strip()
-                        if alias_text:
-                            aliases_by_user[user_id].append(alias_text)
-                except Exception:
-                    pass
+            profile = parse_profile(profile_json)
+            if not profile and history_exists and not profile_was_cleared(profile_json):
+                historical = conn.execute(
+                    "SELECT new_profile FROM profile_updates WHERE group_id = ? AND user_id = ? "
+                    "ORDER BY timestamp DESC, rowid DESC LIMIT 1", (group_id, user_id),
+                ).fetchone()
+                profile = effective_profile(profile_json, historical[0] if historical else None)
+            aliases_by_user[user_id].extend(normalize_profile_nicknames(profile.get("nicknames")))
 
         for row in nickname_rows:
             user_id = str(row["user_id"])
@@ -1063,144 +1080,69 @@ def find_recent_messages_by_alias(group_id: str, query_text: str, limit: int = 3
         return []
 
 
-async def should_update_profile(user_id: str, group_id: str, message_count: int) -> bool:
-    """判断是否需要触发画像更新"""
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute(
-            "SELECT profile_json FROM players WHERE user_id = ? AND group_id = ?",
-            (user_id, group_id)
-        ) as cursor:
-            row = await cursor.fetchone()
-
-    if not row:
-        return False
-
-    profile = json.loads(row[0]) if row[0] and row[0] != '{}' else {}
-    now = int(time.time())
-
-    last_update = profile.get("last_profile_update", 0)
-    count_at_update = profile.get("message_count_at_update", 0)
-    messages_since = message_count - count_at_update
-
-    # 冷却期：10 分钟内不重复更新
-    if now - last_update < 600:
-        return False
-
-    # 新用户：3 条消息后触发初始化
-    if not profile.get("personality") and message_count >= 3:
-        return True
-
-    # 时间阈值：超过 24 小时触发
-    if now - last_update > 86400:
-        return True
-
-    # 消息数量阈值：每 5 条消息触发
-    if messages_since >= 5:
-        return True
-
-    return False
-
-async def update_user_profile(user_id: str, group_id: str, nickname: str, level: str, favorability: int):
-    """调用 LLM 分析用户消息并更新人格画像"""
-    now = int(time.time())
-    print(f"[Profile] 开始更新 {nickname}({user_id}) 的画像...")
-
-    # 获取当前画像
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute(
-            "SELECT profile_json FROM players WHERE user_id = ? AND group_id = ?",
-            (user_id, group_id)
-        ) as cursor:
-            row = await cursor.fetchone()
-
-    current_profile = row[0] if row and row[0] else '{}'
-
-    # 获取消息总数
-    total_count = await get_message_count(user_id, group_id)
-    print(f"[Profile] {nickname} 消息总数: {total_count}")
-
-    # 获取最近 20 条消息用于分析
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute(
-            "SELECT message, timestamp FROM messages WHERE user_id = ? AND group_id = ? ORDER BY timestamp DESC LIMIT 20",
-            (user_id, group_id)
-        ) as cursor:
-            rows = await cursor.fetchall()
-
-    if not rows:
-        print(f"[Profile] {nickname} 没有消息记录，跳过更新")
-        return
-
-    recent_messages = "\n".join(
-        f"[{datetime.fromtimestamp(r[1]).strftime('%m-%d %H:%M')}] {r[0]}"
-        for r in reversed(rows)
-    )
-
-    # 构建分析 prompt
-    prompt = get_prompt(
-        "profile.analysis",
-        PROFILE_ANALYSIS_PROMPT,
-        variables={
-            "current_profile": current_profile,
-            "count": len(rows),
-            "recent_messages": recent_messages,
-            "nickname": nickname,
-            "level": level,
-            "favorability": favorability,
-            "now": now,
-            "total_count": total_count,
-        },
-    )
-
-    # 调用 LLM 进行画像分析
+def _get_profile_refresh_service(group_id: str):
     try:
-        print(f"[Profile] 正在调用 LLM 分析 {nickname} 的画像...")
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(
-                DEEPSEEK_API_URL,
-                headers={"Authorization": f"Bearer {DEEPSEEK_API_KEY}"},
-                json={
-                    "model": DEEPSEEK_MODEL,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0.3,
-                    "max_tokens": 600,
-                    "response_format": {"type": "json_object"},
-                }
-            )
+        policy = resolve_profile_refresh_policy(group_id)
+    except Exception as exc:
+        logger.warning("[Profile] policy lookup failed; using validated defaults: %s", type(exc).__name__)
+        policy = ProfileRefreshPolicy()
+    return ProfileRefreshService(DB_PATH, policy=policy)
 
-            print(f"[Profile] LLM 响应状态码: {resp.status_code}")
-            if resp.status_code == 200:
-                raw = resp.json()["choices"][0]["message"]["content"].strip()
-                print(f"[Profile] LLM 原始响应前200字: {raw[:200]}")
-                # 提取 JSON（处理 markdown 代码块）
-                json_match = re.search(r'\{[\s\S]*\}', raw)
-                if json_match:
-                    new_profile = json_match.group(0)
-                    # 验证 JSON 格式
-                    json.loads(new_profile)
-                    print(f"[Profile] 解析到的画像 JSON: {new_profile[:200]}")
 
-                    # 保存到数据库
-                    async with aiosqlite.connect(DB_PATH) as db:
-                        await db.execute(
-                            "UPDATE players SET profile_json = ? WHERE user_id = ? AND group_id = ?",
-                            (new_profile, user_id, group_id)
-                        )
-                        # 记录更新历史
-                        await db.execute(
-                            "INSERT INTO profile_updates (user_id, group_id, old_profile, new_profile, trigger_message, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
-                            (user_id, group_id, current_profile, new_profile, recent_messages.split('\n')[-1] if recent_messages else "", now)
-                        )
-                        await db.commit()
+async def get_profile_refresh_identity(user_id: str, group_id: str, nickname: str = ""):
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT nickname, level, favorability FROM players WHERE user_id = ? AND group_id = ?",
+            (user_id, group_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+    if row:
+        return str(nickname or row[0] or user_id), str(row[1] or "青训生"), int(row[2] or 0)
+    return str(nickname or user_id), "青训生", 0
 
-                    print(f"[Profile] ✅ 已成功更新 {nickname}({user_id}) 的人格画像")
-                else:
-                    print(f"[Profile] ❌ 无法从 LLM 响应中提取 JSON")
-            else:
-                print(f"[Profile] ❌ LLM 调用失败，状态码: {resp.status_code}")
-                print(f"[Profile] 响应内容: {resp.text[:500]}")
-    except Exception as e:
-        print(f"[Profile] ❌ 更新画像失败 {user_id}: {type(e).__name__}: {e}")
+
+async def should_update_profile(user_id: str, group_id: str, message_count: int = 0) -> bool:
+    """Check daily and bounded meaningful-fact refresh eligibility."""
+    try:
+        return await _get_profile_refresh_service(group_id).eligible(user_id, group_id)
+    except Exception as exc:
+        logger.warning("[Profile] eligibility check failed: %s", type(exc).__name__)
+        return False
+
+async def update_user_profile(user_id: str, group_id: str, nickname: str, level: str,
+                              favorability: int, explicit: bool = False) -> bool:
+    """Refresh a bounded profile snapshot and mark success only after commit."""
+    service = _get_profile_refresh_service(group_id)
+
+    async def generate(snapshot):
+        return await generate_profile(
+            snapshot, get_prompt, PROFILE_ANALYSIS_PROMPT, (nickname, level, favorability),
+            int(time.time()), httpx.AsyncClient, DEEPSEEK_API_URL, DEEPSEEK_API_KEY, DEEPSEEK_MODEL,
+        )
+
+    return await service.refresh(
+        user_id, group_id, generate, explicit=explicit, nickname=nickname,
+    )
+
+
+async def update_user_profile_safely(user_id: str, group_id: str, nickname: str,
+                                     level: str, favorability: int):
+    try:
+        return await update_user_profile(user_id, group_id, nickname, level, favorability)
+    except Exception as exc:
+        logger.warning("[Profile] background refresh failed: %s", type(exc).__name__)
+        return False
+
+
+async def refresh_profile_if_eligible(user_id: str, group_id: str, nickname: str,
+                                      level: str, favorability: int):
+    try:
+        return await update_user_profile_safely(
+            user_id, group_id, nickname, level, favorability,
+        )
+    except Exception as exc:
+        logger.warning("[Profile] detached eligibility failed: %s", type(exc).__name__)
+    return False
 
 async def get_profile_section(user_id: str, group_id: str) -> str:
     """获取用户画像的 prompt 片段"""
@@ -1210,17 +1152,13 @@ async def get_profile_section(user_id: str, group_id: str) -> str:
             (user_id, group_id)
         ) as cursor:
             row = await cursor.fetchone()
+        profile = bounded_display_profile(await load_effective_profile(db, user_id, group_id, row[0] if row else None))
 
-    if not row or not row[0] or row[0] == '{}':
-        return ""
-
-    profile = json.loads(row[0])
-
-    if not profile.get("personality"):
+    if not has_displayable_profile(profile):
         return ""
 
     # 处理外号列表
-    nicknames = profile.get('nicknames', [])
+    nicknames = normalize_profile_nicknames(profile.get('nicknames'))
     nicknames_str = "、".join(nicknames) if nicknames else "暂无"
 
     return f"""
@@ -1461,11 +1399,9 @@ async def get_user_profile(user_id: str, group_id: str) -> dict:
                 profile["level"] = row[1]
                 profile["favorability"] = row[2]
                 profile["last_seen"] = row[3]
-                if row[4] and row[4] != '{}':
-                    try:
-                        profile["personality_profile"] = json.loads(row[4])
-                    except json.JSONDecodeError:
-                        profile["personality_profile"] = {}
+        profile["personality_profile"] = bounded_display_profile(
+            await load_effective_profile(db, user_id, group_id, row[4] if row else None)
+        )
 
         # 获取历史昵称（最近10个）
         async with db.execute(
@@ -1915,9 +1851,6 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
     # --- 用 LLM 评估好感度（在 LLM 回复后处理），之前只获取当前数据 ---
     lvl, fav = await get_player_data(user_id, group_id, nickname)
 
-    # 获取消息数量并检查是否需要更新画像
-    msg_count = await get_message_count(user_id, group_id)
-
     # 加载用户画像
     profile_section = await get_profile_section(user_id, group_id)
 
@@ -2156,10 +2089,6 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                 with open("/tmp/debug.log", "a") as df:
                     df.write(f"[FAV] user={user_id} nick={nickname} inc={inc} reason={reason}\n")
 
-                # 检查是否需要更新画像
-                if await should_update_profile(user_id, group_id, msg_count):
-                    asyncio.create_task(update_user_profile(user_id, group_id, nickname, lvl, fav))
-
                 known_aliases = await get_known_aliases(user_id, group_id, nickname)
                 memory_store.add_memory(
                     group_id,
@@ -2192,6 +2121,9 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                     event,
                     answer,
                     agent_image_artifacts,
+                )
+                asyncio.create_task(
+                    refresh_profile_if_eligible(user_id, group_id, nickname, lvl, fav)
                 )
                 print(
                     "[delayed_response] 发送回复成功 "
@@ -2588,10 +2520,10 @@ async def handle_profile(bot: Bot, event: MessageEvent):
 
     # 人格画像信息
     personality_section = ""
-    pp = profile.get("personality_profile", {})
-    if pp.get("personality"):
+    pp = bounded_display_profile(profile.get("personality_profile", {}))
+    if has_displayable_profile(pp):
         # 处理外号列表
-        nicknames = pp.get('nicknames', [])
+        nicknames = normalize_profile_nicknames(pp.get('nicknames'))
         nicknames_str = "、".join(nicknames) if nicknames else "暂无"
 
         personality_section = (
@@ -2622,6 +2554,7 @@ async def handle_profile(bot: Bot, event: MessageEvent):
     )
     img_bytes = text_to_tactical_board(reply)
     await profile_cmd.finish(MessageSegment.image(img_bytes))
+
 
 # bot 退出时清理 Playwright 浏览器
 @driver.on_shutdown

@@ -162,6 +162,8 @@ process_chat(bot, event, custom_prompt)
 | `nicknames` | 昵称变更历史 | `user_id, group_id, nickname, first_seen, last_seen` | arteta_chat.py |
 | `messages` | 发言记录 | `user_id, group_id, message, timestamp` | arteta_chat.py |
 | `profile_updates` | 人格画像更新日志 | `user_id, group_id, old_profile, new_profile, trigger_message, timestamp` | arteta_chat.py |
+| `profile_refresh_state` | 画像刷新冷却、成功时间、事实去重摘要和并发 lease | `user_id, group_id, observed_at, last_attempt_at, last_success_at, fact_hashes_json, lease_until` | profile_refresh.py |
+| `profile_refresh_group_state` | 群内自动/主动画像请求共享调用冷却与并发 lease | `group_id, last_attempt_at, lease_until, attempt_token` | profile_refresh.py |
 | `member_relations` | 成员互动关系 | `user_id, target_user_id, group_id, interaction_count, last_interaction_time` | arteta_chat.py |
 | `daily_likes` | 每日点赞次数计数 | `user_id, like_date, count` (联合主键) | arteta_like.py |
 | `daily_messages` | 每日消息记录（总结用） | `id, user_id, group_id, nickname, message, timestamp` | arteta_daily.py |

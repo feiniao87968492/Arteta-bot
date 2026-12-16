@@ -5,7 +5,7 @@ from pydantic import BaseModel
 
 from dashboard.api.config import get_settings
 from dashboard.api.schemas import ok
-from dashboard.api.security import require_auth
+from dashboard.api.security import require_auth, require_verified_auth
 from dashboard.api.services.audit_service import AuditService
 from dashboard.api.services.sqlite_service import SQLiteService
 
@@ -14,6 +14,7 @@ router = APIRouter(prefix="/api/groups", tags=["groups"], dependencies=[Depends(
 
 class UpdateProfileRequest(BaseModel):
     profile: Dict[str, Any]
+    base_profile: Optional[Dict[str, Any]] = None
     password: str = ""
 
 
@@ -69,7 +70,7 @@ def set_group_name(group_id: str, request: GroupNameRequest):
     return ok(result)
 
 
-@router.post("/{group_id}/settings/password")
+@router.post("/{group_id}/settings/password", dependencies=[Depends(require_verified_auth)])
 def set_group_password(group_id: str, request: GroupPasswordRequest):
     settings = get_settings()
     if settings.readonly:
@@ -82,7 +83,7 @@ def set_group_password(group_id: str, request: GroupPasswordRequest):
     return ok(result)
 
 
-@router.delete("/{group_id}/settings/password")
+@router.delete("/{group_id}/settings/password", dependencies=[Depends(require_verified_auth)])
 def clear_group_password(group_id: str, request: GroupPasswordRequest):
     settings = get_settings()
     if settings.readonly:
@@ -99,24 +100,29 @@ def list_users(group_id: str, x_group_password: str = Header("", alias="X-Group-
     return ok(_service().list_users(group_id))
 
 
-@router.get("/{group_id}/users/{user_id}")
+@router.get("/{group_id}/users/{user_id}", dependencies=[Depends(require_verified_auth)])
 def user_detail(group_id: str, user_id: str, x_group_password: str = Header("", alias="X-Group-Password")):
     _require_group_access(group_id, x_group_password)
     return ok(_service().get_user_detail(group_id, user_id))
 
 
-@router.post("/{group_id}/users/{user_id}/profile")
+@router.post("/{group_id}/users/{user_id}/profile", dependencies=[Depends(require_verified_auth)])
 def update_user_profile(group_id: str, user_id: str, request: UpdateProfileRequest):
     settings = get_settings()
     if settings.readonly:
         raise HTTPException(status_code=403, detail="readonly mode")
     _require_group_access(group_id, request.password)
-    result = _service().update_user_profile(group_id, user_id, request.profile)
+    try:
+        result = _service().update_user_profile(
+            group_id, user_id, request.profile, base_profile=request.base_profile,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     AuditService(settings.audit_log_path).record("profile.update", f"{group_id}/{user_id}", "ok")
     return ok(result)
 
 
-@router.delete("/{group_id}/users/{user_id}/profile")
+@router.delete("/{group_id}/users/{user_id}/profile", dependencies=[Depends(require_verified_auth)])
 def delete_user_profile(group_id: str, user_id: str, request: DeleteProfileRequest = DeleteProfileRequest()):
     settings = get_settings()
     if settings.readonly:
@@ -127,7 +133,7 @@ def delete_user_profile(group_id: str, user_id: str, request: DeleteProfileReque
     return ok(result)
 
 
-@router.post("/{group_id}/users/{user_id}/favor")
+@router.post("/{group_id}/users/{user_id}/favor", dependencies=[Depends(require_verified_auth)])
 def update_user_favor(group_id: str, user_id: str, request: UpdateFavorRequest):
     settings = get_settings()
     if settings.readonly:

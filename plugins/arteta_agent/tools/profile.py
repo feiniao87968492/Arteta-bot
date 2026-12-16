@@ -2,6 +2,7 @@ import json
 
 from ..context import ToolContext
 from ..registry import ToolSpec, ensure_tool
+from ..profile_refresh import bounded_display_profile
 
 
 def _get_arteta_chat():
@@ -19,7 +20,7 @@ def _format_profile(profile: dict) -> str:
         "level": profile.get("level", ""),
         "favorability": profile.get("favorability", 0),
         "message_count": profile.get("message_count", 0),
-        "personality_profile": profile.get("personality_profile", {}),
+        "personality_profile": bounded_display_profile(profile.get("personality_profile", {})),
         "recent_messages": profile.get("recent_messages", [])[:5],
     }
     return json.dumps(payload, ensure_ascii=False, indent=2)

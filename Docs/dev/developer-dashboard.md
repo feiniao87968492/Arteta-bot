@@ -38,7 +38,7 @@ DASHBOARD_SECRET_KEY=<long-random-secret>
 ARTETA_PROMPTS_FILE=/opt/arteta_bot/config/prompts.json
 ```
 
-`DASHBOARD_ADMIN_PASSWORD` 用于登录校验，`DASHBOARD_SECRET_KEY` 用于签发和验证登录 JWT。在 `DASHBOARD_PUBLIC=true` 的生产环境中，两者都必须设置为非空强随机值；不要将真实值提交到仓库。
+`DASHBOARD_ADMIN_PASSWORD` 用于登录校验，`DASHBOARD_SECRET_KEY` 用于签发和验证登录 JWT。显式设置的签名密钥须由 `secrets.token_urlsafe(32)` 生成。公网和多 worker 部署使用独立的持久密钥。`start_dashboard.ps1` 在未提供 `-SecretKey` 时为此次启动生成随机密钥。档案读写、返回档案的信任度修改和群访问密码变更均需有效的登录 token。
 
 `start_dashboard.ps1 -EcsSync` 仍可用于本地只读排障，但不再是生产管理主路径。
 
@@ -78,6 +78,7 @@ npm run dev
 - API Key 不会从后端返回明文。
 - Group Profiles 可为单个群组设置或清除“群组访问密码”，状态会同步显示在 Chroma Memory 群组列表。
 - 已设置群组访问密码的群组，用户列表、用户详情、档案保存和档案清空都必须先解锁。
+- 档案保存携带加载时的 `base_profile`，在 SQLite 写事务中与当前档案做三方合并：保留后台刷新改变的未编辑字段，互不冲突的手动编辑可合并；同一字段冲突或缺少编辑基线时返回 409，界面提示重新加载。成功保存同步写入 `profile_updates`，避免后台刷新与表单互相覆盖。
 - Chroma Memory 不提供“全部群组”入口；查看、搜索和删除记忆都必须选择具体群组。
 - 已设置群组访问密码的群组，前端通过 `X-Group-Password` header 解锁列表/搜索/只读接口，通过写请求 body 传递密码；密码只保存在当前页面 state，不写入 localStorage。
 - 群组访问密码用于 Dashboard 访问保护，不会加密已有 SQLite 数据、ChromaDB 文档或向量。
