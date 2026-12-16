@@ -21,7 +21,7 @@ async def get_arsenal_injuries(ctx: ToolContext) -> str:
 
 
 async def search_news(ctx: ToolContext, q: str) -> str:
-    return await arteta_tools._search_news(q)
+    return await arteta_tools._search_news(q, ctx=ctx)
 
 
 def get_football_knowledge(ctx: ToolContext, topic: str) -> str:
@@ -66,17 +66,6 @@ def register_tools() -> None:
             description="获取阿森纳最新伤病信息。当用户问某球员是否受伤、伤愈复出时间、伤病名单时调用",
             parameters=EMPTY_OBJECT_SCHEMA,
             handler=get_arsenal_injuries,
-            category="football",
-        ),
-        ToolSpec(
-            name="search_news",
-            description="搜索足球/转会/阿森纳相关最新新闻。当用户问转会传闻、签约、官宣、联赛动态时调用。搜索词请用英文",
-            parameters={
-                "type": "object",
-                "properties": {"q": {"type": "string", "description": "英文搜索关键词"}},
-                "required": ["q"],
-            },
-            handler=search_news,
             category="football",
         ),
         ToolSpec(

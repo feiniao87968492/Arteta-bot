@@ -1,6 +1,7 @@
 """Tool registration for Web access tools."""
 
 from ...registry import ToolSpec, ensure_tool
+from .schema import SEARCH_PARAMETERS
 
 
 def register_tools() -> None:
@@ -10,40 +11,9 @@ def register_tools() -> None:
     web_timeout = handlers._groksearch_timeout() + 2.0
 
     ensure_tool(ToolSpec(
-        name="grok_search",
-        description="GrokSearch 独立搜索工具，优先用于最新新闻、X/Twitter/社媒内容、转会、伤病、官宣和需要强实时性的事实查询；不会回退到普通网页搜索，结果仍需按来源强度谨慎判断。",
-        parameters={
-            "type": "object",
-            "additionalProperties": False,
-            "properties": {
-                "query": {"type": "string", "minLength": 1, "maxLength": 500, "description": "GrokSearch 搜索关键词，查 X/Twitter 时可加入 site:x.com 或账号名"},
-                "freshness": {"type": "string", "enum": ["day", "week", "month", "year", "recent", "all"], "description": "时间范围，默认 recent"},
-                "max_results": {"type": "integer", "minimum": 1, "maximum": 8, "description": "返回条数，1-8"},
-            },
-            "required": ["query"],
-        },
-        handler=handlers.grok_search,
-        permission="safe_read",
-        category="web",
-        timeout_seconds=web_timeout,
-        parallel_safe=True,
-        concurrency_group="web_http",
-        idempotent=True,
-    ))
-
-    ensure_tool(ToolSpec(
         name="web_search",
-        description="互联网搜索工具，用于发现真实来源线索。适合最新新闻、2024 年以后事实、陌生实体、需要联网核实时调用；搜索结果不是最终证据，回答前应继续用 web_fetch 或 verify_recent_claim 核实来源。",
-        parameters={
-            "type": "object",
-            "additionalProperties": False,
-            "properties": {
-                "query": {"type": "string", "minLength": 1, "maxLength": 500, "description": "搜索关键词，尽量包含实体、日期、关键词"},
-                "freshness": {"type": "string", "enum": ["day", "week", "month", "year", "recent", "all"], "description": "时间范围，默认 recent"},
-                "max_results": {"type": "integer", "minimum": 1, "maximum": 8, "description": "返回条数，1-8"},
-            },
-            "required": ["query"],
-        },
+        description="统一搜索入口，按 source/domain 在通用网页、足球和 X 来源间路由。搜索只发现来源线索；结论仍须用 web_fetch、fetch_x_post 或 verify_recent_claim 核实。",
+        parameters=SEARCH_PARAMETERS,
         handler=handlers.web_search,
         permission="safe_read",
         category="web",

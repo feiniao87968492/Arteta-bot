@@ -118,13 +118,13 @@ at_cmd = on_message(rule=_message_mentions_bot, priority=11, block=True)
 
 ### Agent Registry 工具 schema 收窄
 
-`ARTETA_USE_AGENT_REGISTRY=true` 时，`plugins/arteta_agent/planner.py::detect_contextual_tool_exclusions()` 会按当前消息意图和 `ToolContext.extra` 收窄本轮暴露给 LLM 的工具 schema。普通闲聊默认不暴露工具；阿森纳/积分榜/伤病等足球实时意图会开放 `football`、`football_news`、`knowledge` 和 `web` 类工具，让模型使用 `web_search`、`grok_search` 或 `verify_recent_claim` 核实当前信息；链接、文档、图片、渲染、策略、QQ 动作和管理员工具只在对应意图或上下文出现时开放。
+`ARTETA_USE_AGENT_REGISTRY=true` 时，`plugins/arteta_agent/planner.py::detect_contextual_tool_exclusions()` 会按当前消息意图和 `ToolContext.extra` 收窄本轮暴露给 LLM 的工具 schema。普通闲聊默认不暴露工具；阿森纳/积分榜/伤病等足球实时意图会开放 `football`、`football_news`、`knowledge` 和 `web` 类工具，让模型使用统一入口 `web_search` 发现来源，再通过 `web_fetch`、`fetch_x_post` 或 `verify_recent_claim` 核实当前信息；链接、文档、图片、渲染、策略、QQ 动作和管理员工具只在对应意图或上下文出现时开放。`search_news`、`grok_search` 只保留为未注册的兼容适配器，不是模型可选工具。
 
 工具注册时会校验 OpenAI-compatible 参数 schema 的本地子集：根节点必须是 object，`properties` 必须是对象，`required` 必须是字符串列表，`type` 只能使用 JSON Schema 基础类型，`additionalProperties` 只能是布尔值或对象 schema。坏 schema 会在 `register_tool()` 阶段 fail-fast，不会等到模型请求工具时才暴露。注册通过后，Registry 会把所有 object schema 归一化为默认 `additionalProperties=false`；工具如果确实需要动态键，必须显式写 `additionalProperties=true` 或声明对象 schema，避免模型多传未知参数进入 handler。
 
 `ToolSpec` 还保留三类 runtime 元数据：`parallel_safe` 表示未来是否允许和其他无依赖工具并行执行，`idempotent` 表示重复执行是否不会改变外部状态，`result_contains_untrusted_content` 表示工具结果是否可能包含网页、文档、搜索结果等不可信外部文本。当前这些字段只作为声明式元数据存储在 Registry 中，不会写入 OpenAI-compatible tool schema，也不会让 planner 自动并行执行；默认值保持保守：串行、非幂等、结果视为不可信。
 
-公网实时事实问题还有一层策略化首跳路由：`route.public_current_fact.preferred_tool`。默认值等价于 `web_search`，可通过 `update_behavior_policy` 或自然语言偏好（如“以后类似这种实事性的问题统一走grok-research”）写入 Behavior Policy。planner 只在识别到公网当前事实且排除“还记得/群里/刚才”等本地记忆语境时使用这条策略；配置的工具不可用时会按 `web_search`、`verify_recent_claim`、`grok_search` 顺序回退。`web_search` 会用 `ARTETA_WEB_SEARCH_GROK_TIMEOUT` 给 GrokSearch 一个短预算，超时后进入普通网页搜索兜底。
+公网实时事实问题还有一层策略化首跳路由：`route.public_current_fact.preferred_tool`。默认值等价于 `web_search`，可通过 `update_behavior_policy` 或自然语言偏好写入 Behavior Policy。planner 只在识别到公网当前事实且排除“还记得/群里/刚才”等本地记忆语境时使用这条策略；旧搜索工具名会归一化到统一入口，不会重新注册为独立工具。`web_search(query, source, domain, freshness, max_results)` 按来源和域名约束路由；显式 X/Grok 请求不允许退到通用网页，要求核实的当前事实在验证工具不可用时必须失败关闭。
 
 这个过滤只影响模型“看得见哪些工具”，不承担安全边界。所有写操作、管理员动作、跨群/跨用户访问仍必须经过 `execute_tool_call()` 的参数校验、权限、确认、超时和 trace 记录。强制路由的文档、链接、科学解题、行为策略写入等路径仍可直接执行对应工具，并会在后续总结回答时把已用工具加入 `disabled_tools`，避免模型重复调用。
 
@@ -292,7 +292,7 @@ get_recent_group_messages(group_id)
 
 ## 6. Function Calling 系统
 
-定义在 `plugins/arteta_tools.py` 中，包含 7 个注册工具和一个多轮调用循环。
+旧链路适配器和多轮调用循环定义在 `plugins/arteta_tools.py` 中；主 Agent 的实际工具清单以 Registry 为准。以下列出相关读取工具，搜索只暴露统一入口。
 
 ### 工具列表
 
@@ -301,7 +301,7 @@ get_recent_group_messages(group_id)
 | `get_arsenal_result()` | 获取阿森纳最近比赛结果（比分、对手、赛事） | football-data.org API | 无 |
 | `get_pl_table()` | 获取英超积分榜（前几名、后几名、阿森纳位置） | football-data.org API | 无 |
 | `get_arsenal_injuries()` | 搜索阿森纳最新伤病信息 | DuckDuckGo Search | 无 |
-| `search_news(q)` | 搜索足球/转会相关最新新闻（搜索词用英文） | DuckDuckGo Search | `q`: 搜索关键词 |
+| `web_search(query, source, domain, freshness, max_results)` | 搜索通用网页、足球或 X 来源线索 | 按 source/domain 选择受控后端 | `query` 必填，其余为可选来源、域名、新鲜度和结果数约束 |
 | `get_football_knowledge(topic)` | 查询阿尔特塔知识库（战术概念、更衣室故事、发布会语录等） | `knowledge_base/` .md 文件 | `topic`: 查询主题 |
 | `get_group_members(group_id)` | 获取群内活跃球员名单（近 24h 有发言的） | SQLite players + messages 表 | `group_id`: 群号 |
 | `get_member_relations(group_id, user_id)` | 查询某位球员的社交互动关系 | SQLite member_relations 表 | `group_id`: 群号, `user_id`: QQ号 |
@@ -314,17 +314,17 @@ get_recent_group_messages(group_id)
 {
     "type": "function",
     "function": {
-        "name": "search_news",
-        "description": "搜索足球/转会/阿森纳相关最新新闻...",
+        "name": "web_search",
+        "description": "统一搜索入口，发现来源后仍须核实...",
         "parameters": {
             "type": "object",
             "properties": {
-                "q": {
+                "query": {
                     "type": "string",
-                    "description": "英文搜索关键词..."
+                    "description": "搜索关键词..."
                 }
             },
-            "required": ["q"]
+            "required": ["query"]
         }
     }
 }

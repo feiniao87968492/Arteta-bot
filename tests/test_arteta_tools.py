@@ -21,12 +21,12 @@ def test_agent_registry_wraps_original_football_tools():
         "get_arsenal_result",
         "get_pl_table",
         "get_arsenal_injuries",
-        "search_news",
         "get_football_knowledge",
         "get_group_members",
         "get_member_relations",
     ]:
         assert expected in names
+    assert "search_news" not in names
 
 
 def test_football_news_shortcuts_are_disabled(monkeypatch):

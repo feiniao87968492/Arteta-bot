@@ -14,7 +14,9 @@ def tool_call_from_planned(index: int, planned) -> dict:
 
 
 def available_planned_calls(plan, disabled_tools=None, is_tool_available: Callable[[str], bool] = None) -> list:
-    disabled: Set[str] = set(disabled_tools or set())
+    from ..tool_policy import expand_disabled_tools
+
+    disabled: Set[str] = expand_disabled_tools(disabled_tools)
     available = is_tool_available or (lambda _name: True)
     result = []
     for planned in plan.required_tools:

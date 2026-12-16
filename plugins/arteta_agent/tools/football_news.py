@@ -2,6 +2,8 @@ import asyncio
 
 from ..context import ToolContext
 from ..registry import ToolSpec, ensure_tool
+from ..result import TOOL_STATUS_DISABLED, TOOL_STATUS_UNAVAILABLE
+from ..tool_policy import search_block_status
 
 
 def _get_arteta_tools():
@@ -11,6 +13,11 @@ def _get_arteta_tools():
 
 
 async def search_football_news(ctx: ToolContext, query: str, category: str = "", days: int = 14) -> str:
+    status = await search_block_status(ctx, "query_current_football_knowledge")
+    if status == TOOL_STATUS_DISABLED:
+        return "[ToolDisabled] 本地足球情报查询已被本群行为策略禁用。"
+    if status == TOOL_STATUS_UNAVAILABLE:
+        return "行为策略暂时不可用，未执行本地足球情报查询。"
     return await _get_arteta_tools()._search_football_news(query, category=category or None, days=days)
 
 
@@ -124,31 +131,4 @@ def register_tools() -> None:
         category="football_news",
         parallel_safe=True,
         idempotent=True,
-    ))
-    ensure_tool(ToolSpec(
-        name="search_football_news",
-        description="查询本地足球新闻向量库，适合最近、最新、联赛、欧冠、中超等足球新闻问题。",
-        parameters={
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "新闻检索问题"},
-                "category": {
-                    "type": "string",
-                    "enum": [
-                        "premier_league",
-                        "champions_league",
-                        "laliga",
-                        "serie_a",
-                        "bundesliga",
-                        "ligue1",
-                        "chinese_super_league",
-                    ],
-                    "description": "可选联赛分类",
-                },
-                "days": {"type": "integer", "description": "检索最近多少天的新闻", "default": 14},
-            },
-            "required": ["query"],
-        },
-        handler=search_football_news,
-        category="football_news",
     ))
