@@ -95,6 +95,8 @@ async def _runtime_finalizer(
 def _observe_runtime_tool_result(tool_artifact_markers: list):
     async def _observer(tool_result, runtime_state: AgentState) -> None:
         _remember_artifact_markers(tool_artifact_markers, tool_result)
+        if runtime_state.ctx.capabilities is not None:
+            return
         try:
             from plugins.arteta_football_intelligence import write_through
         except Exception:

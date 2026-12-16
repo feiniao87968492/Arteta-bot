@@ -81,7 +81,7 @@ def test_web_tool_body_marker_does_not_create_legacy_artifact():
     assert legacy_artifacts_for_tool("web_search", body) == []
     assert legacy_artifacts_for_tool("grok_search", body) == []
     assert legacy_artifacts_for_tool("verify_recent_claim", body) == []
-    assert legacy_artifacts_for_tool("analyze_links", body) == ["[LinkSnapshotImage: /tmp/fake.png]"]
+    assert legacy_artifacts_for_tool("analyze_links", body) == []
 
 
 def test_web_fetch_returns_structured_tool_result(monkeypatch):

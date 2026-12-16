@@ -81,7 +81,7 @@ class SQLiteService:
         return {row["group_id"]: row["group_name"] for row in rows}
 
     def _group_user_sources(self, conn, filtered: bool = False) -> List[str]:
-        suffix = " WHERE group_id = ?" if filtered else ""
+        suffix = " WHERE group_id NOT GLOB 'dashboard:*'" + (" AND group_id = ?" if filtered else "")
         sources = []
         if self._table_exists(conn, "players"):
             sources.append("SELECT group_id, user_id, nickname FROM players" + suffix)

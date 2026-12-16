@@ -1,6 +1,6 @@
 param(
     [string]$Password = "change-me",
-    [string]$SecretKey = "dev-secret",
+    [string]$SecretKey = "",
     [int]$ApiPort = 8765,
     [int]$WebPort = 5173,
     [switch]$ReadOnly,
@@ -14,6 +14,10 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+if (-not $SecretKey) {
+    $SecretKey = if ($env:DASHBOARD_SECRET_KEY) { $env:DASHBOARD_SECRET_KEY } else { python -c "import secrets; print(secrets.token_urlsafe(32))" }
+    if (-not $SecretKey) { throw "Unable to configure DASHBOARD_SECRET_KEY" }
+}
 # Default web URL: http://localhost:5173
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $WebRoot = Join-Path $RepoRoot "dashboard/web"

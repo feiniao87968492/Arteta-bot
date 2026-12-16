@@ -8,6 +8,7 @@ from dashboard.api.services.sqlite_service import SQLiteService
 
 from ..audit import record_tool_audit
 from ..context import ToolContext
+from ..capabilities import live_qq_allowed
 from ..registry import ToolSpec, ensure_tool
 
 
@@ -20,6 +21,8 @@ def _get_verify_service(repo_root: str) -> VerifyService:
 
 
 async def mute_member(ctx: ToolContext, user_id: str, duration: int = 600, group_id: str = "") -> str:
+    if not live_qq_allowed(ctx):
+        return "[PermissionDenied] Live QQ actions are unavailable in simulation."
     if ctx.bot is None:
         return "当前没有可用 bot，无法禁言。"
     target_group = str(group_id or ctx.group_id)
@@ -34,6 +37,8 @@ async def mute_member(ctx: ToolContext, user_id: str, duration: int = 600, group
     return "已禁言 {0} {1} 秒。".format(target_user, safe_duration)
 
 async def delete_message(ctx: ToolContext, message_id: str) -> str:
+    if not live_qq_allowed(ctx):
+        return "[PermissionDenied] Live QQ actions are unavailable in simulation."
     if ctx.bot is None:
         return "No bot is available, cannot delete message."
     target_message = str(message_id)
@@ -43,6 +48,8 @@ async def delete_message(ctx: ToolContext, message_id: str) -> str:
 
 
 def read_logs(ctx: ToolContext, name: str = "arteta_bot.log", limit: int = 100) -> str:
+    if ctx.capabilities is not None:
+        return "[PermissionDenied] Developer tools are unavailable in simulation."
     logs_dir = (ctx.extra or {}).get("logs_dir") or _settings().logs_dir
     lines = LogsService(str(logs_dir)).tail(str(name), limit=max(1, min(int(limit or 100), 500)))
     detail = "read log {0} ({1} lines)".format(name, len(lines))
@@ -53,6 +60,8 @@ def read_logs(ctx: ToolContext, name: str = "arteta_bot.log", limit: int = 100) 
 
 
 def run_verify_suite(ctx: ToolContext, suite: str = "agent_registry", cases=None, online: bool = False, allow_side_effects: bool = False) -> str:
+    if ctx.capabilities is not None:
+        return "[PermissionDenied] Developer tools are unavailable in simulation."
     repo_root = str((ctx.extra or {}).get("repo_root") or REPO_ROOT)
     case_list = cases if isinstance(cases, list) else []
     run_id = _get_verify_service(repo_root).start_run([str(suite or "agent_registry")], case_list, bool(online), bool(allow_side_effects))
@@ -62,6 +71,8 @@ def run_verify_suite(ctx: ToolContext, suite: str = "agent_registry", cases=None
 
 
 def check_config(ctx: ToolContext) -> str:
+    if ctx.capabilities is not None:
+        return "[PermissionDenied] Developer tools are unavailable in simulation."
     env_file = str((ctx.extra or {}).get("env_file") or _settings().env_file)
     items = EnvService(env_file, ENV_WHITELIST).list_masked()
     record_tool_audit(ctx, "check_config", "ok", "checked config {0}".format(env_file))
@@ -69,6 +80,8 @@ def check_config(ctx: ToolContext) -> str:
 
 
 def update_favor(ctx: ToolContext, user_id: str, favor: int = None, delta: int = None, group_id: str = "", nickname: str = "") -> str:
+    if ctx.capabilities is not None:
+        return "[PermissionDenied] Live favor changes are unavailable in simulation."
     target_group = str(group_id or ctx.group_id)
     target_user = str(user_id).strip()
     if not target_user:

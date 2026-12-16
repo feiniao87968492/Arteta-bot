@@ -1,4 +1,5 @@
 from ..context import ToolContext
+from ..capabilities import simulation_write_allowed
 from ..registry import ToolSpec, ensure_tool
 
 
@@ -15,15 +16,23 @@ def _get_arteta_memory():
 
 
 def clear_group_memory(ctx: ToolContext, group_id: str = "") -> str:
+    if ctx.capabilities is not None:
+        return "[PermissionDenied] Simulation cannot clear group memory."
     target_group = str(group_id or ctx.group_id)
     return _get_arteta_chat().clear_group_memory_for_group(target_group)
 
 
 def remember_user_preference(ctx: ToolContext, memory: str) -> str:
+    if not simulation_write_allowed(ctx, "remember_user_preference"):
+        return "[PermissionDenied] Memory writes are unavailable in this simulation."
     text = str(memory or "").strip()
     if not text:
         return "没有可写入的长期记忆。"
-    _get_arteta_memory().memory_store.add_memory(
+    store = ctx.services.get("memory_store")
+    if store is None and ctx.capabilities is not None:
+        return "[ToolError] Memory service is unavailable."
+    store = store or _get_arteta_memory().memory_store
+    saved = store.add_memory(
         ctx.group_id,
         ctx.user_id,
         text,
@@ -31,6 +40,8 @@ def remember_user_preference(ctx: ToolContext, memory: str) -> str:
         nickname=ctx.nickname or ctx.user_id,
         aliases=[],
     )
+    if saved is not True:
+        return "[ToolError] 长期记忆写入失败。"
     return "已写入长期记忆：{0}".format(text)
 
 

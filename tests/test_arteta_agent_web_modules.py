@@ -271,10 +271,13 @@ def test_remote_fetch_proxy_failure_logs_are_sanitized(monkeypatch, caplog):
     async def fail_grok_fetch(url):
         raise RuntimeError("secret token=abc123 https://private.example/path")
 
+    async def validated_public_url(url):
+        return object()
+
     monkeypatch.setattr(web_access, "_fetch_url", fail_local_fetch)
     monkeypatch.setattr(web_access, "_remote_fetch_proxy_enabled", lambda: True)
     monkeypatch.setattr(web_access, "_groksearch_enabled", lambda: True)
-    monkeypatch.setattr(web_access, "_validate_public_http_url", lambda url: object())
+    monkeypatch.setattr(web_access, "_validate_public_http_url_async", validated_public_url)
     monkeypatch.setattr(web_access, "_groksearch_fetch", fail_grok_fetch)
 
     caplog.set_level(logging.WARNING, logger="plugins.arteta_agent.tools.web.handlers")

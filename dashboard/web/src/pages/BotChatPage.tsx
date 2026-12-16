@@ -51,6 +51,8 @@ export function BotChatPage({ onOpenVerify }: { onOpenVerify: () => void }) {
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const submittingRef = useRef(false);
+  const pendingSubmissionRef = useRef<{ payload: string; requestId: string } | null>(null);
 
   async function onPickFiles(event: React.ChangeEvent<HTMLInputElement>) {
     const selected = Array.from(event.target.files || []);
@@ -93,9 +95,23 @@ export function BotChatPage({ onOpenVerify }: { onOpenVerify: () => void }) {
   }
 
   async function send() {
+    if (submittingRef.current) return;
     const text = message.trim();
     if (!text && images.length === 0) return;
+    submittingRef.current = true;
     const attached = images;
+    const payload = {
+      message: text,
+      group_id: groupId,
+      user_id: userId,
+      nickname,
+      images: attached.map(item => item.dataUrl),
+    };
+    const serialized = JSON.stringify(payload);
+    const requestId = pendingSubmissionRef.current?.payload === serialized
+      ? pendingSubmissionRef.current.requestId
+      : Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, '0')).join('');
+    pendingSubmissionRef.current = { payload: serialized, requestId };
     setSending(true);
     setError('');
     setMessage('');
@@ -106,12 +122,10 @@ export function BotChatPage({ onOpenVerify }: { onOpenVerify: () => void }) {
     ]);
     try {
       const result = await apiPost<ChatResponse>('/api/bot-chat/messages', {
-        message: text,
-        group_id: groupId,
-        user_id: userId,
-        nickname,
-        images: attached.map(item => item.dataUrl),
+        ...payload,
+        request_id: requestId,
       });
+      pendingSubmissionRef.current = null;
       setLastResult(result);
       setLines(current => [
         ...current,
@@ -123,8 +137,9 @@ export function BotChatPage({ onOpenVerify }: { onOpenVerify: () => void }) {
         },
       ]);
     } catch (err) {
-      setError(String(err));
+      setError(`${String(err)}（请求 ${requestId}；结果可能已保存，相同内容重试会复用该请求 ID）`);
     } finally {
+      submittingRef.current = false;
       setSending(false);
     }
   }

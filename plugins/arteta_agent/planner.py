@@ -11,6 +11,7 @@ from .runtime.confirmation import (
     latest_user_content,
 )
 from .service import AgentRequest, run_agent_request
+from .request_preparation import build_agent_request
 
 
 def _parse_chat_response(resp, api_url: str):
@@ -38,7 +39,7 @@ async def run_agent_loop(messages, ctx: ToolContext, model: str, api_key: str, a
     # Agent loop entrypoint used by arteta_chat.py when
     # ARTETA_USE_AGENT_REGISTRY=true. It alternates LLM planning and
     # permission-checked tool execution until the model returns final text.
-    return await run_agent_request(AgentRequest(
+    return await run_agent_request(build_agent_request(
         messages=list(messages),
         ctx=ctx,
         model=model,

@@ -82,6 +82,29 @@ def test_memory_import_does_not_replace_sqlite_with_incomplete_pysqlite3():
                 sys.modules[name] = module
 
 
+def test_memory_add_reports_actual_persistence_success():
+    module = load_arteta_memory_module()
+    store = module.MemoryStore()
+    assert store.add_memory("g", "u", "question", "answer") is False
+    saved = []
+
+    class Collection:
+        def add(self, **kwargs):
+            saved.append(kwargs)
+
+    store._ready = True
+    store.collection = Collection()
+    assert store.add_memory("g", "u", "question", "answer") is True
+    assert saved[0]["metadatas"][0]["group_id"] == "g"
+
+    class FailedCollection:
+        def add(self, **kwargs):
+            raise RuntimeError("private-token")
+
+    store.collection = FailedCollection()
+    assert store.add_memory("g", "u", "question", "answer") is False
+
+
 def install_chat_import_stubs(memory_module):
     previous = {}
 

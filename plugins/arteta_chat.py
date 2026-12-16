@@ -357,19 +357,16 @@ def collect_document_refs_from_segments(segments) -> list:
 
 
 def extract_agent_image_artifacts(text: str) -> list:
+    from plugins.arteta_agent.response.artifacts import resolve_image_artifact
+
     paths = []
     seen = set()
     for match in _AGENT_IMAGE_ARTIFACT_RE.finditer(str(text or "")):
         path = match.group(1).strip()
-        normalized = path.replace("\\", "/")
-        if (
-            normalized.startswith("artifacts/agent_tools/")
-            and normalized.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))
-            and ".." not in Path(normalized).parts
-            and normalized not in seen
-        ):
+        resolved = resolve_image_artifact(path, require_file=False)
+        if resolved is not None and str(resolved) not in seen:
             paths.append(path)
-            seen.add(normalized)
+            seen.add(str(resolved))
     return paths
 
 
@@ -378,21 +375,9 @@ def strip_agent_image_artifact_markers(text: str) -> str:
 
 
 def _resolve_agent_image_artifact(path: str) -> Optional[Path]:
-    normalized = str(path or "").strip()
-    if not normalized:
-        return None
-    candidate = Path(normalized)
-    if not candidate.is_absolute():
-        candidate = Path.cwd() / candidate
-    try:
-        resolved = candidate.resolve()
-        allowed_root = (Path.cwd() / "artifacts" / "agent_tools").resolve()
-        resolved.relative_to(allowed_root)
-    except Exception:
-        return None
-    if not resolved.is_file() or resolved.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
-        return None
-    return resolved
+    from plugins.arteta_agent.response.artifacts import resolve_image_artifact
+
+    return resolve_image_artifact(str(path or "").strip())
 
 
 def _segment_mentions_bot(segment, bot_id: str) -> bool:

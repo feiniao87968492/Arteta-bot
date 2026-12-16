@@ -1,6 +1,8 @@
 import asyncio
 import inspect
 import socket
+from concurrent.futures import ThreadPoolExecutor
+from threading import BoundedSemaphore, Event
 
 import pytest
 
@@ -58,6 +60,7 @@ def _public_dns(host, port, *args, **kwargs):
 
 def test_fetch_url_rejects_dns_resolving_to_private_ip_before_request(monkeypatch):
     from plugins.arteta_agent.tools import web_access
+    from plugins.arteta_agent.tools.web import fetch
 
     class Client(object):
         def stream(self, *args, **kwargs):
@@ -73,7 +76,7 @@ def test_fetch_url_rejects_dns_resolving_to_private_ip_before_request(monkeypatc
         )]
 
     monkeypatch.setattr(socket, "getaddrinfo", private_dns)
-    monkeypatch.setattr(web_access, "_http_client", lambda: Client())
+    monkeypatch.setattr(fetch, "_public_download_client", Client)
 
     with pytest.raises(ValueError) as exc:
         asyncio.run(web_access._fetch_url("https://public.example/page"))
@@ -83,12 +86,15 @@ def test_fetch_url_rejects_dns_resolving_to_private_ip_before_request(monkeypatc
 
 def test_fetch_url_revalidates_each_redirect_before_request(monkeypatch):
     from plugins.arteta_agent.tools import web_access
+    from plugins.arteta_agent.tools.web import fetch
 
     calls = []
 
     class Client(object):
         def stream(self, method, url, **kwargs):
             assert kwargs.get("follow_redirects") is False
+            assert kwargs["headers"]["Host"] == "public.example"
+            assert kwargs["extensions"]["sni_hostname"] == "public.example"
             calls.append(url)
             if len(calls) == 1:
                 return _FakeStreamResponse(
@@ -99,13 +105,41 @@ def test_fetch_url_revalidates_each_redirect_before_request(monkeypatch):
             raise AssertionError("private redirect target must not receive an HTTP request")
 
     monkeypatch.setattr(socket, "getaddrinfo", _public_dns)
-    monkeypatch.setattr(web_access, "_http_client", lambda: Client())
+    monkeypatch.setattr(fetch, "_public_download_client", Client)
 
     with pytest.raises(ValueError) as exc:
         asyncio.run(web_access._fetch_url("https://public.example/start"))
 
-    assert calls == ["https://public.example/start"]
+    assert calls == ["https://93.184.216.34/start"]
     assert "URL 不安全" in str(exc.value)
+
+
+def test_timed_out_dns_lookup_holds_capacity_until_worker_finishes(monkeypatch):
+    from plugins.arteta_agent.tools.web import security
+
+    entered = Event()
+    release = Event()
+
+    def blocked_lookup(url):
+        entered.set()
+        release.wait(timeout=5)
+
+    async def request_twice():
+        with pytest.raises(ValueError, match="timed out"):
+            await security._validate_public_http_url_async("https://public.example")
+        assert entered.is_set()
+        with pytest.raises(ValueError, match="capacity reached"):
+            await security._validate_public_http_url_async("https://public.example")
+
+    with ThreadPoolExecutor(max_workers=1) as resolver:
+        monkeypatch.setattr(security, "_dns_executor", resolver)
+        monkeypatch.setattr(security, "_dns_capacity", BoundedSemaphore(1))
+        monkeypatch.setattr(security, "DNS_LOOKUP_TIMEOUT_SECONDS", 0.1)
+        monkeypatch.setattr(security, "_validate_public_http_url", blocked_lookup)
+        try:
+            asyncio.run(request_twice())
+        finally:
+            release.set()
 
 
 def test_web_search_does_not_append_grok_snapshot_marker(monkeypatch):

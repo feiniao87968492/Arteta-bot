@@ -11,6 +11,7 @@ except Exception:  # pragma: no cover - unit tests can run without NoneBot.
     MessageSegment = None
 
 from ..context import ToolContext
+from ..capabilities import live_qq_allowed
 from ..emoji.catalog import load_emoji_catalog
 from ..emoji.models import EmojiAsset, EmojiReactionDecision
 from ..emoji.selector import select_emoji_asset
@@ -25,6 +26,8 @@ MAX_EMOJI_DISPLAY_EDGE = 180
 
 
 async def send_like(ctx: ToolContext, user_id: str = "", times: int = 1) -> str:
+    if not live_qq_allowed(ctx):
+        return "[PermissionDenied] Live QQ actions are unavailable in simulation."
     if ctx.bot is None:
         return "当前没有可用 bot，无法点赞。"
     target_id = str(user_id or ctx.user_id)
@@ -37,6 +40,8 @@ async def send_like(ctx: ToolContext, user_id: str = "", times: int = 1) -> str:
     return "已为 {0} 点赞 {1} 次。".format(target_id, safe_times)
 
 async def send_group_message(ctx: ToolContext, message: str, group_id: str = "") -> str:
+    if not live_qq_allowed(ctx):
+        return "[PermissionDenied] Live QQ actions are unavailable in simulation."
     if ctx.bot is None:
         return "No bot is available, cannot send group message."
     target_group = str(group_id or ctx.group_id)
@@ -152,6 +157,8 @@ def _resize_image_to_one_third(image_bytes: bytes) -> bytes:
 
 
 async def send_pending_mood_emojis(ctx: ToolContext) -> int:
+    if not live_qq_allowed(ctx):
+        return 0
     pending = list((ctx.extra or {}).get("pending_mood_emojis") or [])
     if not pending or ctx.bot is None:
         return 0
@@ -187,6 +194,8 @@ async def send_mood_emoji(
     mood: str = "",
     reason: str = "",
 ) -> str:
+    if not live_qq_allowed(ctx):
+        return "[PermissionDenied] Live QQ actions are unavailable in simulation."
     if ctx.bot is None:
         return "当前没有可用 bot，无法发送表情。"
 

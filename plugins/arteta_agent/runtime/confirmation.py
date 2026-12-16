@@ -29,6 +29,8 @@ def detect_pending_action_confirmation_id(messages) -> str:
 
 
 async def execute_explicit_pending_action_confirmation(action_id: str, ctx, trace) -> str:
+    if ctx.capabilities is not None:
+        return "[PermissionDenied] Simulation cannot confirm live or destructive actions."
     action = store_from_context(ctx).get_action(action_id)
     if not action:
         try:

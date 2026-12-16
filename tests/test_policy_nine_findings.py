@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import io
 import json
 import os
@@ -101,7 +102,7 @@ def test_every_highlight_patch_respects_hard_canonical_names(patch):
     policy.set_group_policy("two", "render.reply_body.name_highlight", patch)
 
 
-def test_actual_dashboard_legacy_reply_dispatches_blocked_tool_without_backend_or_ttl_mutation(monkeypatch):
+def test_actual_dashboard_shared_reply_dispatches_scoped_tool_without_live_ttl_mutation(monkeypatch):
     from dashboard.api.services import bot_chat_service as dashboard
 
     policy.set_group_policy("one", "emoji.enabled", False, ttl_turns=1)
@@ -110,46 +111,55 @@ def test_actual_dashboard_legacy_reply_dispatches_blocked_tool_without_backend_o
     policy.set_tool_disabled("one", "get_arsenal_result", turns=1)
     before = raw_rows()
     contexts, backend_calls = [], []
+    scope = "dashboard:" + hashlib.sha256(b"one").hexdigest()
+    policy.set_tool_disabled(scope, "get_arsenal_result", turns=1)
+    before = raw_rows()
 
-    async def legacy_model(messages, temperature=None):
+    async def shared_model(messages, *args, **kwargs):
         observations = [item["content"] for item in messages if item["role"] == "tool"]
         if not observations:
-            return [{"role": "assistant", "tool_calls": [{
+            return {"role": "assistant", "tool_calls": [{
                 "id": "dashboard-call", "function": {"name": "get_arsenal_result", "arguments": "{}"},
-            }]}]
-        assert observations == (["该工具已被本群行为策略禁用。"] if contexts[-1].group_id == "one" else ["live result"])
-        return [{"role": "assistant", "content": "dashboard answer"}]
+            }]}
+        if contexts[-1].group_id == scope:
+            assert len(observations) == 1 and "ToolDisabled" in observations[0]
+        else:
+            assert observations == ["live result"]
+        return {"role": "assistant", "content": "dashboard answer"}
 
     async def backend():
         backend_calls.append(True)
         return "live result"
 
-    async def loop(messages, ctx):
-        contexts.append(ctx)
-        assert ctx.group_id in {"one", "two"} and ctx.extra["public_information_only"]
-        return await arteta_tools.run_tool_loop(messages, ctx=ctx)
+    run_request = dashboard.run_agent_request
+
+    async def loop(request):
+        contexts.append(request.ctx)
+        assert request.ctx.group_id.startswith("dashboard:")
+        assert request.ctx.capabilities is not None
+        return await run_request(request)
 
     async def render(answer):
         return "fake-png"
 
-    monkeypatch.setattr(arteta_tools, "call_deepseek_tool", legacy_model)
     monkeypatch.setattr(arteta_tools, "_get_arsenal_result", backend)
-    monkeypatch.setattr(dashboard, "run_tool_loop", loop)
+    monkeypatch.setattr(dashboard, "run_agent_request", loop)
     monkeypatch.setattr(dashboard, "memory_store", SimpleNamespace(add_memory=lambda *args, **kwargs: None))
-    instance = dashboard.BotChatService.__new__(dashboard.BotChatService)
+    instance = dashboard.BotChatService(model_call=shared_model)
     instance._get_player_data = lambda *args: ("level", 0)
     instance._build_messages = lambda *args, **kwargs: [{"role": "user", "content": "hello"}]
-    instance._apply_favor_change = lambda *args: ("level", 0)
+    instance._apply_favor_change = lambda *args: ("level", "level", 0)
     instance._known_aliases = lambda *args: []
     instance._render_reply_image = render
     result = asyncio.run(instance.reply("hello", "one", "user", "player"))
     assert result["reply"] == "dashboard answer"
-    assert contexts[0].extra["policy_turn_consumption"] == "not_consumed_simulation"
+    assert policy.get_group_policy(scope, "tool.get_arsenal_result.disabled") == {}
     assert backend_calls == []
     other = asyncio.run(instance.reply("hello", "two", "user", "player"))
     assert other["reply"] == "dashboard answer" and backend_calls == [True]
-    assert contexts[1].extra["policy_turn_consumption"] == "not_consumed_simulation"
-    assert raw_rows() == before
+    assert contexts[1].extra["policy_turn_consumption"] == "not_needed"
+    assert [row for row in raw_rows()[0] if row[0] == "one"] == [row for row in before[0] if row[0] == "one"]
+    assert raw_rows()[1] == before[1]
 
 
 def test_sync_completion_compatibility_does_not_consume_simulated_turn():

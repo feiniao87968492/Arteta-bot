@@ -21,7 +21,9 @@ def _secret_key() -> str:
         validate_public_settings(settings)
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc))
-    return settings.secret_key or DEV_SECRET_KEY
+    if not settings.secret_key or settings.secret_key in {DEV_SECRET_KEY, "dev-secret"}:
+        raise HTTPException(status_code=500, detail="Configure a persistent DASHBOARD_SECRET_KEY shared by all workers and restarts")
+    return settings.secret_key
 
 
 def create_access_token(payload: Dict[str, str]) -> str:

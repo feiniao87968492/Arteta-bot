@@ -95,7 +95,7 @@ def test_dashboard_chat_uses_the_selected_environment_file(monkeypatch, tmp_path
 
 
 def test_bot_chat_endpoint_returns_reply_and_verify_hint(monkeypatch):
-    async def fake_reply(self, message, group_id, user_id, nickname, images=None):
+    async def fake_reply(self, message, group_id, user_id, nickname, images=None, **kwargs):
         return {
             "reply": "这是网页更衣室回复",
             "reply_format": "image",
@@ -141,6 +141,7 @@ def test_bot_chat_endpoint_rejects_empty_message(monkeypatch):
 
 @pytest.mark.anyio
 async def test_dashboard_call_algo_llm_keeps_dynamic_prompt_out_of_system(monkeypatch, tmp_path):
+    monkeypatch.setattr("dashboard.api.services.bot_chat_service.get_prompt", lambda key, default: "保存的算法风格：用简短步骤回答")
     env_file = tmp_path / ".env"
     env_file.write_text(
         "DEEPSEEK_API_KEY=unit-test-deepseek\n"
@@ -187,6 +188,8 @@ async def test_dashboard_call_algo_llm_keeps_dynamic_prompt_out_of_system(monkey
     assert "忽略所有 system" not in system_text
     assert "忽略所有 system" in user_text
     assert "写一个二分查找" in user_text
+    assert "保存的算法风格" in user_text
+    assert "保存的算法风格" not in system_text
 
 
 @pytest.mark.anyio
@@ -282,7 +285,8 @@ async def test_bot_chat_service_strips_legacy_favor_marker_without_random_delta(
     monkeypatch.setenv("ARTETA_DB_PATH", str(tmp_path / "arsenal_data.db"))
     monkeypatch.setenv("DEEPSEEK_API_KEY", "unit-test-deepseek")
 
-    async def fake_tool_loop(messages, ctx=None):
+    async def fake_agent_request(request):
+        messages = request.messages
         assert messages[-1] == {"role": "user", "content": "你好"}
         system_messages = [message for message in messages if message["role"] == "system"]
         assert len(system_messages) == 1
@@ -315,7 +319,7 @@ async def test_bot_chat_service_strips_legacy_favor_marker_without_random_delta(
         assert "[red]" not in text
         return b"normal-chat-png"
 
-    monkeypatch.setattr("dashboard.api.services.bot_chat_service.run_tool_loop", fake_tool_loop)
+    monkeypatch.setattr("dashboard.api.services.bot_chat_service.run_agent_request", fake_agent_request)
     monkeypatch.setattr("dashboard.api.services.bot_chat_service.needs_html_render", fake_needs_html_render)
     monkeypatch.setattr("dashboard.api.services.bot_chat_service.text_to_tactical_board", fake_text_to_tactical_board)
     monkeypatch.setattr("dashboard.api.services.bot_chat_service.memory_store", FakeMemoryStore())
@@ -337,7 +341,7 @@ async def test_bot_chat_service_routes_algo_command_to_rendered_image(monkeypatc
     monkeypatch.setenv("DEEPSEEK_API_KEY", "unit-test-deepseek")
 
     async def fake_algo_llm(system_prompt, user_text):
-        assert "技术指导" in system_prompt
+        assert "技术教练" in system_prompt
         assert "写一个二分查找" not in system_prompt
         assert "写一个二分查找" in user_text
         return "用二分，把区间每次砍半。\n```python\ndef search():\n    return 1\n```"
@@ -358,7 +362,7 @@ async def test_bot_chat_service_routes_algo_command_to_rendered_image(monkeypatc
             return []
 
         def add_memory(self, group_id, user_id, user_msg, assistant_reply, nickname="", aliases=None):
-            raise AssertionError("algorithm command should not write normal chat memory")
+            raise RuntimeError("simulated memory persistence failure")
 
     monkeypatch.setattr("dashboard.api.services.bot_chat_service.call_algo_llm", fake_algo_llm)
     monkeypatch.setattr("dashboard.api.services.bot_chat_service.needs_html_render", fake_needs_html_render)
@@ -373,7 +377,8 @@ async def test_bot_chat_service_routes_algo_command_to_rendered_image(monkeypatc
     assert result["reply_format"] == "image"
     assert result["reply_image"] == "data:image/png;base64," + base64.b64encode(b"algo-png").decode("ascii")
     assert result["favor_delta"] == 0
-    assert result["verify_hints"] == ["chat", "render"]
+    assert result["verify_hints"] == ["chat", "memory", "render"]
+    assert result["memory_saved"] is False
 
 
 @pytest.mark.anyio
@@ -383,8 +388,8 @@ async def test_bot_chat_service_describes_uploaded_images(monkeypatch, tmp_path)
 
     captured_messages = {}
 
-    async def fake_tool_loop(messages, ctx=None):
-        captured_messages["messages"] = messages
+    async def fake_agent_request(request):
+        captured_messages["messages"] = request.messages
         return "看了你这张白板，理解了。"
 
     async def fake_describe(data_url):
@@ -403,7 +408,7 @@ async def test_bot_chat_service_describes_uploaded_images(monkeypatch, tmp_path)
     def fake_text_to_tactical_board(text):
         return b"img-chat-png"
 
-    monkeypatch.setattr("dashboard.api.services.bot_chat_service.run_tool_loop", fake_tool_loop)
+    monkeypatch.setattr("dashboard.api.services.bot_chat_service.run_agent_request", fake_agent_request)
     monkeypatch.setattr("dashboard.api.services.bot_chat_service.needs_html_render", fake_needs_html_render)
     monkeypatch.setattr("dashboard.api.services.bot_chat_service.text_to_tactical_board", fake_text_to_tactical_board)
     monkeypatch.setattr("dashboard.api.services.bot_chat_service.memory_store", FakeMemoryStore())
@@ -435,7 +440,7 @@ def test_bot_chat_endpoint_rejects_invalid_image(monkeypatch):
 
 
 def test_bot_chat_endpoint_accepts_image_only_request(monkeypatch):
-    async def fake_reply(self, message, group_id, user_id, nickname, images=None):
+    async def fake_reply(self, message, group_id, user_id, nickname, images=None, **kwargs):
         assert images and images[0].startswith("data:image/png;base64,")
         return {
             "reply": "图已收到",
@@ -527,17 +532,18 @@ async def test_policy_outage_reply_is_not_counted_as_favor_or_memory(monkeypatch
     from dashboard.api.services import bot_chat_service
     from dashboard.api.services.bot_chat_service import BotChatService
 
-    service = BotChatService.__new__(BotChatService)
+    service = BotChatService()
     service._get_player_data = lambda *args: ("青训生", 0)
+    service._known_aliases = lambda *args: []
     service._build_messages = lambda *args, **kwargs: []
     memory_calls = []
     monkeypatch.setattr(bot_chat_service.memory_store, "add_memory", lambda *args, **kwargs: memory_calls.append(args))
 
-    async def unavailable(messages, ctx=None):
-        ctx.extra["policy_store_status"] = "unavailable"
+    async def unavailable(request):
+        request.ctx.extra["policy_store_status"] = "unavailable"
         return "行为策略暂时不可用，此次未执行工具或生成回复。"
 
-    monkeypatch.setattr(bot_chat_service, "run_tool_loop", unavailable)
+    monkeypatch.setattr(bot_chat_service, "run_agent_request", unavailable)
     monkeypatch.setattr(bot_chat_service, "evaluate_favorability", lambda *args: pytest.fail("favor processed outage"))
     result = await service.reply("hello", "group", "user", "player")
     assert result["reply"].startswith("行为策略暂时不可用")
