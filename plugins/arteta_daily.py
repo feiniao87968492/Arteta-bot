@@ -2,14 +2,15 @@
 
 功能：
 - 记录所有群消息到 daily_messages 表
-- 每天 22:30 自动发布当日群聊总结（阿尔特塔风格）
+- 每天 22:30 为明确订阅的群生成日报，按群设置发布或只存草稿
 - 手动触发: /今日总结
 - 自动清理 7 天前的消息记录
 """
 import nonebot
 import os
 from nonebot import on_message, on_command, get_driver
-from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, MessageSegment
+from nonebot.params import CommandArg
+from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent
 from nonebot_plugin_apscheduler import scheduler
 import sqlite3
 import aiosqlite
@@ -17,9 +18,9 @@ import httpx
 import time
 import asyncio
 import logging
-from datetime import datetime, date
+from datetime import datetime, timedelta
 from dashboard.api.services.prompt_service import get_prompt
-from plugins.arteta_render import text_to_tactical_board
+from plugins import arteta_reports as reports
 from plugins.arteta_power import is_bot_enabled
 from plugins.arteta_model_gateway import get_model_gateway
 
@@ -111,7 +112,7 @@ SUMMARY_PROMPT = """你是阿尔特塔，阿森纳主教练。现在是晚上，
 
 async def generate_summary(messages: list) -> str:
     """调用 DeepSeek 生成群聊总结"""
-    if not messages or not DEEPSEEK_API_KEY:
+    if not messages or not DEEPSEEK_API_KEY or not is_bot_enabled():
         return None
 
     # 构建聊天记录文本
@@ -143,6 +144,8 @@ async def generate_summary(messages: list) -> str:
     )
 
     for attempt in range(2):
+        if not is_bot_enabled():
+            return None
         try:
             async with httpx.AsyncClient(timeout=60.0) as client:
                 resp = await client.post(
@@ -155,6 +158,8 @@ async def generate_summary(messages: list) -> str:
                         "max_tokens": 1000,
                     },
                 )
+                if not is_bot_enabled():
+                    return ""
                 if resp.status_code == 200:
                     summary = resp.json()["choices"][0]["message"]["content"].strip()
                     return summary
@@ -184,14 +189,10 @@ async def daily_summary_job():
         logger.info("[DailySummary] 机器人电源已关闭，跳过")
         return
 
-    bots = nonebot.get_bots()
-    if not bots:
-        logger.warning("[DailySummary] 无可用 bot 实例")
-        return
-
-    today = date.today()
-    today_start = int(datetime(today.year, today.month, today.day).timestamp())
-    today_end = today_start + 86400
+    started_at = datetime.now().astimezone()
+    today = started_at.date()
+    today_start, today_end = reports.day_window(today)
+    routes = await reports.member_routes(nonebot.get_bots())
 
     # 获取当日有消息的所有群
     try:
@@ -205,58 +206,23 @@ async def daily_summary_job():
         logger.error(f"[DailySummary] 查询群列表失败: {e}")
         return
 
-    if not groups:
-        logger.info("[DailySummary] 今日无消息，跳过总结")
-        return
-
-    date_str = today.strftime("%Y年%m月%d日")
-    day_names = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
-    day_name = day_names[today.weekday()]
-
-    for bot in bots.values():
-        for group_id in groups:
-            try:
-                async with aiosqlite.connect(DB_PATH) as db:
-                    async with db.execute(
-                        """SELECT nickname, message, timestamp FROM daily_messages
-                           WHERE group_id = ? AND timestamp >= ? AND timestamp < ?
-                           ORDER BY timestamp ASC""",
-                        (group_id, today_start, today_end),
-                    ) as cursor:
-                        messages = await cursor.fetchall()
-
-                if not messages:
-                    continue
-
-                summary_text = await generate_summary(messages)
-                if not summary_text:
-                    continue
-
-                final_text = (
-                    f"[red]阿尔特塔的更衣室日报[/red]\n"
-                    f"[blue]{date_str} {day_name}[/blue]\n\n"
-                    f"{summary_text}"
-                )
-
-                try:
-                    img_bytes = text_to_tactical_board(final_text)
-                    await bot.send_group_msg(
-                        group_id=int(group_id),
-                        message=MessageSegment.image(img_bytes),
-                    )
-                    logger.info(f"[DailySummary] ✅ 已发送群 {group_id} 的每日总结")
-                except Exception as e:
-                    logger.warning(f"[DailySummary] 图片渲染失败，尝试文字发送: {e}")
-                    await bot.send_group_msg(
-                        group_id=int(group_id), message=final_text
-                    )
-
-            except Exception as e:
-                logger.error(f"[DailySummary] 群 {group_id} 总结发送失败: {e}")
+    for group_id in groups:
+        group_id = str(group_id)
+        try:
+            if not is_bot_enabled() or not (await reports.report_io(reports.report_settings, group_id, "daily"))["subscribed"]:
+                continue
+            if group_id not in routes:
+                logger.warning("[DailySummary] No member bot for subscribed group %s", group_id)
+                continue
+            draft = await generate_daily_draft(group_id, started_at=started_at, window=(today_start, today_end), scheduled=True)
+            if draft:
+                await reports.send_report(routes[group_id], group_id, "daily", reports.format_report("daily", draft.body, today))
+        except Exception as e:
+            logger.error(f"[DailySummary] 群 {group_id} 总结失败: {e}")
 
     # --- 数据清理：删除7天前的记录 ---
     try:
-        week_ago = today_start - 7 * 86400
+        week_ago = reports.day_window(today - timedelta(days=7))[0]
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute("DELETE FROM daily_messages WHERE timestamp < ?", (week_ago,))
             await db.commit()
@@ -267,54 +233,78 @@ async def daily_summary_job():
 
 # --- 6. 手动触发指令（管理员调试用） ---
 manual_cmd = on_command("今日总结", aliases={"日报", "daily"}, priority=5, block=True)
+settings_cmd = on_command("报告设置", aliases={"报表设置"}, priority=5, block=True)
+
+
+async def generate_daily_draft(group_id, *, started_at=None, window=None, scheduled=False):
+    if not is_bot_enabled():
+        return None
+    started_at = started_at or datetime.now().astimezone()
+    today_start, today_end = window or reports.day_window(started_at.date())
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            """SELECT nickname, message, timestamp FROM daily_messages
+               WHERE group_id = ? AND timestamp >= ? AND timestamp < ? ORDER BY timestamp ASC""",
+            (str(group_id), today_start, today_end),
+        ) as cursor:
+            messages = await cursor.fetchall()
+    if not messages or not is_bot_enabled():
+        return None
+    summary = await generate_summary(messages)
+    if not summary or not is_bot_enabled():
+        return None
+    if scheduled and not (await reports.report_io(reports.report_settings, group_id, "daily"))["subscribed"]:
+        return None
+    if not is_bot_enabled():
+        return None
+    draft = reports.ReportDraft(summary, started_at)
+    saved = await reports.report_io(reports.save_report_drafts, [group_id], "daily", draft, scheduled=scheduled)
+    return draft if saved else None
+
+
+@settings_cmd.handle()
+async def handle_report_settings(bot: Bot, event: GroupMessageEvent, args=CommandArg()):
+    ctx = reports.report_context(bot, event, ADMIN_QQ)
+    fields = args.extract_plain_text().strip().split()
+    try:
+        if fields:
+            if len(fields) != 3 or fields[2].lower() not in ("true", "false"):
+                raise ValueError("用法：/报告设置 [日报|周报 订阅|仅草稿 true|false]")
+            kind = {"日报": "daily", "周报": "weekly"}.get(fields[0], fields[0])
+            setting = {"订阅": "subscribed", "仅草稿": "draft_only"}.get(fields[1], fields[1])
+            await reports.report_io(reports.update_report_setting, ctx, kind, setting, fields[2].lower() == "true")
+        text = await reports.report_io(reports.show_report_settings, ctx)
+    except (PermissionError, ValueError) as exc:
+        text = str(exc)
+    await settings_cmd.finish(text)
 
 
 @manual_cmd.handle()
-async def handle_manual_summary(bot: Bot, event: GroupMessageEvent):
-    user_id = event.get_user_id()
-    if str(user_id) != ADMIN_QQ:
+async def handle_manual_summary(bot: Bot, event: GroupMessageEvent, args=CommandArg()):
+    ctx = reports.report_context(bot, event, ADMIN_QQ)
+    try:
+        reports.require_current_group(ctx, admin=True)
+    except PermissionError:
         await manual_cmd.finish("只有教练组可以手动发布总结！")
-
-    today = date.today()
-    today_start = int(datetime(today.year, today.month, today.day).timestamp())
-    today_end = today_start + 86400
-    group_id = str(event.group_id)
-
+        return
+    if not is_bot_enabled():
+        await manual_cmd.finish("机器人电源已关闭。")
+        return
+    action = args.extract_plain_text().strip()
+    if action not in ("", "草稿", "发布"):
+        await manual_cmd.finish("用法：/日报 [草稿|发布]；发布只发送本群已保存的草稿。")
+        return
     try:
-        async with aiosqlite.connect(DB_PATH) as db:
-            async with db.execute(
-                """SELECT nickname, message, timestamp FROM daily_messages
-                   WHERE group_id = ? AND timestamp >= ? AND timestamp < ?
-                   ORDER BY timestamp ASC""",
-                (group_id, today_start, today_end),
-            ) as cursor:
-                messages = await cursor.fetchall()
-    except Exception as e:
-        await manual_cmd.finish(f"查询消息失败：{e}")
-        return
-
-    if not messages:
-        await manual_cmd.finish("今天群里还没人说话呢，让球员们热起来！")
-        return
-
-    summary_text = await generate_summary(messages)
-    if not summary_text:
-        await manual_cmd.finish("总结生成失败（API 可能暂时离线）")
-        return
-
-    date_str = today.strftime("%Y年%m月%d日")
-    day_names = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
-    day_name = day_names[today.weekday()]
-    final_text = (
-        f"[red]阿尔特塔的更衣室日报[/red]\n"
-        f"[blue]{date_str} {day_name}[/blue]\n\n"
-        f"{summary_text}"
-    )
-
-    try:
-        img_bytes = text_to_tactical_board(final_text)
-        await bot.call_api("send_group_msg", group_id=int(group_id), message=MessageSegment.image(img_bytes))
+        draft = reports.get_report_draft(ctx.group_id, "daily") if action == "发布" else await generate_daily_draft(ctx.group_id)
+        if not draft:
+            text = "没有可发布的日报草稿，或今天暂无记录/生成失败。"
+        elif action == "草稿":
+            text = "日报草稿已保存，未发布；可用 /日报 发布。"
+        else:
+            body = reports.format_report("daily", draft.body, draft.started_at.date())
+            sent = await reports.send_report(bot, ctx.group_id, "daily", body, ctx=ctx)
+            text = "日报已发布到本群。" if sent else "发布已停止，草稿已保留。"
     except Exception:
-        await bot.call_api("send_group_msg", group_id=int(group_id), message=final_text)
-
-    await manual_cmd.finish()
+        logger.exception("[DailySummary] 手动报告失败")
+        text = "日报生成或发布失败，已保存的草稿仍可用；请检查日志。"
+    await manual_cmd.finish(text)

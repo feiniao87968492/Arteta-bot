@@ -1,18 +1,22 @@
-"""阿森纳周报 - 每周一自动爬取新闻 + 知识库注入 + 群发"""
+"""阿森纳周报：逐群订阅、草稿生成、知识库保存与当前群手动发布。"""
 
 import nonebot
 from nonebot import on_command, get_driver
-from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, MessageSegment
+from nonebot.params import CommandArg
+from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent
 from nonebot_plugin_apscheduler import scheduler
 import httpx
 import asyncio
 import logging
 import os
 import re
-from typing import Optional
-from datetime import datetime, date
+import tempfile
+from contextlib import closing
+from datetime import datetime
+from urllib.parse import urlsplit
 from dashboard.api.services.prompt_service import get_prompt
-from plugins.arteta_render import text_to_tactical_board
+from plugins import arteta_reports as reports
+from plugins.arteta_agent.tools.web.fetch import _fetch_url
 from plugins.arteta_power import is_bot_enabled
 from plugins.arteta_knowledge import clear_cache
 from plugins.arteta_model_gateway import get_model_gateway
@@ -49,6 +53,10 @@ SOURCES = {
         "label": "The Guardian",
     },
 }
+ARTICLE_HOSTS = frozenset({
+    "bbc.com", "www.bbc.com", "bbc.co.uk", "www.bbc.co.uk",
+    "skysports.com", "www.skysports.com", "theguardian.com", "www.theguardian.com",
+})
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -76,13 +84,9 @@ async def fetch_bbc_news() -> list:
     """抓取 BBC Sport Arsenal 页面，提取新闻标题和链接"""
     results = []
     try:
-        async with httpx.AsyncClient(verify=False, timeout=15.0) as client:
-            resp = await client.get(SOURCES["bbc"]["url"], headers=HEADERS, follow_redirects=True)
-            if resp.status_code != 200:
-                logger.warning(f"[WeeklyNews] BBC 返回状态码 {resp.status_code}")
-                return results
-
-            html = resp.text
+        page = await _fetch_url(SOURCES["bbc"]["url"], timeout_seconds=15.0, url_allowed=is_weekly_article_url)
+        if page:
+            html = page["text"]
             # BBC 可能有多链接 URL
             articles = re.findall(
                 r'<a[^>]*href="(https?://[^"]*bbc[^"]*)"[^>]*>(.*?)</a>',
@@ -111,13 +115,9 @@ async def fetch_sky_news() -> list:
     """抓取 Sky Sports Arsenal 页面，提取新闻标题和链接"""
     results = []
     try:
-        async with httpx.AsyncClient(verify=False, timeout=15.0) as client:
-            resp = await client.get(SOURCES["sky"]["url"], headers=HEADERS, follow_redirects=True)
-            if resp.status_code != 200:
-                logger.warning(f"[WeeklyNews] Sky 返回状态码 {resp.status_code}")
-                return results
-
-            html = resp.text
+        page = await _fetch_url(SOURCES["sky"]["url"], timeout_seconds=15.0, url_allowed=is_weekly_article_url)
+        if page:
+            html = page["text"]
             articles = re.findall(r'<h3[^>]*>(.*?)</h3>', html, re.DOTALL)
             for a in articles:
                 link = re.search(r'<a[^>]*href="(/football/news/[^"]+)"[^>]*>(.*?)</a>', a, re.DOTALL)
@@ -136,29 +136,33 @@ async def fetch_sky_news() -> list:
     return results
 
 
+def is_weekly_article_url(url: str) -> bool:
+    try:
+        parsed = urlsplit(url)
+        return (parsed.scheme == "https" and parsed.hostname in ARTICLE_HOSTS
+                and parsed.port in (None, 443) and parsed.username is None and parsed.password is None)
+    except ValueError:
+        return False
+
+
 async def fetch_article_content(url: str) -> str:
     """打开新闻正文页，提取 <p> 标签文本，最多 500 字"""
     try:
-        async with httpx.AsyncClient(verify=False, timeout=15.0) as client:
-            resp = await client.get(url, headers=HEADERS, follow_redirects=True)
-            if resp.status_code != 200:
-                return ""
-
-            html = resp.text
-            paragraphs = re.findall(r'<p>(.*?)</p>', html, re.DOTALL)
-            content = []
-            total_len = 0
-            for p in paragraphs:
-                text = re.sub(r'<[^>]+>', '', p).strip()
-                text = re.sub(r'\s+', ' ', text)
-                if text and len(text) > 30:
-                    content.append(text)
-                    total_len += len(text)
-                    if total_len >= 500:
-                        break
-            return "\n".join(content)
+        page = await _fetch_url(url, timeout_seconds=15.0, url_allowed=is_weekly_article_url)
+        paragraphs = re.findall(r'<p>(.*?)</p>', page["text"], re.DOTALL)
+        content = []
+        total_len = 0
+        for paragraph in paragraphs:
+            text = re.sub(r'<[^>]+>', '', paragraph).strip()
+            text = re.sub(r'\s+', ' ', text)
+            if text and len(text) > 30:
+                content.append(text)
+                total_len += len(text)
+                if total_len >= 500:
+                    break
+        return "\n".join(content)[:500]
     except Exception as e:
-        logger.warning(f"[WeeklyNews] 正文抓取失败 {url[:50]}: {e}")
+        logger.warning("[WeeklyNews] 正文抓取失败 (%s)", type(e).__name__)
         return ""
 
 
@@ -166,13 +170,9 @@ async def fetch_guardian_news() -> list:
     """抓取 The Guardian Arsenal 页面，提取新闻标题和链接"""
     results = []
     try:
-        async with httpx.AsyncClient(verify=False, timeout=15.0) as client:
-            resp = await client.get(SOURCES["guardian"]["url"], headers=HEADERS, follow_redirects=True)
-            if resp.status_code != 200:
-                logger.warning(f"[WeeklyNews] Guardian 返回状态码 {resp.status_code}")
-                return results
-
-            html = resp.text
+        page = await _fetch_url(SOURCES["guardian"]["url"], timeout_seconds=15.0, url_allowed=is_weekly_article_url)
+        if page:
+            html = page["text"]
             articles = re.findall(
                 r'<a[^>]*href="(/football/[0-9]+/[^"]+)"[^>]*>(.*?)</a>',
                 html, re.DOTALL,
@@ -246,12 +246,17 @@ def _clean_color_tags(text: str) -> str:
 
 async def generate_weekly_report(articles: list) -> str:
     """调用 DeepSeek 生成阿尔特塔风格周报"""
-    if not articles or not DEEPSEEK_API_KEY:
+    if not articles or not DEEPSEEK_API_KEY or not is_bot_enabled():
         return ""
 
+    articles = [(title, url) for title, url in articles if is_weekly_article_url(url)][:8]
+    if not articles:
+        return ""
     # 构建文章输入
     article_lines = []
     for i, (title, url) in enumerate(articles, 1):
+        if not is_bot_enabled():
+            return ""
         content = await fetch_article_content(url)
         article_lines.append(f"{i}. 【{title}】")
         if content:
@@ -263,6 +268,8 @@ async def generate_weekly_report(articles: list) -> str:
     prompt = get_prompt("weekly.report", WEEKLY_PROMPT, variables={"articles": articles_text})
 
     for attempt in range(2):
+        if not is_bot_enabled():
+            return ""
         try:
             async with httpx.AsyncClient(timeout=60.0) as client:
                 resp = await client.post(
@@ -275,6 +282,8 @@ async def generate_weekly_report(articles: list) -> str:
                         "max_tokens": 2500,
                     },
                 )
+                if not is_bot_enabled():
+                    return ""
                 if resp.status_code == 200:
                     report = resp.json()["choices"][0]["message"]["content"].strip()
                     report = _clean_color_tags(report)
@@ -294,109 +303,111 @@ async def generate_weekly_report(articles: list) -> str:
 
 # ===== 知识库注入 =====
 
-def save_to_knowledge_base(report: str) -> bool:
+def save_to_knowledge_base(draft: reports.ReportDraft) -> bool:
     """将周报写入 knowledge_base/weekly-news.md"""
-    if not report:
+    if isinstance(draft, str):
+        draft = reports.ReportDraft(draft, datetime.now().astimezone())
+    if not draft.body:
         return False
+    temporary_path = None
     try:
-        today = date.today()
-        week_num = today.isocalendar()[1]
+        year, week_num, _ = draft.started_at.isocalendar()
         content = (
-            f"# 阿森纳周报 ({today.year}年第{week_num}周)\n\n"
-            f"> 生成时间：{today.isoformat()} 09:00\n\n"
-            f"## 本周新闻\n{report}\n"
+            f"# 阿森纳周报 ({year}年第{week_num}周)\n\n"
+            f"> 生成时间：{reports.report_timestamp(draft.started_at)}\n\n"
+            f"## 本周新闻\n{draft.body}\n"
         )
         os.makedirs(KNOWLEDGE_BASE_DIR, exist_ok=True)
         path = os.path.join(KNOWLEDGE_BASE_DIR, "weekly-news.md")
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(content)
+        with closing(reports._draft_connection(timeout=0.2)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as previous:
+                    for _ in range(3):
+                        line = previous.readline()
+                        if line.startswith("> 生成时间："):
+                            previous_run = reports.report_timestamp(datetime.fromisoformat(line.split("：", 1)[1].strip()))
+                            current_run = reports.report_timestamp(draft.started_at)
+                            if previous_run >= current_run:
+                                return previous_run == current_run and previous.read() == "\n## 本周新闻\n" + draft.body + "\n"
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=KNOWLEDGE_BASE_DIR,
+                                             prefix=".weekly-news-", suffix=".tmp", delete=False) as target:
+                temporary_path = target.name
+                target.write(content)
+                target.flush()
+                os.fsync(target.fileno())
+            os.replace(temporary_path, path)
+            temporary_path = None
         logger.info(f"[WeeklyNews] 已更新知识库 {path}")
         return True
     except Exception as e:
         logger.error(f"[WeeklyNews] 知识库写入失败: {e}")
         return False
+    finally:
+        if temporary_path is not None:
+            try:
+                os.unlink(temporary_path)
+            except OSError:
+                pass
+
+
+class WeeklyKnowledgePublication:
+    def __init__(self, draft):
+        self.draft = draft
+        self.saved = False
+        self.failed = False
+
+    def __call__(self):
+        if not self.saved:
+            self.saved = save_to_knowledge_base(self.draft)
+            self.failed = not self.saved
+            if self.failed:
+                raise ValueError("weekly knowledge publication failed or draft is stale")
+            clear_cache()
 
 
 # ===== 群发布 =====
 
-async def _generate_and_save() -> Optional[str]:
-    """获取新闻 → 生成周报 → 保存知识库。失败返回 None。"""
+async def publish_to_groups(report: str, group_ids: list = None, ctx=None, routes=None, *, report_date=None, before_send=None):
+    """Compatibility adapter: scheduled subscriptions or an authorized current group."""
+    if not report or not is_bot_enabled():
+        return 0
+    if ctx is not None:
+        reports.require_current_group(ctx, admin=True)
+        if group_ids is None or {str(group) for group in group_ids} != {str(ctx.group_id)}:
+            raise PermissionError("manual weekly publication is current-group-only")
+        routes = {str(ctx.group_id): ctx.bot}
+    elif routes is None:
+        routes = await reports.member_routes(nonebot.get_bots())
+    targets = set(str(group) for group in group_ids) if group_ids is not None else set(routes)
+    sent = 0
+    for group_id, bot in routes.items():
+        if group_id not in targets:
+            continue
+        try:
+            if await reports.send_report(
+                bot, group_id, "weekly", reports.format_report("weekly", report, report_date),
+                ctx=ctx, before_send=before_send,
+            ):
+                sent += 1
+        except Exception as exc:
+            logger.warning(f"[WeeklyNews] 群 {group_id} 发送失败，停止该群且不重发: {exc}")
+    return sent
+
+
+async def generate_weekly_draft(group_id):
+    started_at = datetime.now().astimezone()
+    if not is_bot_enabled():
+        return None
     articles = await fetch_arsenal_news()
-    if not articles:
-        logger.warning("[WeeklyNews] 无可用新闻，跳过")
+    if not articles or not is_bot_enabled():
         return None
-
     report = await generate_weekly_report(articles)
-    if not report:
-        logger.warning("[WeeklyNews] 周报生成失败，跳过")
+    if not report or not is_bot_enabled():
         return None
-
-    save_to_knowledge_base(report)
-    clear_cache()
-    return report
-
-
-async def publish_to_groups(report: str, group_ids: list = None):
-    """渲染周报为图片并发送。group_ids=None 发送到所有群，否则只发指定群列表。"""
-    if not report:
-        return
-
-    bots = nonebot.get_bots()
-    if not bots:
-        logger.warning("[WeeklyNews] 无可用 bot 实例")
-        return
-
-    today = date.today()
-    day_names = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
-    day_name = day_names[today.weekday()]
-    date_str = today.strftime("%Y年%m月%d日")
-
-    final_text = (
-        f"[red]阿尔特塔的更衣室周报[/red]\n"
-        f"[blue]{date_str} {day_name}[/blue]\n\n"
-        f"{report}"
-    )
-
-    # 确定目标群
-    if group_ids is not None:
-        targets = [{"group_id": gid} for gid in group_ids]
-    else:
-        targets = []
-        for bot in bots.values():
-            try:
-                targets = await bot.call_api("get_group_list")
-            except Exception as e:
-                logger.error(f"[WeeklyNews] bot 获取群列表异常: {e}")
-
-    try:
-        img_bytes = text_to_tactical_board(final_text)
-        for bot in bots.values():
-            for group in targets:
-                gid = group["group_id"]
-                try:
-                    await bot.call_api(
-                        "send_group_msg",
-                        group_id=gid,
-                        message=MessageSegment.image(img_bytes),
-                    )
-                    logger.info(f"[WeeklyNews] 已发送群 {gid}")
-                except Exception as e:
-                    logger.warning(f"[WeeklyNews] 群 {gid} 发送失败: {e}")
-    except Exception as e:
-        logger.error(f"[WeeklyNews] 图片渲染失败: {e}，尝试发送纯文本")
-        plain_text = final_text.replace('[red]', '').replace('[/red]', '') \
-                               .replace('[blue]', '').replace('[/blue]', '') \
-                               .replace('*', '').strip()
-        for bot in bots.values():
-            for group in targets:
-                try:
-                    await bot.call_api(
-                        "send_group_msg",
-                        group_id=group["group_id"],
-                        message=plain_text[:2000],
-                    )
-                except Exception as e2:
-                    logger.warning(f"[WeeklyNews] 群文本发送也失败: {e2}")
+    draft = reports.ReportDraft(report, started_at)
+    saved = await reports.report_io(reports.save_report_drafts, [group_id], "weekly", draft)
+    return draft if saved else None
 
 
 # ===== 定时任务 =====
@@ -412,11 +423,30 @@ async def weekly_news_job():
         logger.info("[WeeklyNews] 机器人电源已关闭，跳过")
         return
 
-    logger.info("[WeeklyNews] 开始周报生成")
-    report = await _generate_and_save()
-    if report:
-        await publish_to_groups(report)
-    logger.info("[WeeklyNews] 周报生成完成")
+    started_at = datetime.now().astimezone()
+    routes = await reports.member_routes(nonebot.get_bots())
+    targets = {}
+    for group, bot in routes.items():
+        if (await reports.report_io(reports.report_settings, group, "weekly"))["subscribed"]:
+            targets[group] = bot
+    if not targets or not is_bot_enabled():
+        return
+    articles = await fetch_arsenal_news()
+    if not articles or not is_bot_enabled():
+        return
+    report = await generate_weekly_report(articles)
+    if not report or not is_bot_enabled():
+        return
+    subscribed = [group for group in targets
+                  if (await reports.report_io(reports.report_settings, group, "weekly"))["subscribed"]]
+    if not subscribed or not is_bot_enabled():
+        return
+    draft = reports.ReportDraft(report, started_at)
+    saved = await reports.report_io(reports.save_report_drafts, subscribed, "weekly", draft, scheduled=True)
+    eligible_routes = {group: bot for group, bot in targets.items() if group in saved}
+    await publish_to_groups(
+        report, routes=eligible_routes, report_date=started_at.date(), before_send=WeeklyKnowledgePublication(draft),
+    )
 
 
 # ===== 手动触发命令 =====
@@ -425,16 +455,38 @@ weekly_cmd = on_command("周报", aliases={"weekly", "weeklynews"}, priority=5, 
 
 
 @weekly_cmd.handle()
-async def handle_weekly_manual(bot: Bot, event: GroupMessageEvent):
-    user_id = event.get_user_id()
-    if str(user_id) != ADMIN_QQ:
+async def handle_weekly_manual(bot: Bot, event: GroupMessageEvent, args=CommandArg()):
+    ctx = reports.report_context(bot, event, ADMIN_QQ)
+    try:
+        reports.require_current_group(ctx, admin=True)
+    except PermissionError:
         await weekly_cmd.finish("只有教练组可以手动发布周报！")
-
-    await weekly_cmd.send("🔄 开始爬取新闻生成周报，请稍候...")
-
-    report = await _generate_and_save()
-    if report:
-        await publish_to_groups(report, group_ids=[event.group_id])
-        await weekly_cmd.finish("✅ 周报已生成！")
-    else:
-        await weekly_cmd.finish("周报生成失败，请检查日志。")
+        return
+    if not is_bot_enabled():
+        await weekly_cmd.finish("机器人电源已关闭。")
+        return
+    action = args.extract_plain_text().strip()
+    if action not in ("", "草稿", "发布"):
+        await weekly_cmd.finish("用法：/周报 [草稿|发布]；发布只发送本群已保存的草稿。")
+        return
+    try:
+        draft = reports.get_report_draft(ctx.group_id, "weekly") if action == "发布" else await generate_weekly_draft(ctx.group_id)
+        if not draft:
+            text = "没有可发布的周报草稿，或新闻/生成失败。"
+        elif action == "草稿":
+            text = "周报草稿已保存，未发布；可用 /周报 发布。"
+        else:
+            knowledge = WeeklyKnowledgePublication(draft)
+            sent = await publish_to_groups(
+                draft.body, group_ids=[ctx.group_id], ctx=ctx, report_date=draft.started_at.date(), before_send=knowledge,
+            )
+            if sent:
+                text = "周报已发布到本群，知识库已更新。"
+            elif knowledge.failed:
+                text = "知识库更新失败或草稿已过期，草稿已保留，未发布。"
+            else:
+                text = "发布已停止或失败，草稿已保留。"
+    except Exception:
+        logger.exception("[WeeklyNews] 手动报告失败")
+        text = "周报生成或发布失败，已保存的草稿仍可用；请检查日志。"
+    await weekly_cmd.finish(text)
