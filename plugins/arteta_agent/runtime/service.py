@@ -1,6 +1,8 @@
+import inspect
 from typing import Awaitable, Callable
 
 from ..context import ToolContext
+from ..developer_tools import denied_developer_tools
 from ..executor import execute_tool_call, execute_tool_call_result
 from ..registry import get_tool
 from ..response.composer import compose_current_information_unavailable_response
@@ -66,15 +68,33 @@ async def _runtime_model_call(
     runtime_state: AgentState,
     chat_model_call: ChatModelCall,
 ) -> dict:
+    context_kwargs = {}
+    context_args = ()
+    try:
+        parameters = inspect.signature(chat_model_call).parameters
+    except (TypeError, ValueError):
+        try:
+            parameters = inspect.signature(chat_model_call.__call__).parameters
+        except (AttributeError, TypeError, ValueError):
+            parameters = {}
+    context_parameter = parameters.get("tool_context")
+    if context_parameter is not None and context_parameter.kind == inspect.Parameter.POSITIONAL_ONLY:
+        ordered_parameters = list(parameters.values())
+        if ordered_parameters.index(context_parameter) == 3:
+            context_args = (runtime_state.ctx,)
+    elif context_parameter is not None or any(parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()):
+        context_kwargs["tool_context"] = runtime_state.ctx
     return await chat_model_call(
         state_messages,
         runtime_state.metadata["model"],
         runtime_state.metadata["api_key"],
+        *context_args,
         api_url=runtime_state.metadata["api_url"],
         allowed_permissions=runtime_state.allowed_permissions,
-        disabled_tools=runtime_state.disabled_tools,
+        disabled_tools=runtime_state.disabled_tools | denied_developer_tools(runtime_state.ctx),
         temperature=runtime_state.metadata["temperature"],
         request_timeout=runtime_state.metadata["model_call_timeout"],
+        **context_kwargs,
     )
 
 

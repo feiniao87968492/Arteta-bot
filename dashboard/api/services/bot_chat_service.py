@@ -28,7 +28,10 @@ from plugins.arteta_model_gateway import get_model_gateway
 
 def _build_vision_config_from_env() -> VisionConfig:
     settings = get_settings()
-    env_values = EnvService(settings.env_file, [])._parse()
+    try:
+        env_values = EnvService(settings.env_file, [])._parse()
+    except (OSError, ValueError):
+        env_values = {}
 
     def _val(name: str, default: str = "") -> str:
         return env_values.get(name, env_values.get(name.lower(), os.environ.get(name, os.environ.get(name.lower(), default))))
@@ -130,7 +133,10 @@ async def call_algo_llm(system_prompt: str, user_text: str) -> str:
         "USER_PROBLEM:\n{1}"
     ).format(str(system_prompt or "").strip(), str(user_text or "").strip())
     settings = get_settings()
-    env_values = EnvService(settings.env_file, [])._parse()
+    try:
+        env_values = EnvService(settings.env_file, [])._parse()
+    except (OSError, ValueError):
+        env_values = {}
     gateway = get_model_gateway(env_values)
     try:
         async with httpx.AsyncClient(timeout=90.0) as client:
@@ -171,7 +177,10 @@ class BotChatService:
         return values.get(name, values.get(name.lower(), os.environ.get(name, os.environ.get(name.lower(), ""))))
 
     def _configure_tools(self) -> None:
-        env_values = EnvService(self.settings.env_file, [])._parse()
+        try:
+            env_values = EnvService(self.settings.env_file, [])._parse()
+        except (OSError, ValueError):
+            env_values = {}
         gateway = get_model_gateway(env_values)
         register_config(
             football_api_token=self._setting_value(env_values, "FOOTBALL_API_TOKEN"),

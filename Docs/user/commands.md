@@ -14,6 +14,9 @@
 | `图生图` | — | 修改参考图，需回复或附带图片并写修改要求；与画图共用服务配置。 |
 | `帮助` | `help`、`menu`、`指令`、`命令` | 查看帮助，任何用户可用；图片渲染失败可降级为文本。 |
 
+> 完整功能说明请参阅 [features.md](features.md)。
+
+日志、配置检查、验证任务等运维操作请使用经过认证的 Dashboard。Agent 的 `read_logs`、`check_config`、`run_verify_suite` 默认不可用；仅服务端显式开启开发模式后，实时 Bot 上下文中的管理员才能经二次确认调用。聊天策略不能开启该模式，普通禁言和好感度管理权限不变。
 普通主聊天（含短句）使用 Cream HTML 图片回复，浏览器失败用 Cream PIL 气泡；专用命令各自处理渲染与提示。非生图模型统一为 Magpie `group/artetabot`，画图/图生图共用 `IMAGE_API_URL`、`IMAGE_API_KEY`、`IMAGE_MODEL`。
 
 `画图-pro`、`画图pro`、`画图2` **没有注册**。`英超局势`、`积分榜`、`排名` **没有独立命令**；请直接问 `塔子查一下积分榜`、`塔子阿森纳现在排名第几`。完整 Freshness/Web 工具能力需要 `ARTETA_USE_AGENT_REGISTRY=true` 及可用服务；代码缺省 false 时使用兼容对话工具链。

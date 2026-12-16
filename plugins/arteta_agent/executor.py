@@ -6,6 +6,7 @@ from functools import partial
 
 from .audit import record_tool_audit
 from .context import ToolContext
+from .developer_tools import denied_developer_tools
 from .policy import store as policy_store
 from .pending import store_from_context
 from .policy.io import read_policy
@@ -210,6 +211,16 @@ async def _run_tool_handler(spec, args: dict, ctx: ToolContext, trace, name: str
         return _make_result(trace, name, spec.permission, args, TOOL_STATUS_OK, content, duration_ms=_elapsed_ms())
     except asyncio.TimeoutError:
         content = "[ToolTimeout] {0} execution timed out".format(name)
+        operation_state = (ctx.extra or {}).get("_developer_operation_state")
+        if name == "run_verify_suite" and operation_state is not None:
+            snapshot = operation_state.snapshot()
+            run_id = snapshot.get("run_id")
+            if run_id:
+                content = "[ToolTimeout] Verification launch status is {0}; run ID {1}. Inspect this run; do not replay automatically.".format(
+                    snapshot.get("phase", "unknown"), run_id
+                )
+            elif snapshot.get("cancelled"):
+                content = "[ToolTimeout] Verification cancelled before launch."
         if name == "update_behavior_policy":
             content += "; cancellation requested, commit outcome may be unknown; do not automatically replay this update."
         return _make_result(
@@ -287,6 +298,15 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
         content = "[ToolDisabled] tool {0} is temporarily disabled for this group.".format(name)
         result = _make_result(trace, name, spec.permission, {}, TOOL_STATUS_DISABLED, content)
         _record_executor_audit(ctx, name, result.status, "disabled_tool", spec.permission, {})
+        return result
+
+    if name in denied_developer_tools(ctx):
+        result = _make_result(
+            trace, name, spec.permission, {}, TOOL_STATUS_DISABLED,
+            "[PermissionDenied] Operational Agent tools require server developer mode and a live administrator context. Use authenticated Dashboard operations.",
+            error_code="developer_tools_denied",
+        )
+        _record_executor_audit(ctx, name, result.status, "developer_tools_denied", spec.permission, {})
         return result
 
     confirmed_action_id = str((getattr(ctx, "extra", {}) or {}).get("confirmed_action_id") or "").strip()

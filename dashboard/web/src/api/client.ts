@@ -3,6 +3,15 @@ import type { ApiResponse } from './types';
 const TOKEN_KEY = 'arteta_dashboard_token';
 const DASHBOARD_UNAUTHORIZED_EVENT = 'arteta-dashboard-unauthorized';
 
+export class ApiError extends Error {
+  status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
 export function getToken(): string {
   return localStorage.getItem(TOKEN_KEY) || '';
 }
@@ -24,11 +33,18 @@ export function subscribeToUnauthorized(handler: () => void): () => void {
 async function readApiResponse<T>(response: Response): Promise<T> {
   if (response.status === 401) {
     clearToken();
-    throw new Error('UNAUTHORIZED');
+    throw new ApiError(401, 'UNAUTHORIZED');
   }
-  const body = (await response.json()) as ApiResponse<T>;
+  let body: ApiResponse<T>;
+  try {
+    body = (await response.json()) as ApiResponse<T>;
+  } catch (error) {
+    if (!response.ok) throw new ApiError(response.status, 'HTTP ' + response.status);
+    throw error;
+  }
+  if (!response.ok) throw new ApiError(response.status, body.error?.message || 'HTTP ' + response.status);
   if (!body.ok) {
-    throw new Error(body.error?.message || 'API error');
+    throw new ApiError(response.status, body.error?.message || 'API error');
   }
   return body.data as T;
 }
@@ -38,6 +54,13 @@ export async function apiGet<T>(path: string, headers: Record<string, string> = 
     headers: { Authorization: `Bearer ${getToken()}`, ...headers }
   });
   return readApiResponse<T>(response);
+}
+
+export async function apiGetWithHeaders<T>(path: string, headers: Record<string, string> = {}): Promise<{ data: T; headers: Headers }> {
+  const response = await fetch(path, {
+    headers: { Authorization: `Bearer ${getToken()}`, ...headers }
+  });
+  return { data: await readApiResponse<T>(response), headers: response.headers };
 }
 
 export async function apiPost<T>(path: string, payload: unknown, headers: Record<string, string> = {}): Promise<T> {

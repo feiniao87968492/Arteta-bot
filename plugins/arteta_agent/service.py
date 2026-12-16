@@ -5,6 +5,7 @@ from functools import partial
 from typing import List, Optional, Set
 
 from .context import ToolContext, is_context_free_public_read
+from .developer_tools import denied_developer_tools
 from .behavior_policy import (
     MAX_POLICY_METADATA_CHARS,
     snapshot_policy_state,
@@ -317,7 +318,7 @@ async def _run_agent_request(request: AgentRequest) -> str:
     prepared.policy_turn = request.policy_turn
     state = prepared.state
     trace = prepared.trace
-    disabled_tools = prepared.disabled_tools
+    disabled_tools = prepared.disabled_tools | denied_developer_tools(ctx)
 
     confirmed_action_id = detect_pending_action_confirmation_id(state)
     if confirmed_action_id:

@@ -21,7 +21,6 @@ def _make_db(path):
 def _client(monkeypatch, tmp_path, readonly=False):
     db_path = tmp_path / "arsenal_data.db"
     _make_db(str(db_path))
-    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "secret")
     monkeypatch.setenv("DASHBOARD_READONLY", "true" if readonly else "false")
     monkeypatch.setenv("ARTETA_DB_PATH", str(db_path))
     monkeypatch.setattr("dashboard.api.config.REPO_ROOT", str(tmp_path))

@@ -1,25 +1,62 @@
 import os
 import re
+import stat
 import tempfile
 from typing import Dict, List
 
+from plugins.arteta_agent.developer_logs import read_controlled_file
+
+
+MAX_ENV_FILE_BYTES = 1024 * 1024
+
 
 class EnvService:
-    def __init__(self, env_file: str, whitelist: List[str]):
+    def __init__(self, env_file: str, whitelist: List[str], allow_linked: bool = True):
         self.env_file = env_file
         self.whitelist = list(whitelist)
+        self.allow_linked = allow_linked
 
     def _read_lines(self) -> List[str]:
-        if not os.path.exists(self.env_file):
-            return []
-        with open(self.env_file, "r", encoding="utf-8") as f:
-            return f.read().splitlines()
+        text = self.read_text()
+        return text.splitlines()
 
     def read_text(self) -> str:
-        if not os.path.exists(self.env_file):
+        if not self.allow_linked:
+            try:
+                return read_controlled_file(self.env_file, MAX_ENV_FILE_BYTES).decode("utf-8")
+            except FileNotFoundError:
+                return ""
+        path = os.path.realpath(self.env_file) if self.allow_linked else self.env_file
+        try:
+            expected = os.lstat(path)
+        except FileNotFoundError:
             return ""
-        with open(self.env_file, "r", encoding="utf-8") as f:
-            return f.read()
+        if not stat.S_ISREG(expected.st_mode) or getattr(expected, "st_file_attributes", 0) & 0x400:
+            raise ValueError("environment file must be a regular file")
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(path, flags)
+        try:
+            opened = os.fstat(descriptor)
+            if not stat.S_ISREG(opened.st_mode) or getattr(opened, "st_file_attributes", 0) & 0x400:
+                raise ValueError("environment file must be a regular file")
+            if expected.st_dev != opened.st_dev or expected.st_ino != opened.st_ino:
+                raise ValueError("environment file changed while opening")
+            if opened.st_size > MAX_ENV_FILE_BYTES:
+                raise ValueError("environment file exceeds size limit")
+            chunks = []
+            remaining = MAX_ENV_FILE_BYTES + 1
+            while remaining:
+                chunk = os.read(descriptor, min(65536, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            data = b"".join(chunks)
+            if len(data) > MAX_ENV_FILE_BYTES:
+                raise ValueError("environment file exceeds size limit")
+            return data.decode("utf-8")
+        finally:
+            os.close(descriptor)
 
     def _parse(self) -> Dict[str, str]:
         values = {}

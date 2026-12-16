@@ -4,14 +4,14 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends
 
-from dashboard.api.config import ENV_WHITELIST, REPO_ROOT, get_settings
+from dashboard.api.config import ENV_WHITELIST, get_settings
 from dashboard.api.schemas import ok
 from dashboard.api.security import require_auth
 from dashboard.api.services.chroma_service import ChromaService
 from dashboard.api.services.env_service import EnvService
-from dashboard.api.services.logs_service import LogsService
+from dashboard.api.services.logs_service import LogsService, LogsUnavailable
 from dashboard.api.services.sqlite_service import SQLiteService
-from dashboard.api.services.verify_service import VerifyService
+from plugins.arteta_agent.developer_tools import redact_operational_text
 from plugins.arteta_power import get_state as get_power_state
 
 router = APIRouter(prefix="/api/overview", tags=["overview"], dependencies=[Depends(require_auth)])
@@ -58,9 +58,25 @@ def _sync_status(path: str):
 def overview():
     settings = get_settings()
     groups = SQLiteService(settings.db_path).list_groups()
-    logs = LogsService(settings.logs_dir).list_logs()
-    keys = EnvService(settings.env_file, ENV_WHITELIST).list_masked()
-    report = VerifyService(REPO_ROOT).latest_report()
+    try:
+        logs_service = LogsService(settings.logs_dir)
+        logs = logs_service.list_logs()
+        logs_truncated = logs_service.last_list_truncated
+        logs_error = None
+    except LogsUnavailable:
+        logs = []
+        logs_truncated = False
+        logs_error = "Log storage is unavailable"
+    try:
+        keys = EnvService(settings.env_file, ENV_WHITELIST).list_masked()
+        keys = [
+            dict(item, masked=redact_operational_text(item.get("masked", ""), key=item.get("name", "")))
+            for item in keys
+        ]
+        config_error = None
+    except (OSError, ValueError):
+        keys = []
+        config_error = "Configuration file is unavailable or exceeds the read limit"
 
     return ok(
         {
@@ -72,9 +88,9 @@ def overview():
             },
             "groups": {"count": len(groups), "items": groups[:5]},
             "chroma": ChromaService(settings.chroma_dir).health(),
-            "logs": {"count": len(logs), "items": logs[:5]},
-            "config": {"keys": keys},
-            "latest_report": report,
+            "logs": {"count": len(logs), "items": logs[:5], "truncated": logs_truncated, "error": logs_error},
+            "config": {"keys": keys, "error": config_error},
+            "latest_report": None,
             "readonly": settings.readonly,
             "sync": _sync_status(settings.sync_status_path),
             "bot_power": get_power_state(),
