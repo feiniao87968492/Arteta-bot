@@ -86,3 +86,11 @@ Docker 部署的数据库在 `deploy/bot_data/arsenal_data.db`，请自行配置
 
 - ECS: `/var/log/arteta_bot/{error,access}.log`
 - Docker: `docker-compose logs -f arteta-bot`
+
+### 本机 Magpie 优先
+
+`magpie_prefer_local.conf` 安装到 ECS Nginx 的 `conf.d/`，仅监听 loopback `13426`。
+优先经既有 `maintain_magpie_tunnel.ps1` 转发至 Windows Magpie；断线或响应头超时后
+转 ECS 常驻 Magpie。不要直接覆盖 `.env.prod`，先按
+[`docs/ops/magpie-ecs.md`](../docs/ops/magpie-ecs.md) 备份、验证再切流。
+设计和验证入口见 [`docs/dev/magpie-local-preference.md`](../docs/dev/magpie-local-preference.md)。
