@@ -3737,7 +3737,7 @@ def test_analyze_links_extracts_context_url_and_writes_snapshot(tmp_path, monkey
     async def fake_fetch(url, timeout_seconds=10.0, max_bytes=500000):
         return {"url": url, "final_url": url, "content_type": "text/html", "text": html}
 
-    async def fake_write_snapshot_image(page, source_url):
+    async def fake_write_snapshot_image(page, source_url, ctx=None):
         return str(tmp_path / "snapshot.png")
 
     monkeypatch.setattr(link_analysis, "SNAPSHOT_DIR", str(tmp_path))
@@ -3770,7 +3770,7 @@ def test_analyze_links_accepts_explicit_url(monkeypatch, tmp_path):
             "text": "<html><head><title>Explicit</title></head><body>Explicit url body.</body></html>",
         }
 
-    async def fake_write_snapshot_image(page, source_url):
+    async def fake_write_snapshot_image(page, source_url, ctx=None):
         return str(tmp_path / "snapshot.png")
 
     monkeypatch.setattr(link_analysis, "SNAPSHOT_DIR", str(tmp_path))
@@ -5369,6 +5369,76 @@ def test_executor_confirmed_action_uses_original_pending_arguments(tmp_path):
     assert store.get_action(action_id) is None
 
 
+def test_closed_participation_blocks_pending_creation_and_confirmation(tmp_path, monkeypatch):
+    from plugins.arteta_agent import planner
+    from plugins.arteta_agent.pending import PendingActionStore
+    from plugins.arteta_agent.tools.qq_actions import send_group_message
+
+    clear_registry()
+    register_tool(ToolSpec(
+        "send_group_message", "Send a message", object_schema({"message": {"type": "string"}}, ["message"]),
+        send_group_message, permission="confirm_write",
+    ))
+    monkeypatch.setenv("ARTETA_AGENT_BEHAVIOR_POLICY_PATH", str(tmp_path / "policy.json"))
+    monkeypatch.delenv("ARTETA_AGENT_BEHAVIOR_POLICY_DB_PATH", raising=False)
+    calls = []
+    allowed = False
+
+    async def gate():
+        return allowed
+
+    async def call_api(name, **kwargs):
+        calls.append((name, kwargs))
+
+    db_path = tmp_path / "pending.db"
+    ctx = make_context(
+        bot=types.SimpleNamespace(call_api=call_api), group_id="456",
+        tool_effects_allowed=gate, extra={"pending_action_db_path": str(db_path)},
+    )
+    store = PendingActionStore(str(db_path))
+    call = {"id": "send", "function": {"name": "send_group_message", "arguments": {"message": "test"}}}
+
+    denied = asyncio.run(execute_tool_call(call, ctx))
+    assert denied.startswith("[ToolDisabled]")
+    assert store.list_actions(ctx.user_id, ctx.group_id) == []
+
+    action_id = store.create_action(ctx.user_id, ctx.group_id, "send_group_message", {"message": "test"})
+    messages = [{"role": "user", "content": "确认 " + action_id}]
+    denied = asyncio.run(planner.run_agent_loop(messages, ctx, "model", "key"))
+    assert denied.startswith("[ToolDisabled]")
+    assert store.get_action(action_id) is not None
+    assert calls == []
+
+    allowed = True
+    executed = asyncio.run(planner.run_agent_loop(messages, ctx, "model", "key"))
+    assert "Sent group message" in executed
+    assert store.get_action(action_id) is None
+    assert calls == [("send_group_msg", {"group_id": 456, "message": "test"})]
+
+
+@pytest.mark.parametrize("direct_api", [True, False])
+def test_confirmed_like_stops_before_the_next_qq_call(direct_api):
+    from plugins.arteta_agent.tools.qq_actions import send_like
+
+    calls = []
+
+    async def send(user_id):
+        calls.append(user_id)
+
+    async def call_api(name, *, user_id, times):
+        assert name == "send_like" and times == 1
+        await send(user_id)
+
+    async def gate():
+        return not calls
+
+    bot = types.SimpleNamespace(send_like=send) if direct_api else types.SimpleNamespace(call_api=call_api)
+    ctx = make_context(bot=bot, user_id="456", tool_effects_allowed=gate)
+    result = asyncio.run(send_like(ctx, times=3))
+    assert calls == [456]
+    assert "点赞 1 次" in result
+
+
 def test_executor_rejects_confirmed_action_for_wrong_user_or_group(tmp_path):
     clear_registry()
     calls = []
@@ -5780,16 +5850,19 @@ def test_phase4_update_profile_tool_wraps_existing_updater(monkeypatch):
 
     calls = []
 
-    async def fake_update(user_id, group_id, nickname, level, favorability):
-        calls.append((user_id, group_id, nickname, level, favorability))
+    async def fake_update(user_id, group_id, nickname, level, favorability, response_allowed=None):
+        calls.append((user_id, group_id, nickname, level, favorability, response_allowed))
 
     monkeypatch.setattr(profile_actions, "_get_arteta_chat", lambda: types.SimpleNamespace(update_user_profile=fake_update))
     ctx = make_context(user_id="u1", group_id="g1", nickname="Nick", extra={"level": "主力", "favorability": 99})
+    async def gate():
+        return True
+    ctx.tool_effects_allowed = gate
 
     result = asyncio.run(profile_actions.update_user_profile_by_llm(ctx))
 
     assert "u1" in result
-    assert calls == [("u1", "g1", "Nick", "主力", 99)]
+    assert calls == [("u1", "g1", "Nick", "主力", 99, gate)]
 
 
 def test_audit_store_records_admin_action(tmp_path):

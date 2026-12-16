@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 
 from ..context import ToolContext
 from ..registry import ToolSpec, ensure_tool
+from ..participation import context_participation_allowed
 from . import web_access
 
 
@@ -119,13 +120,17 @@ def _write_text_snapshot_image(page: dict, source_url: str) -> str:
     return path
 
 
-async def _write_snapshot_image(page: dict, source_url: str) -> str:
+async def _write_snapshot_image(page: dict, source_url: str, ctx=None) -> str:
     os.makedirs(SNAPSHOT_DIR, exist_ok=True)
     screenshot_url = page.get("url") or source_url
     try:
         image_bytes = await _capture_page_screenshot(screenshot_url)
     except Exception:
+        if ctx is not None and not await context_participation_allowed(ctx):
+            return ""
         return _write_text_snapshot_image(page, source_url)
+    if ctx is not None and not await context_participation_allowed(ctx):
+        return ""
     path = os.path.join(SNAPSHOT_DIR, "link_snapshot_{0}.png".format(int(time.time() * 1000)))
     with open(path, "wb") as fh:
         fh.write(image_bytes)
@@ -147,7 +152,7 @@ def _format_link_result(index: int, total: int, page: dict, source_url: str, sna
     return "\n".join(lines)
 
 
-async def _analyze_one(url: str, index: int, total: int) -> str:
+async def _analyze_one(url: str, index: int, total: int, ctx=None) -> str:
     doc_type = _document_type(url)
     if doc_type:
         return "链接 {0}/{1}\n链接：{2}\n这是 PDF/DOCX 文档链接（{3}），请调用 read_document 读取文档内容，不要按网页链接分析。".format(index, total, url, doc_type)
@@ -157,12 +162,16 @@ async def _analyze_one(url: str, index: int, total: int) -> str:
         return "链接 {0}/{1}\n链接：{2}\n[LinkAnalyzeTimeout] 抓取超时。".format(index, total, url)
     except Exception as exc:
         return "链接 {0}/{1}\n链接：{2}\n[LinkAnalyzeError] 抓取失败：{3}: {4}".format(index, total, url, exc.__class__.__name__, exc)
+    if ctx is not None and not await context_participation_allowed(ctx):
+        return "[NO_REPLY]"
     doc_type = _document_type(fetched.get("final_url") or url, fetched.get("content_type") or "")
     if doc_type:
         return "链接 {0}/{1}\n链接：{2}\n这是 PDF/DOCX 文档链接（{3}），请调用 read_document 读取文档内容，不要按网页链接分析。".format(index, total, fetched.get("final_url") or url, doc_type)
     page = web_access._parse_page(fetched.get("final_url") or url, fetched.get("text") or "")
+    snapshot_image_path = await _write_snapshot_image(page, url, ctx=ctx)
+    if ctx is not None and not await context_participation_allowed(ctx):
+        return "[NO_REPLY]"
     snapshot_path = _write_snapshot(page, url)
-    snapshot_image_path = await _write_snapshot_image(page, url)
     return _format_link_result(index, total, page, url, snapshot_path, snapshot_image_path)
 
 
@@ -183,7 +192,9 @@ async def analyze_links(ctx: ToolContext, url: str = "", max_links: int = MAX_LI
     urls = urls[:limit]
     results = []
     for index, item in enumerate(urls, start=1):
-        results.append(await _analyze_one(item, index, len(urls)))
+        if not await context_participation_allowed(ctx):
+            return "[NO_REPLY]"
+        results.append(await _analyze_one(item, index, len(urls), ctx=ctx))
     return "\n\n".join(results)
 
 

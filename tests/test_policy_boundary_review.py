@@ -312,12 +312,16 @@ def test_actual_delayed_chat_uses_prepared_snapshot_or_delivers_outage_without_s
     async def favor(*args, **kwargs):
         return "level", 0
 
-    async def delivery(bot, event, answer, artifacts):
+    async def allowed():
+        return True
+
+    async def delivery(bot, event, answer, artifacts, send_allowed=None):
         sent.append(answer)
         return SimpleNamespace(mode="text", reason="test")
 
     namespace = {
         "asyncio": asyncio, "print": lambda *args, **kwargs: None, "open": mock_open(),
+        "response_allowed": allowed,
         "group_id": "one", "user_id": "user", "nickname": "player", "msg_count": 1,
         "prompt": "hello", "user_message": "hello", "messages": [{"role": "user", "content": "hello"}],
         "event": None, "bot": SimpleNamespace(send=lambda *args: pytest.fail("unexpected error reply")),
@@ -399,10 +403,13 @@ def test_actual_chat_preparation_outage_stops_before_policy_prompt_or_agent(monk
     async def send(event, message):
         sent.append(message)
 
+    async def allowed():
+        return True
+
     tree = ast.parse(Path("plugins/arteta_chat.py").read_text(encoding="utf-8"))
     process = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "process_chat")
     namespace = {"read_policy": io.read_policy, "partial": partial, "snapshot_policy_state": unavailable, "policy_store": store,
-                 "group_id": "one", "sqlite3": sqlite3, "asyncio": asyncio,
+                 "group_id": "one", "sqlite3": sqlite3, "asyncio": asyncio, "response_allowed": allowed,
                  "logger": SimpleNamespace(warning=lambda *args: None), "bot": SimpleNamespace(send=send), "event": None, "Message": str,
                  "USE_AGENT_REGISTRY": True, "format_group_policies": lambda *args: pytest.fail("outage prompt reread storage")}
     assert asyncio.run(chat_policy_preparation(namespace, process)()) is None

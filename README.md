@@ -15,6 +15,7 @@
 | `好感度` / `档案` / `盒` / `好感度排行` | 信任度、成员档案与群内排行。 |
 | `赞我` / `发誓` / `我的誓言` | 名片赞和个人誓言。 |
 | `帮助` | 查看图片帮助菜单。 |
+| `同步足球情报` / `刷新情报` / `刷新足球新闻` | 固定特权账号同步全局足球资料；`足球情报维护 status/retry/rebuild` 管理索引。 |
 
 实时积分榜、排名、赛程、伤病和转会直接问塔子，例如 `塔子查一下积分榜`。没有独立的 `英超局势`、`积分榜`、`排名` 命令，也没有 `画图-pro`、`画图pro`、`画图2` 高级画图入口。完整命令、别名和权限见 [指令表](Docs/user/commands.md)。
 
@@ -36,7 +37,7 @@
 | --- | --- |
 | 主 Agent Registry | 已实现；`ARTETA_USE_AGENT_REGISTRY` 缺省为 `false`。关闭时使用兼容对话工具链，不具备完整 Registry 的路由、策略和权限工具能力。 |
 | 当前足球事实核验 | Registry 链路支持 Freshness Policy 和 Web/GrokSearch 工具；仍需相应外部服务可用。无法核实当前事实时应说明限制。 |
-| 群聊自主唤醒 | 需 Registry 与 `ARTETA_AGENT_AUTONOMOUS_ACTIVATION` 同时开启；后者代码缺省 true，但 Registry 缺省 false，不能视作所有群默认自由回复。 |
+| 群聊自主唤醒 | 需 Registry 与本群策略 `reply.autonomous_activation.enabled=true`；策略默认关闭，不能视作所有群默认自由回复。 |
 | 日报 / 周报定时任务 | `DAILY_SUMMARY_ENABLED` / `WEEKLY_NEWS_ENABLED` 代码缺省为 `true`，还检查全局电源和可用 bot；手动入口独立检查特权账号。 |
 | 足球新闻定时同步 | `FOOTBALL_NEWS_ENABLED` 代码缺省为 `true`；03:30、18:30 更新全局资料，不自动群发新闻。新情报链路另受功能开关控制。 |
 | 全局电源 | Dashboard 共享电源关闭后跳过主对话、算法和日报/周报定时任务；画图、点赞、查档等工具命令不因此全部停用。 |

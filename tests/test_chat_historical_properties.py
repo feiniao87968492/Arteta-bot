@@ -57,6 +57,9 @@ def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_
     async def dont_update(*args, **kwargs):
         return False
 
+    async def response_allowed():
+        return True
+
     async def aliases(*args, **kwargs):
         return []
 
@@ -98,6 +101,7 @@ def test_delayed_reply_preserves_level_without_progress_messages(old_level, new_
         "format_favorability_notice": notice, "apply_text_preferences": lambda text, group, **kwargs: text,
         "extract_agent_image_artifacts": lambda text: [], "send_agent_answer_message": send_answer,
         "save_bot_reply_to_daily_messages": no_op, "send_pending_mood_emojis": no_op,
+        "response_allowed": response_allowed,
     }
     for name in (
         "AGENT_PROGRESS_INITIAL_DELAY", "AGENT_PROGRESS_MIN_INTERVAL", "AGENT_PROGRESS_HEARTBEAT",
@@ -155,6 +159,7 @@ def test_algorithm_finished_exception_is_never_replied_to_again(html, fallback, 
         "algo_cmd": SimpleNamespace(finish=finish), "Message": str,
         "MessageSegment": SimpleNamespace(image=lambda data: ("image", data)),
         "FinishedException": Finished,
+        "is_chat_entry_allowed": lambda event: True, "event": None,
     }
     exec(compile(ast.Module(body=[wrapper], type_ignores=[]), str(CHAT_PATH), "exec"), namespace)
     with pytest.raises(Finished) as raised:
@@ -210,8 +215,9 @@ def test_algorithm_reply_preserves_quoted_context_and_long_term_memory(quoted, g
     questions = []
     memories = []
 
-    async def quote_chain(bot, message_id):
+    async def quote_chain(bot, message_id, response_allowed=None):
         assert message_id == 123
+        assert await response_allowed()
         return quoted
 
     async def solve(ctx, question):
@@ -223,7 +229,7 @@ def test_algorithm_reply_preserves_quoted_context_and_long_term_memory(quoted, g
 
     namespace = selected_functions("plugins/arteta_chat.py", ["handle_algo"], {
         "Bot": object, "MessageEvent": Event, "GroupMessageEvent": Event, "ToolContext": ToolContext,
-        "is_bot_enabled": lambda: True, "fetch_quoted_chain": quote_chain, "ADMIN_QQ": "admin",
+        "is_chat_entry_allowed": lambda event: True, "fetch_quoted_chain": quote_chain, "ADMIN_QQ": "admin",
         "algo_cmd": SimpleNamespace(finish=finish), "Message": str,
         "needs_html_render": lambda text: False, "text_to_tactical_board": lambda text: b"image",
         "MessageSegment": SimpleNamespace(image=lambda data: ("image", data)),

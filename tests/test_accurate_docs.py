@@ -60,8 +60,8 @@ def command_rows():
 def test_documented_commands_and_aliases_match_registered_implementation():
     implemented = registered_commands()
     rows = command_rows()
-    assert set(rows) == (set(implemented) - LEGACY_MUTE_COMMANDS) | {"图生图", "发誓 /CLEAR"}
-    for name in set(implemented) - LEGACY_MUTE_COMMANDS:
+    assert set(rows) == set(implemented) | {"图生图", "发誓 /CLEAR"}
+    for name in set(implemented):
         assert set(re.findall(r"`([^`]+)`", rows[name][0])) == implemented[name], name
 
 
@@ -116,30 +116,32 @@ def test_privileged_rows_do_not_grant_management_to_regular_group_admins():
         "clear": "特权账号且仅限群聊：清除当前群长期对话记忆；不删除成员档案、誓言、足球新闻。",
         "今日总结": "特权账号，群内：生成当前群当日总结；无消息或模型失败会提示。",
         "周报": "特权账号，群内：生成阿森纳周报，目标为**当前群**；当前会经每个连接的 bot 发送，同群多 bot 时可能重复。尝试更新共享知识库，写入失败仍可能报告成功。",
-        "刷新足球新闻": "特权账号，群内：手动运行全局足球资料同步，返回同步结果。",
+        "同步足球情报": "特权账号，群内：手动运行全局足球资料同步，返回同步结果，不群发。",
+        "足球情报维护": "特权账号，群内：`status` 只读状态，`retry` 重试失败索引，`rebuild` 重建索引；保留 SQLite 原始数据。",
         "足球情报同步状态": "特权账号，群内：查看共享足球资料的同步状态。",
-        "同步足球情报": "特权账号，群内：手动运行全局足球资料同步，与刷新足球新闻调用同一同步入口。",
         "重试足球索引": "特权账号，群内：重试失败的新闻索引。",
         "重建足球新闻索引": "特权账号，群内：重建全局足球新闻索引；不是清除群对话记忆。",
     }
     for name, permission in expected.items():
         assert rows[name][1].strip() == permission, name
-    assert "普通用户" in rows["刷新情报"][1]
+    assert "特权账号" in rows["同步足球情报"][1]
 
 
 def test_docs_disclose_confirmed_daily_and_refresh_boundaries():
     commands = COMMANDS_PATH.read_text(encoding="utf-8")
     features = (ROOT / "Docs/user/features.md").read_text(encoding="utf-8")
     assert "固定 86400 秒划定日期" in commands
-    assert "不更新后续主聊天上下文" in commands
+    assert "刷新情报" in command_rows()["同步足球情报"][0]
     assert "夏令时切换日可能错分消息" in features
-    assert "不写入后续主聊天上下文" in features
+    assert "全局资料同步" in features
 
 
-def test_legacy_mute_controls_are_not_advertised():
+def test_authorized_mute_controls_are_documented():
     help_text = (ROOT / "plugins/arteta_help.py").read_text(encoding="utf-8")
-    docs = [(ROOT / relative).read_text(encoding="utf-8") for relative in USER_DOCS]
-    assert all(command not in text for command in LEGACY_MUTE_COMMANDS for text in [help_text] + docs)
+    commands = COMMANDS_PATH.read_text(encoding="utf-8")
+    assert all(command in text for command in LEGACY_MUTE_COMMANDS for text in [help_text, commands])
+    assert "仅机器人管理员或本群管理员/群主" in help_text
+    assert "总电源关闭时仍可解禁" in commands
 
 
 def test_docs_include_powershell_activation_and_score_precedence():

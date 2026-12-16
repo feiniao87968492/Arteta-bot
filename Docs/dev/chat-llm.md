@@ -136,7 +136,7 @@ executor 内部已使用结构化 `ToolResult` 表示工具状态、权限、参
 
 executor 还会对安全相关事件写入 `agent_audit_logs`：参数校验失败、未知/禁用工具、权限拒绝、PendingAction 创建、确认失败、确认后执行，以及受保护工具的超时/异常。executor 级审计的 `detail` 是 JSON 字符串，只保存 `event`、`permission`、`arg_keys`、`request_id`、`pending_action_id`、`confirmed_action_id`、`duration_ms`、`error_code` 等元数据；不会保存原始参数值、用户消息正文、异常正文、API key 或工具输出。普通 `safe_read` 成功调用默认不入库，避免把查询结果和网页正文写进审计表。
 
-自主唤醒还有一层 cheap gate：只有“最近/最新/查/总结/链接/文档/图片/积分榜/伤病/新闻”等任务形态才会进入 activation LLM；普通群聊里只是提到“阿森纳/英超”不会触发 activation 请求，单纯 `?` / `？` 也不再作为任务触发条件，避免慢模型网关在无关聊天上产生 `ReadTimeout` 噪声。显式 PendingAction 确认消息（如 `确认 <id>` / `confirm <id>`）会直接进入主 Agent，不经过 activation LLM。
+自主唤醒默认关闭，按群通过 Behavior Policy `reply.autonomous_activation.enabled=true` 显式开启；只有群管理员/群主或机器人管理员可修改。启用后仍须通过 cheap gate（任务形态）才会进入 activation LLM；未启用的群不产生 activation 请求。命令、@/称呼、显式图片提问和 PendingAction 确认不依赖自主唤醒开关。机器人总开关与群静音同时约束所有聊天入口，并在延迟回复阶段重新检查。
 
 线上如果出现大面积 `ReadTimeout`，优先检查 `ARTETA_USE_AGENT_REGISTRY`、`DEEPSEEK_MODEL`、`DEEPSEEK_API_URL` 和日志里的 `receive_response_headers.failed`。临时止血可以把 `ARTETA_USE_AGENT_REGISTRY=false` 切回 legacy `run_tool_loop()`，但长期应保持 Agent Registry 的 schema 收窄策略，避免普通聊天携带全量工具定义拖慢 DeepSeek 响应。
 

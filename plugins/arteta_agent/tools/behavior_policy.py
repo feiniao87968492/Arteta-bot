@@ -7,7 +7,9 @@ from contextvars import ContextVar
 from .. import behavior_policy
 from ..policy import store
 from ..policy.io import read_policy
-from ..policy.write_guard import WriteGuard, guarded_write
+from ..policy.write_guard import PolicyWriteCancelled, WriteGuard, guarded_write
+from ..participation import ParticipationGate, context_participation_allowed
+from ..participation_lock import participation_write_lock
 from ..context import ToolContext
 from ..permissions import policy_admin_allowed, policy_tool_context_denied
 from ..registry import ToolSpec, ensure_tool
@@ -48,8 +50,8 @@ def update_behavior_policy(
     _return_item: bool = False,
 ) -> str:
     _require_policy_context(ctx)
-    is_policy_admin = policy_admin_allowed(ctx)
     key = behavior_policy.validate_policy_key(key)
+    is_policy_admin = policy_admin_allowed(ctx)
     parsed_value = behavior_policy.parse_policy_value(value=value, value_json=value_json, key=key)
     behavior_policy.validate_policy_renewal(renew, ttl_turns)
     if behavior_policy.policy_update_requires_admin(ctx.group_id, key, mode=mode, ttl_turns=ttl_turns, value=parsed_value) and not is_policy_admin:
@@ -80,12 +82,19 @@ def update_behavior_policy(
 
 
 def _guarded_update(ctx, arguments, guard):
-    with guarded_write(guard):
+    with participation_write_lock(), guarded_write(guard):
+        gate = getattr(ctx, "tool_effects_allowed", None)
+        if isinstance(gate, ParticipationGate) and not gate.sync_allowed():
+            guard.cancelled.set()
+            raise PolicyWriteCancelled("participation revoked before policy update")
         return update_behavior_policy(ctx, **arguments)
 
 
 async def _update_with_retry(ctx, arguments, guard):
     guard.check()
+    if not await context_participation_allowed(ctx):
+        guard.cancelled.set()
+        raise PolicyWriteCancelled("participation revoked before policy update")
     try:
         return await read_policy(partial(_guarded_update, ctx, arguments, guard))
     except (asyncio.TimeoutError, asyncio.CancelledError):

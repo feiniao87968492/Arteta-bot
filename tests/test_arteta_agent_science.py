@@ -398,19 +398,22 @@ def test_required_solver_failure_returns_visible_error_without_second_model_call
 
 def test_science_timeout_still_cancels_shared_solver(monkeypatch):
     cancelled = []
+    started = []
 
     async def wait(*args):
+        started.append(True)
         try:
             await asyncio.Future()
         finally:
             cancelled.append(True)
 
     monkeypatch.setattr(science, "_get_arteta_chat", lambda: SimpleNamespace(call_algo_llm=wait))
-    registry.get_tool(TOOL_NAME).timeout_seconds = 0.01
+    registry.get_tool(TOOL_NAME).timeout_seconds = 0.2
     result = asyncio.run(execute_tool_call_result(
         tool_call({"question": "物理题", "subject": "physics"}), context(),
     ))
     assert result.status == "timeout"
+    assert started == [True]
     assert cancelled == [True]
 
 
@@ -445,7 +448,8 @@ def test_legacy_command_aliases_keep_quoted_images_and_memory(command, reply_obj
     memories = []
     quoted_requests = []
 
-    async def quoted_chain(bot, message_id):
+    async def quoted_chain(bot, message_id, response_allowed=None):
+        assert await response_allowed()
         quoted_requests.append(message_id)
         return "【图片内容】图中给定题目条件"
 
@@ -464,7 +468,7 @@ def test_legacy_command_aliases_keep_quoted_images_and_memory(command, reply_obj
     handler.decorator_list = []
     namespace = {
         "Bot": object, "MessageEvent": Event, "GroupMessageEvent": Event, "ToolContext": ToolContext,
-        "is_bot_enabled": lambda: True, "fetch_quoted_chain": quoted_chain, "ADMIN_QQ": "admin",
+        "is_chat_entry_allowed": lambda event: True, "fetch_quoted_chain": quoted_chain, "ADMIN_QQ": "admin",
         "algo_cmd": SimpleNamespace(finish=finish), "Message": str,
         "needs_html_render": lambda text: False, "text_to_tactical_board": lambda text: b"image",
         "MessageSegment": SimpleNamespace(image=lambda data: ("image", data)),

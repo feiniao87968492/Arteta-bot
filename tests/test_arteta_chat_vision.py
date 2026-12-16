@@ -1,5 +1,6 @@
 import asyncio
 import importlib.util
+import logging
 import pathlib
 import types
 from typing import Dict, Tuple
@@ -15,10 +16,12 @@ def _load_chat_trigger_helpers():
     start = source.index("def _segment_mentions_bot")
     end = source.index("# --- 2. 指令定义区 ---")
     from plugins.arteta_agent.activation import is_activation_candidate
+    from plugins.arteta_agent.participation import ParticipationGate
 
     namespace = {
+        "asyncio": asyncio,
+        "ParticipationGate": ParticipationGate,
         "USE_AGENT_REGISTRY": True,
-        "AGENT_AUTONOMOUS_ACTIVATION": True,
         "AGENT_ACTIVATION_TIMEOUT": 4.0,
         "DEEPSEEK_MODEL": "model",
         "DEEPSEEK_API_KEY": "key",
@@ -26,7 +29,12 @@ def _load_chat_trigger_helpers():
         "re": __import__("re"),
         "is_activation_candidate": is_activation_candidate,
         "decide_activation_with_agent": None,
+        "is_autonomous_activation_enabled": lambda group_id: True,
+        "is_bot_enabled": lambda: True,
+        "is_muted": lambda group_id: False,
+        "logger": logging.getLogger(__name__),
     }
+    namespace["autonomous_policy_token"] = lambda group: "enabled" if namespace["is_autonomous_activation_enabled"](group) else None
     exec(source[start:end], namespace)
     return namespace
 
@@ -167,6 +175,38 @@ def test_message_should_trigger_agent_does_not_judge_plain_chatter():
     event = FakeEvent([FakeSegment("text", {"text": "\u7f57\u54e5\u7684\u6bd4\u8d5b\u662f\u4e03\u70b9"})])
 
     assert asyncio.run(namespace["_message_should_trigger_agent"](event)) is False
+
+
+def test_message_should_trigger_agent_skips_judge_when_group_opt_in_is_off():
+    namespace = _load_chat_trigger_helpers()
+    namespace["is_autonomous_activation_enabled"] = lambda group_id: False
+
+    async def broken_decide(*args, **kwargs):
+        raise AssertionError("activation judge must remain off without group opt-in")
+
+    namespace["decide_activation_with_agent"] = broken_decide
+    event = FakeEvent([FakeSegment("text", {"text": "最近阿森纳怎么样"})], group_id="g1")
+
+    assert asyncio.run(namespace["_message_should_trigger_agent"](event)) is False
+
+
+def test_message_should_trigger_agent_skips_all_paths_when_muted_or_powered_off():
+    namespace = _load_chat_trigger_helpers()
+
+    async def broken_mentions(event):
+        raise AssertionError("activation checks must not run when chat entry is blocked")
+
+    namespace["_message_mentions_bot"] = broken_mentions
+    namespace["is_bot_enabled"] = lambda: False
+    event = FakeEvent([FakeSegment("text", {"text": "A hello"})])
+
+    assert asyncio.run(namespace["_message_should_trigger_agent"](event)) is False
+
+    namespace["is_bot_enabled"] = lambda: True
+    namespace["is_muted"] = lambda group_id: group_id == "543915926"
+    assert namespace["is_chat_entry_allowed"](event) is False
+    namespace["is_muted"] = lambda group_id: False
+    assert namespace["is_chat_entry_allowed"](event) is True
 
 
 def test_fetch_quoted_chain_collects_image_urls_without_analyzing_in_agent_mode():

@@ -28,6 +28,9 @@ def policy_admin_allowed(ctx: ToolContext) -> bool:
         return False
     if ctx.is_admin:
         return True
+    superusers = getattr(getattr(ctx.bot, "config", None), "superusers", ())
+    if str(ctx.user_id) in {str(user_id) for user_id in superusers}:
+        return True
     try:
         from nonebot import get_driver
 
