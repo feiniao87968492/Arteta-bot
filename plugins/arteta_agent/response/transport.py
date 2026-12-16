@@ -6,6 +6,7 @@ from dataclasses import dataclass
 class ReplyTransportDecision(object):
     mode: str
     reason: str
+    delivery: object = None
 
 
 _TABLE_SEPARATOR_RE = re.compile(r"(?m)^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$")

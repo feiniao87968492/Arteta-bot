@@ -179,11 +179,18 @@ def install_chat_import_stubs(memory_module):
     remember("plugins.arteta_mute", mute_mod)
 
     render_mod = types.ModuleType("plugins.arteta_render")
-    render_mod.text_to_tactical_board = lambda *args, **kwargs: None
-    render_mod.html_to_image = lambda *args, **kwargs: None
+    render_mod.text_to_tactical_board = lambda *args, **kwargs: b"stub-image"
+    render_mod.text_to_reply_bubble = lambda *args, **kwargs: b"stub-image"
+    render_mod.render_reply_bubble_fallback = lambda text: (b"stub-image", None)
+    async def html_to_image(*args, **kwargs):
+        return b"stub-image"
+    render_mod.html_to_image = html_to_image
+    async def render_cream_reply(*args, **kwargs):
+        return b"stub-image", None
+    render_mod.render_cream_reply = render_cream_reply
     render_mod.needs_html_render = lambda *args, **kwargs: False
     render_mod.style_tags_to_html = lambda text: text
-    render_mod.favorability_bar_chart = lambda *args, **kwargs: None
+    render_mod.favorability_bar_chart = lambda *args, **kwargs: b"stub-chart"
     render_mod.close_browser = lambda *args, **kwargs: None
     remember("plugins.arteta_render", render_mod)
 

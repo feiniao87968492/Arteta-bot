@@ -55,8 +55,9 @@ arteta_bot/
     → LLM 回复 → 清理旧好感度标记 # strip_legacy_favor_markers()
     → 按输入和回复文本确定性评分   # evaluate_favorability()
     → 更新数据库                 # apply_favor_change()
-    → 存入 ChromaDB              # add_memory()
-    → 渲染输出                   # html_to_image / PIL fallback
+    → Cream 渲染并分段发送        # HTML/Markdown primary / PIL fallback
+    → 合并已接受的回复写入群历史   # 未送达内容不写入
+    → 历史写入成功后存入 ChromaDB # add_memory()，仅实际接受的主回复前缀
 ```
 
 ### 好感度系统

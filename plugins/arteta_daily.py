@@ -19,8 +19,9 @@ import asyncio
 import logging
 from datetime import datetime, date
 from dashboard.api.services.prompt_service import get_prompt
-from plugins.arteta_render import text_to_tactical_board
+from plugins.arteta_reply_delivery import send_cream_reply, send_reply_parts, report_incomplete_delivery
 from plugins.arteta_power import is_bot_enabled
+from plugins.arteta_mute import is_muted
 from plugins.arteta_model_gateway import get_model_gateway
 
 logger = logging.getLogger(__name__)
@@ -40,6 +41,9 @@ def init_db():
         timestamp INTEGER NOT NULL
     )""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_daily_ts ON daily_messages(group_id, timestamp)")
+    conn.execute("""CREATE TABLE IF NOT EXISTS daily_assistant_ids (
+        user_id TEXT PRIMARY KEY
+    )""")
     conn.commit()
     conn.close()
 
@@ -47,6 +51,17 @@ init_db()
 
 # --- 2. 配置 ---
 driver = get_driver()
+
+
+async def record_daily_assistant_identity(bot):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("INSERT OR IGNORE INTO daily_assistant_ids (user_id) VALUES (?)", (str(bot.self_id),))
+        await db.commit()
+
+
+if callable(getattr(driver, "on_bot_connect", None)):
+    driver.on_bot_connect(record_daily_assistant_identity)
+
 try:
     config = driver.config.model_dump()
 except AttributeError:
@@ -72,7 +87,10 @@ async def record_message(bot: Bot, event: GroupMessageEvent):
     user_id = event.get_user_id()
     group_id = str(event.group_id)
     nickname = event.sender.card or event.sender.nickname or ""
-    now = int(time.time())
+    try:
+        now = int(getattr(event, "time", None) or time.time())
+    except (TypeError, ValueError):
+        now = int(time.time())
 
     try:
         async with aiosqlite.connect(DB_PATH) as db:
@@ -172,6 +190,37 @@ async def generate_summary(messages: list) -> str:
     return None
 
 
+async def _fetch_human_summary_messages(db, group_id, start, end, bot_ids):
+    assistant_ids = {str(bot_id) for bot_id in bot_ids if bot_id}
+    await db.execute("BEGIN")
+    try:
+        for assistant_id in assistant_ids:
+            await db.execute(
+                "INSERT OR IGNORE INTO daily_assistant_ids (user_id) VALUES (?)",
+                (assistant_id,),
+            )
+        query = """SELECT messages.nickname, messages.message, messages.timestamp
+                   FROM daily_messages AS messages
+                   WHERE messages.group_id = ?
+                     AND messages.timestamp >= ? AND messages.timestamp < ?
+                     AND messages.user_id != 'arteta_bot'
+                     AND NOT EXISTS (
+                         SELECT 1 FROM daily_assistant_ids AS assistants
+                         WHERE assistants.user_id = messages.user_id
+                     )
+                   ORDER BY messages.timestamp ASC, messages.rowid ASC"""
+        cursor = await db.execute(query, (str(group_id), start, end))
+        try:
+            rows = await cursor.fetchall()
+        finally:
+            await cursor.close()
+        await db.commit()
+        return [tuple(row) for row in rows]
+    except BaseException:
+        await db.rollback()
+        raise
+
+
 # --- 5. 定时任务：22:30 发布总结 ---
 @scheduler.scheduled_job(
     "cron", hour=22, minute=30, id="daily_summary", misfire_grace_time=300
@@ -212,18 +261,15 @@ async def daily_summary_job():
     date_str = today.strftime("%Y年%m月%d日")
     day_names = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
     day_name = day_names[today.weekday()]
+    assistant_ids = [getattr(candidate, "self_id", "") for candidate in bots.values()]
 
     for bot in bots.values():
         for group_id in groups:
             try:
                 async with aiosqlite.connect(DB_PATH) as db:
-                    async with db.execute(
-                        """SELECT nickname, message, timestamp FROM daily_messages
-                           WHERE group_id = ? AND timestamp >= ? AND timestamp < ?
-                           ORDER BY timestamp ASC""",
-                        (group_id, today_start, today_end),
-                    ) as cursor:
-                        messages = await cursor.fetchall()
+                    messages = await _fetch_human_summary_messages(
+                        db, group_id, today_start, today_end, assistant_ids
+                    )
 
                 if not messages:
                     continue
@@ -238,18 +284,16 @@ async def daily_summary_job():
                     f"{summary_text}"
                 )
 
-                try:
-                    img_bytes = text_to_tactical_board(final_text)
-                    await bot.send_group_msg(
-                        group_id=int(group_id),
-                        message=MessageSegment.image(img_bytes),
-                    )
+                delivery = await send_cream_reply(
+                    lambda message: bot.send_group_msg(group_id=int(group_id), message=message),
+                    final_text,
+                    group_id=group_id,
+                    can_send=lambda: is_bot_enabled() and not is_muted(str(group_id)),
+                )
+                if delivery:
                     logger.info(f"[DailySummary] ✅ 已发送群 {group_id} 的每日总结")
-                except Exception as e:
-                    logger.warning(f"[DailySummary] 图片渲染失败，尝试文字发送: {e}")
-                    await bot.send_group_msg(
-                        group_id=int(group_id), message=final_text
-                    )
+                else:
+                    logger.warning(f"[DailySummary] 群 {group_id} 总结未完整送达，不重发已发送内容")
 
             except Exception as e:
                 logger.error(f"[DailySummary] 群 {group_id} 总结发送失败: {e}")
@@ -279,16 +323,17 @@ async def handle_manual_summary(bot: Bot, event: GroupMessageEvent):
     today_start = int(datetime(today.year, today.month, today.day).timestamp())
     today_end = today_start + 86400
     group_id = str(event.group_id)
+    assistant_ids = [
+        getattr(connected_bot, "self_id", "")
+        for connected_bot in nonebot.get_bots().values()
+    ]
+    assistant_ids.append(getattr(bot, "self_id", ""))
 
     try:
         async with aiosqlite.connect(DB_PATH) as db:
-            async with db.execute(
-                """SELECT nickname, message, timestamp FROM daily_messages
-                   WHERE group_id = ? AND timestamp >= ? AND timestamp < ?
-                   ORDER BY timestamp ASC""",
-                (group_id, today_start, today_end),
-            ) as cursor:
-                messages = await cursor.fetchall()
+                messages = await _fetch_human_summary_messages(
+                    db, group_id, today_start, today_end, assistant_ids
+                )
     except Exception as e:
         await manual_cmd.finish(f"查询消息失败：{e}")
         return
@@ -311,10 +356,18 @@ async def handle_manual_summary(bot: Bot, event: GroupMessageEvent):
         f"{summary_text}"
     )
 
-    try:
-        img_bytes = text_to_tactical_board(final_text)
-        await bot.call_api("send_group_msg", group_id=int(group_id), message=MessageSegment.image(img_bytes))
-    except Exception:
-        await bot.call_api("send_group_msg", group_id=int(group_id), message=final_text)
+    from plugins.arteta_reply_delivery import reply_delivery_scope
+    async with reply_delivery_scope(group_id):
+        delivery = await send_cream_reply(
+            lambda message: bot.call_api("send_group_msg", group_id=int(group_id), message=message), final_text,
+            group_id=group_id,
+            can_send=lambda: is_bot_enabled() and not is_muted(str(group_id)),
+        )
+        if not delivery:
+            logger.warning(f"[DailySummary] 群 {group_id} 手动总结未完整送达，不重发已发送内容")
+            await report_incomplete_delivery(
+                lambda text: bot.call_api("send_group_msg", group_id=int(group_id), message=MessageSegment.text(text)),
+                delivery, can_send=lambda: is_bot_enabled() and not is_muted(str(group_id)),
+            )
 
     await manual_cmd.finish()

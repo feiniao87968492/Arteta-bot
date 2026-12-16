@@ -46,10 +46,21 @@ def install_help_import_stubs():
     remember("nonebot.adapters.onebot.v11", adapter)
 
     render_mod = types.ModuleType("plugins.arteta_render")
-    render_mod.text_to_tactical_board = lambda *args, **kwargs: b""
-    render_mod.html_to_image = lambda *args, **kwargs: b""
+    render_mod.text_to_tactical_board = Mock(return_value=b"")
+    render_mod.html_to_image = AsyncMock(return_value=b"")
     render_mod.needs_html_render = lambda *args, **kwargs: False
     remember("plugins.arteta_render", render_mod)
+
+    delivery_mod = types.ModuleType("plugins.arteta_reply_delivery")
+    delivery_mod.finish_cream_reply = AsyncMock()
+    remember("plugins.arteta_reply_delivery", delivery_mod)
+
+    mute_mod = types.ModuleType("plugins.arteta_mute")
+    mute_mod.is_muted = Mock(return_value=False)
+    remember("plugins.arteta_mute", mute_mod)
+    power_mod = types.ModuleType("plugins.arteta_power")
+    power_mod.is_bot_enabled = Mock(return_value=True)
+    remember("plugins.arteta_power", power_mod)
 
     return previous
 
@@ -155,65 +166,24 @@ class BuildHelpTextTests(unittest.TestCase):
         finally:
             restore_modules(previous)
 
-    def test_public_help_sends_one_html_image_without_running_actions(self):
-        self.assert_help_delivery(True, False, False, b"html", 1, 0)
-
-    def test_help_uses_tactical_board_when_html_is_not_needed(self):
-        self.assert_help_delivery(False, False, False, b"board", 0, 1)
-
-    def test_help_falls_back_to_board_when_browser_fails(self):
-        self.assert_help_delivery(True, True, False, b"board", 1, 1)
-
-    def test_help_falls_back_to_text_when_both_renderers_fail(self):
-        self.assert_help_delivery(True, True, True, None, 1, 1)
-
-    def test_help_falls_back_to_text_when_board_alone_fails(self):
-        self.assert_help_delivery(False, False, True, None, 0, 1)
-
-    def assert_help_delivery(self, use_html, html_fails, board_fails, expected, html_calls, board_calls):
+    def test_public_help_uses_shared_renderer_with_send_time_permissions(self):
         arteta_help, previous = load_arteta_help_module()
         try:
-            arteta_help.needs_html_render = Mock(return_value=use_html)
-            html_error = "secret-browser-detail"
-            arteta_help.html_to_image = AsyncMock(
-                return_value=b"html",
-                side_effect=RuntimeError(html_error) if html_fails else None,
-            )
-            board_error = "secret-render-detail"
-            arteta_help.text_to_tactical_board = Mock(
-                return_value=b"board",
-                side_effect=RuntimeError(board_error) if board_fails else None,
-            )
-            arteta_help.help_cmd.finish = AsyncMock()
-            arteta_help.logger = Mock()
-            asyncio.run(arteta_help.handle_help(object(), object()))
-            expected_message = (
-                arteta_help._plain_help_text(arteta_help.build_help_text())
-                if expected is None
-                else {"type": "image", "data": expected}
-            )
-            arteta_help.help_cmd.finish.assert_awaited_once_with(
-                expected_message,
-            )
-            sent_message = arteta_help.help_cmd.finish.await_args.args[0]
-            if expected is None:
-                self.assertIn("阿森纳", sent_message)
-                self.assertIn("帮助", sent_message)
-                self.assertIn("weeklynews", sent_message)
-                self.assertNotRegex(sent_message, r"\[/?(?:red|blue)\]")
-                self.assertNotIn("*", sent_message)
-                self.assertGreaterEqual(arteta_help.logger.warning.call_count, 1)
-            else:
-                self.assertIsInstance(sent_message, dict)
-                self.assertEqual(sent_message.get("type"), "image")
-                self.assertIs(sent_message.get("data"), expected)
-            self.assertEqual(arteta_help.html_to_image.await_count, html_calls)
-            self.assertEqual(arteta_help.text_to_tactical_board.call_count, board_calls)
-            if html_fails or board_fails:
-                for warning_call in arteta_help.logger.warning.call_args_list:
-                    self.assertIn("RuntimeError", repr(warning_call))
-                    self.assertNotIn(board_error, repr(warning_call))
-                    self.assertNotIn(html_error, repr(warning_call))
+            event = types.SimpleNamespace(group_id=123, get_user_id=lambda: "user")
+            asyncio.run(arteta_help.handle_help(object(), event))
+            delivery = arteta_help.finish_cream_reply
+            delivery.assert_awaited_once()
+            self.assertIs(delivery.await_args.args[0], arteta_help.help_cmd)
+            self.assertEqual(delivery.await_args.args[1], arteta_help.build_help_text())
+            self.assertEqual(delivery.await_args.kwargs["group_id"], 123)
+            self.assertTrue(delivery.await_args.kwargs["can_send"]())
+            arteta_help.is_bot_enabled.return_value = False
+            self.assertFalse(delivery.await_args.kwargs["can_send"]())
+            arteta_help.is_bot_enabled.return_value = True
+            arteta_help.is_muted.return_value = True
+            self.assertFalse(delivery.await_args.kwargs["can_send"]())
+            sys.modules["plugins.arteta_render"].html_to_image.assert_not_called()
+            sys.modules["plugins.arteta_render"].text_to_tactical_board.assert_not_called()
         finally:
             restore_modules(previous)
 

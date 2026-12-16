@@ -25,11 +25,13 @@ from loguru import logger
 from dashboard.api.services.prompt_service import get_prompt
 from plugins.arteta_mute import is_muted
 from plugins.arteta_power import is_bot_enabled
+from plugins.arteta_reply_delivery import (
+    finish_cream_reply, send_render_text_artifacts, send_reply_parts,
+)
+from plugins.arteta_agent.response.artifacts import agent_artifact_root, extract_render_text_artifacts, strip_render_text_artifacts
 from plugins.arteta_render import (
-    text_to_tactical_board,
-    text_to_reply_bubble,
+    render_reply_bubble_fallback,
     html_to_image,
-    needs_html_render,
     style_tags_to_html,
     favorability_bar_chart,
     close_browser as close_render_browser,
@@ -220,6 +222,9 @@ async def send_agent_answer_message(
     answer: str,
     agent_image_artifacts,
     user_requested_image: bool = False,
+    send_allowed=None,
+    on_text_sent=None,
+    on_delivery_start=None,
 ):
     decision = choose_reply_transport(
         answer,
@@ -229,16 +234,53 @@ async def send_agent_answer_message(
     if decision.mode == "text":
         decision = ReplyTransportDecision("image", "default_ui_image")
 
+    from plugins.arteta_render import html_reply_continuation
+    from plugins.arteta_reply_delivery import reply_delivery_scope
+
     render_mode = "compact" if decision.reason == "user_requested_image" else "full"
-    html_answer = style_tags_to_html(answer)
+    render_error = None
+    image_complete = False
     try:
-        img_bytes = await html_to_image(html_answer, render_mode=render_mode)
+        rendered_source = style_tags_to_html(answer)
+        img_bytes = await html_to_image(rendered_source, render_mode=render_mode)
+        continuation = html_reply_continuation(answer, img_bytes, rendered_source)
+        if render_mode == "full":
+            try:
+                from plugins.arteta_render import html_reply_image_is_complete
+                image_complete = html_reply_image_is_complete(img_bytes, rendered_source)
+            except ImportError:
+                image_complete = False
     except Exception as exc:
-        with open("/tmp/debug.log", "a") as df:
-            df.write("RENDER: Cream HTML failed ({0}), using Cream PIL fallback\n".format(type(exc).__name__))
-        img_bytes = await asyncio.get_running_loop().run_in_executor(None, text_to_reply_bubble, answer)
-    await bot.send(event, MessageSegment.image(img_bytes))
-    return decision
+        render_error = exc
+        render_logger = globals().get("logger")
+        if render_logger is not None:
+            render_logger.warning("Cream HTML renderer failed; using bounded PIL fallback: %s", type(exc).__name__)
+        try:
+            img_bytes, continuation = await asyncio.get_running_loop().run_in_executor(
+                None, render_reply_bubble_fallback, answer,
+            )
+        except Exception as exc:
+            img_bytes, continuation, render_error = None, answer, exc
+            render_logger = globals().get("logger")
+            if render_logger is not None:
+                render_logger.warning("Cream renderers failed; delivering bounded original text: %s", type(exc).__name__)
+
+    def image_sent():
+        if (continuation is None or image_complete) and on_text_sent is not None:
+            return on_text_sent(answer)
+
+    event_group_id = getattr(event, "group_id", None)
+    scope = str(event_group_id) if event_group_id is not None else "private:" + str(getattr(event, "user_id", ""))
+    async with reply_delivery_scope(scope):
+        delivery = await send_reply_parts(
+            lambda image: bot.send(event, MessageSegment.image(image)),
+            lambda chunk: bot.send(event, MessageSegment.text(chunk)),
+            img_bytes, continuation, can_send=send_allowed,
+            on_text_sent=on_text_sent, on_image_sent=image_sent,
+            image_recovery_text=answer, on_delivery_start=on_delivery_start,
+        )
+    delivery.render_error = render_error
+    return ReplyTransportDecision(decision.mode, decision.reason, delivery)
 
 
 def should_skip_agent_reply(answer: str) -> bool:
@@ -356,17 +398,28 @@ def collect_document_refs_from_segments(segments) -> list:
     return documents
 
 
-def extract_agent_image_artifacts(text: str) -> list:
+def extract_agent_image_artifacts(text: str, ctx=None) -> list:
+    from plugins.arteta_agent.response.artifacts import resolve_image_artifact
     paths = []
     seen = set()
     for match in _AGENT_IMAGE_ARTIFACT_RE.finditer(str(text or "")):
         path = match.group(1).strip()
         normalized = path.replace("\\", "/")
+        candidate = Path(path)
+        accepted_root = normalized.startswith("artifacts/agent_tools/")
+        if candidate.is_absolute():
+            try:
+                accepted_root = any(_is_relative_to(candidate.resolve(), root) for root in (
+                    agent_artifact_root().resolve(), (Path.cwd() / "artifacts" / "agent_tools").resolve(),
+                ))
+            except (OSError, ValueError, RuntimeError):
+                accepted_root = False
         if (
-            normalized.startswith("artifacts/agent_tools/")
+            accepted_root
             and normalized.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))
             and ".." not in Path(normalized).parts
             and normalized not in seen
+            and resolve_image_artifact(ctx, path) is not None
         ):
             paths.append(path)
             seen.add(normalized)
@@ -377,7 +430,11 @@ def strip_agent_image_artifact_markers(text: str) -> str:
     return _AGENT_IMAGE_ARTIFACT_RE.sub("", str(text or "")).strip()
 
 
-def _resolve_agent_image_artifact(path: str) -> Optional[Path]:
+def _resolve_agent_image_artifact(path: str, ctx=None) -> Optional[Path]:
+    from plugins.arteta_agent.response.artifacts import resolve_image_artifact
+    registered = resolve_image_artifact(ctx, path)
+    if registered is None:
+        return None
     normalized = str(path or "").strip()
     if not normalized:
         return None
@@ -386,13 +443,25 @@ def _resolve_agent_image_artifact(path: str) -> Optional[Path]:
         candidate = Path.cwd() / candidate
     try:
         resolved = candidate.resolve()
-        allowed_root = (Path.cwd() / "artifacts" / "agent_tools").resolve()
-        resolved.relative_to(allowed_root)
+        allowed_roots = {
+            agent_artifact_root().resolve(),
+            (Path.cwd() / "artifacts" / "agent_tools").resolve(),
+        }
+        if not any(_is_relative_to(resolved, root) for root in allowed_roots):
+            return None
     except Exception:
         return None
     if not resolved.is_file() or resolved.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
         return None
     return resolved
+
+
+def _is_relative_to(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
 
 
 def _segment_mentions_bot(segment, bot_id: str) -> bool:
@@ -1261,9 +1330,9 @@ async def update_nickname_history(user_id: str, group_id: str, nickname: str):
                 )
         await db.commit()
 
-async def save_message(user_id: str, group_id: str, message: str):
+async def save_message(user_id: str, group_id: str, message: str, timestamp=None):
     """保存发言记录"""
-    now = int(time.time())
+    now = int(time.time()) if timestamp is None else int(timestamp)
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
             "INSERT INTO messages (user_id, group_id, message, timestamp) VALUES (?, ?, ?, ?)",
@@ -1271,20 +1340,22 @@ async def save_message(user_id: str, group_id: str, message: str):
         )
         await db.commit()
 
-def _strip_context_style_tags(message: str) -> str:
+def _strip_context_style_tags(message: str, trim=True) -> str:
     text = str(message or "")
     text = re.sub(r"\[color=[^\]]+\]", "", text)
-    return re.sub(r"\[/?(?:blue|red|bold|large|scale(?:=[^\]]+)?|color)\]", "", text).strip()
+    clean = re.sub(r"\[/?(?:blue|red|bold|large|scale(?:=[^\]]+)?|color)\]", "", text)
+    return clean.strip() if trim else clean
 
 
-async def save_bot_reply_to_daily_messages(bot_id: str, group_id: str, nickname: str, message: str):
+async def save_bot_reply_to_daily_messages(bot_id: str, group_id: str, nickname: str, message: str, row_id=None, timestamp=None):
     if not group_id or group_id == "private":
-        return
-    clean_message = _strip_context_style_tags(message)
+        return False
+    clean_message = _strip_context_style_tags(message, trim=row_id is None)
     if not clean_message:
-        return
+        return False
 
-    now = int(time.time())
+    now = int(time.time()) if timestamp is None else int(timestamp)
+    assistant_id = str(bot_id or "arteta_bot")
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("""CREATE TABLE IF NOT EXISTS daily_messages (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1294,11 +1365,26 @@ async def save_bot_reply_to_daily_messages(bot_id: str, group_id: str, nickname:
             message TEXT NOT NULL,
             timestamp INTEGER NOT NULL
         )""")
+        await db.execute("""CREATE TABLE IF NOT EXISTS daily_assistant_ids (
+            user_id TEXT PRIMARY KEY
+        )""")
         await db.execute(
-            "INSERT INTO daily_messages (user_id, group_id, nickname, message, timestamp) VALUES (?, ?, ?, ?, ?)",
-            (str(bot_id or "arteta_bot"), str(group_id), str(nickname or "Arteta"), clean_message, now),
+            "INSERT OR IGNORE INTO daily_assistant_ids (user_id) VALUES (?)",
+            (assistant_id,),
         )
+        if not row_id:
+            cursor = await db.execute(
+                "INSERT INTO daily_messages (user_id, group_id, nickname, message, timestamp) VALUES (?, ?, ?, ?, ?)",
+                (assistant_id, str(group_id), str(nickname or "Arteta"), clean_message, now),
+            )
+            row_id = cursor.lastrowid
+        else:
+            await db.execute(
+                "UPDATE daily_messages SET message = message || ? WHERE id = ? AND group_id = ? AND user_id = ?",
+                (clean_message, row_id, str(group_id), assistant_id),
+            )
         await db.commit()
+    return row_id
 
 
 RECENT_GROUP_CONTEXT_LIMIT = 15
@@ -1789,8 +1875,16 @@ async def fetch_quoted_chain(
 
 
 # --- 7. 核心引擎与路由 ---
+def _capture_request_timestamp(event):
+    try:
+        return int(getattr(event, "time", None) or time.time())
+    except (TypeError, ValueError):
+        return int(time.time())
+
+
 async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None, allow_no_reply: bool = False):
     import json
+    request_timestamp = _capture_request_timestamp(event)
     with open("/tmp/debug.log", "a") as df:
         df.write(f"process_chat called, custom_prompt={custom_prompt}\n")
         msg = event.get_message()
@@ -1822,7 +1916,7 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
     if not custom_prompt:
         raw_message = event.get_message().extract_plain_text().strip()
         if raw_message:
-            await save_message(user_id, group_id, raw_message)
+            await save_message(user_id, group_id, raw_message, timestamp=request_timestamp)
 
     prompt = custom_prompt if custom_prompt else event.get_message().extract_plain_text().strip()
     if not custom_prompt:
@@ -2049,6 +2143,7 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
             "image_urls": img_urls,
             "document_urls": document_urls,
             "detected_urls": detected_urls,
+            "request_timestamp": request_timestamp,
             "policy_request_snapshot": initial_policy_snapshot,
             "render_policy_snapshot": snapshot_text_preferences(group_id, initial_policy_snapshot),
         },
@@ -2160,22 +2255,14 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                 if await should_update_profile(user_id, group_id, msg_count):
                     asyncio.create_task(update_user_profile(user_id, group_id, nickname, lvl, fav))
 
-                known_aliases = await get_known_aliases(user_id, group_id, nickname)
-                memory_store.add_memory(
-                    group_id,
-                    user_id,
-                    user_message,
-                    answer,
-                    nickname=nickname,
-                    aliases=known_aliases,
-                )
-
                 favor_notice = format_favorability_notice(inc, old_level, lvl, fav)
                 if favor_notice:
                     answer += "\n\n" + favor_notice
 
                 answer = apply_text_preferences(answer, group_id, snapshot=tool_context.extra.get("render_policy_snapshot"))
-                agent_image_artifacts = extract_agent_image_artifacts(answer)
+                agent_image_artifacts = extract_agent_image_artifacts(answer, tool_context)
+                agent_text_artifacts = extract_render_text_artifacts(answer)
+                answer = strip_render_text_artifacts(answer)
                 if agent_image_artifacts:
                     answer = strip_agent_image_artifact_markers(answer)
                 context_answer = answer
@@ -2187,36 +2274,38 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                         if trace_block:
                             answer = append_agent_visual_trace(answer, trace)
 
-                transport_decision = await send_agent_answer_message(
-                    bot,
-                    event,
-                    answer,
-                    agent_image_artifacts,
-                )
-                print(
-                    "[delayed_response] 发送回复成功 "
-                    f"mode={transport_decision.mode} reason={transport_decision.reason} "
-                    f"group={group_id} user={user_id}"
-                )
-                for artifact_path in agent_image_artifacts:
-                    resolved_artifact = _resolve_agent_image_artifact(artifact_path)
-                    if not resolved_artifact:
-                        print(f"[AgentArtifact] skip unsafe/missing image artifact: {artifact_path}")
-                        continue
-                    try:
-                        await bot.send(event, MessageSegment.image(resolved_artifact.read_bytes()))
-                        print(f"[AgentArtifact] sent image artifact={resolved_artifact}")
-                    except Exception as artifact_exc:
-                        print(f"[AgentArtifact] send failed artifact={artifact_path}: {artifact_exc}")
-                try:
-                    await save_bot_reply_to_daily_messages(
-                        str(getattr(bot, "self_id", "arteta_bot")),
-                        group_id,
-                        "Arteta",
-                        context_answer,
+                from plugins.arteta_chat_delivery import deliver_chat_reply
+
+                can_send = lambda: is_bot_enabled() and not is_muted(group_id)
+
+                async def send_main(on_text_sent, on_delivery_start):
+                    return await send_agent_answer_message(
+                        bot, event, answer, agent_image_artifacts,
+                        send_allowed=can_send, on_text_sent=on_text_sent,
+                        on_delivery_start=on_delivery_start,
                     )
-                except Exception as save_exc:
-                    print(f"[RecentContext] save bot reply failed group={group_id}: {save_exc}")
+
+                async def record_history(text, timestamp):
+                    return await save_bot_reply_to_daily_messages(
+                        str(getattr(bot, "self_id", "arteta_bot")), group_id, "Arteta",
+                        text, row_id=0, timestamp=timestamp,
+                    )
+
+                history_recorder = None if group_id == "private" else record_history
+
+                async def record_memory(text):
+                    known_aliases = await get_known_aliases(user_id, group_id, nickname)
+                    memory_store.add_memory(group_id, user_id, user_message, text, nickname=nickname, aliases=known_aliases)
+
+                delivered = await deliver_chat_reply(
+                    tool_context, context_answer, agent_image_artifacts, agent_text_artifacts,
+                    send_main, lambda image: bot.send(event, MessageSegment.image(image)),
+                    lambda text: bot.send(event, MessageSegment.text(text)),
+                    lambda path: _resolve_agent_image_artifact(path, tool_context), can_send, history_recorder, record_memory, log=print,
+                    visible_answer=answer,
+                )
+                if not delivered:
+                    return
                 sent_emojis = await send_pending_mood_emojis(tool_context)
                 if sent_emojis:
                     print(f"[MoodEmoji] sent_after_main count={sent_emojis} group={group_id} user={user_id}")
@@ -2284,10 +2373,12 @@ async def handle_box(bot: Bot, event: GroupMessageEvent):
                 f"上次报到：{time_str}\n\n"
                 f"这名球员投入的能量惊人，[red]当前信任度评估：{fav}[/red]"
             )
-            img_bytes = text_to_tactical_board(reply)
-            await box_cmd.finish(MessageSegment.image(img_bytes))
+            await finish_cream_reply(box_cmd, reply, group_id=group_id,
+                                     can_send=lambda: is_bot_enabled() and not is_muted(group_id))
         else:
             await box_cmd.finish(f"查无此人，让他立刻投入训练！")
+    except FinishedException:
+        raise
     except Exception as e:
         await box_cmd.finish(f"读取异常：{str(e)}")
 
@@ -2333,6 +2424,7 @@ async def call_algo_llm(system_prompt: str, user_text: str) -> str:
 
 @algo_cmd.handle()
 async def handle_algo(bot: Bot, event: MessageEvent):
+    request_timestamp = _capture_request_timestamp(event)
     if not is_bot_enabled():
         return
     raw_text = event.get_message().extract_plain_text().strip()
@@ -2390,28 +2482,68 @@ async def handle_algo(bot: Bot, event: MessageEvent):
         image_analysis=img_analysis,
         is_group=isinstance(event, GroupMessageEvent),
         is_admin=str(event.get_user_id()) == ADMIN_QQ,
-        extra={"image_urls": img_urls},
+        extra={"image_urls": img_urls, "request_timestamp": request_timestamp},
     )
     answer = await solve_algorithm_problem(tool_context, question=user_text)
 
     if answer:
-        memory_store.add_memory(
-            tool_context.group_id,
-            tool_context.user_id,
-            user_text,
-            answer,
-            nickname=tool_context.nickname,
-        )
         try:
-            if needs_html_render(answer):
-                html_answer = style_tags_to_html(answer)
+            from plugins.arteta_render import html_reply_continuation
+            from plugins.arteta_chat_delivery import deliver_algorithm_reply
+
+            html_answer = style_tags_to_html(answer)
+            render_error = None
+            image_complete = False
+            try:
+                img_bytes = await html_to_image(html_answer)
+                continuation = html_reply_continuation(answer, img_bytes, html_answer)
                 try:
-                    img_bytes = await html_to_image(html_answer)
-                except Exception:
-                    img_bytes = text_to_tactical_board(answer)
-            else:
-                img_bytes = text_to_tactical_board(answer)
-            await algo_cmd.finish(MessageSegment.image(img_bytes))
+                    from plugins.arteta_render import html_reply_image_is_complete
+                    image_complete = html_reply_image_is_complete(img_bytes, html_answer)
+                except ImportError:
+                    image_complete = False
+            except Exception as exc:
+                render_error = exc
+                render_logger = globals().get("logger")
+                if render_logger is not None:
+                    render_logger.warning("Cream HTML renderer failed; using bounded PIL fallback: %s", type(exc).__name__)
+                try:
+                    img_bytes, continuation = await asyncio.get_running_loop().run_in_executor(
+                        None, render_reply_bubble_fallback, answer,
+                    )
+                except Exception as exc:
+                    img_bytes, continuation, render_error = None, answer, exc
+                    render_logger = globals().get("logger")
+                    if render_logger is not None:
+                        render_logger.warning("Cream renderers failed; delivering bounded algorithm text: %s", type(exc).__name__)
+            can_send = lambda: is_bot_enabled() and not is_muted(str(getattr(event, "group_id", "")))
+
+            async def record_memory(text):
+                memory_store.add_memory(
+                    tool_context.group_id, tool_context.user_id, user_text, text,
+                    nickname=tool_context.nickname,
+                )
+
+            async def record_history(text, timestamp):
+                history_group_id = getattr(event, "group_id", None)
+                if history_group_id is None:
+                    return None
+                return await save_bot_reply_to_daily_messages(
+                    str(getattr(bot, "self_id", "arteta_bot")),
+                    str(history_group_id), "Arteta", text,
+                    row_id=0, timestamp=timestamp,
+                )
+
+            history_recorder = None if tool_context.group_id == "private" else record_history
+
+            await deliver_algorithm_reply(
+                tool_context, answer, img_bytes, continuation,
+                lambda image: bot.send(event, MessageSegment.image(image)),
+                lambda text: bot.send(event, MessageSegment.text(text)), can_send,
+                record_memory, render_error=render_error, image_complete=image_complete,
+                record_history=history_recorder,
+            )
+            await algo_cmd.finish()
         except FinishedException:
             raise
         except Exception as e:
@@ -2494,8 +2626,10 @@ async def handle_fav(bot: Bot, event: MessageEvent):
             f"信任度：{fav}\n\n"
             f"{attitude}"
         )
-        img_bytes = text_to_tactical_board(reply)
-        await fav_cmd.finish(MessageSegment.image(img_bytes))
+        from plugins.arteta_reply_delivery import command_delivery_key as _command_delivery_key
+        delivery_key = _command_delivery_key(group_id, user_id)
+        await finish_cream_reply(fav_cmd, reply, group_id=delivery_key,
+                                 can_send=lambda: is_bot_enabled() and not is_muted(group_id))
 
 @rank_cmd.handle()
 async def handle_ranking(bot: Bot, event: GroupMessageEvent):
@@ -2620,8 +2754,10 @@ async def handle_profile(bot: Bot, event: MessageEvent):
         f"[blue]历史昵称记录[/blue]\n{nickname_history}\n\n"
         f"[blue]最近发言记录[/blue]\n{recent_messages}"
     )
-    img_bytes = text_to_tactical_board(reply)
-    await profile_cmd.finish(MessageSegment.image(img_bytes))
+    from plugins.arteta_reply_delivery import command_delivery_key as _command_delivery_key
+    delivery_key = _command_delivery_key(group_id, user_id)
+    await finish_cream_reply(profile_cmd, reply, group_id=delivery_key,
+                             can_send=lambda: is_bot_enabled() and not is_muted(group_id))
 
 # bot 退出时清理 Playwright 浏览器
 @driver.on_shutdown

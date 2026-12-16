@@ -12,6 +12,10 @@ CHAT_MODULE_PATH = Path(__file__).resolve().parents[1] / "plugins" / "arteta_cha
 MEMORY_MODULE_PATH = Path(__file__).resolve().parents[1] / "plugins" / "arteta_memory.py"
 
 
+async def accepted_history_receipt(*args, **kwargs):
+    return 1
+
+
 def load_arteta_memory_module():
     chromadb_stub = types.ModuleType("chromadb")
     chromadb_stub.PersistentClient = object
@@ -126,12 +130,17 @@ def install_chat_import_stubs(memory_module, config_values=None):
     remember("plugins.arteta_power", power_mod)
 
     render_mod = types.ModuleType("plugins.arteta_render")
-    render_mod.text_to_tactical_board = lambda *args, **kwargs: None
-    render_mod.text_to_reply_bubble = lambda *args, **kwargs: None
+    render_mod.text_to_tactical_board = lambda *args, **kwargs: b"image"
+    render_mod.text_to_reply_bubble = lambda *args, **kwargs: b"image"
+    render_mod.render_reply_bubble_fallback = lambda text: (b"image", None)
     async def fake_html_to_image(text, **kwargs):
         return text
 
     render_mod.html_to_image = fake_html_to_image
+    render_mod.html_reply_continuation = lambda text, image, *unused: text if len(text) > 2000 else None
+    async def fake_render_cream_reply(text, **kwargs):
+        return b"image", None
+    render_mod.render_cream_reply = fake_render_cream_reply
     render_mod.needs_html_render = lambda *args, **kwargs: False
     render_mod.style_tags_to_html = lambda text: text
     render_mod.favorability_bar_chart = lambda *args, **kwargs: None
@@ -215,6 +224,7 @@ def install_chat_import_stubs(memory_module, config_values=None):
 
     behavior_policy_mod = types.ModuleType("plugins.arteta_agent.behavior_policy")
     behavior_policy_mod.format_group_policies = lambda group_id: ""
+    behavior_policy_mod.get_group_policy = lambda group_id, key: {}
     behavior_policy_mod.snapshot_policy_state = lambda group_id: {"group_id": str(group_id), "items": {}, "phrase_styles": [], "expiring": {"policies": [], "phrases": []}}
     behavior_policy_mod.policy_read_snapshot = lambda snapshot: nullcontext()
     remember("plugins.arteta_agent.behavior_policy", behavior_policy_mod)
@@ -811,7 +821,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
             arteta_chat.apply_favor_change = fake_apply_favor_change
             arteta_chat.should_update_profile = fake_should_update_profile
             arteta_chat.get_known_aliases = fake_rows
-            arteta_chat.save_bot_reply_to_daily_messages = no_op
+            arteta_chat.save_bot_reply_to_daily_messages = accepted_history_receipt
             arteta_chat.send_pending_mood_emojis = fake_count
 
             async def exercise():
@@ -938,7 +948,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
             arteta_chat.apply_favor_change = fake_apply_favor_change
             arteta_chat.should_update_profile = fake_should_update_profile
             arteta_chat.get_known_aliases = fake_rows
-            arteta_chat.save_bot_reply_to_daily_messages = no_op
+            arteta_chat.save_bot_reply_to_daily_messages = accepted_history_receipt
             arteta_chat.send_pending_mood_emojis = fake_count
 
             async def exercise():
@@ -1040,7 +1050,8 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
 
             async def fake_send_agent_answer_message(*args, **kwargs):
                 events.append("final_send")
-                return arteta_chat.ReplyTransportDecision("image", "test")
+                from plugins.arteta_reply_delivery import ReplyDeliveryResult
+                return arteta_chat.ReplyTransportDecision("image", "test", ReplyDeliveryResult())
 
             original_create_task = arteta_chat.asyncio.create_task
 
@@ -1067,7 +1078,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
             arteta_chat.apply_favor_change = fake_apply_favor_change
             arteta_chat.should_update_profile = fake_should_update_profile
             arteta_chat.get_known_aliases = fake_rows
-            arteta_chat.save_bot_reply_to_daily_messages = no_op
+            arteta_chat.save_bot_reply_to_daily_messages = accepted_history_receipt
             arteta_chat.send_pending_mood_emojis = fake_count
             arteta_chat.send_agent_answer_message = fake_send_agent_answer_message
 
@@ -1163,7 +1174,8 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
 
             async def fake_send_agent_answer_message(*args, **kwargs):
                 events.append("final_send")
-                return arteta_chat.ReplyTransportDecision("text", "test")
+                from plugins.arteta_reply_delivery import ReplyDeliveryResult
+                return arteta_chat.ReplyTransportDecision("text", "test", ReplyDeliveryResult())
 
             original_create_task = arteta_chat.asyncio.create_task
 
@@ -1190,7 +1202,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
             arteta_chat.apply_favor_change = fake_apply_favor_change
             arteta_chat.should_update_profile = fake_should_update_profile
             arteta_chat.get_known_aliases = fake_rows
-            arteta_chat.save_bot_reply_to_daily_messages = no_op
+            arteta_chat.save_bot_reply_to_daily_messages = accepted_history_receipt
             arteta_chat.send_pending_mood_emojis = fake_count
             arteta_chat.send_agent_answer_message = fake_send_agent_answer_message
 
@@ -1210,7 +1222,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
                 pass
             restore_modules(previous)
 
-    def test_process_chat_reports_error_without_starting_progress_reporter(self):
+    def test_process_chat_memory_audit_failure_does_not_resend_accepted_reply(self):
         arteta_chat, previous = load_arteta_chat_module({
             "arteta_use_agent_registry": True,
         })
@@ -1291,7 +1303,10 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
             async def fake_should_update_profile(*args, **kwargs):
                 return False
 
+            memory_writes = []
+
             def raise_on_memory_write(*args, **kwargs):
+                memory_writes.append((args, kwargs))
                 raise RuntimeError("memory write failed")
 
             original_create_task = arteta_chat.asyncio.create_task
@@ -1321,7 +1336,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
             arteta_chat.apply_favor_change = fake_apply_favor_change
             arteta_chat.should_update_profile = fake_should_update_profile
             arteta_chat.get_known_aliases = fake_rows
-            arteta_chat.save_bot_reply_to_daily_messages = no_op
+            arteta_chat.save_bot_reply_to_daily_messages = accepted_history_receipt
             arteta_chat.send_pending_mood_emojis = fake_count
 
             async def exercise():
@@ -1331,7 +1346,9 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
             asyncio.run(exercise())
 
             self.assertEqual([], reporters)
-            self.assertTrue(any("回复处理出错" in item for item in sent))
+            self.assertEqual(1, len(sent))
+            self.assertFalse(any("回复处理出错" in item for item in sent))
+            self.assertEqual(1, len(memory_writes))
         finally:
             try:
                 arteta_chat.asyncio.create_task = original_create_task
@@ -1432,7 +1449,7 @@ class ClearGroupMemoryCommandTests(unittest.TestCase):
             arteta_chat.apply_favor_change = fake_apply_favor_change
             arteta_chat.should_update_profile = fake_should_update_profile
             arteta_chat.get_known_aliases = fake_rows
-            arteta_chat.save_bot_reply_to_daily_messages = no_op
+            arteta_chat.save_bot_reply_to_daily_messages = accepted_history_receipt
             arteta_chat.send_pending_mood_emojis = fake_count
 
             async def exercise():

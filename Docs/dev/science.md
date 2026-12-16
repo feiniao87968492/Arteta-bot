@@ -10,11 +10,11 @@
 
 实现于 `plugins/arteta_chat.py` 的 `handle_algo` 函数。核心挑战：LLM 返回的答案中可能包含 LaTeX 公式、代码块等复杂格式，需要在 QQ 群聊中以图片形式清晰展示。
 
-由此衍生出两套渲染方案：基于 Playwright + KaTeX 的 HTML 渲染管线，和基于 Pillow + Pilmoji 的战术板风格图片管线。
+回复图使用 Cream HTML/Markdown 主渲染（Playwright + 本地 KaTeX/marked/highlight.js）和 Cream PIL 安全 fallback；fallback 不依赖浏览器，保留公式/代码/表格原文、透明圆角背景与支持的颜色、粗体和字号样式。旧 `text_to_tactical_board()` 与 `arteta_cmath.generate_math_board()` 仅为兼容入口，均委托 Cream PIL，不再维护独立战术板或原生 LaTeX 实现。排行榜 matplotlib 图表仍可用，并仅在实际绘制时延迟导入 matplotlib。
 
 相关文件：
 - `plugins/arteta_render.py` — 渲染核心
-- `plugins/arteta_cmath.py` — 旧版 LaTeX matplotlib 渲染引擎（已退役，保留供参考）
+- `plugins/arteta_cmath.py` — 旧接口兼容适配器，不依赖 NoneBot 或 matplotlib
 - `plugins/arteta_chat.py` — `/算法` 命令入口，调用渲染管线
 - `templates/arteta_render.html` — HTML 渲染用的 Jinja2 模板
 
@@ -204,25 +204,11 @@ def needs_html_render(text: str) -> bool:
 
 模板渲染过程的关键细节：marked.js 解析 Markdown 时，`$...$` 会被误认为普通文本。解决办法是先通过正则把 `$$...$$` 和 `$...$` 替换为占位符 `MATHBLOCK{n}END`，marked 解析完 HTML 后再把占位符替换回原始公式字符串，最后交给 KaTeX 的 `renderMathInElement` 渲染。
 
-### 3.3 PIL 回退路径 — text_to_tactical_board()
+### 3.3 Cream PIL 回退路径 — text_to_reply_bubble()
 
-当 HTML 渲染失败或检测到无需 HTML 渲染时，使用 Pillow + Pilmoji 生成图片。
+当 HTML 渲染失败时，使用 Pillow 同步绘制 Cream 回复气泡；在异步聊天调用方中通过 executor 运行。普通文本、代码/公式和表格不再绕过 HTML 主渲染。`text_to_tactical_board()` 仅为旧调用方保留，委托到此 fallback。
 
-图片规格：
-- 画布宽度: 1500px
-- 内边距: 80px
-- 页头高度: 120px
-- 行间距: 30px
-- 字体: `msyh.ttc`（微软雅黑），若缺失则回退 PIL 默认字体（质量严重下降）
-- 背景色: `#F8FAFC`
-- 顶部红色装饰条: 15px 高，`#DB0007`（阿森纳红）
-- 页头标题: "PREMIER LEAGUE | SITUATION ROOM"，红色
-
-支持 `[red]...[/red]`、`[blue]...[/blue]`、`[color=...]...[/color]` 颜色标签解析（通过正则按 chunk 拆分后逐 chunk 设置颜色）。
-
-支持 `---` 分隔线渲染（灰色水平线）。
-
-预处理器会去除 Markdown 的 `*`、`#`、列表符号 `-+`、`数字.` 等。
+fallback 使用透明圆角背景、Cream 色板和可选贴图；保留公式/代码/表格文本及已支持的内联颜色、粗体和字号样式。它不实现 KaTeX、代码高亮和精确表格布局。
 
 ---
 
@@ -236,17 +222,7 @@ async def html_to_image(markdown_text: str) -> bytes:
 
 职责：将 Markdown 文本渲染为 PNG 图片。
 
-流程：
-1. 调用 `normalize_math_delimiters(markdown_text)` 统一公式定界符
-2. 通过 Jinja2 模板引擎渲染 HTML
-3. 从全局 Playwright 浏览器实例新建页面
-4. 设置 viewport 1500x800, device_scale_factor=2（2x 清晰度）
-5. 注入 HTML 内容，等待 `networkidle`
-6. 等待 `window.__RENDERED__ === true`（超时 15s）
-7. 额外 sleep 0.5s 确保渲染完成
-8. 获取实际内容高度，调整 viewport
-9. 全页截图，返回 PNG bytes
-10. 最终关闭页面
+流程：将 `\\(...\\)` / `\\[...\\]` 归一化为 `$` 定界符，以 Jinja2 注入 Cream 气泡模板，再用 Playwright 加载本地 KaTeX、marked 和 highlight.js 资源；等待资源渲染完成后捕获透明背景 PNG，并在 `finally` 关闭页面。聊天发送方对 HTML 渲染的异常统一以 Cream PIL fallback 重试一次。
 
 ### 4.2 needs_html_render(text) -> bool
 
@@ -270,14 +246,7 @@ def normalize_math_delimiters(text: str) -> str:
 
 ### 4.4 text_to_tactical_board(text) -> bytes
 
-见 2.3 节。使用 Pillow 的 ImageDraw 和 Pilmoji（支持 emoji 渲染的 PIL 扩展）。
-
-关键实现细节：
-- 文本换行：逐字符测量宽度，超出 `CANVAS_WIDTH - 2*PADDING` 时换行
-- 颜色标签处理：通过 `parse_inline_style_chunks()` 解析 `[red]`、`[blue]`、`[color=...]`、`[bold]`、`[large]`、`[scale=...]`
-- 每个 chunk 携带颜色信息，逐 chunk 渲染
-- 支持 emoji（通过 Pilmoji）
-- 分隔线 `---` 渲染为灰色横线
+兼容入口，直接委托 `text_to_reply_bubble()`；不再绘制旧式战术板。
 
 ### 4.5 close_browser()
 

@@ -1,15 +1,18 @@
 """Page fetching, parsing, and formatting helpers for Web access tools."""
 
 from html.parser import HTMLParser
+from contextlib import asynccontextmanager
+import httpx
+import ipaddress
 from urllib.parse import urljoin
 
-from ...providers.http_client import get_shared_async_client
 from .security import (
     MAX_FETCH_REDIRECTS,
     _content_length_exceeds,
     _ensure_safe_fetch_url,
     _is_allowed_text_content_type,
     _validate_public_http_url,
+    _validate_public_http_url_async,
 )
 from .verification import _clean_text, _source_level
 
@@ -20,7 +23,30 @@ MAX_EXCERPT_CHARS = 1800
 
 
 def _http_client():
-    return get_shared_async_client()
+    return httpx.AsyncClient(trust_env=False)
+
+
+@asynccontextmanager
+async def stream_public_url(validated, headers=None, timeout_seconds=10.0, http_client_factory=None):
+    address = str(ipaddress.ip_address(validated.resolved_ips[0]))
+    if not ipaddress.ip_address(address).is_global:
+        raise ValueError("[UnsafeURL] public connection address required")
+    logical = httpx.URL(validated.url)
+    pinned = logical.copy_with(host=address)
+    request_headers = dict(headers or {})
+    request_headers["Host"] = logical.netloc.decode("ascii")
+    extensions = {"sni_hostname": logical.host}
+    owns_client = http_client_factory is None
+    candidate = _http_client() if owns_client else http_client_factory()
+    try:
+        async with candidate.stream("GET", str(pinned), headers=request_headers, timeout=timeout_seconds,
+                                    follow_redirects=False, extensions=extensions) as response:
+            yield response
+    finally:
+        if owns_client:
+            close = getattr(candidate, "aclose", None)
+            if close is not None:
+                await close()
 
 
 class PageExtractor(HTMLParser):
@@ -118,18 +144,12 @@ async def _fetch_url(
 ) -> dict:
     original_url = _ensure_safe_fetch_url(url)
     current_url = original_url
-    client_factory = http_client_factory or _http_client
+    client_factory = http_client_factory
     headers = {"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5"}
 
     for redirect_index in range(max(0, int(max_redirects or 0)) + 1):
-        validated = _validate_public_http_url(current_url)
-        async with client_factory().stream(
-            "GET",
-            validated.url,
-            headers=headers,
-            timeout=timeout_seconds,
-            follow_redirects=False,
-        ) as response:
+        validated = await _validate_public_http_url_async(current_url)
+        async with stream_public_url(validated, headers, timeout_seconds, client_factory) as response:
             status_code = int(getattr(response, "status_code", 0) or 0)
             is_redirect = bool(getattr(response, "is_redirect", False)) or status_code in (301, 302, 303, 307, 308)
             if is_redirect:
@@ -139,11 +159,10 @@ async def _fetch_url(
                 if redirect_index >= max_redirects:
                     raise ValueError("[WebFetchError] too many redirects")
                 current_url = urljoin(validated.url, location)
-                _validate_public_http_url(current_url)
                 continue
 
             response.raise_for_status()
-            final_url = _ensure_safe_fetch_url(str(getattr(response, "url", validated.url)))
+            final_url = validated.url
             content_type = response.headers.get("content-type", "")
             if not _is_allowed_text_content_type(content_type):
                 raise ValueError("[UnsupportedContentType] 不支持直接抓取该 Content-Type：{0}".format(content_type or "(unknown)"))
