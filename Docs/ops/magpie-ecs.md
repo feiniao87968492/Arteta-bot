@@ -65,3 +65,53 @@ ssh arteta "runuser -u arteta -- env HOME=/home/arteta /home/arteta/.local/bin/m
   HTML 为 `640×845 / 56410 bytes`，故障兜底为 `640×940 / 53988 bytes`，四角均透明。
 - 气泡代码备份：`/opt/arteta_bot/backups/bubble_route_20261212_223746`，本轮不改专用统计图与管理通知。
 - 本地截图和测试报告：`artifacts/bubble_route_fix_20261212/`；回放没有向真实 QQ 群发送测试消息。
+
+## 2026-12-16 本机优先、ECS 官 key 兜底
+
+实际对照确认：ECS 的 AgentRouter 请求返回含 WAF/CAPTCHA 标记的 HTML，而相同凭据
+在 Windows 返回正常 JSON；除了旧模型名差异，还存在出口相关的防护页问题，不能仅归因
+于模型名。本机正确模型为 `deepseek-v4.1-flash`，不是旧的 `deepseek-v4.1-flash-1217`。
+ANYROUTER 本机直连发生 TLS 错误、经现有本机代理成功；大肥鱼在 ECS 直连最小请求也
+成功，故历史超时不能一律归因为缺代理。WAF 问题应由供应商提供服务器出口白名单处理。
+
+采用方案二，不在 ECS 复制本机代理订阅或安装全局代理：
+
+1. 启用既有 Windows 任务 `ArtetaBot-Magpie-Tunnel`，反向转发仅监听 ECS loopback
+   `13425`，目标为本机 Magpie `3425`；继续使用现有 SSH key，不存密码。
+2. 用官方 CLI 给 ECS AgentRouter 添加正确模型、同步该组的对应成员；ECS `artetabot`
+   以官方 DeepSeek 优先兜底，Windows 组保持原有公益优先，不修改其他本机组。
+   这不代表 ECS 的 WAF 已消失；断开本机时通过官 key 保证独立运行。
+3. 上传 `deploy/magpie_prefer_local.conf` 到
+   `/etc/nginx/conf.d/arteta_magpie_prefer_local.conf`，执行 `nginx -t` 后 reload。
+   对外没有新增端口；仅监听 `127.0.0.1:13426`。
+4. 先备份 `.env.prod`，将唯一模型网关地址设为
+   `ARTETA_MAGPIE_URL=http://127.0.0.1:13426/v1`，保留其他环境字段和运行数据，
+   重启 Bot、Dashboard、搜索 bridge。X bridge 不调用模型，无需为此重启。
+5. 通过真实本机请求、受控隧道断开时的 ECS 请求、隧道恢复后的请求分别验收，
+   查 `/var/log/nginx/arteta_magpie_access.log` 的 upstream 地址以及各自 Magpie 使用记录。
+
+参数、已知限制和自动化验证见 `docs/dev/magpie-local-preference.md`。官 key 的多模态
+能力仍以供应商实际支持为准，文本健康不代表图片识别必然可用。
+
+回滚：恢复备份的 `.env.prod` 和 ECS Magpie 配置（通过 CLI 恢复原组顺序及模型列表），
+重启上述三个服务，移除本次独立 Nginx 配置后执行 `nginx -t && systemctl reload nginx`。
+如不再使用本机优先，再停止并禁用 Windows 隧道任务；ECS Magpie 常驻服务保留。
+
+### 本次验收与备份
+
+- 备份目录 `/opt/arteta_bot/backups/magpie_local_preference_20261216/`，权限 0700；
+  包含原 `.env.prod`、Magpie 提供商和 affinity 快照，文件 0600，不进入 Git。
+  Magpie 快照仅供对照，恢复配置仍使用官方 CLI，不直接覆盖其内部 JSON。
+- Windows 原隧道任务已启用并运行；本机 `artetabot` 组及其他本机 Agent 保持原配置。
+- ECS 仅给 AgentRouter 增加正确模型，旧模型仍留在供应商目录；组内使用正确模型，
+  官方 DeepSeek 第一、`stays=off`，其余供应商顺序保留。
+- 本机优先真实请求约 2.96 秒；停止隧道后 1.72 秒由 ECS `deepseek` 返回 HTTP 200；
+  恢复隧道后约 2.69 秒重新使用本机。均未向 QQ 群发消息。
+- 生产地址切流后 Dashboard 文本连通性约 2.97 秒、图片连通性约 6.37 秒通过；
+  强制工具 schema 调用返回 `report_status`；雅思写作常规回复约 5.88 秒、464 字、
+  `finish_reason=stop`。管理 API 路径返回 404。
+- ECS 上隔离 Nginx 回归测试 `13 passed`；本地相关测试 `22 passed, 12 skipped`，
+  跳过项因 Windows 未安装 Nginx，已在 ECS 隔离环境补跑。Python 3.8 语法检查通过。
+- Bot、Dashboard、搜索 bridge 重启后全部 RUNNING，Dashboard HTTP 200，无插件加载失败。
+- 已知限制：直接 ECS 图片请求仍会在能力路由后落到较慢的中转，未达到图片独立高可用；
+  本轮只确认断开本机后的文本兜底，以及本机在线时的图片识别。

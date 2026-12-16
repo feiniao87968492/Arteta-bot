@@ -38,6 +38,10 @@ URL 可以是网关根地址、`/v1` 地址或完整 `/v1/chat/completions` 地�
 提供 `ARTETA_MAGPIE_API_KEY`。它是网关凭据，不是任何上游供应商 API key。
 禁止在 URL 中夹带账号密码。新文件部署时必须包括共享模块。
 
+2026-12-16 ECS 已启用本机 Magpie 优先，生产 `ARTETA_MAGPIE_URL` 为
+`http://127.0.0.1:13426/v1`。这是 Nginx 传输层入口，模型名和凭据规则不变；
+隧道不可用时自动转 ECS Magpie。见 [本机优先设计](magpie-local-preference.md)。
+
 Bot 通过 NoneBot 配置读取，Dashboard 通过 `DASHBOARD_ENV_FILE` 指定的文件读取，
 缺项再读进程环境。单独运行的搜索 bridge 使用 `ARTETA_ENV_FILE`（默认 `.env.prod`）。
 确保这些进程指向同一网关。更换网关地址/凭据需要重启对应进程；
