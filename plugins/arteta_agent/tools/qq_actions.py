@@ -25,16 +25,9 @@ MAX_EMOJI_DISPLAY_EDGE = 180
 
 
 async def send_like(ctx: ToolContext, user_id: str = "", times: int = 1) -> str:
-    if ctx.bot is None:
-        return "当前没有可用 bot，无法点赞。"
-    target_id = str(user_id or ctx.user_id)
-    safe_times = max(1, min(int(times or 1), 10))
-    if hasattr(ctx.bot, "send_like"):
-        for _ in range(safe_times):
-            await ctx.bot.send_like(user_id=int(target_id))
-    else:
-        await ctx.bot.call_api("send_like", user_id=int(target_id), times=safe_times)
-    return "已为 {0} 点赞 {1} 次。".format(target_id, safe_times)
+    from plugins.arteta_entertainment import send_likes
+
+    return await send_likes(ctx, user_id, times)
 
 async def send_group_message(ctx: ToolContext, message: str, group_id: str = "") -> str:
     if ctx.bot is None:
@@ -224,7 +217,7 @@ async def send_mood_emoji(
 def register_tools() -> None:
     ensure_tool(ToolSpec(
         name="send_like",
-        description="给当前用户或指定 QQ 用户点赞。会改变 QQ 状态，必须用户确认后执行。",
+        description="仅在当前群启用名片赞时执行，与 /赞我 共享每日额度；会改变 QQ 状态，必须用户确认。",
         parameters={
             "type": "object",
             "properties": {

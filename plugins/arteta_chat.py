@@ -25,6 +25,7 @@ from loguru import logger
 from dashboard.api.services.prompt_service import get_prompt
 from plugins.arteta_mute import is_muted
 from plugins.arteta_power import is_bot_enabled
+from plugins import arteta_entertainment as entertainment
 from plugins.arteta_render import (
     text_to_tactical_board,
     text_to_reply_bubble,
@@ -2029,6 +2030,10 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
             ),
         })
     messages.append({"role": "user", "content": user_message})
+
+    async def tool_effects_allowed():
+        return is_bot_enabled() and not is_muted(group_id)
+
     # ToolContext is the per-request bridge between NoneBot events and agent
     # tools. Tools should read group/user scope from here instead of globals.
     tool_context = ToolContext(
@@ -2043,6 +2048,7 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
         is_group=isinstance(event, GroupMessageEvent),
         is_admin=str(user_id) == ADMIN_QQ,
         request_id=f"{group_id}_{user_id}_{int(time.time() * 1000)}",
+        tool_effects_allowed=tool_effects_allowed,
         extra={
             "level": lvl,
             "favorability": fav,
@@ -2239,14 +2245,9 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
 @notice_handler.handle()
 async def handle_notices(bot: Bot, event: NoticeEvent):
     raw = event.dict()
-    sid, tid, gid, sub = str(raw.get("user_id", "")), str(raw.get("target_id", "")), str(raw.get("group_id", "")), raw.get("sub_type", "")
-    if sub in ["poke", "pat"]:
-        if sid == ADMIN_QQ and tid != str(bot.self_id):
-            await bot.send_group_msg(group_id=int(gid), message="（满意地点头）这名球员展现了惊人的能量，我们在关注他。")
-            await bot.call_api("group_poke", group_id=int(gid), user_id=int(tid))
-        elif tid == str(bot.self_id):
-            await bot.send_group_msg(group_id=int(gid), message="保持你的专注度！在场上你需要自主做出正确的决策！")
-            await bot.call_api("group_poke", group_id=int(gid), user_id=int(sid))
+    group_id = str(raw.get("group_id") or "")
+    await entertainment.handle_poke(bot, raw, ADMIN_QQ,
+                                    can_send=lambda: is_bot_enabled() and not is_muted(group_id))
 
 @box_cmd.handle()
 async def handle_box(bot: Bot, event: GroupMessageEvent):
