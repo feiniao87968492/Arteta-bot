@@ -4,10 +4,10 @@ from dashboard.api.config import ENV_WHITELIST, REPO_ROOT, get_settings
 from dashboard.api.services.env_service import EnvService
 from dashboard.api.services.logs_service import LogsService
 from dashboard.api.services.verify_service import VerifyService
-from dashboard.api.services.sqlite_service import SQLiteService
 
 from ..audit import record_tool_audit
 from ..context import ToolContext
+from .. import management
 from ..registry import ToolSpec, ensure_tool
 
 
@@ -19,19 +19,8 @@ def _get_verify_service(repo_root: str) -> VerifyService:
     return VerifyService(repo_root)
 
 
-async def mute_member(ctx: ToolContext, user_id: str, duration: int = 600, group_id: str = "") -> str:
-    if ctx.bot is None:
-        return "当前没有可用 bot，无法禁言。"
-    target_group = str(group_id or ctx.group_id)
-    target_user = str(user_id)
-    safe_duration = max(1, min(int(duration or 600), 30 * 86400))
-    if hasattr(ctx.bot, "set_group_ban"):
-        await ctx.bot.set_group_ban(group_id=target_group, user_id=int(target_user), duration=safe_duration)
-    else:
-        await ctx.bot.call_api("set_group_ban", group_id=int(target_group), user_id=int(target_user), duration=safe_duration)
-    detail = "muted user {0} in group {1} for {2}s".format(target_user, target_group, safe_duration)
-    record_tool_audit(ctx, "mute_member", "ok", detail)
-    return "已禁言 {0} {1} 秒。".format(target_user, safe_duration)
+async def mute_member(ctx: ToolContext, user_id: str, duration: int = 600, group_id: str = "", deduct_favor: bool = False):
+    return await management.mute_member(ctx, user_id, duration, group_id, deduct_favor)
 
 async def delete_message(ctx: ToolContext, message_id: str) -> str:
     if ctx.bot is None:
@@ -69,33 +58,7 @@ def check_config(ctx: ToolContext) -> str:
 
 
 def update_favor(ctx: ToolContext, user_id: str, favor: int = None, delta: int = None, group_id: str = "", nickname: str = "") -> str:
-    target_group = str(group_id or ctx.group_id)
-    target_user = str(user_id).strip()
-    if not target_user:
-        return "user_id 不能为空。"
-    if (favor is None) == (delta is None):
-        return "必须且只能提供 favor 或 delta 其中一个。"
-    if delta is not None and int(delta) == 0:
-        return "delta 不能为 0。"
-    service = SQLiteService(_settings().db_path)
-    result = service.update_user_favor(
-        target_group,
-        target_user,
-        favor=int(favor) if favor is not None else None,
-        delta=int(delta) if delta is not None else None,
-        nickname=str(nickname).strip() or None,
-    )
-    favor_value = int(result.get("favorability", 0) or 0)
-    level = str(result.get("level", ""))
-    action = "favor.set" if favor is not None else "favor.delta"
-    detail = "{0} {1} favor={2} level={3}".format(
-        target_group,
-        target_user,
-        favor_value,
-        level,
-    )
-    record_tool_audit(ctx, action, "ok", detail)
-    return "已更新 {0} 在群 {1} 的好感度：{2}，当前定位：{3}。".format(target_user, target_group, favor_value, level)
+    return management.update_favor(ctx, user_id, favor, delta, group_id, nickname)
 
 
 def register_tools() -> None:
@@ -108,13 +71,14 @@ def register_tools() -> None:
                 "user_id": {"type": "string", "description": "目标 QQ 号"},
                 "duration": {"type": "integer", "description": "禁言秒数", "default": 600},
                 "group_id": {"type": "string", "description": "目标群号，默认当前群"},
+                "deduct_favor": {"type": "boolean", "description": "兼容下放纪律：禁言成功后扣除10点信任度", "default": False},
             },
             "required": ["user_id"],
         },
         handler=mute_member,
         permission="admin_action",
         category="admin",
-        timeout_seconds=20.0,
+        timeout_seconds=30.0,
     ))
     ensure_tool(ToolSpec(
         name="delete_message",

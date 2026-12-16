@@ -28,27 +28,51 @@ class PendingActionStore:
                     group_id TEXT NOT NULL,
                     tool_name TEXT NOT NULL,
                     arguments TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL DEFAULT '',
                     created_at INTEGER NOT NULL,
                     expires_at INTEGER NOT NULL
                 )
                 """
             )
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(pending_agent_actions)")}
+            if "idempotency_key" not in columns:
+                conn.execute("ALTER TABLE pending_agent_actions ADD COLUMN idempotency_key TEXT NOT NULL DEFAULT ''")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_pending_agent_user_group ON pending_agent_actions(user_id, group_id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_pending_agent_expires_at ON pending_agent_actions(expires_at)")
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_agent_idempotency "
+                "ON pending_agent_actions(idempotency_key) WHERE idempotency_key != ''"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS pending_agent_action_idempotency ("
+                "idempotency_key TEXT PRIMARY KEY, action_id TEXT NOT NULL, expires_at INTEGER NOT NULL)"
+            )
             conn.commit()
         finally:
             conn.close()
 
-    def create_action(self, user_id: str, group_id: str, tool_name: str, arguments: Dict[str, Any], ttl_seconds: int = 300) -> str:
+    def create_action(self, user_id: str, group_id: str, tool_name: str, arguments: Dict[str, Any],
+                      ttl_seconds: int = 300, idempotency_key: str = "") -> str:
         now = int(time.time())
         action_id = uuid.uuid4().hex
         conn = self._connect()
         try:
+            conn.execute("BEGIN IMMEDIATE")
+            if idempotency_key:
+                existing = conn.execute(
+                    "SELECT action_id FROM pending_agent_action_idempotency WHERE idempotency_key=? AND expires_at>=?",
+                    (str(idempotency_key), now),
+                ).fetchone()
+                if existing:
+                    conn.commit()
+                    return existing[0]
+                conn.execute("DELETE FROM pending_agent_action_idempotency WHERE idempotency_key=?", (str(idempotency_key),))
+                conn.execute("DELETE FROM pending_agent_actions WHERE idempotency_key=?", (str(idempotency_key),))
             conn.execute(
                 """
                 INSERT INTO pending_agent_actions
-                    (id, user_id, group_id, tool_name, arguments, created_at, expires_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                    (id, user_id, group_id, tool_name, arguments, created_at, expires_at, idempotency_key)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     action_id,
@@ -58,8 +82,14 @@ class PendingActionStore:
                     json.dumps(arguments or {}, ensure_ascii=False),
                     now,
                     now + int(ttl_seconds),
+                    str(idempotency_key or ""),
                 ),
             )
+            if idempotency_key:
+                conn.execute(
+                    "INSERT INTO pending_agent_action_idempotency (idempotency_key, action_id, expires_at) VALUES (?, ?, ?)",
+                    (str(idempotency_key), action_id, now + int(ttl_seconds)),
+                )
             conn.commit()
         finally:
             conn.close()
@@ -172,6 +202,7 @@ class PendingActionStore:
         now = int(time.time())
         conn = self._connect()
         try:
+            conn.execute("DELETE FROM pending_agent_action_idempotency WHERE expires_at < ?", (now,))
             cursor = conn.execute(
                 "DELETE FROM pending_agent_actions WHERE expires_at < ?",
                 (now,),

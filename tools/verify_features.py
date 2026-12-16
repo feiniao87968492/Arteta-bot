@@ -952,13 +952,17 @@ def agent_registry_phase4_confirm_write_tools(ctx: RunContext) -> CaseResult:
     registry.clear_registry()
     tools.register_phase4_tools()
     specs = {spec.name: spec for spec in registry.list_enabled_tools()}
-    expected_confirm = ["send_like", "send_group_message", "clear_group_memory", "update_user_profile_by_llm"]
+    expected_confirm = ["send_like", "send_group_message", "update_user_profile_by_llm"]
+    expected_admin = ["clear_group_memory"]
     expected_safe_write = ["send_mood_emoji"]
-    expected = expected_confirm + expected_safe_write
+    expected = expected_confirm + expected_admin + expected_safe_write
     missing = [name for name in expected if name not in specs]
     wrong_permission = [
         name for name in expected_confirm
         if name in specs and specs[name].permission != "confirm_write"
+    ] + [
+        name for name in expected_admin
+        if name in specs and specs[name].permission != "admin_action"
     ] + [
         name for name in expected_safe_write
         if name in specs and specs[name].permission != "safe_write"
@@ -969,6 +973,7 @@ def agent_registry_phase4_confirm_write_tools(ctx: RunContext) -> CaseResult:
         event=None,
         user_id="verify-user",
         group_id="verify-group",
+        is_admin=True,
         extra={"pending_action_db_path": db_path},
     )
     denied = asyncio.run(executor.execute_tool_call(

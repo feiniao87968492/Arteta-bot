@@ -6,6 +6,7 @@ import sys
 import time
 from uuid import uuid4
 from datetime import datetime
+from typing import Optional
 
 # 系统 sqlite3 可能过旧（ChromaDB 要求 >= 3.35.0），使用 pysqlite3-binary 替代
 try:
@@ -169,14 +170,20 @@ class MemoryStore:
 
         return formatted
 
-    def clear_group_memories(self, group_id: str) -> int:
-        """清除指定群的长期对话记忆，返回删除条数"""
+    def clear_group_memories(self, group_id: str, strict: bool = False) -> Optional[int]:
+        """清除指定群的长期对话记忆。旧版 Chroma 的严格模式不提供删除条数。"""
         if not self._ready:
+            if strict:
+                raise RuntimeError("memory store is not ready")
             return 0
 
         try:
+            where = {"group_id": str(group_id)}
+            if strict:
+                result = self.collection.delete(where=where)
+                return result.get("deleted") if isinstance(result, dict) else None
             existing = self.collection.get(
-                where={"group_id": str(group_id)},
+                where=where,
                 include=[],
             )
             ids = list(existing.get("ids") or [])
@@ -186,6 +193,8 @@ class MemoryStore:
             return len(ids)
         except Exception as e:
             logger.warning(f"[MemoryStore] clear_group_memories 失败: {e}")
+            if strict:
+                raise
             return 0
 
 

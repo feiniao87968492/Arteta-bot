@@ -1108,12 +1108,21 @@ async def update_user_profile(user_id: str, group_id: str, nickname: str, level:
     # 获取当前画像
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute(
-            "SELECT profile_json FROM players WHERE user_id = ? AND group_id = ?",
-            (user_id, group_id)
+            """SELECT profile_json, (
+                   SELECT MAX(id) FROM profile_updates WHERE user_id = ? AND group_id = ?
+               ), level, nickname, favorability
+               FROM players WHERE user_id = ? AND group_id = ?""",
+            (user_id, group_id, user_id, group_id)
         ) as cursor:
             row = await cursor.fetchone()
 
-    current_profile = row[0] if row and row[0] else '{}'
+    if row is None:
+        return False
+    original_profile, history_id, original_level, original_nickname, original_favor = row
+    nickname = str(original_nickname or nickname)
+    level = str(original_level or "")
+    favorability = int(original_favor or 0)
+    current_profile = original_profile or '{}'
 
     # 获取消息总数
     total_count = await get_message_count(user_id, group_id)
@@ -1129,7 +1138,7 @@ async def update_user_profile(user_id: str, group_id: str, nickname: str, level:
 
     if not rows:
         print(f"[Profile] {nickname} 没有消息记录，跳过更新")
-        return
+        return False
 
     recent_messages = "\n".join(
         f"[{datetime.fromtimestamp(r[1]).strftime('%m-%d %H:%M')}] {r[0]}"
@@ -1182,10 +1191,16 @@ async def update_user_profile(user_id: str, group_id: str, nickname: str, level:
 
                     # 保存到数据库
                     async with aiosqlite.connect(DB_PATH) as db:
-                        await db.execute(
-                            "UPDATE players SET profile_json = ? WHERE user_id = ? AND group_id = ?",
-                            (new_profile, user_id, group_id)
-                        )
+                        async with db.execute(
+                            """UPDATE players SET profile_json = ?
+                               WHERE user_id = ? AND group_id = ? AND profile_json IS ?
+                               AND level IS ? AND nickname IS ? AND favorability IS ?
+                               AND (SELECT MAX(id) FROM profile_updates WHERE user_id = ? AND group_id = ?) IS ?""",
+                            (new_profile, user_id, group_id, original_profile, original_level, original_nickname,
+                             original_favor, user_id, group_id, history_id)
+                        ) as cursor:
+                            if cursor.rowcount != 1:
+                                return False
                         # 记录更新历史
                         await db.execute(
                             "INSERT INTO profile_updates (user_id, group_id, old_profile, new_profile, trigger_message, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
@@ -1194,6 +1209,7 @@ async def update_user_profile(user_id: str, group_id: str, nickname: str, level:
                         await db.commit()
 
                     print(f"[Profile] ✅ 已成功更新 {nickname}({user_id}) 的人格画像")
+                    return True
                 else:
                     print(f"[Profile] ❌ 无法从 LLM 响应中提取 JSON")
             else:
@@ -1201,6 +1217,7 @@ async def update_user_profile(user_id: str, group_id: str, nickname: str, level:
                 print(f"[Profile] 响应内容: {resp.text[:500]}")
     except Exception as e:
         print(f"[Profile] ❌ 更新画像失败 {user_id}: {type(e).__name__}: {e}")
+    return False
 
 async def get_profile_section(user_id: str, group_id: str) -> str:
     """获取用户画像的 prompt 片段"""
@@ -2421,32 +2438,38 @@ async def handle_algo(bot: Bot, event: MessageEvent):
 
 
 def can_clear_group_memory(event, user_id: str, admin_qq: str) -> Tuple[bool, str]:
-    if not hasattr(event, "group_id"):
-        return False, "该命令仅限群聊使用。"
-    if str(user_id) != str(admin_qq):
-        return False, "只有管理员才能清除本群长期记忆。"
-    return True, ""
+    from plugins.arteta_agent.management_commands import can_manage_group
+
+    return can_manage_group(event, user_id, admin_qq)
 
 
 def build_clear_group_memory_message(deleted_count: int) -> str:
-    if deleted_count <= 0:
-        return "本群当前没有可清除的长期对话记忆。"
-    return "已清除本群 %d 条长期对话记忆。" % deleted_count
+    from plugins.arteta_agent.management import build_clear_memory_message
+
+    return build_clear_memory_message(deleted_count)
 
 
-def clear_group_memory_for_group(group_id: str) -> str:
-    deleted_count = memory_store.clear_group_memories(str(group_id))
-    return build_clear_group_memory_message(deleted_count)
+def clear_group_memory_for_group(group_id: str, ctx=None) -> str:
+    from plugins.arteta_agent import management
+
+    return management.clear_group_memory(ctx, group_id)
 
 
 @clear_memory_cmd.handle()
-async def handle_clear_memory(event: MessageEvent):
+async def handle_clear_memory(bot: Bot, event: MessageEvent):
     user_id = event.get_user_id()
     allowed, reason = can_clear_group_memory(event, user_id, ADMIN_QQ)
     if not allowed:
-        await clear_memory_cmd.finish(reason)
+        from plugins.arteta_agent.management_commands import command_context, record_command_denial
 
-    await clear_memory_cmd.finish(clear_group_memory_for_group(str(event.group_id)))
+        record_command_denial(command_context(bot, event, ADMIN_QQ), "clear_group_memory")
+        await clear_memory_cmd.finish(reason)
+        return
+
+    from plugins.arteta_agent.management_commands import command_context, format_management_result, request_management_action
+
+    result = await request_management_action(command_context(bot, event, ADMIN_QQ), "clear_group_memory", {})
+    await clear_memory_cmd.finish(format_management_result(result))
 
 
 @chat_cmd.handle()
