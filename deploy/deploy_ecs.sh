@@ -44,6 +44,20 @@ if ! id "$BOT_USER" &>/dev/null; then
     ok "创建用户 $BOT_USER"
 fi
 
+if [[ -n "$DASHBOARD_SECRET_KEY" ]]; then
+    printf '%s' "$DASHBOARD_SECRET_KEY" | runuser -u "$BOT_USER" -- python3 -c '
+import runpy
+import sys
+
+try:
+    validate = runpy.run_path(sys.argv[1])["is_generated_signing_secret"]
+except (OSError, KeyError):
+    sys.exit("Upload the matching Dashboard source to /opt/arteta_bot before deploying it.")
+if not validate(sys.stdin.read()):
+    sys.exit("Set DASHBOARD_SECRET_KEY to a key generated with secrets.token_urlsafe(32) before deploying Dashboard.")
+' "$BOT_DIR/dashboard/api/config.py" || exit 1
+fi
+
 # ---- 3. 准备项目目录 ----
 info ">>> 准备项目目录..."
 mkdir -p "$BOT_DIR"
@@ -126,14 +140,14 @@ stdout_logfile=/var/log/arteta_bot/access.log
 environment=ENVIRONMENT="prod",ARTETA_PROMPTS_FILE="/opt/arteta_bot/config/prompts.json",ARTETA_AGENT_BEHAVIOR_POLICY_DB_PATH=/opt/arteta_bot/data/agent_behavior_policy.db
 SUPERVISOR_EOF
 
-if [[ -z "$DASHBOARD_ADMIN_PASSWORD" ]]; then
-    warn "DASHBOARD_ADMIN_PASSWORD 未设置，Dashboard 登录将不可用"
-fi
 if [[ -z "$DASHBOARD_SECRET_KEY" ]]; then
-    warn "DASHBOARD_SECRET_KEY 未设置，Dashboard 公网模式将拒绝签发 JWT"
-fi
+    warn "DASHBOARD_SECRET_KEY 未设置，保留现有 Dashboard Supervisor 配置"
+else
+    if [[ -z "$DASHBOARD_ADMIN_PASSWORD" ]]; then
+        warn "DASHBOARD_ADMIN_PASSWORD 未设置，Dashboard 登录将不可用"
+    fi
 
-cat > /etc/supervisor/conf.d/arteta_dashboard.conf << SUPERVISOR_DASHBOARD_EOF
+    cat > /etc/supervisor/conf.d/arteta_dashboard.conf << SUPERVISOR_DASHBOARD_EOF
 [program:arteta_dashboard]
 command=$BOT_DIR/venv/bin/python -m uvicorn dashboard.api.main:app --host 0.0.0.0 --port $DASHBOARD_PORT
 directory=$BOT_DIR
@@ -145,6 +159,7 @@ stderr_logfile=/var/log/arteta_bot/dashboard_error.log
 stdout_logfile=/var/log/arteta_bot/dashboard_access.log
 environment=ENVIRONMENT="prod",DASHBOARD_PUBLIC=true,DASHBOARD_HOST="0.0.0.0",DASHBOARD_PORT="$DASHBOARD_PORT",DASHBOARD_ADMIN_PASSWORD="$DASHBOARD_ADMIN_PASSWORD",DASHBOARD_SECRET_KEY="$DASHBOARD_SECRET_KEY",ARTETA_DB_PATH=/opt/arteta_bot/arsenal_data.db,ARTETA_CHROMA_DIR=/opt/arteta_bot/chroma_db,DASHBOARD_LOGS_DIR=/opt/arteta_bot/logs,DASHBOARD_ENV_FILE=/opt/arteta_bot/.env.prod,DASHBOARD_WEB_DIST=/opt/arteta_bot/dashboard/web/dist,ARTETA_PROMPTS_FILE=/opt/arteta_bot/config/prompts.json,ARTETA_AGENT_BEHAVIOR_POLICY_DB_PATH=/opt/arteta_bot/data/agent_behavior_policy.db
 SUPERVISOR_DASHBOARD_EOF
+fi
 
 # supervisor 不支持 %(ENV_X)s，直接替换为实际路径
 sed -i "s|%(ENV_BOT_DIR)s|$BOT_DIR|g" /etc/supervisor/conf.d/arteta_bot.conf

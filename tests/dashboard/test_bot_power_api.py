@@ -8,7 +8,11 @@ def _client(monkeypatch, tmp_path, readonly=False):
     monkeypatch.setenv("DASHBOARD_LOGS_DIR", str(tmp_path / "logs"))
     monkeypatch.setenv("DASHBOARD_WEB_DIST", str(tmp_path / "dist"))
     monkeypatch.setenv("DASHBOARD_READONLY", "true" if readonly else "false")
-    return TestClient(create_app())
+    monkeypatch.setenv("DASHBOARD_ADMIN_PASSWORD", "power-test-password")
+    client = TestClient(create_app())
+    login = client.post("/api/auth/login", json={"password": "power-test-password"})
+    client.headers.update({"Authorization": "Bearer " + login.json()["data"]["token"]})
+    return client
 
 
 def test_bot_power_defaults_to_enabled(monkeypatch, tmp_path):
@@ -65,9 +69,10 @@ def test_overview_includes_bot_power(monkeypatch, tmp_path):
     monkeypatch.setenv("DASHBOARD_ENV_FILE", str(env_file))
     monkeypatch.setenv("DASHBOARD_LOGS_DIR", str(tmp_path / "logs"))
     monkeypatch.setenv("DASHBOARD_WEB_DIST", str(tmp_path / "dist"))
-
+    monkeypatch.setenv("DASHBOARD_ADMIN_PASSWORD", "power-test-password")
     client = TestClient(create_app())
-    response = client.get("/api/overview")
+    login = client.post("/api/auth/login", json={"password": "power-test-password"})
+    response = client.get("/api/overview", headers={"Authorization": "Bearer " + login.json()["data"]["token"]})
 
     assert response.status_code == 200
     data = response.json()["data"]

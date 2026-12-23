@@ -2,6 +2,8 @@
 
 开发者前端是 Arteta Bot 的内网维护面板，用于查看群聊档案、管理 ChromaDB 记忆、运行本地功能验证、浏览文档库、查看日志和脱敏配置 API Key。
 
+Dashboard 是经过认证的首选运维入口。Agent 的 `read_logs`、`check_config`、`run_verify_suite` 默认关闭；服务端开发开关、实时 Bot 管理员上下文和二次确认缺一不可，Dashboard 模拟对话不因此获得运维权限。详见 [开发运维工具边界](simplification-13-developer-tools.md)。
+
 ## 架构
 
 ```text
@@ -38,7 +40,9 @@ DASHBOARD_SECRET_KEY=<long-random-secret>
 ARTETA_PROMPTS_FILE=/opt/arteta_bot/config/prompts.json
 ```
 
-`DASHBOARD_ADMIN_PASSWORD` 用于登录校验，`DASHBOARD_SECRET_KEY` 用于签发和验证登录 JWT。在 `DASHBOARD_PUBLIC=true` 的生产环境中，两者都必须设置为非空强随机值；不要将真实值提交到仓库。
+`DASHBOARD_ADMIN_PASSWORD` 用于登录校验，`DASHBOARD_SECRET_KEY` 用于签发和验证登录 JWT。显式设置的签名密钥必须由 `secrets.token_urlsafe(32)` 生成，该要求不受绑定地址影响。`start_dashboard.ps1` 在未传入 `-SecretKey` 时为本次启动生成随机密钥。公网和多 worker 部署应使用持久密钥，避免会话在进程间失效。
+
+Verify Center 的启动、输出流和报告接口要求显式配置有效签名密钥及登录 token。在启动 API 的进程环境中设置这些值。只读用户持有效 token 可查看报告和输出。启动请求的 JSON 上限为 384 KiB，最多可提交 20 个套件和 100 个用例，每个用例名最多 256 字符。
 
 `start_dashboard.ps1 -EcsSync` 仍可用于本地只读排障，但不再是生产管理主路径。
 
@@ -49,6 +53,15 @@ ARTETA_PROMPTS_FILE=/opt/arteta_bot/config/prompts.json
 ```bash
 python -m uvicorn dashboard.api.main:app --reload --port 8765
 ```
+
+Before running Uvicorn directly, set `DASHBOARD_ADMIN_PASSWORD` and an explicit
+`DASHBOARD_SECRET_KEY` generated with `python -c "import secrets; print(secrets.token_urlsafe(32))"`
+in the API process environment. Authentication returns 503 if the signing key is
+missing, regardless of `DASHBOARD_HOST` or the actual Uvicorn bind address. There
+is no process-local fallback key. Reuse the same protected key across workers and
+restarts; the local PowerShell launcher already supplies a random session key,
+and the ECS launcher requires an operator-provided persistent key. Do not commit
+real keys or passwords.
 
 启动前端：
 
@@ -62,7 +75,7 @@ npm run dev
 
 ## 功能模块
 
-- Mission Control：首页状态总览，显示 SQLite、ChromaDB、日志、配置和最近验证结果。
+- Mission Control：首页状态总览，显示 SQLite、ChromaDB、日志和配置。验证报告仅在受认证及非默认签名密钥保护的 Verify Center 查看；Overview 的 `latest_report` 字段固定为 null。
 - Chroma Memory：按群查看和搜索记忆，支持单条/批量删除。
 - Verify Center：选择 suite/case 运行 `tools/verify_features.py`，实时查看输出并读取最新报告。
 - Docs Library：浏览 `docs/` 和 `knowledge_base/`，支持 Markdown 内容查看和搜索。
@@ -74,7 +87,7 @@ npm run dev
 
 ## 安全规则
 
-- Dashboard 要求管理员密码登录；面向局域网或服务器内网使用，不要直接公网暴露，公网使用时仍应通过安全组或反向代理限制来源。
+- 除健康检查和登录入口外，Dashboard API 路由都要求真实的 Bearer 登录 token；面向局域网或服务器内网使用，不要直接公网暴露，公网使用时仍应通过安全组或反向代理限制来源。
 - API Key 不会从后端返回明文。
 - Group Profiles 可为单个群组设置或清除“群组访问密码”，状态会同步显示在 Chroma Memory 群组列表。
 - 已设置群组访问密码的群组，用户列表、用户详情、档案保存和档案清空都必须先解锁。

@@ -8,7 +8,6 @@ from dashboard.api.security import create_access_token
 
 
 def _auth_headers(monkeypatch):
-    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "unit-test-secret")
     monkeypatch.setenv("DEEPSEEK_API_KEY", "unit-test-deepseek")
     token = create_access_token({"sub": "admin"})
     return {"Authorization": "Bearer " + token}
@@ -32,7 +31,8 @@ def test_dashboard_vision_config_does_not_borrow_image_generation_values(monkeyp
     assert config.vision_model == "group/artetabot"
 
 
-def test_dashboard_vision_uses_the_selected_environment_file(monkeypatch, tmp_path):
+@pytest.mark.parametrize("linked", [False, True])
+def test_dashboard_vision_uses_the_selected_environment_file(monkeypatch, tmp_path, linked):
     env_file = tmp_path / "selected.env"
     env_file.write_text(
         "ARTETA_MAGPIE_API_KEY=sk-selected\n"
@@ -48,7 +48,14 @@ def test_dashboard_vision_uses_the_selected_environment_file(monkeypatch, tmp_pa
         "VISION_TIMEOUT=60\n",
         encoding="utf-8",
     )
-    monkeypatch.setenv("DASHBOARD_ENV_FILE", str(env_file))
+    configured = env_file
+    if linked:
+        configured = tmp_path / "linked.env"
+        try:
+            configured.symlink_to(env_file)
+        except OSError:
+            pytest.skip("host cannot create file links")
+    monkeypatch.setenv("DASHBOARD_ENV_FILE", str(configured))
     monkeypatch.setattr("dashboard.api.services.bot_chat_service.REPO_ROOT", str(tmp_path))
 
     from dashboard.api.services.bot_chat_service import _build_vision_config_from_env
@@ -61,7 +68,8 @@ def test_dashboard_vision_uses_the_selected_environment_file(monkeypatch, tmp_pa
     assert config.vision_timeout == 45.0
 
 
-def test_dashboard_chat_uses_the_selected_environment_file(monkeypatch, tmp_path):
+@pytest.mark.parametrize("linked", [False, True])
+def test_dashboard_chat_uses_the_selected_environment_file(monkeypatch, tmp_path, linked):
     env_file = tmp_path / "selected.env"
     env_file.write_text(
         "ARTETA_MAGPIE_API_KEY=sk-selected\n"
@@ -82,8 +90,15 @@ def test_dashboard_chat_uses_the_selected_environment_file(monkeypatch, tmp_path
 
     from dashboard.api.services.bot_chat_service import BotChatService
 
+    configured = env_file
+    if linked:
+        configured = tmp_path / "linked.env"
+        try:
+            configured.symlink_to(env_file)
+        except OSError:
+            pytest.skip("host cannot create file links")
     service = BotChatService.__new__(BotChatService)
-    service.settings = type("Settings", (), {"env_file": str(env_file)})()
+    service.settings = type("Settings", (), {"env_file": str(configured)})()
     service.repo_root = str(tmp_path)
     service._configure_tools()
 
@@ -150,7 +165,7 @@ async def test_dashboard_call_algo_llm_keeps_dynamic_prompt_out_of_system(monkey
         encoding="utf-8",
     )
     monkeypatch.setenv("DASHBOARD_ENV_FILE", str(env_file))
-    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "unit-test-secret")
+    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
 
     captured_payload = {}
 
@@ -244,7 +259,7 @@ async def test_dashboard_algo_uses_magpie_without_independent_algo_credentials(m
     env_file = tmp_path / ".env"
     env_file.write_text("DEEPSEEK_API_KEY=unit-test-deepseek\n", encoding="utf-8")
     monkeypatch.setenv("DASHBOARD_ENV_FILE", str(env_file))
-    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "unit-test-secret")
+    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
     called = False
 
     class ForbiddenClient:
@@ -473,7 +488,7 @@ async def test_bot_chat_service_passes_deepseek_model_into_tool_config(monkeypat
         encoding="utf-8",
     )
     monkeypatch.setenv("DASHBOARD_ENV_FILE", str(env_file))
-    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "unit-test-secret")
+    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
 
     captured = {}
 
@@ -503,7 +518,7 @@ async def test_bot_chat_service_passes_deepseek_api_url_into_tool_config(monkeyp
         encoding="utf-8",
     )
     monkeypatch.setenv("DASHBOARD_ENV_FILE", str(env_file))
-    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "unit-test-secret")
+    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
 
     captured = {}
 
@@ -522,6 +537,43 @@ async def test_bot_chat_service_passes_deepseek_api_url_into_tool_config(monkeyp
     BotChatService()
 
     assert captured["deepseek_api_url"] == "http://127.0.0.1:3425/v1/chat/completions"
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure", [PermissionError, FileNotFoundError])
+async def test_unreadable_environment_keeps_chat_and_vision_gateway_fallbacks(monkeypatch, failure):
+    from types import SimpleNamespace
+    from dashboard.api.services import bot_chat_service as chat
+
+    configured = {}
+    requests = []
+
+    def unavailable(*args):
+        raise failure("private-config-details")
+
+    class OfflineClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def post(self, url, **kwargs):
+            requests.append((url, kwargs))
+            return SimpleNamespace(status_code=200, json=lambda: {"choices": [{"message": {"content": "offline-answer"}}]})
+
+    monkeypatch.setattr(chat.EnvService, "_parse", unavailable)
+    monkeypatch.setattr(chat, "register_config", lambda **kwargs: configured.update(kwargs))
+    monkeypatch.setattr(chat.httpx, "AsyncClient", OfflineClient)
+    service = chat.BotChatService.__new__(chat.BotChatService)
+    service.settings = chat.get_settings()
+    service._configure_tools()
+    vision = chat._build_vision_config_from_env()
+    assert configured["model_gateway"].model == vision.vision_model
+    assert await chat.call_algo_llm("fixture", "problem") == "offline-answer"
+    assert len(requests) == 1
+    assert requests[0][0] == configured["model_gateway"].chat_url
 @pytest.mark.anyio
 async def test_policy_outage_reply_is_not_counted_as_favor_or_memory(monkeypatch):
     from dashboard.api.services import bot_chat_service

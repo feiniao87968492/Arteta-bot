@@ -4,7 +4,7 @@ from typing import Dict
 from fastapi import Header, HTTPException
 from jose import JWTError, jwt
 
-from dashboard.api.config import DEV_SECRET_KEY, get_settings, validate_public_settings
+from dashboard.api.config import DEV_SECRET_KEY, get_settings, is_generated_signing_secret, validate_public_settings
 
 ALGORITHM = "HS256"
 TOKEN_TTL_MINUTES = 480
@@ -21,7 +21,19 @@ def _secret_key() -> str:
         validate_public_settings(settings)
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc))
-    return settings.secret_key or DEV_SECRET_KEY
+    if settings.secret_key == DEV_SECRET_KEY:
+        raise HTTPException(status_code=503, detail="Configure a non-default DASHBOARD_SECRET_KEY")
+    if settings.secret_key:
+        if not is_generated_signing_secret(settings.secret_key):
+            raise HTTPException(
+                status_code=503,
+                detail="Dashboard authentication requires DASHBOARD_SECRET_KEY generated with secrets.token_urlsafe(32)",
+            )
+        return settings.secret_key
+    raise HTTPException(
+        status_code=503,
+        detail="Dashboard authentication requires an explicit DASHBOARD_SECRET_KEY generated with secrets.token_urlsafe(32)",
+    )
 
 
 def create_access_token(payload: Dict[str, str]) -> str:
@@ -36,7 +48,7 @@ def decode_access_token(token: str) -> Dict[str, str]:
 
 
 def require_auth(authorization: str = Header("")) -> Dict[str, str]:
-    return {"sub": "admin"}
+    return require_verified_auth(authorization)
 
 
 def require_verified_auth(authorization: str = Header("")) -> Dict[str, str]:
@@ -64,3 +76,10 @@ def require_verified_auth(authorization: str = Header("")) -> Dict[str, str]:
             headers={"WWW-Authenticate": "Bearer"},
         )
     return {"sub": subject}
+
+
+def require_verified_ops_auth(authorization: str = Header("")) -> Dict[str, str]:
+    settings = get_settings()
+    if settings.secret_key == DEV_SECRET_KEY or not is_generated_signing_secret(settings.secret_key):
+        raise HTTPException(status_code=503, detail="Verification operations require a non-default DASHBOARD_SECRET_KEY generated with secrets.token_urlsafe(32) (at least 32 bytes); configure it in the API process environment")
+    return require_verified_auth(authorization)

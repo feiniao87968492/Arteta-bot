@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, Set, Union
 
 from .progress.models import ToolProgressSpec
+from .developer_tools import denied_developer_tools
 
 
 PermissionLevel = Literal["safe_read", "safe_write", "confirm_write", "admin_action"]
@@ -79,11 +80,12 @@ def list_enabled_tools(include_permissions: Optional[Set[str]] = None, exclude_n
     return tools
 
 
-def build_openai_tools(include_permissions: Optional[Set[str]] = None, exclude_names: Optional[Set[str]] = None) -> List[dict]:
+def build_openai_tools(include_permissions: Optional[Set[str]] = None, exclude_names: Optional[Set[str]] = None, tool_context=None) -> List[dict]:
     # Only schema metadata is sent to the model. Permission enforcement stays
     # server-side in executor.py and cannot be bypassed by tool_choice output.
     result = []
-    for spec in list_enabled_tools(include_permissions, exclude_names=exclude_names):
+    excluded = set(exclude_names or set()) | denied_developer_tools(tool_context)
+    for spec in list_enabled_tools(include_permissions, exclude_names=excluded):
         result.append({
             "type": "function",
             "function": {

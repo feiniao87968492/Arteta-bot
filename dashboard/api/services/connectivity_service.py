@@ -1,5 +1,8 @@
 import base64
 import time
+import asyncio
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List
 
 import httpx
@@ -23,6 +26,8 @@ _ONE_PIXEL_PNG = "data:image/png;base64," + base64.b64encode(
     b"\x00\x00\x00\rIDAT\x08\xd7c\xf8\xcf\xc0\xf0\x1f\x00\x05"
     b"\x00\x01\xff\x89\x99=\x1d\x00\x00\x00\x00IEND\xaeB`\x82"
 ).decode("ascii")
+_ENV_READ_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="arteta-env-read")
+_ENV_READ_SLOTS = threading.BoundedSemaphore(2)
 
 
 class ConnectivityError(Exception):
@@ -50,9 +55,47 @@ class ConnectivityService:
     async def test(self, provider_id: str) -> Dict[str, object]:
         if provider_id not in {item[0] for item in PROBES}:
             raise ConnectivityError("未知连通性测试")
-        values = self.env_service._parse()
         started = time.monotonic()
         try:
+            loop = asyncio.get_running_loop()
+            if not _ENV_READ_SLOTS.acquire(blocking=False):
+                raise ConnectivityError("配置读取繁忙，请稍后重试")
+
+            reservation = {"started": False, "released": False}
+            reservation_lock = threading.Lock()
+
+            def release_slot():
+                if not reservation["released"]:
+                    reservation["released"] = True
+                    _ENV_READ_SLOTS.release()
+
+            def parse_environment():
+                with reservation_lock:
+                    reservation["started"] = True
+                try:
+                    return self.env_service._parse()
+                finally:
+                    with reservation_lock:
+                        release_slot()
+
+            submitted = False
+            try:
+                worker_future = _ENV_READ_EXECUTOR.submit(parse_environment)
+                submitted = True
+                def release_if_cancelled_before_start(completed):
+                    if completed.cancelled():
+                        with reservation_lock:
+                            if not reservation["started"]:
+                                release_slot()
+
+                worker_future.add_done_callback(release_if_cancelled_before_start)
+                future = asyncio.wrap_future(worker_future, loop=loop)
+                values = await future
+            except BaseException:
+                if not submitted:
+                    with reservation_lock:
+                        release_slot()
+                raise
             await self._probe(provider_id, values)
         except ConnectivityError:
             raise
@@ -60,7 +103,7 @@ class ConnectivityService:
             raise ConnectivityError("请求超时，请检查网关、路由组及上游服务")
         except httpx.HTTPStatusError as exc:
             raise ConnectivityError("服务返回 HTTP {0}".format(exc.response.status_code))
-        except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, AttributeError):
+        except (httpx.HTTPError, OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
             raise ConnectivityError("连接失败或响应格式无效，请检查服务后台配置")
         return {
             "provider": provider_id, "ok": True,

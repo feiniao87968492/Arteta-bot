@@ -14,6 +14,20 @@ spec.loader.exec_module(verify_features)
 
 
 class VerifyFeaturesTests(unittest.TestCase):
+    def test_phase5_admin_case_restores_environment_and_never_starts_verify_job(self):
+        from plugins.arteta_agent.developer_tools import DEVELOPER_MODE_ENV
+        from plugins.arteta_agent.tools import admin
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ctx = self.make_context(tmpdir)
+            with mock.patch.dict(os.environ, {DEVELOPER_MODE_ENV: "sentinel"}):
+                before = dict(os.environ)
+                with mock.patch.object(admin, "_get_verify_service", side_effect=AssertionError("must not launch a job")):
+                    result = verify_features.agent_registry_phase5_admin_tools(ctx)
+                self.assertEqual(verify_features.STATUS_PASS, result.status, result.to_dict())
+                self.assertTrue(result.details["gate_ok"])
+                self.assertEqual(before, dict(os.environ))
+
     def make_context(self, root_dir: str) -> object:
         run_dir = Path(root_dir) / "run"
         artifacts_dir = run_dir / "artifacts"

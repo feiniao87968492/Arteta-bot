@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { apiGet } from '../api/client';
+import { apiGet, apiGetWithHeaders } from '../api/client';
 
 type LogFile = { name: string; size: number; mtime: number };
 type TailResponse = { name: string; lines: string[] };
@@ -10,21 +10,39 @@ export function LogsPage() {
   const [lines, setLines] = useState<string[]>([]);
   const [level, setLevel] = useState('');
   const [keyword, setKeyword] = useState('');
+  const [unavailable, setUnavailable] = useState(false);
+  const [truncated, setTruncated] = useState(false);
 
   useEffect(() => { void loadLogs(); }, []);
 
   async function loadLogs() {
-    const files = await apiGet<LogFile[]>('/api/logs');
-    setLogs(files);
-    if (!files.length) return;
-    const nextSelected = files.find(file => file.name === selected)?.name || files[0].name;
-    setSelected(nextSelected);
-    await tail(nextSelected);
+    try {
+      const result = await apiGetWithHeaders<LogFile[]>('/api/logs');
+      const files = result.data;
+      setLogs(files);
+      setTruncated(result.headers.get('X-Logs-Truncated') === 'true');
+      setUnavailable(false);
+      if (!files.length) return;
+      const nextSelected = files.find(file => file.name === selected)?.name || files[0].name;
+      setSelected(nextSelected);
+      await tail(nextSelected);
+    } catch (_) {
+      setLogs([]);
+      setLines([]);
+      setTruncated(false);
+      setUnavailable(true);
+    }
   }
 
   async function tail(name = selected) {
-    const data = await apiGet<TailResponse>(`/api/logs/tail?name=${encodeURIComponent(name)}&limit=300`);
-    setLines(data.lines);
+    try {
+      const data = await apiGet<TailResponse>(`/api/logs/tail?name=${encodeURIComponent(name)}&limit=300`);
+      setLines(data.lines);
+      setUnavailable(false);
+    } catch (_) {
+      setLines([]);
+      setUnavailable(true);
+    }
   }
 
   const filtered = useMemo(() => {
@@ -33,6 +51,8 @@ export function LogsPage() {
 
   return (
     <div className="stack">
+      {unavailable && <section className="panel page-panel" role="alert">Log storage is unavailable. Please retry later.</section>}
+      {truncated && <section className="panel page-panel" role="status">Log listing is incomplete. It shows the newest entries found within a bounded directory scan; newer files outside that scan may be omitted.</section>}
       <section className="panel page-panel toolbar">
         <select value={selected} onChange={event => { setSelected(event.target.value); void tail(event.target.value); }}>
           {logs.map(file => <option key={file.name} value={file.name}>{file.name}</option>)}

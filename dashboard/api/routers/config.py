@@ -1,5 +1,3 @@
-from typing import Dict
-
 from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -12,7 +10,7 @@ from dashboard.api.services.env_service import EnvService
 from dashboard.api.services.connectivity_service import ConnectivityError, ConnectivityService
 
 
-router = APIRouter(prefix="/api/config", tags=["config"])
+router = APIRouter(prefix="/api/config", tags=["config"], dependencies=[Depends(require_verified_auth)])
 
 
 class ConnectivityRequest(BaseModel):
@@ -25,7 +23,7 @@ def _connectivity_service() -> ConnectivityService:
 
 
 @router.get("/providers")
-def providers(auth: Dict[str, str] = Depends(require_verified_auth)):
+def providers():
     return ok(_connectivity_service().list_providers())
 
 
@@ -33,7 +31,6 @@ def providers(auth: Dict[str, str] = Depends(require_verified_auth)):
 async def test_provider(
     provider_id: str,
     request: ConnectivityRequest,
-    auth: Dict[str, str] = Depends(require_verified_auth),
 ):
     audit = AuditService(get_settings().audit_log_path)
     try:

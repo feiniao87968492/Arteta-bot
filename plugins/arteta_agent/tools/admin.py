@@ -1,14 +1,75 @@
+import asyncio
 import json
+import logging
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 from dashboard.api.config import ENV_WHITELIST, REPO_ROOT, get_settings
 from dashboard.api.services.env_service import EnvService
-from dashboard.api.services.logs_service import LogsService
-from dashboard.api.services.verify_service import VerifyService
+from dashboard.api.services.verify_service import VerifyService, VerificationLaunchGate
 from dashboard.api.services.sqlite_service import SQLiteService
 
 from ..audit import record_tool_audit
 from ..context import ToolContext
+from ..developer_tools import redact_operational_text, require_developer_tools
+from ..developer_logs import read_log_tail, require_local_controlled_path
 from ..registry import ToolSpec, ensure_tool
+
+
+_OPERATIONS = ThreadPoolExecutor(max_workers=1, thread_name_prefix="arteta-developer")
+_OPERATION_SLOT = threading.BoundedSemaphore(1)
+_OPERATION_STATE = threading.local()
+
+
+def _run_direct_operation(ctx, operation, *args):
+    require_developer_tools(ctx)
+    if not _OPERATION_SLOT.acquire(blocking=False):
+        raise ValueError("Developer operation busy; inspect the existing operation before explicitly retrying")
+    previous_gate = getattr(_OPERATION_STATE, "launch_gate", None)
+    launch_gate = VerificationLaunchGate()
+    previous_extra = ctx.extra
+    ctx.extra = dict(previous_extra or {})
+    ctx.extra["_developer_operation_state"] = launch_gate
+    _OPERATION_STATE.launch_gate = launch_gate
+    try:
+        require_developer_tools(ctx)
+        return operation(ctx, *args)
+    finally:
+        _OPERATION_STATE.launch_gate = previous_gate
+        ctx.extra = previous_extra
+        _OPERATION_SLOT.release()
+
+
+async def _offload_operation(ctx, operation, *args):
+    require_developer_tools(ctx)
+    if not _OPERATION_SLOT.acquire(blocking=False):
+        raise ValueError("Developer operation busy; inspect the existing operation before explicitly retrying")
+    launch_gate = VerificationLaunchGate()
+    ctx.extra = dict(ctx.extra or {})
+    ctx.extra["_developer_operation_state"] = launch_gate
+
+    def invoke():
+        try:
+            _OPERATION_STATE.launch_gate = launch_gate
+            require_developer_tools(ctx)
+            return operation(ctx, *args)
+        finally:
+            _OPERATION_STATE.launch_gate = None
+            _OPERATION_SLOT.release()
+
+    try:
+        future = _OPERATIONS.submit(invoke)
+    except BaseException:
+        _OPERATION_SLOT.release()
+        raise
+    pending = asyncio.wrap_future(future)
+    pending.add_done_callback(lambda completed: completed.exception() if not completed.cancelled() else None)
+    try:
+        return await asyncio.shield(pending)
+    except asyncio.CancelledError:
+        launch_gate.cancel()
+        raise
 
 
 def _settings():
@@ -16,7 +77,7 @@ def _settings():
 
 
 def _get_verify_service(repo_root: str) -> VerifyService:
-    return VerifyService(repo_root)
+    return VerifyService(REPO_ROOT)
 
 
 async def mute_member(ctx: ToolContext, user_id: str, duration: int = 600, group_id: str = "") -> str:
@@ -42,30 +103,92 @@ async def delete_message(ctx: ToolContext, message_id: str) -> str:
     return "Deleted message {0}.".format(target_message)
 
 
-def read_logs(ctx: ToolContext, name: str = "arteta_bot.log", limit: int = 100) -> str:
-    logs_dir = (ctx.extra or {}).get("logs_dir") or _settings().logs_dir
-    lines = LogsService(str(logs_dir)).tail(str(name), limit=max(1, min(int(limit or 100), 500)))
+def _read_logs(ctx: ToolContext, name: str, limit: int) -> str:
+    require_developer_tools(ctx)
+    logs_dir = _settings().logs_dir
+    require_local_controlled_path(logs_dir)
+    if not os.path.isdir(logs_dir):
+        record_tool_audit(ctx, "read_logs", "error", "log storage unavailable")
+        return "Log storage unavailable."
+    try:
+        lines = read_log_tail(logs_dir, name, limit)
+    except OSError as exc:
+        if not isinstance(exc, FileNotFoundError) or not os.path.isdir(logs_dir):
+            record_tool_audit(ctx, "read_logs", "error", "log storage unavailable")
+            return "Log storage unavailable."
+        lines = []
     detail = "read log {0} ({1} lines)".format(name, len(lines))
     record_tool_audit(ctx, "read_logs", "ok", detail)
     if not lines:
         return "日志为空或不存在。"
-    return "\n".join(lines)
+    return redact_operational_text("\n".join(lines))
+
+
+async def read_logs(ctx: ToolContext, name: str = "arteta_bot.log", limit: int = 100) -> str:
+    require_developer_tools(ctx)
+    return await _offload_operation(ctx, _read_logs, name, limit)
+
+
+def _run_verify_suite(ctx: ToolContext, suite: str = "agent_registry", cases=None, online: bool = False, allow_side_effects: bool = False) -> str:
+    require_developer_tools(ctx)
+    case_list = cases if isinstance(cases, list) else []
+    service = _get_verify_service(REPO_ROOT)
+    launch_gate = getattr(_OPERATION_STATE, "launch_gate", None) or VerificationLaunchGate()
+    ctx.extra = dict(ctx.extra or {})
+    ctx.extra["_developer_operation_state"] = launch_gate
+
+    def before_start():
+        require_developer_tools(ctx)
+
+    service.before_start = before_start
+    service.launch_gate = launch_gate
+    run_id = service.start_run([str(suite or "agent_registry")], case_list, bool(online), bool(allow_side_effects))
+    try:
+        status = service.get_run(run_id)["status"]
+    except (AttributeError, KeyError, OSError, ValueError):
+        status = "unknown"
+    if status == "failed_to_start":
+        message = "验证任务启动失败，保留检查 ID：{0}".format(run_id)
+    elif status in {"cancelled", "access_denied"}:
+        message = "验证任务未启动（{0}），保留检查 ID：{1}；确认未消耗不会自动恢复。".format(status, run_id)
+    elif status == "unknown":
+        message = "验证启动结果未知，保留检查 ID：{0}；请检查状态，不要重复启动。".format(run_id)
+    else:
+        message = "已提交验证任务：{0}。提交不代表任务已完成。".format(run_id)
+    detail = "verify run {0} suite={1} status={2}".format(run_id, suite, status)
+    try:
+        record_tool_audit(ctx, "run_verify_suite", status, detail)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("%s", type(exc).__name__)
+        return message + "\n审计警告：audit_status=failed；审计未保存，请查看此任务，不要重复启动。"
+    return message
+
+
+async def run_verify_suite_async(ctx: ToolContext, suite: str = "agent_registry", cases=None, online: bool = False, allow_side_effects: bool = False) -> str:
+    return await _offload_operation(ctx, _run_verify_suite, suite, cases, online, allow_side_effects)
 
 
 def run_verify_suite(ctx: ToolContext, suite: str = "agent_registry", cases=None, online: bool = False, allow_side_effects: bool = False) -> str:
-    repo_root = str((ctx.extra or {}).get("repo_root") or REPO_ROOT)
-    case_list = cases if isinstance(cases, list) else []
-    run_id = _get_verify_service(repo_root).start_run([str(suite or "agent_registry")], case_list, bool(online), bool(allow_side_effects))
-    detail = "started verify run {0} suite={1}".format(run_id, suite)
-    record_tool_audit(ctx, "run_verify_suite", "ok", detail)
-    return "已启动验证任务：{0}".format(run_id)
+    return _run_direct_operation(ctx, _run_verify_suite, suite, cases, online, allow_side_effects)
+
+
+def _check_config(ctx: ToolContext) -> str:
+    require_developer_tools(ctx)
+    env_file = str(_settings().env_file)
+    require_local_controlled_path(env_file)
+    items = EnvService(env_file, ENV_WHITELIST, allow_linked=False).list_masked()
+    for item in items:
+        item["masked"] = redact_operational_text(item["masked"], key=item["name"])
+    record_tool_audit(ctx, "check_config", "ok", "checked config {0}".format(env_file))
+    return json.dumps(items, ensure_ascii=False, indent=2)
+
+
+async def check_config_async(ctx: ToolContext) -> str:
+    return await _offload_operation(ctx, _check_config)
 
 
 def check_config(ctx: ToolContext) -> str:
-    env_file = str((ctx.extra or {}).get("env_file") or _settings().env_file)
-    items = EnvService(env_file, ENV_WHITELIST).list_masked()
-    record_tool_audit(ctx, "check_config", "ok", "checked config {0}".format(env_file))
-    return json.dumps(items, ensure_ascii=False, indent=2)
+    return _run_direct_operation(ctx, _check_config)
 
 
 def update_favor(ctx: ToolContext, user_id: str, favor: int = None, delta: int = None, group_id: str = "", nickname: str = "") -> str:
@@ -153,14 +276,19 @@ def register_tools() -> None:
         parameters={
             "type": "object",
             "properties": {
-                "suite": {"type": "string", "description": "验证 suite"},
-                "cases": {"type": "array", "items": {"type": "string"}, "description": "可选 case 列表"},
+                "suite": {"type": "string", "maxLength": 64, "description": "验证 suite"},
+                "cases": {
+                    "type": "array",
+                    "maxItems": 100,
+                    "items": {"type": "string", "maxLength": 256},
+                    "description": "可选 case 列表",
+                },
                 "online": {"type": "boolean", "description": "是否允许 online checks", "default": False},
                 "allow_side_effects": {"type": "boolean", "description": "是否允许副作用验证", "default": False},
             },
             "required": [],
         },
-        handler=run_verify_suite,
+        handler=run_verify_suite_async,
         permission="admin_action",
         category="admin",
         timeout_seconds=10.0,
@@ -169,7 +297,7 @@ def register_tools() -> None:
         name="check_config",
         description="读取白名单配置的脱敏状态。管理员工具。",
         parameters={"type": "object", "properties": {}, "required": []},
-        handler=check_config,
+        handler=check_config_async,
         permission="admin_action",
         category="admin",
         timeout_seconds=10.0,

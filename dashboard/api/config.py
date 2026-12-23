@@ -1,4 +1,7 @@
+import base64
+import binascii
 import os
+import re
 from dataclasses import dataclass
 from typing import List
 
@@ -78,3 +81,21 @@ def validate_public_settings(settings: DashboardSettings) -> None:
         raise RuntimeError("DASHBOARD_SECRET_KEY is required when DASHBOARD_PUBLIC=true")
     if settings.public and settings.secret_key == DEV_SECRET_KEY:
         raise RuntimeError("DASHBOARD_SECRET_KEY must not use the development fallback when DASHBOARD_PUBLIC=true")
+
+
+def is_generated_signing_secret(secret: str) -> bool:
+    if not isinstance(secret, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", secret):
+        return False
+    try:
+        decoded = base64.b64decode(secret + "=" * (-len(secret) % 4), altchars=b"-_", validate=True)
+        known_weak = {b"0123456789abcdef" * 2, bytes(range(32)), b"abcdefghijklmnopqrstuvwxyzABCDEF"}
+        return (
+            len(decoded) >= 32
+            and len(set(decoded)) >= 12
+            and not re.search(r"(.)\1{5,}", secret)
+            and decoded not in known_weak
+            and base64.urlsafe_b64encode(decoded).decode("ascii").rstrip("=") == secret
+            and not any(word in secret.lower() for word in ("changeme", "change-me", "secret", "password"))
+        )
+    except (ValueError, binascii.Error):
+        return False

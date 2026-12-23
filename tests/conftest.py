@@ -1,4 +1,5 @@
 import os
+import secrets
 import tempfile
 from pathlib import Path
 
@@ -22,6 +23,7 @@ def pytest_configure(config):
         "ARTETA_AGENT_BEHAVIOR_POLICY_PATH": root / "policy.json",
         "ARTETA_AGENT_UI_PREFS_PATH": root / "ui.json",
         "ARTETA_AGENT_TOOL_POLICY_PATH": root / "tools.json",
+        "DASHBOARD_SECRET_KEY": secrets.token_urlsafe(32),
     }
     config._arteta_test_environment = {key: os.environ.get(key) for key in paths}
     for key, path in paths.items():
