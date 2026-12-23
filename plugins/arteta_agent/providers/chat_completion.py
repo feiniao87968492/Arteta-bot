@@ -3,7 +3,7 @@ import os
 from .http_client import get_shared_async_client
 from .openai_compatible import OpenAICompatibleProvider
 from ..registry import build_openai_tools
-from plugins.arteta_model_gateway import DEFAULT_MAGPIE_URL
+from plugins.arteta_model_gateway import DEFAULT_MAGPIE_URL, MAGPIE_MODEL
 
 
 DEFAULT_CHAT_API_URL = DEFAULT_MAGPIE_URL + "/chat/completions"
@@ -42,4 +42,5 @@ async def call_llm_with_tools(
         tools=tools,
         temperature=temperature,
         timeout=float(request_timeout or 80.0),
+        retry_reasoning_effort="none" if model == MAGPIE_MODEL else None,
     )

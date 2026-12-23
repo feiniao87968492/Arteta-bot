@@ -27,6 +27,11 @@ SSH 隧道不存在、连接失败、响应头超时，或主路返回 429、500
   两端各自直连单一地址，避免一次超时导致下一次 Bot 重试遇到 `no live upstreams`。
   ECS 返回的状态直接交给调用方。主路已经受理但尚未返回响应头时可能重复计费，
   此转发方式仅用于无外部工具副作用的模型请求。
+- Bot 的 `call_llm_with_tools` 调用 `group/artetabot` 时，首次请求保留默认推理设置。
+  如果整条网关链路返回 502、504 或发生读取超时，在原有重试次数内请求
+  `reasoning_effort=none`，给生成正文留出时间。模型、消息、工具和权限保持不变。
+  已显式指定的推理参数优先。429、其他模型和自动激活调用不触发这项调整。
+  该提示能否生效取决于实际模型，整轮剩余时间不足时仍可能超时。
 - 已向 Bot 发送 HTTP 响应头/正文后，Nginx 无法无损重放；200 携带错误正文也不重试。
 - 本机睡眠/关机时，隧道断开后自动走 ECS；SSH 存活检测最多约 45 秒，期间可能先
   消耗一次 25 秒等待。任务登录启动，不保证本机无人登录时可用。
@@ -38,7 +43,7 @@ SSH 隧道不存在、连接失败、响应头超时，或主路返回 429、500
 ## 验证
 
 ```bash
-python -m pytest tests/test_magpie_prefer_local.py -q
+python -m pytest tests/test_magpie_prefer_local.py tests/test_arteta_agent_provider.py -q
 ```
 
 有 Nginx 的 Linux 环境使用隔离临时配置、临时端口和模拟上游验证本机优先、429/5xx、

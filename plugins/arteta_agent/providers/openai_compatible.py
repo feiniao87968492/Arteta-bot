@@ -140,6 +140,7 @@ class OpenAICompatibleProvider:
         temperature: float = 1.15,
         timeout: float = 80.0,
         extra_payload: Optional[dict] = None,
+        retry_reasoning_effort: Optional[str] = None,
     ) -> dict:
         payload = {
             "model": model,
@@ -196,6 +197,12 @@ class OpenAICompatibleProvider:
                 )
                 if attempt_index >= self.max_retries or not self._should_retry_error(exc):
                     raise
+                if (
+                    retry_reasoning_effort
+                    and (getattr(response, "status_code", None) in (502, 504) or isinstance(exc, httpx.ReadTimeout))
+                    and not {"reasoning_effort", "thinking", "reasoning"}.intersection(payload)
+                ):
+                    payload = dict(payload, reasoning_effort=retry_reasoning_effort)
                 await self._sleep_before_retry(attempt_index)
         msg = parse_chat_response(resp, self.api_url)
         out = {"role": msg["role"], "content": msg.get("content", "")}

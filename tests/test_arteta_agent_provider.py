@@ -1,6 +1,9 @@
 import asyncio
 from pathlib import Path
 
+import httpx
+import pytest
+
 from plugins.arteta_agent.providers.http_client import (
     close_shared_async_client,
     get_shared_async_client,
@@ -399,6 +402,41 @@ def test_provider_chat_completion_wrapper_builds_tool_schema_and_reuses_client()
     assert calls[0][2]["temperature"] == 0.1
     assert calls[0][2]["tools"][0]["function"]["name"] == "sample_tool"
     assert calls[0][3] == 12.0
+
+
+@pytest.mark.parametrize("model,failure,fast_retry", [
+    ("group/artetabot", FailingStatusResponse(502), True),
+    ("group/artetabot", FailingStatusResponse(504), True),
+    ("group/artetabot", httpx.ReadTimeout("timeout"), True),
+    ("group/artetabot", FailingStatusResponse(429), False),
+    ("other", FailingStatusResponse(502), False),
+])
+def test_magpie_reply_retry_preserves_request(monkeypatch, model, failure, fast_retry):
+    from plugins.arteta_agent.providers import chat_completion
+
+    client = SequenceClient([failure, FakeResponse({"role": "assistant", "content": "ok"})])
+    monkeypatch.setenv("ARTETA_LLM_PROVIDER_MAX_RETRIES", "1")
+    monkeypatch.setattr(chat_completion, "get_shared_async_client", lambda: client)
+    tools = [{"type": "function", "function": {"name": "sample", "parameters": {}}}]
+    monkeypatch.setattr(chat_completion, "build_openai_tools", lambda **kwargs: tools)
+    result = asyncio.run(chat_completion.call_llm_with_tools(
+        [{"role": "user", "content": "hi"}], model, "key", request_timeout=185,
+    ))
+    assert result["content"] == "ok"
+    first, retry = client.calls
+    assert first[:2] == retry[:2]
+    assert first[3] == retry[3] == 185
+    assert first[2]["tools"] == tools
+    assert "reasoning_effort" not in first[2]
+    assert retry[2] == (dict(first[2], reasoning_effort="none") if fast_retry else first[2])
+
+
+@pytest.mark.parametrize("settings", [{"reasoning_effort": "high"}, {"thinking": {"type": "enabled"}}])
+def test_retry_respects_explicit_reasoning_settings(settings):
+    client = SequenceClient([FailingStatusResponse(504), FakeResponse({"role": "assistant", "content": "ok"})])
+    provider = OpenAICompatibleProvider(client, "https://provider.example", retry_backoff_seconds=0)
+    asyncio.run(provider.chat([], "model", "key", extra_payload=settings, retry_reasoning_effort="none"))
+    assert client.calls[0] == client.calls[1]
 
 
 def test_provider_chat_completion_wrapper_honors_retry_env(monkeypatch):
