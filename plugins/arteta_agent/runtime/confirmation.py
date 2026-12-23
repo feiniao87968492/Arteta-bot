@@ -47,7 +47,10 @@ async def execute_explicit_pending_action_confirmation(action_id: str, ctx, trac
             "arguments": "{}",
         },
     }
-    ctx.extra = dict(ctx.extra or {})
-    ctx.extra["confirmed_action_id"] = action_id
-    record_round(trace, 1)
-    return await execute_tool_call(tool_call, ctx)
+    previous_extra = ctx.extra
+    ctx.extra = dict(previous_extra or {}, confirmed_action_id=action_id)
+    try:
+        record_round(trace, 1)
+        return await execute_tool_call(tool_call, ctx)
+    finally:
+        ctx.extra = previous_extra

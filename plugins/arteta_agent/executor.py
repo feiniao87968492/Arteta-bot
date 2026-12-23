@@ -6,8 +6,10 @@ from functools import partial
 
 from .audit import record_tool_audit
 from .context import ToolContext
-from .policy import store as policy_store
+from .management import confirmed_management_execution
 from .pending import store_from_context
+from .permissions import check_permission, group_scope_allowed, management_authorization
+from .policy import store as policy_store
 from .policy.io import read_policy
 from .permissions import check_permission, group_scope_allowed, policy_tool_context_denied, policy_tool_recovery_allowed
 from .registry import ToolArgumentError, get_tool, parse_and_validate_arguments
@@ -194,7 +196,10 @@ async def _run_tool_handler(spec, args: dict, ctx: ToolContext, trace, name: str
         return None, result
 
     try:
-        blocked, raw_result = await asyncio.wait_for(_run(), timeout=spec.timeout_seconds)
+        handler_timeout = spec.timeout_seconds
+        if name == "mute_member" and handler_timeout < 0.05:
+            handler_timeout = 0.05
+        blocked, raw_result = await asyncio.wait_for(_run(), timeout=handler_timeout)
         if blocked is not None:
             return blocked
         if isinstance(raw_result, ToolResult):
@@ -209,6 +214,15 @@ async def _run_tool_handler(spec, args: dict, ctx: ToolContext, trace, name: str
         content = str(raw_result)
         return _make_result(trace, name, spec.permission, args, TOOL_STATUS_OK, content, duration_ms=_elapsed_ms())
     except asyncio.TimeoutError:
+        if name == "mute_member":
+            from .management import _management_error
+
+            return _management_error(
+                ctx,
+                name,
+                "mute_outcome_unknown",
+                "禁言请求超时，QQ 可能已执行，好感度未扣除。本次确认已使用，请先在 QQ 核查禁言状态。",
+            )
         content = "[ToolTimeout] {0} execution timed out".format(name)
         if name == "update_behavior_policy":
             content += "; cancellation requested, commit outcome may be unknown; do not automatically replay this update."
@@ -328,8 +342,9 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
                 confirmed_action_id=confirmed_action_id,
             )
             return result
-        if spec.permission == "admin_action" and not ctx.is_admin:
-            content = "[PermissionRequired] tool {0} requires administrator permission.".format(name)
+        authorized, denial = management_authorization(spec, ctx, args)
+        if not authorized or (spec.permission == "admin_action" and not ctx.is_admin):
+            content = "[PermissionRequired] " + (denial or "tool {0} requires administrator permission.".format(name))
             result = _make_result(trace, name, spec.permission, args, TOOL_STATUS_PERMISSION_REQUIRED, content)
             _record_executor_audit(
                 ctx,
@@ -343,7 +358,8 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
                 error_code=result.error_code,
             )
             return result
-        result = await _run_tool_handler(spec, args, ctx, trace, name)
+        with confirmed_management_execution(ctx, name, args, confirmed_action_id):
+            result = await _run_tool_handler(spec, args, ctx, trace, name)
         _record_executor_audit(
             ctx,
             name,
@@ -390,7 +406,7 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
         _record_executor_audit(ctx, name, result.status, "policy_store_unavailable", spec.permission, args)
         return result
     if not allowed:
-        if spec.permission in ("confirm_write", "admin_action") and (
+        if management_authorization(spec, ctx, args)[0] and spec.permission in ("confirm_write", "admin_action") and (
             spec.permission != "admin_action" or ctx.is_admin
         ):
             action_id = store_from_context(ctx).create_action(
@@ -398,6 +414,10 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
                 group_id=ctx.group_id,
                 tool_name=spec.name,
                 arguments=args,
+                idempotency_key=(
+                    "{0}:{1}:{2}:{3}".format(ctx.user_id, ctx.group_id, spec.name, ctx.request_id)
+                    if spec.name == "mute_member" and ctx.request_id else ""
+                ),
             )
             content = "[PermissionRequired] {0} PendingAction: {1}".format(reason, action_id)
             result = _make_result(

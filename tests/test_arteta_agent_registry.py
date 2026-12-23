@@ -41,6 +41,14 @@ async def sample_handler(ctx: ToolContext, value: str = "ok"):
     return "%s:%s:%s" % (ctx.group_id, ctx.user_id, value)
 
 
+def run_confirmed_management_tool(ctx, name, arguments):
+    from plugins.arteta_agent.management_commands import confirm_management_action, request_management_action
+
+    requested = asyncio.run(request_management_action(ctx, name, arguments))
+    assert requested.pending_action_id
+    return asyncio.run(confirm_management_action(ctx, requested.pending_action_id))
+
+
 def object_schema(properties=None, required=None, additional_properties=None):
     schema = {
         "type": "object",
@@ -5586,7 +5594,7 @@ def test_phase4_confirm_write_tools_are_registered():
         "mood",
     })
     assert emoji_schema["required"] == []
-    assert tools["clear_group_memory"].permission == "confirm_write"
+    assert tools["clear_group_memory"].permission == "admin_action"
     assert tools["update_user_profile_by_llm"].permission == "confirm_write"
     assert tools["remember_user_preference"].permission == "safe_write"
 
@@ -5766,27 +5774,38 @@ def test_phase4_large_mood_emoji_is_capped_for_qq_display(tmp_path):
 
 
 def test_phase4_clear_memory_tool_wraps_existing_helper(monkeypatch):
-    from plugins.arteta_agent.tools import memory_actions
+    from plugins.arteta_agent import management
 
-    monkeypatch.setattr(memory_actions, "_get_arteta_chat", lambda: types.SimpleNamespace(clear_group_memory_for_group=lambda group_id: "cleared " + group_id))
-
-    result = memory_actions.clear_group_memory(make_context(group_id="g1"))
-
-    assert result == "cleared g1"
+    calls = []
+    def clear(group_id, strict=False):
+        calls.append((group_id, strict))
+        return 3
+    clear_registry()
+    monkeypatch.setattr(management, "_get_memory_store", lambda: types.SimpleNamespace(clear_group_memories=clear))
+    result = run_confirmed_management_tool(make_context(group_id="g1", is_admin=True), "clear_group_memory", {})
+    assert "3 条" in result
+    assert calls == [("g1", True)]
 
 
 def test_phase4_update_profile_tool_wraps_existing_updater(monkeypatch):
-    from plugins.arteta_agent.tools import profile_actions
+    from plugins.arteta_agent import management
 
     calls = []
 
     async def fake_update(user_id, group_id, nickname, level, favorability):
         calls.append((user_id, group_id, nickname, level, favorability))
+        return True
 
-    monkeypatch.setattr(profile_actions, "_get_arteta_chat", lambda: types.SimpleNamespace(update_user_profile=fake_update))
+    async def get_profile(user_id, group_id):
+        return {"current_nickname": "Nick", "level": "主力", "favorability": 99}
+
+    clear_registry()
+    monkeypatch.setattr(management, "_get_profile_runtime", lambda: types.SimpleNamespace(
+        get_user_profile=get_profile, update_user_profile=fake_update,
+    ))
     ctx = make_context(user_id="u1", group_id="g1", nickname="Nick", extra={"level": "主力", "favorability": 99})
 
-    result = asyncio.run(profile_actions.update_user_profile_by_llm(ctx))
+    result = run_confirmed_management_tool(ctx, "update_user_profile_by_llm", {})
 
     assert "u1" in result
     assert calls == [("u1", "g1", "Nick", "主力", 99)]
@@ -5842,17 +5861,19 @@ def test_phase5_mute_member_calls_bot_and_audits(tmp_path):
 
     ctx = make_context(
         bot=FakeBot(),
-        group_id="g1",
+        group_id="100",
         is_admin=True,
         extra={"audit_db_path": str(tmp_path / "audit.db")},
     )
 
-    result = asyncio.run(admin.mute_member(ctx, user_id="123", duration=60))
+    clear_registry()
+    result = run_confirmed_management_tool(ctx, "mute_member", {"user_id": "123", "duration": 60})
 
     assert "123" in result
-    assert calls == [{"group_id": "g1", "user_id": 123, "duration": 60}]
+    assert calls == [{"group_id": 100, "user_id": 123, "duration": 60}]
     from plugins.arteta_agent.audit import AuditStore
-    assert AuditStore(str(tmp_path / "audit.db")).list_records()[0]["tool_name"] == "mute_member"
+    assert any(row["tool_name"] == "mute_member" and row["status"] == "ok"
+               for row in AuditStore(str(tmp_path / "audit.db")).list_records())
 
 
 def test_phase5_config_tool_rejects_provider_group_fields(monkeypatch, tmp_path):
@@ -5872,7 +5893,7 @@ def test_phase5_config_tool_rejects_provider_group_fields(monkeypatch, tmp_path)
 
 
 def test_phase5_update_favor_tool_uses_sqlite_service(monkeypatch, tmp_path):
-    from plugins.arteta_agent.tools import admin
+    from plugins.arteta_agent import management
 
     calls = []
 
@@ -5880,25 +5901,26 @@ def test_phase5_update_favor_tool_uses_sqlite_service(monkeypatch, tmp_path):
         def __init__(self, db_path):
             calls.append(("init", db_path))
 
-        def update_user_favor(self, group_id, user_id, *, favor=None, delta=None, nickname=None):
+        def update_user_favor(self, group_id, user_id, *, favor=None, delta=None, nickname=None,
+                              update_last_seen=True, include_detail=True):
+            assert update_last_seen and not include_detail
             calls.append((group_id, user_id, favor, delta, nickname))
             return {"favorability": 320, "level": "核心首发"}
 
-    monkeypatch.setattr(admin, "SQLiteService", FakeService)
+    clear_registry()
+    monkeypatch.setattr(management, "_get_sqlite_service", lambda: FakeService(str(tmp_path / "players.db")))
     ctx = make_context(group_id="g1", user_id="admin", is_admin=True, extra={"audit_db_path": str(tmp_path / "audit.db")})
 
-    result = admin.update_favor(ctx, user_id="u1", favor=320, nickname="Saka")
+    result = run_confirmed_management_tool(ctx, "update_favor", {"user_id": "u1", "favor": 320, "nickname": "Saka"})
 
     assert "u1" in result
     assert "320" in result
-    from plugins.arteta_agent.tools.admin import _settings
-
     assert calls == [
-        ("init", _settings().db_path),
+        ("init", str(tmp_path / "players.db")),
         ("g1", "u1", 320, None, "Saka"),
     ]
     from plugins.arteta_agent.audit import AuditStore
-    records = AuditStore(str(tmp_path / "audit.db")).list_records()
+    records = [row for row in AuditStore(str(tmp_path / "audit.db")).list_records() if row["tool_name"] == "favor.set"]
     assert records[0]["tool_name"] == "favor.set"
     assert records[0]["status"] == "ok"
     assert "favor=320" in records[0]["detail"]

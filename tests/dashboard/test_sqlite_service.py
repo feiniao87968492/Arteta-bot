@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import pytest
 
 from dashboard.api.services.sqlite_service import SQLiteService
 
@@ -109,6 +110,18 @@ def test_user_detail_matches_profile_command_shape(tmp_path):
     assert detail["message_count"] == 1
     assert detail["personality_profile"] == {"style": "winger"}
     assert detail["recent_messages"] == [{"message": "hello", "timestamp": "2026-05-22 10:00:00"}]
+
+
+def test_discipline_deduction_requires_existing_player_row(tmp_path):
+    db_path = tmp_path / "arsenal_data.db"
+    _make_db(str(db_path))
+    service = SQLiteService(str(db_path))
+
+    with pytest.raises(LookupError, match="without a player record"):
+        service.update_user_favor("g1", "unknown", delta=-10, update_last_seen=False, include_detail=False)
+
+    with sqlite3.connect(str(db_path)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM players WHERE user_id='unknown'").fetchone()[0] == 0
 
 
 def test_user_detail_uses_latest_profile_update_when_player_profile_is_empty(tmp_path):
