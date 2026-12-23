@@ -78,3 +78,7 @@ def validate_public_settings(settings: DashboardSettings) -> None:
         raise RuntimeError("DASHBOARD_SECRET_KEY is required when DASHBOARD_PUBLIC=true")
     if settings.public and settings.secret_key == DEV_SECRET_KEY:
         raise RuntimeError("DASHBOARD_SECRET_KEY must not use the development fallback when DASHBOARD_PUBLIC=true")
+    worker_count = os.environ.get("WEB_CONCURRENCY", "").strip()
+    if worker_count.isascii() and worker_count.isdecimal() and int(worker_count) > 1:
+        if not settings.secret_key or settings.secret_key == DEV_SECRET_KEY:
+            raise RuntimeError("DASHBOARD_SECRET_KEY is required when using multiple Dashboard workers")

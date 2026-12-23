@@ -1,6 +1,7 @@
 import json
 
 from ..context import ToolContext
+from ..capabilities import simulation_write_allowed
 from ..permissions import policy_tool_recovery_allowed
 from ..tool_policy import get_disabled_tools
 from ..ui_preferences import get_group_preference
@@ -8,6 +9,8 @@ from .behavior_policy import _require_policy_context, update_behavior_policy
 
 
 def update_ui_preference(ctx: ToolContext, target: str, color: str = "", bold=None, font_size: str = "", font_scale=None) -> str:
+    if not simulation_write_allowed(ctx, "update_ui_preference"):
+        return "[PermissionDenied] Legacy UI writes are unavailable in simulation."
     _require_policy_context(ctx)
     if "update_behavior_policy" in get_disabled_tools(ctx.group_id) and not policy_tool_recovery_allowed(ctx, "update_behavior_policy"):
         raise PermissionError("[ToolDisabled] tool update_behavior_policy is temporarily disabled for this group.")

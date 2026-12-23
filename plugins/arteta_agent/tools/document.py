@@ -9,20 +9,20 @@ from urllib.parse import urlparse
 from xml.etree import ElementTree
 
 from ..context import ToolContext
-from ..providers.http_client import get_shared_async_client
 from ..registry import ToolSpec, ensure_tool
+from ..response.artifacts import AGENT_ARTIFACT_DIR, publish_artifact
 from . import web_access
+from .web.fetch import _public_download_client, fetch_public_download
 
 
 MAX_DOCUMENT_BYTES = 3_000_000
 MAX_DOCUMENT_CHARS = 4000
 USER_AGENT = "ArtetaBot/1.0 (+https://github.com/arteta-bot; document reader)"
-DOCUMENT_DIR = os.path.join("artifacts", "agent_tools", "documents")
+DOCUMENT_DIR = str(AGENT_ARTIFACT_DIR / "documents")
 DOCUMENT_FALLBACK_DIR = os.path.join(tempfile.gettempdir(), "arteta_agent_tools", "documents")
 
 
-def _http_client():
-    return get_shared_async_client()
+_http_client = _public_download_client
 
 
 def _clean_text(text: str) -> str:
@@ -70,33 +70,13 @@ def _document_type_from_content(content: bytes) -> str:
 
 
 async def _fetch_binary(url: str, timeout_seconds: float = 20.0, max_bytes: int = MAX_DOCUMENT_BYTES) -> dict:
-    url = web_access._ensure_safe_fetch_url(url)
     headers = {"User-Agent": USER_AGENT, "Accept": "application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,*/*;q=0.5"}
-    async with _http_client().stream(
-        "GET",
-        url,
-        headers=headers,
-        timeout=timeout_seconds,
-        follow_redirects=True,
-    ) as response:
-        response.raise_for_status()
-        final_url = web_access._ensure_safe_fetch_url(str(response.url))
-        return {
-            "url": url,
-            "final_url": final_url,
-            "content_type": response.headers.get("content-type", ""),
-            "content": await web_access._read_limited_response(response, max_bytes),
-        }
+    return await fetch_public_download(url, headers, timeout_seconds, max_bytes, _http_client)
 
 
 def _write_document_file_to_dir(directory: str, name: str, content: bytes) -> str:
-    os.makedirs(directory, exist_ok=True)
     root, ext = os.path.splitext(_safe_filename(name))
-    filename = "{0}_{1}{2}".format(root or "document", int(asyncio.get_event_loop().time() * 1000), ext)
-    path = os.path.join(directory, filename)
-    with open(path, "wb") as fh:
-        fh.write(content)
-    return path
+    return publish_artifact(directory, root or "document", content, ext)
 
 
 def _write_document_file(name: str, content: bytes) -> str:
@@ -157,6 +137,8 @@ def _current_document(ctx: ToolContext, document_index: int = 0) -> Optional[dic
 
 
 async def read_document(ctx: ToolContext, url: str = "", document_index: int = 0, max_chars: int = MAX_DOCUMENT_CHARS) -> str:
+    if ctx.capabilities is not None and ctx.capabilities.readonly:
+        return "[PermissionDenied] Document artifact writes are unavailable in readonly simulation."
     selected = None
     safe_url = _safe_url(url)
     if safe_url:

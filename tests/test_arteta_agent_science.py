@@ -397,7 +397,12 @@ def test_required_solver_failure_returns_visible_error_without_second_model_call
 
 
 def test_science_timeout_still_cancels_shared_solver(monkeypatch):
+    from plugins.arteta_agent import executor
+
     cancelled = []
+
+    async def allowed(*args):
+        return None
 
     async def wait(*args):
         try:
@@ -406,6 +411,7 @@ def test_science_timeout_still_cancels_shared_solver(monkeypatch):
             cancelled.append(True)
 
     monkeypatch.setattr(science, "_get_arteta_chat", lambda: SimpleNamespace(call_algo_llm=wait))
+    monkeypatch.setattr(executor, "_recheck_disabled_tool", allowed)
     registry.get_tool(TOOL_NAME).timeout_seconds = 0.01
     result = asyncio.run(execute_tool_call_result(
         tool_call({"question": "物理题", "subject": "physics"}), context(),

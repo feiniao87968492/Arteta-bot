@@ -6,6 +6,8 @@ from .registry import ToolSpec
 
 def group_scope_allowed(ctx: ToolContext, args: dict) -> bool:
     target_group = str(args.get("group_id") or ctx.group_id)
+    if ctx.capabilities is not None:
+        return target_group == str(ctx.group_id)
     return bool(ctx.is_admin) or target_group == str(ctx.group_id)
 
 

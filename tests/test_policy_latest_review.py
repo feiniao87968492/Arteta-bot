@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import sqlite3
 from pathlib import Path
@@ -185,32 +186,31 @@ def test_stacked_polite_phrase_routes_to_exact_target(prefix):
     assert json.loads(call.arguments["value_json"]) == {"phrase": "飞鸟", "color": "#006400"}
 
 
-def test_dashboard_actual_legacy_reply_renders_start_snapshot_without_styling_memory(monkeypatch):
+def test_dashboard_shared_reply_renders_start_snapshot_without_styling_memory(monkeypatch):
     from dashboard.api.services import bot_chat_service as dashboard
 
-    policy.set_group_policy("one", "render.reply_body", {"bold": True}, ttl_turns=1)
-    policy.set_group_policy("one", "render.reply_body.name_highlight", {"color": "red", "target_names": ["player"]})
-    policy.set_phrase_style("one", "focus", {"color": "blue"})
+    scope = "dashboard:" + hashlib.sha256(b"one").hexdigest()
+    policy.set_group_policy(scope, "render.reply_body", {"bold": True}, ttl_turns=1)
+    policy.set_group_policy(scope, "render.reply_body.name_highlight", {"color": "red", "target_names": ["player"]})
+    policy.set_phrase_style(scope, "focus", {"color": "blue"})
     rendered, memories = [], []
 
-    async def model(messages, temperature=None):
-        policy.set_group_policy("one", "render.reply_body", {"color": "red"}, ttl_turns=3, renew=True)
-        return [{"role": "assistant", "content": "player focus"}]
+    async def model(messages, *args, **kwargs):
+        policy.set_group_policy(scope, "render.reply_body", {"color": "red"}, ttl_turns=3, renew=True)
+        return {"role": "assistant", "content": "player focus"}
 
     async def render(answer):
         rendered.append(answer)
         return "fake-png"
 
-    monkeypatch.setattr(arteta_tools, "call_deepseek_tool", model)
-    monkeypatch.setattr(dashboard, "run_tool_loop", arteta_tools.run_tool_loop)
     monkeypatch.setattr(dashboard, "memory_store", SimpleNamespace(add_memory=lambda *args, **kwargs: memories.append(args[3])))
-    instance = dashboard.BotChatService.__new__(dashboard.BotChatService)
+    instance = dashboard.BotChatService(model_call=model)
     instance._get_player_data = lambda *args: ("level", 0)
     instance._build_messages = lambda *args, **kwargs: [{"role": "user", "content": "hello"}]
-    instance._apply_favor_change = lambda *args: ("level", 0)
+    instance._apply_favor_change = lambda *args: ("level", "level", 0)
     instance._known_aliases = lambda *args: []
     instance._render_reply_image = render
     result = asyncio.run(instance.reply("hello", "one", "user", "player"))
     assert rendered == ["[bold][red]player[/red] [blue]focus[/blue][/bold]"]
     assert result["reply"] == "player focus" and memories == ["player focus"]
-    assert policy.get_group_policy("one", "render.reply_body")["ttl_turns"] == 3
+    assert policy.get_group_policy(scope, "render.reply_body")["ttl_turns"] == 3

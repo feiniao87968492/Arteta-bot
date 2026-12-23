@@ -2736,16 +2736,15 @@ def test_agent_loop_prefers_link_analysis_for_plain_link_intent_when_document_to
 
 def test_agent_loop_preserves_link_snapshot_artifact_after_model_summary(monkeypatch):
     from plugins.arteta_agent import planner
+    from plugins.arteta_agent.result import TOOL_STATUS_OK, ToolResult
     from plugins.arteta_agent.trace import new_trace
 
     clear_registry()
     trace = new_trace("agent_registry")
 
     async def link_handler(ctx: ToolContext, url: str = "", max_links: int = 3):
-        return (
-            "link analyzed: https://example.com/a\n"
-            "[LinkSnapshotImage: artifacts/agent_tools/link_snapshots/snapshot.png]"
-        )
+        marker = "[LinkSnapshotImage: artifacts/agent_tools/link_snapshots/snapshot.png]"
+        return ToolResult("analyze_links", "safe_read", TOOL_STATUS_OK, "link analyzed", artifacts=[marker])
 
     register_tool(ToolSpec(
         name="analyze_links",
@@ -3696,17 +3695,11 @@ def test_read_document_falls_back_when_artifact_directory_is_not_writable(monkey
             "content": content,
         }
 
-    original_open = open
-
-    def fake_open(path, mode="r", *args, **kwargs):
-        if str(path).startswith(str(primary_dir)) and "w" in mode:
-            raise PermissionError(13, "Permission denied", str(path))
-        return original_open(path, mode, *args, **kwargs)
+    primary_dir.write_text("directory unavailable", encoding="utf-8")
 
     monkeypatch.setattr(document, "DOCUMENT_DIR", str(primary_dir))
     monkeypatch.setattr(document, "DOCUMENT_FALLBACK_DIR", str(fallback_dir))
     monkeypatch.setattr(document, "_fetch_binary", fake_fetch)
-    monkeypatch.setattr("builtins.open", fake_open)
 
     result = asyncio.run(document.read_document(make_context(), url="https://files.example/download"))
 
@@ -5064,6 +5057,7 @@ def test_explicit_memory_tool_writes_current_group_user_memory(monkeypatch):
     class FakeMemoryStore(object):
         def add_memory(self, group_id, user_id, user_msg, assistant_reply, nickname="", aliases=None):
             calls.append((group_id, user_id, user_msg, assistant_reply, nickname, aliases))
+            return True
 
     monkeypatch.setattr(memory_actions, "_get_arteta_memory", lambda: types.SimpleNamespace(memory_store=FakeMemoryStore()))
 
@@ -5094,6 +5088,7 @@ def test_memory_tool_extracts_reply_phrase_style_preference(tmp_path, monkeypatc
     class FakeMemoryStore(object):
         def add_memory(self, group_id, user_id, user_msg, assistant_reply, nickname="", aliases=None):
             calls.append((group_id, user_id, user_msg, assistant_reply, nickname, aliases))
+            return True
 
     monkeypatch.setattr(memory_actions, "_get_arteta_memory", lambda: types.SimpleNamespace(memory_store=FakeMemoryStore()))
 
@@ -5120,6 +5115,7 @@ def test_memory_tool_extracts_deep_green_reply_phrase_style(tmp_path, monkeypatc
     class FakeMemoryStore(object):
         def add_memory(self, group_id, user_id, user_msg, assistant_reply, nickname="", aliases=None):
             calls.append((group_id, user_id, user_msg, assistant_reply, nickname, aliases))
+            return True
 
     monkeypatch.setattr(memory_actions, "_get_arteta_memory", lambda: types.SimpleNamespace(memory_store=FakeMemoryStore()))
 
@@ -5971,6 +5967,7 @@ def test_web_source_level_requires_exact_or_subdomain_primary_match():
 
 def test_fetch_url_rechecks_final_redirect_url(monkeypatch):
     from plugins.arteta_agent.tools import web_access
+    from plugins.arteta_agent.tools.web import fetch
 
     class FakeResponse(object):
         url = "http://127.0.0.1/private"
@@ -6013,7 +6010,7 @@ def test_fetch_url_rechecks_final_redirect_url(monkeypatch):
         )]
 
     monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
-    monkeypatch.setattr(web_access, "_http_client", lambda: FakeAsyncClient())
+    monkeypatch.setattr(fetch, "_public_download_client", FakeAsyncClient)
 
     try:
         asyncio.run(web_access._fetch_url("https://public.example/redirect"))
@@ -6025,6 +6022,7 @@ def test_fetch_url_rechecks_final_redirect_url(monkeypatch):
 
 def test_fetch_url_stops_streaming_at_byte_limit(monkeypatch):
     from plugins.arteta_agent.tools import web_access
+    from plugins.arteta_agent.tools.web import fetch
 
     consumed = []
 
@@ -6071,7 +6069,7 @@ def test_fetch_url_stops_streaming_at_byte_limit(monkeypatch):
         )]
 
     monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
-    monkeypatch.setattr(web_access, "_http_client", lambda: FakeAsyncClient())
+    monkeypatch.setattr(fetch, "_public_download_client", FakeAsyncClient)
 
     fetched = asyncio.run(web_access._fetch_url("https://public.example/large", max_bytes=5))
 
@@ -6081,10 +6079,14 @@ def test_fetch_url_stops_streaming_at_byte_limit(monkeypatch):
 
 def test_fetch_binary_rechecks_final_redirect_url(monkeypatch):
     from plugins.arteta_agent.tools import document
+    import socket
+
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))])
 
     class FakeResponse(object):
+        status_code = 302
         url = "http://169.254.169.254/latest/meta-data/secret.pdf"
-        headers = {"content-type": "application/pdf"}
+        headers = {"location": url}
 
         def raise_for_status(self):
             return None
@@ -6124,10 +6126,14 @@ def test_fetch_binary_rechecks_final_redirect_url(monkeypatch):
 
 def test_fetch_binary_stops_streaming_at_byte_limit(monkeypatch):
     from plugins.arteta_agent.tools import document
+    import socket
+
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))])
 
     consumed = []
 
     class FakeResponse(object):
+        status_code = 200
         url = "https://files.example/large.pdf"
         headers = {"content-type": "application/pdf"}
 

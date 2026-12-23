@@ -1,4 +1,5 @@
 from ..context import ToolContext
+from ..capabilities import simulation_scope_allowed
 from ..registry import ToolSpec, ensure_tool
 
 
@@ -15,14 +16,22 @@ def _get_arteta_memory():
 
 
 async def query_group_memory(ctx: ToolContext, query: str = "") -> str:
+    if not simulation_scope_allowed(ctx):
+        return "[PermissionDenied] Simulation cannot read live group memory."
     query_text = str(query or ctx.raw_message or "").strip()
-    memories = _get_arteta_memory().memory_store.query_memories(ctx.group_id, query_text)
+    store = ctx.services.get("memory_store")
+    if store is None and ctx.capabilities is not None:
+        return "[ToolError] Memory service is unavailable."
+    store = store or _get_arteta_memory().memory_store
+    memories = store.query_memories(ctx.group_id, query_text)
     if not memories:
         return "暂无相关群记忆。"
     return "\n\n".join(memories)
 
 
 async def get_recent_group_context(ctx: ToolContext, limit: int = 15) -> str:
+    if ctx.capabilities is not None:
+        return "[PermissionDenied] Live group context is unavailable in simulation."
     arteta_chat = _get_arteta_chat()
     rows = await arteta_chat.get_recent_group_messages(ctx.group_id, limit)
     context = arteta_chat.format_recent_group_context(rows)

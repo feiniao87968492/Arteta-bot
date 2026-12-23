@@ -6,6 +6,7 @@ from functools import partial
 
 from .audit import record_tool_audit
 from .context import ToolContext
+from .capabilities import tool_allowed
 from .policy import store as policy_store
 from .pending import store_from_context
 from .policy.io import read_policy
@@ -81,6 +82,8 @@ def _record_executor_audit(
     duration_ms: int = 0,
     error_code: str = "",
 ) -> None:
+    if ctx.capabilities is not None and ctx.capabilities.readonly:
+        return
     try:
         record_tool_audit(
             ctx,
@@ -173,6 +176,10 @@ def _normalize_handler_tool_result(
 
 
 async def _run_tool_handler(spec, args: dict, ctx: ToolContext, trace, name: str) -> ToolResult:
+    if not tool_allowed(ctx, spec):
+        return _make_result(trace, name, spec.permission, args, TOOL_STATUS_ERROR,
+                            "[PermissionDenied] Tool is unavailable in this simulation.",
+                            error_code="capability_denied")
     if not group_scope_allowed(ctx, args):
         return _make_result(
             trace, name, spec.permission, args, TOOL_STATUS_ERROR,
@@ -198,7 +205,7 @@ async def _run_tool_handler(spec, args: dict, ctx: ToolContext, trace, name: str
         if blocked is not None:
             return blocked
         if isinstance(raw_result, ToolResult):
-            return _normalize_handler_tool_result(
+            result = _normalize_handler_tool_result(
                 trace,
                 name,
                 spec.permission,
@@ -206,8 +213,15 @@ async def _run_tool_handler(spec, args: dict, ctx: ToolContext, trace, name: str
                 raw_result,
                 _elapsed_ms(),
             )
-        content = str(raw_result)
-        return _make_result(trace, name, spec.permission, args, TOOL_STATUS_OK, content, duration_ms=_elapsed_ms())
+        else:
+            content = str(raw_result)
+            result = _make_result(trace, name, spec.permission, args, TOOL_STATUS_OK, content, duration_ms=_elapsed_ms())
+        if result.status == TOOL_STATUS_OK and ctx.capabilities is not None:
+            ctx.extra.setdefault("trusted_artifacts", []).extend({
+                "marker": marker, "group_id": ctx.group_id,
+                "user_id": ctx.user_id, "request_id": ctx.request_id,
+            } for marker in result.artifacts)
+        return result
     except asyncio.TimeoutError:
         content = "[ToolTimeout] {0} execution timed out".format(name)
         if name == "update_behavior_policy":
@@ -258,6 +272,13 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
         content = "[ToolError] \u672a\u77e5\u5de5\u5177: {0}".format(name)
         result = _make_result(trace, name, "", {}, TOOL_STATUS_ERROR, content)
         _record_executor_audit(ctx, name, result.status, "unknown_tool", "", {})
+        return result
+
+    if not tool_allowed(ctx, spec):
+        result = _make_result(trace, name, spec.permission, {}, TOOL_STATUS_ERROR,
+                              "[PermissionDenied] Tool is unavailable in this simulation.",
+                              error_code="capability_denied")
+        _record_executor_audit(ctx, name, result.status, "capability_denied", spec.permission, {})
         return result
 
     if (ctx.extra or {}).get("public_information_only") and (

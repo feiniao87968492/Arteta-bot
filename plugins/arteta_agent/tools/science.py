@@ -39,7 +39,11 @@ async def solve_science_question(
     user_text = _build_user_text(ctx, question)
     if not user_text:
         return "请提供要解答的题目。"
-    return await _get_arteta_chat().call_algo_llm(system_prompt, _with_subject_context(user_text, subject, language))
+    completion = ctx.services.get("science_completion")
+    if completion is None and ctx.capabilities is not None:
+        return "[ToolError] Science completion service is unavailable."
+    completion = completion or _get_arteta_chat().call_algo_llm
+    return await completion(system_prompt, _with_subject_context(user_text, subject, language))
 
 
 async def solve_algorithm_problem(ctx: ToolContext, question: str = "", language: str = "") -> str:

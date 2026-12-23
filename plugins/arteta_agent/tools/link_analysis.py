@@ -8,10 +8,12 @@ from urllib.parse import urlparse
 
 from ..context import ToolContext
 from ..registry import ToolSpec, ensure_tool
+from ..result import TOOL_STATUS_OK, ToolResult
+from ..response.artifacts import AGENT_ARTIFACT_DIR, publish_artifact
 from . import web_access
 
 
-SNAPSHOT_DIR = os.path.join("artifacts", "agent_tools", "link_snapshots")
+SNAPSHOT_DIR = str(AGENT_ARTIFACT_DIR / "link_snapshots")
 MAX_LINKS = 3
 MAX_SNAPSHOT_TEXT_CHARS = 6000
 DOCUMENT_EXTENSIONS = (".pdf", ".docx")
@@ -58,10 +60,7 @@ def _write_snapshot(page: dict, source_url: str) -> str:
         "text": str(page.get("text") or "")[:MAX_SNAPSHOT_TEXT_CHARS],
         "created_at": int(time.time()),
     }
-    path = os.path.join(SNAPSHOT_DIR, "link_snapshot_{0}.json".format(int(time.time() * 1000)))
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, ensure_ascii=False, indent=2)
-    return path
+    return publish_artifact(SNAPSHOT_DIR, "link_snapshot", json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"), ".json")
 
 
 def _document_type(url: str, content_type: str = "") -> str:
@@ -113,10 +112,7 @@ def _write_text_snapshot_image(page: dict, source_url: str) -> str:
     from plugins.arteta_render import text_to_tactical_board
 
     image_bytes = text_to_tactical_board(body)
-    path = os.path.join(SNAPSHOT_DIR, "link_snapshot_{0}.png".format(int(time.time() * 1000)))
-    with open(path, "wb") as fh:
-        fh.write(image_bytes)
-    return path
+    return publish_artifact(SNAPSHOT_DIR, "link_snapshot", image_bytes)
 
 
 async def _write_snapshot_image(page: dict, source_url: str) -> str:
@@ -126,10 +122,7 @@ async def _write_snapshot_image(page: dict, source_url: str) -> str:
         image_bytes = await _capture_page_screenshot(screenshot_url)
     except Exception:
         return _write_text_snapshot_image(page, source_url)
-    path = os.path.join(SNAPSHOT_DIR, "link_snapshot_{0}.png".format(int(time.time() * 1000)))
-    with open(path, "wb") as fh:
-        fh.write(image_bytes)
-    return path
+    return publish_artifact(SNAPSHOT_DIR, "link_snapshot", image_bytes)
 
 
 def _format_link_result(index: int, total: int, page: dict, source_url: str, snapshot_path: str, snapshot_image_path: str) -> str:
@@ -147,7 +140,7 @@ def _format_link_result(index: int, total: int, page: dict, source_url: str, sna
     return "\n".join(lines)
 
 
-async def _analyze_one(url: str, index: int, total: int) -> str:
+async def _analyze_one(url: str, index: int, total: int, artifacts) -> str:
     doc_type = _document_type(url)
     if doc_type:
         return "链接 {0}/{1}\n链接：{2}\n这是 PDF/DOCX 文档链接（{3}），请调用 read_document 读取文档内容，不要按网页链接分析。".format(index, total, url, doc_type)
@@ -163,10 +156,13 @@ async def _analyze_one(url: str, index: int, total: int) -> str:
     page = web_access._parse_page(fetched.get("final_url") or url, fetched.get("text") or "")
     snapshot_path = _write_snapshot(page, url)
     snapshot_image_path = await _write_snapshot_image(page, url)
+    artifacts.append("[LinkSnapshotImage: {0}]".format(snapshot_image_path))
     return _format_link_result(index, total, page, url, snapshot_path, snapshot_image_path)
 
 
-async def analyze_links(ctx: ToolContext, url: str = "", max_links: int = MAX_LINKS) -> str:
+async def _analyze_links(ctx: ToolContext, url: str, max_links: int, artifacts) -> str:
+    if ctx.capabilities is not None and ctx.capabilities.readonly:
+        return "[PermissionDenied] Link artifact writes are unavailable in readonly simulation."
     explicit = _clean_url(url)
     if explicit:
         if not web_access._safe_url(explicit):
@@ -183,8 +179,20 @@ async def analyze_links(ctx: ToolContext, url: str = "", max_links: int = MAX_LI
     urls = urls[:limit]
     results = []
     for index, item in enumerate(urls, start=1):
-        results.append(await _analyze_one(item, index, len(urls)))
+        results.append(await _analyze_one(item, index, len(urls), artifacts))
     return "\n\n".join(results)
+
+
+async def analyze_links(ctx: ToolContext, url: str = "", max_links: int = MAX_LINKS) -> str:
+    return await _analyze_links(ctx, url, max_links, [])
+
+
+async def _analyze_links_tool(ctx: ToolContext, url: str = "", max_links: int = MAX_LINKS):
+    artifacts = []
+    content = await _analyze_links(ctx, url, max_links, artifacts)
+    if not artifacts:
+        return content
+    return ToolResult("analyze_links", "safe_read", TOOL_STATUS_OK, content, artifacts=artifacts)
 
 
 def register_tools() -> None:
@@ -199,7 +207,7 @@ def register_tools() -> None:
             },
             "required": [],
         },
-        handler=analyze_links,
+        handler=_analyze_links_tool,
         permission="safe_read",
         category="web",
         timeout_seconds=30.0,

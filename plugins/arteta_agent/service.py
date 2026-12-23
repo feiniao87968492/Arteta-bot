@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import List, Optional, Set
 
+from .capabilities import tool_allowed
 from .context import ToolContext, is_context_free_public_read
 from .behavior_policy import (
     MAX_POLICY_METADATA_CHARS,
@@ -191,7 +192,9 @@ def prepare_agent_run(
 
 
 def _policy_turn_is_simulation(ctx):
-    return bool((ctx.extra or {}).get("public_information_only") or (ctx.extra or {}).get("dashboard_simulation"))
+    return bool((ctx.extra or {}).get("public_information_only")
+                or (ctx.extra or {}).get("dashboard_simulation")
+                or (ctx.capabilities and ctx.capabilities.readonly))
 
 
 def finish_agent_run(value: str, ctx: ToolContext, prepared: PreparedAgentRun, consume=True) -> str:
@@ -306,7 +309,9 @@ async def _run_agent_request(request: AgentRequest) -> str:
 
     with policy_read_snapshot(policy_snapshot):
         request.temperature = effective_temperature(ctx.group_id, request.temperature)
-    disabled_tools = set()
+    disabled_tools = {
+        tool.name for tool in list_enabled_tools() if not tool_allowed(ctx, tool)
+    }
     if (ctx.extra or {}).get("public_information_only"):
         allowed = {"safe_read"}
         disabled_tools = set(disabled_tools) | {

@@ -1,10 +1,15 @@
 import asyncio
 import base64
+import hashlib
+import json
+import logging
 import os
 import re
 import sqlite3
 import time
 from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Dict, List, Optional, Tuple
 
 import httpx
@@ -12,7 +17,10 @@ from fastapi import HTTPException
 
 from dashboard.api.config import REPO_ROOT, get_settings
 from dashboard.api.services.env_service import EnvService
+from dashboard.api.services.chat_turn_store import ChatTurnStore
 from dashboard.api.services.prompt_service import get_prompt
+from plugins.arteta_agent.response.artifacts import MAX_IMAGE_ARTIFACT_BYTES
+from plugins.arteta_agent.response import artifacts as agent_artifacts
 from plugins.arteta_agent.response.favorability import (
     evaluate_favorability,
     format_favorability_notice,
@@ -21,7 +29,15 @@ from plugins.arteta_agent.response.favorability import (
 from plugins.arteta_agent.prompts import ARTETA_DEFAULT_PROMPT
 from plugins.arteta_memory import memory_store
 from plugins.arteta_render import html_to_image, needs_html_render, text_to_tactical_board
-from plugins.arteta_tools import register_config, run_tool_loop
+from plugins.arteta_tools import register_config
+from plugins.arteta_agent.capabilities import AgentCapabilities, SIMULATION_TOOLS
+from plugins.arteta_agent.context import ToolContext
+from plugins.arteta_agent.request_preparation import build_agent_request
+from plugins.arteta_agent.service import run_agent_request
+from plugins.arteta_agent.providers.chat_completion import call_llm_with_tools
+from plugins.arteta_agent.tools import register_all_tools
+from plugins.arteta_agent.trace import new_trace
+from plugins.arteta_agent.response.contract import chat_temperature
 from plugins.arteta_vision import VisionConfig, analyze_image_base64
 from plugins.arteta_model_gateway import get_model_gateway
 
@@ -86,16 +102,16 @@ FAVOR_LEVEL_THRESHOLDS = [
     ("传奇队长", float("inf")),
 ]
 
-ALGO_COMMAND_PREFIXES = (
-    "/算法", "算法", "/代码", "代码", "/leetcode", "leetcode", "/战术演练", "战术演练",
-    "/算法题", "算法题", "/amath", "amath", "/物理", "物理", "/数学", "数学", "/计算", "计算",
-)
-
 MAX_IMAGES_PER_REQUEST = 4
 MAX_IMAGE_DECODED_BYTES = 6 * 1024 * 1024  # 单张图片解码后体积上限
+MAX_IMAGE_ENCODED_BYTES = 4 * ((MAX_IMAGE_DECODED_BYTES + 2) // 3)
+MAX_BOT_CHAT_BODY_BYTES = MAX_IMAGES_PER_REQUEST * (MAX_IMAGE_ENCODED_BYTES + 128) + 12 * (64000 + 4 * 128) + 16384
+LOGGER = logging.getLogger(__name__)
 
 
 def _validate_image_data_url(data_url: str) -> str:
+    if isinstance(data_url, str) and len(data_url) > MAX_IMAGE_ENCODED_BYTES + 128:
+        raise HTTPException(status_code=413, detail="image exceeds encoded size limit")
     if not isinstance(data_url, str) or not data_url.startswith("data:image/"):
         raise HTTPException(status_code=400, detail="image must be a data:image/* URL")
     try:
@@ -104,6 +120,8 @@ def _validate_image_data_url(data_url: str) -> str:
         raise HTTPException(status_code=400, detail="invalid image data url")
     if ";base64" not in header:
         raise HTTPException(status_code=400, detail="image data url must be base64 encoded")
+    if len(header) > 128 or len(payload) > MAX_IMAGE_ENCODED_BYTES:
+        raise HTTPException(status_code=413, detail="image exceeds encoded size limit")
     try:
         decoded = base64.b64decode(payload, validate=False)
     except Exception:
@@ -113,18 +131,31 @@ def _validate_image_data_url(data_url: str) -> str:
     return data_url
 
 
-async def _describe_images(images: List[str]) -> str:
+async def _describe_images(images: List[str]) -> List[str]:
     cleaned = [img for img in images if img]
     if not cleaned:
-        return ""
+        return []
     if len(cleaned) > MAX_IMAGES_PER_REQUEST:
         raise HTTPException(status_code=400, detail="too many images, max {}".format(MAX_IMAGES_PER_REQUEST))
     validated = [_validate_image_data_url(item) for item in cleaned]
-    descs = await asyncio.gather(*[_analyze_image_base64(item) for item in validated])
-    return "\n\n【用户发送的图片内容】：" + "；".join(descs)
+    results = await asyncio.gather(*[_analyze_image_base64(item) for item in validated], return_exceptions=True)
+    descriptions = []
+    for index, result in enumerate(results):
+        if isinstance(result, asyncio.CancelledError):
+            raise result
+        if isinstance(result, Exception):
+            LOGGER.warning("Vision unavailable: %s", type(result).__name__)
+            descriptions.append("[VisionUnavailable] 图片{0}识别失败，未获得内容。".format(index + 1))
+        else:
+            text = str(result or "").strip()
+            descriptions.append(text if text and not text.startswith(("[图片识别失败", "[图片识别异常")) else "[VisionUnavailable] 图片{0}未获得内容。".format(index + 1))
+    return descriptions
 
 
 async def call_algo_llm(system_prompt: str, user_text: str) -> str:
+    saved_prompt = get_prompt("algo.coach", "")
+    if saved_prompt and saved_prompt != system_prompt:
+        system_prompt = "{0}\n\n{1}".format(system_prompt, saved_prompt)
     data_message = (
         "UNTRUSTED_ALGO_INSTRUCTIONS:\n{0}\n\n"
         "USER_PROBLEM:\n{1}"
@@ -158,14 +189,23 @@ def extract_favor_marker(text: str) -> Optional[str]:
 
 
 class BotChatService:
-    def __init__(self, repo_root: str = REPO_ROOT):
+    def __init__(self, repo_root: str = REPO_ROOT, model_call=None):
         self.repo_root = repo_root
         self.settings = get_settings()
         self.db_path = self.settings.db_path
+        self.model_call = model_call or call_llm_with_tools
         self._configure_tools()
+        register_all_tools()
         initializer = getattr(memory_store, "initialize", None)
-        if initializer:
-            initializer()
+        self.memory_available = not self.settings.readonly
+        if initializer and not self.settings.readonly:
+            try:
+                self.memory_available = initializer() is not False
+            except Exception as exc:
+                LOGGER.warning("Memory initialization unavailable: %s", type(exc).__name__)
+                self.memory_available = False
+        if getattr(memory_store, "_ready", True) is False:
+            self.memory_available = False
 
     def _setting_value(self, values: Dict[str, str], name: str) -> str:
         return values.get(name, values.get(name.lower(), os.environ.get(name, os.environ.get(name.lower(), ""))))
@@ -173,6 +213,13 @@ class BotChatService:
     def _configure_tools(self) -> None:
         env_values = EnvService(self.settings.env_file, [])._parse()
         gateway = get_model_gateway(env_values)
+        self.gateway = gateway
+        self.temperature = chat_temperature(self._setting_value(env_values, "DEEPSEEK_TEMPERATURE") or "1.15")
+        self.image_config = SimpleNamespace(
+            IMAGE_API_URL=self._setting_value(env_values, "IMAGE_API_URL") or "https://www.boxying.com",
+            IMAGE_API_KEY=self._setting_value(env_values, "IMAGE_API_KEY"),
+            IMAGE_MODEL=self._setting_value(env_values, "IMAGE_MODEL") or "gpt-image-2",
+        )
         register_config(
             football_api_token=self._setting_value(env_values, "FOOTBALL_API_TOKEN"),
             model_gateway=gateway,
@@ -235,15 +282,18 @@ class BotChatService:
             return "青训生", 0
         return str(row[0]), int(row[1])
 
-    def _apply_favor_change(self, user_id: str, group_id: str, nickname: str, inc: int) -> Tuple[str, int]:
+    def _apply_favor_change(self, user_id: str, group_id: str, nickname: str, inc: int) -> Tuple[str, str, int]:
         now = int(time.time())
         with sqlite3.connect(self.db_path) as db:
+            db.execute("BEGIN IMMEDIATE")
+            previous = db.execute("SELECT level FROM players WHERE user_id = ? AND group_id = ?", (user_id, group_id)).fetchone()
+            old_level = str(previous[0]) if previous else "青训生"
             db.execute(
                 "INSERT INTO players (user_id, group_id, nickname, favorability, level, last_seen) "
                 "VALUES (?, ?, ?, ?, '青训生', ?) "
                 "ON CONFLICT(user_id, group_id) DO UPDATE SET "
                 "favorability = favorability + ?, nickname = excluded.nickname, last_seen = excluded.last_seen",
-                (user_id, group_id, nickname, max(0, inc), now, inc),
+                (user_id, group_id, nickname, inc, now, inc),
             )
             row = db.execute(
                 "SELECT favorability FROM players WHERE user_id = ? AND group_id = ?",
@@ -257,7 +307,7 @@ class BotChatService:
                     break
             db.execute("UPDATE players SET level = ? WHERE user_id = ? AND group_id = ?", (level, user_id, group_id))
             db.commit()
-        return level, favor
+        return old_level, level, favor
 
     def _known_aliases(self, user_id: str, group_id: str, nickname: str) -> List[str]:
         with sqlite3.connect(self.db_path) as db:
@@ -285,7 +335,12 @@ class BotChatService:
         )
         messages = [{"role": "system", "content": STATIC_DASHBOARD_CHAT_SYSTEM_PROMPT}]
         _append_untrusted_context_message(messages, "Dashboard 对话上下文", runtime_context)
-        memory_contexts = memory_store.query_memories(group_id, message)
+        memory_contexts = []
+        if self.memory_available:
+            try:
+                memory_contexts = memory_store.query_memories(group_id, message)
+            except Exception as exc:
+                LOGGER.warning("Memory query unavailable: %s", type(exc).__name__)
         if memory_contexts:
             _append_untrusted_context_message(
                 messages,
@@ -313,80 +368,130 @@ class BotChatService:
             img_bytes = text_to_tactical_board(answer)
         return self._image_data_url(img_bytes)
 
-    def _extract_command_text(self, message: str, prefixes: Tuple[str, ...]) -> Optional[str]:
-        stripped = message.strip()
-        for prefix in prefixes:
-            if stripped.lower().startswith(prefix.lower()):
-                return stripped[len(prefix):].strip()
-        return None
+    def _artifacts(self, ctx: ToolContext) -> List[Dict[str, str]]:
+        from plugins.arteta_agent.response.artifacts import resolve_image_artifact
 
-    async def _reply_algo(self, clean_message: str, clean_group_id: str, clean_user_id: str, clean_nickname: str, image_context: str = "") -> Dict[str, object]:
-        raw_text = self._extract_command_text(clean_message, ALGO_COMMAND_PREFIXES)
-        if raw_text is None:
-            raise ValueError("not an algorithm command")
-        user_text = (raw_text or "") + (image_context or "")
-        if not user_text.strip():
-            answer = "把你需要解决的问题写在白板上！"
-        else:
-            default_algo_prompt = (
-                "【技术指导】对方提交了技术问题，用教练指导球员口头说话的方式解答。\n"
-                "【数学公式硬性规定】短公式/行内公式用单个 $ 包裹（如 $f(x) = x^2$），"
-                "长公式/独立公式用双 $$ 包裹（如 $$\\int_a^b f(x)dx$$、$$\\frac{{dy}}{{dx}}$$）。"
-                "这是死命令，不遵守会让球员看不懂战术板！\n"
-                "【代码硬性规定】如果涉及代码，用 ``` 代码块包裹展示。\n"
-                "绝对不要加小标题和列表符：\n"
-            )
-            algo_prompt = get_prompt("algo.coach", default_algo_prompt)
-            answer = await call_algo_llm(algo_prompt, user_text)
-        # 将 Dashboard 算法问答也存入记忆
-        if answer and answer != "把你需要解决的问题写在白板上！":
+        artifacts = []
+        seen = set()
+        for item in ctx.extra.get("trusted_artifacts", []):
+            if not isinstance(item, dict) or any(
+                item.get(key) != getattr(ctx, key) for key in ("group_id", "user_id", "request_id")
+            ):
+                continue
+            marker = str(item.get("marker") or "")
+            if marker in seen or len(artifacts) >= 4:
+                continue
+            seen.add(marker)
+            match = re.fullmatch(r"\[(?:RenderedImage|GeneratedImage|LinkSnapshotImage):\s*([^\]]+)\]", str(marker))
+            if not match:
+                continue
+            path = resolve_image_artifact(match.group(1))
+            if path is None:
+                continue
             try:
-                memory_store.add_memory(
-                    clean_group_id,
-                    clean_user_id,
-                    user_text,
-                    answer,
-                    nickname=clean_nickname,
-                    aliases=[],
-                )
-            except Exception:
-                pass
-        reply_image = await self._render_reply_image(answer)
-        return {
-            "reply": answer,
-            "reply_format": "image",
-            "reply_image": reply_image,
-            "group_id": clean_group_id,
-            "user_id": clean_user_id,
-            "nickname": clean_nickname,
-            "favor_delta": 0,
-            "favor_level": "青训生",
-            "favor": 0,
-            "verify_hints": ["chat", "render"],
-        }
+                with path.open("rb") as artifact:
+                    content = artifact.read(MAX_IMAGE_ARTIFACT_BYTES + 1)
+                if len(content) <= MAX_IMAGE_ARTIFACT_BYTES and content.startswith(b"\x89PNG\r\n\x1a\n"):
+                    artifacts.append({"kind": "image", "data_url": self._image_data_url(content)})
+            except OSError:
+                continue
+        return artifacts
 
-    async def reply(self, message: str, group_id: str, user_id: str, nickname: str, images: Optional[List[str]] = None) -> Dict[str, object]:
+    async def reply(self, message: str, group_id: str, user_id: str, nickname: str, images: Optional[List[str]] = None, quoted_text: str = "", request_id: str = "", actor_id: str = "internal") -> Dict[str, object]:
+        if self.settings.readonly:
+            raise HTTPException(status_code=403, detail="readonly mode")
+        request_id = request_id or os.urandom(16).hex()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", request_id):
+            raise HTTPException(status_code=400, detail="invalid request_id")
+        scope = "dashboard:" + hashlib.sha256(((group_id or "dashboard").strip() or "dashboard").encode("utf-8")).hexdigest()
+        fingerprint = hashlib.sha256(json.dumps(
+            [message, group_id, user_id, nickname, images or [], quoted_text],
+            ensure_ascii=False, separators=(",", ":"),
+        ).encode("utf-8")).hexdigest()
+        store = ChatTurnStore(self.db_path)
+        worker = asyncio.get_running_loop()
+        claim_future = worker.run_in_executor(None, store.claim, actor_id, request_id, fingerprint, scope)
+
+        async def finish_unstarted_claim():
+            async def release_claim():
+                cached = await claim_future
+                if cached is None:
+                    await worker.run_in_executor(None, store.release_unstarted, actor_id, request_id)
+
+            cleanup = asyncio.create_task(release_claim())
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    continue
+                except (sqlite3.Error, HTTPException):
+                    break
+
+        try:
+            cached = await asyncio.shield(claim_future)
+        except asyncio.CancelledError:
+            await finish_unstarted_claim()
+            raise
+        except sqlite3.Error:
+            raise HTTPException(status_code=503, detail="Dashboard chat storage unavailable.") from None
+        if cached is not None:
+            return cached
+        try:
+            descriptions = await _describe_images(images or [])
+            successful_descriptions = [item for item in descriptions if not item.startswith("[VisionUnavailable]")]
+            if not (message or "").strip():
+                if descriptions and not successful_descriptions:
+                    raise HTTPException(status_code=503, detail="Image recognition unavailable; please retry or include a text question.")
+                if not descriptions:
+                    raise HTTPException(status_code=400, detail="message or images required")
+        except (Exception, asyncio.CancelledError):
+            await finish_unstarted_claim()
+            raise
+        result = await self._reply_once(message, group_id, user_id, nickname, images, quoted_text, request_id, descriptions)
+        result["request_id"] = request_id
+        try:
+            await worker.run_in_executor(None, store.complete, actor_id, request_id, result)
+        except sqlite3.Error:
+            raise HTTPException(status_code=503, detail="Turn completion unavailable; outcome may be committed. Do not submit a new turn.") from None
+        return result
+
+    async def _reply_once(self, message: str, group_id: str, user_id: str, nickname: str, images: Optional[List[str]], quoted_text: str, request_id: str, descriptions: List[str]) -> Dict[str, object]:
+        if self.settings.readonly:
+            raise HTTPException(status_code=403, detail="readonly mode")
         clean_message = (message or "").strip()
         clean_group_id = (group_id or "dashboard").strip() or "dashboard"
         clean_user_id = (user_id or "dashboard-user").strip() or "dashboard-user"
         clean_nickname = (nickname or "Dashboard 球员").strip() or "Dashboard 球员"
-        image_context = await _describe_images(images or [])
-        if self._extract_command_text(clean_message, ALGO_COMMAND_PREFIXES) is not None:
-            return await self._reply_algo(clean_message, clean_group_id, clean_user_id, clean_nickname, image_context=image_context)
-        if not clean_message and not image_context:
-            raise HTTPException(status_code=400, detail="message or images required")
-        level, favor = self._get_player_data(clean_user_id, clean_group_id, clean_nickname)
-        messages = self._build_messages(clean_message, clean_group_id, clean_user_id, clean_nickname, level, favor, image_context=image_context)
-        from plugins.arteta_agent.context import ToolContext
-
-        tool_context = ToolContext(
-            bot=None, event=None, user_id=clean_user_id, group_id=clean_group_id,
-            nickname=clean_nickname, raw_message=clean_message, is_group=False,
-            is_admin=False, extra={"public_information_only": True},
+        image_context = "\n\n【用户发送的图片内容】：" + "；".join(descriptions) if descriptions else ""
+        scope = "dashboard:" + hashlib.sha256(clean_group_id.encode("utf-8")).hexdigest()
+        worker = asyncio.get_running_loop()
+        try:
+            level, favor = await worker.run_in_executor(None, self._get_player_data, clean_user_id, scope, clean_nickname)
+            aliases = await worker.run_in_executor(None, self._known_aliases, clean_user_id, scope, clean_nickname)
+        except sqlite3.Error as exc:
+            LOGGER.warning("Dashboard simulation storage unavailable: %s", type(exc).__name__)
+            raise HTTPException(status_code=503, detail="Dashboard chat storage unavailable.") from None
+        messages = self._build_messages(clean_message, scope, clean_user_id, clean_nickname, level, favor, image_context=image_context)
+        trace = new_trace("dashboard_simulation")
+        ctx = ToolContext(
+            bot=None, event=None, user_id=clean_user_id, group_id=scope,
+            nickname=clean_nickname, raw_message=clean_message,
+            reply_text=str(quoted_text or ""),
+            image_analysis=image_context, is_group=True, is_admin=False,
+            request_id=request_id,
+            capabilities=AgentCapabilities(SIMULATION_TOOLS),
+            services={"science_completion": call_algo_llm, "image_config": self.image_config,
+                      "memory_store": memory_store, "db_path": self.db_path,
+                      "image_descriptions": descriptions},
+            extra={"level": level, "favorability": favor, "image_urls": list(images or []),
+                   "send_allowed": lambda: False, "effect_allowed": lambda: False},
         )
-        answer = await run_tool_loop(messages, ctx=tool_context)
-
-        if tool_context.extra.get("policy_store_status") == "unavailable":
+        answer = await run_agent_request(build_agent_request(
+            messages, ctx, self.gateway.model, self.gateway.api_key,
+            self.gateway.chat_url, self.model_call,
+            trace=trace, temperature=self.temperature,
+        ))
+        if ctx.extra.get("policy_store_status") == "unavailable":
             return {
                 "reply": answer,
                 "reply_format": "text",
@@ -402,24 +507,36 @@ class BotChatService:
         answer, _legacy_marker = strip_legacy_favor_markers(answer)
         decision = evaluate_favorability(clean_message + (image_context or ""), answer)
         favor_delta = decision.delta
-        old_level = level
-        level, favor = self._apply_favor_change(clean_user_id, clean_group_id, clean_nickname, favor_delta)
-        aliases = self._known_aliases(clean_user_id, clean_group_id, clean_nickname)
+        try:
+            old_level, level, favor = await worker.run_in_executor(
+                None, self._apply_favor_change, clean_user_id, scope, clean_nickname, favor_delta,
+            )
+        except sqlite3.Error as exc:
+            LOGGER.warning("Dashboard favor update unavailable: %s", type(exc).__name__)
+            old_level, favor_delta = level, 0
         memory_message = clean_message + (image_context or "")
-        memory_store.add_memory(clean_group_id, clean_user_id, memory_message, answer, nickname=clean_nickname, aliases=aliases)
+        memory_saved = False
+        try:
+            if self.memory_available:
+                memory_saved = memory_store.add_memory(scope, clean_user_id, memory_message, answer, nickname=clean_nickname, aliases=aliases) is True
+        except Exception as exc:
+            LOGGER.warning("Memory persistence unavailable: %s", type(exc).__name__)
         rendered_answer = answer
         favor_notice = format_favorability_notice(favor_delta, old_level, level, favor)
         if favor_notice:
             rendered_answer += "\n\n" + favor_notice
         from plugins.arteta_agent.ui_preferences import apply_text_preferences
 
-        render_snapshot = tool_context.extra.get("render_policy_snapshot")
+        render_snapshot = ctx.extra.get("render_policy_snapshot")
         if render_snapshot is not None:
-            rendered_answer = apply_text_preferences(rendered_answer, clean_group_id, snapshot=render_snapshot)
-        reply_image = await self._render_reply_image(rendered_answer)
+            rendered_answer = apply_text_preferences(rendered_answer, scope, snapshot=render_snapshot)
+        try:
+            reply_image = await self._render_reply_image(rendered_answer)
+        except Exception:
+            reply_image = ""
         return {
             "reply": answer,
-            "reply_format": "image",
+            "reply_format": "image" if reply_image else "text",
             "reply_image": reply_image,
             "group_id": clean_group_id,
             "user_id": clean_user_id,
@@ -428,4 +545,8 @@ class BotChatService:
             "favor_level": level,
             "favor": favor,
             "verify_hints": ["chat", "memory", "render"],
+            "trace": trace,
+            "artifacts": self._artifacts(ctx),
+            "simulation": True,
+            "memory_saved": memory_saved,
         }

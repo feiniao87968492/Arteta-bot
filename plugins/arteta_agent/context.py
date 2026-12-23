@@ -1,6 +1,8 @@
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 
+from .capabilities import AgentCapabilities
+
 try:
     from nonebot.adapters.onebot.v11 import Bot, MessageEvent
 except Exception:  # pragma: no cover - keeps pure unit tests independent of NoneBot.
@@ -22,6 +24,8 @@ class ToolContext:
     is_admin: bool = False
     request_id: str = ""
     extra: Dict[str, Any] = field(default_factory=dict)
+    capabilities: Optional[AgentCapabilities] = None
+    services: Dict[str, Any] = field(default_factory=dict)
 
 
 class PublicInformationContext(ToolContext):
