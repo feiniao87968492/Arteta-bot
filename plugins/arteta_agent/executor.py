@@ -3,6 +3,7 @@ import inspect
 import json
 import time
 from functools import partial
+from dataclasses import replace
 
 from .audit import record_tool_audit
 from .context import ToolContext
@@ -289,14 +290,23 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
         _record_executor_audit(ctx, name, result.status, "disabled_tool", spec.permission, {})
         return result
 
+    if name == "send_like":
+        from plugins.arteta_entertainment import effects_allowed, like_blocked_message
+
+        if not await effects_allowed(ctx):
+            return _make_result(trace, name, spec.permission, {}, TOOL_STATUS_DISABLED, like_blocked_message())
+
     confirmed_action_id = str((getattr(ctx, "extra", {}) or {}).get("confirmed_action_id") or "").strip()
     if confirmed_action_id:
-        action = store_from_context(ctx).consume_matching_action(
-            confirmed_action_id,
-            ctx.user_id,
-            ctx.group_id,
-            spec.name,
-        )
+        pending = store_from_context(ctx)
+        if name == "send_like":
+            action = pending.get_action(confirmed_action_id)
+            if action and (action["user_id"], action["group_id"], action["tool_name"]) != (
+                str(ctx.user_id), str(ctx.group_id), name,
+            ):
+                action = None
+        else:
+            action = pending.consume_matching_action(confirmed_action_id, ctx.user_id, ctx.group_id, spec.name)
         if not action:
             content = (
                 "[PermissionRequired] PendingAction {0} expired or already consumed, "
@@ -343,7 +353,11 @@ async def execute_tool_call_result(tool_call: dict, ctx: ToolContext) -> ToolRes
                 error_code=result.error_code,
             )
             return result
-        result = await _run_tool_handler(spec, args, ctx, trace, name)
+        def claim_like_confirmation():
+            return pending.consume_matching_action(confirmed_action_id, ctx.user_id, ctx.group_id, name) is not None
+
+        handler_ctx = replace(ctx, claim_like_confirmation=claim_like_confirmation) if name == "send_like" else ctx
+        result = await _run_tool_handler(spec, args, handler_ctx, trace, name)
         _record_executor_audit(
             ctx,
             name,

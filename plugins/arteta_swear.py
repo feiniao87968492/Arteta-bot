@@ -1,109 +1,142 @@
-# plugins/arteta_swear.py
+import asyncio
 import json
+import logging
 import os
 from pathlib import Path
+import tempfile
+import threading
 from datetime import datetime
-import nonebot
-from nonebot import on_command
-from nonebot.adapters.onebot.v11 import Bot, MessageEvent
 
-# --- 1. 战术档案库配置 (本地数据持久化) ---
-# 在机器人根目录自动创建一个 data 文件夹用来存数据
+from nonebot import on_command
+from nonebot.params import CommandArg
+from nonebot.adapters.onebot.v11 import Bot, MessageEvent, MessageSegment
+
+from plugins import arteta_entertainment as entertainment
+
+
 DATA_DIR = Path("data")
 SWEARS_FILE = Path(os.environ.get("ARTETA_SWEARS_FILE", str(DATA_DIR / "arteta_swears.json")))
-SWEARS_FILE.parent.mkdir(parents=True, exist_ok=True)
+MAX_OATHS_PER_GROUP_USER = 100
+_lock = threading.RLock()
+logger = logging.getLogger(__name__)
+
 
 def load_swears() -> dict:
-    """读取更衣室誓言档案"""
     if not SWEARS_FILE.exists():
         return {}
-    try:
-        with open(SWEARS_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except json.JSONDecodeError:
-        return {}
+    data = json.loads(SWEARS_FILE.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or any(not isinstance(items, list) for items in data.values()):
+        raise ValueError("invalid oath archive; preserve original file")
+    return data
+
 
 def save_swears(data: dict):
-    """把誓言死死钉在战术板上"""
-    with open(SWEARS_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=4)
+    SWEARS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=str(SWEARS_FILE.parent),
+                                         prefix=".oaths-", suffix=".tmp", delete=False) as target:
+            temporary_path = target.name
+            json.dump(data, target, ensure_ascii=False, indent=4)
+            target.flush()
+            os.fsync(target.fileno())
+        os.replace(temporary_path, str(SWEARS_FILE))
+        temporary_path = None
+    finally:
+        if temporary_path is not None:
+            try:
+                os.unlink(temporary_path)
+            except OSError:
+                pass
 
-# --- 2. 注册指令 ---
+
+def _visible(item, group_id):
+    if not isinstance(item, dict):
+        return False
+    item_group = item.get("group_id")
+    return str("" if item_group is None else item_group) == str(group_id or "")
+
+
+def export_swears(user_id, group_id=""):
+    with _lock:
+        records = [item for item in load_swears().get(str(user_id), []) if _visible(item, group_id)]
+    return json.dumps(records, ensure_ascii=False, indent=2)
+
+
+async def _reply(matcher, bot, event, text):
+    for start in range(0, len(text), 200):
+        await bot.send(event, MessageSegment.text(text[start:start + 200]))
+    await matcher.finish()
+
+
 swear_cmd = on_command("发誓", aliases={"我要发誓", "立帖为证", "备忘录"}, priority=5, block=True)
 check_swear_cmd = on_command("我的誓言", aliases={"誓言记录", "查看备忘录", "查誓言"}, priority=5, block=True)
+export_cmd = on_command("导出誓言", aliases={"誓言导出"}, priority=5, block=True)
 
-# --- 3. 核心逻辑：记录誓言 ---
+
 @swear_cmd.handle()
-async def handle_swear(bot: Bot, event: MessageEvent):
-    # 提取用户发誓的具体内容
-    content = event.get_message().extract_plain_text().strip()
-
-    # 去除可能携带的命令前缀
-    for cmd in ["发誓", "我要发誓", "立帖为证", "备忘录"]:
-        if content.startswith(cmd):
-            content = content[len(cmd):].strip()
-            break
-
+async def handle_swear(bot: Bot, event: MessageEvent, args=CommandArg()):
+    content = args.extract_plain_text().strip()
+    user_id = str(event.get_user_id())
+    group_id = str(getattr(event, "group_id", "") or "")
     if not content:
-        await swear_cmd.finish("（阿尔特塔皱起眉头）你想发什么誓？大声点！把你的目标清晰地写出来！\n格式：发誓 [你的目标]")
+        await swear_cmd.finish("格式：发誓 [你的目标]；历史可用 我的誓言/导出誓言 查看。")
         return
-
-    user_id = str(event.user_id)
-    current_time = datetime.now().strftime("%Y-%m-%d %H:%M")
-
-    # 清除誓言：输入 /clear 或 /CLEAR
-    if content.upper() == "/CLEAR":
-        all_swears = load_swears()
-        if user_id not in all_swears or not all_swears[user_id]:
-            await swear_cmd.finish("（阿尔特塔摊手）你根本就没有誓言，谈什么清除？别浪费训练时间，去跑两圈！")
-            return
-        del all_swears[user_id]
-        save_swears(all_swears)
-        await swear_cmd.finish(
-            f"（阿尔特塔把你的那页从战术笔记上撕了下来，揉成团扔进垃圾桶）\n"
-            f"行，你过去的承诺一笔勾销。但我警告你——我的更衣室里不需要懦夫！"
-        )
+    clearing = content.upper() == "/CLEAR"
+    if not clearing and (not group_id or not await asyncio.get_running_loop().run_in_executor(
+        None, entertainment.capability_enabled, group_id, "oaths",
+    )):
+        await swear_cmd.finish(entertainment.disabled_message("oaths"))
         return
+    if not clearing and not entertainment.is_bot_enabled():
+        await swear_cmd.finish("机器人电源已关闭，未记录新誓言。")
+        return
+    try:
+        with _lock:
+            archive = load_swears()
+            existing = archive.get(user_id, [])
+            if clearing:
+                kept = [item for item in existing if not _visible(item, group_id)]
+                if kept != existing:
+                    archive[user_id] = kept
+                    save_swears(archive)
+                reply = "已清除你在本群的誓言。" if group_id else "已清除你的旧版个人誓言。"
+            else:
+                if sum(1 for item in existing if _visible(item, group_id)) >= MAX_OATHS_PER_GROUP_USER:
+                    reply = "本群可见誓言已达100条；旧记录保留，请先履行承诺或导出后自行清理。"
+                else:
+                    existing.append({"time": datetime.now().strftime("%Y-%m-%d %H:%M"), "content": content, "group_id": group_id})
+                    archive[user_id] = existing
+                    save_swears(archive)
+                    try:
+                        entertainment.record_usage(group_id, "oaths")
+                    except Exception:
+                        logger.exception("[Entertainment] oath saved but usage counter failed")
+                    reply = "很好，你的承诺已保存：{0}".format(content)
+    except (OSError, ValueError):
+        logger.exception("[Entertainment] oath archive operation failed; preserving archive")
+        await swear_cmd.finish("誓言档案读取或保存失败，原文件已保留，未宣告写入成功。")
+        return
+    await _reply(swear_cmd, bot, event, reply)
 
-    # 读取、更新、保存
-    all_swears = load_swears()
-    if user_id not in all_swears:
-        all_swears[user_id] = []
 
-    all_swears[user_id].append({
-        "time": current_time,
-        "content": content
-    })
-
-    save_swears(all_swears)
-
-    # 教练的激情回应
-    reply = (
-        f"（阿尔特塔死死盯着你的眼睛）\n"
-        f"很好！我已经把这句话钉在科尔尼基地的黑板上了：\n"
-        f"「{content}」\n\n"
-        f"记住你今天（{current_time}）做出的承诺。如果做不到，下场比赛你就给我去预备队坐板凳！听到没有？！"
-    )
-    await swear_cmd.finish(reply)
-
-# --- 4. 核心逻辑：查阅誓言 ---
 @check_swear_cmd.handle()
 async def handle_check_swear(bot: Bot, event: MessageEvent):
-    user_id = str(event.user_id)
-    all_swears = load_swears()
-
-    if user_id not in all_swears or not all_swears[user_id]:
-        await check_swear_cmd.finish("（翻开战术笔记）这里面根本没有你的名字！你还没有对这支球队、对我做出过任何承诺！现在就去给我定个目标！")
+    try:
+        records = json.loads(export_swears(event.get_user_id(), getattr(event, "group_id", "")))
+        text = "\n\n".join("[{0}] {1}\n目标：{2}".format(index, item.get("time", ""), item.get("content", ""))
+                           for index, item in enumerate(records, 1)) or "当前会话范围内暂无誓言。旧版个人誓言可私聊查看。"
+    except (OSError, ValueError):
+        await check_swear_cmd.finish("誓言档案暂不可读，原文件已保留。")
         return
+    await _reply(check_swear_cmd, bot, event, text)
 
-    user_swears = all_swears[user_id]
-    
-    reply = "（阿尔特塔把战术笔记拍在你胸口）看看你小子都吹过什么牛：\n" + "-" * 20 + "\n"
-    
-    # 遍历该用户的所有誓言并格式化输出
-    for idx, swear in enumerate(user_swears, 1):
-        reply += f"[{idx}] {swear['time']}\n目标：{swear['content']}\n\n"
-        
-    reply += "-" * 20 + "\n告诉我，你都做到了吗？！没做到的今晚加练两小时！"
-    
-    await check_swear_cmd.finish(reply)
+
+@export_cmd.handle()
+async def handle_export_swear(bot: Bot, event: MessageEvent):
+    try:
+        text = export_swears(event.get_user_id(), getattr(event, "group_id", ""))
+    except (OSError, ValueError):
+        await export_cmd.finish("誓言档案暂不可读，原文件已保留。")
+        return
+    await _reply(export_cmd, bot, event, text)

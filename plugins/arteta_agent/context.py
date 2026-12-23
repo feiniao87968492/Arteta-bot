@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional
+from typing import Any, Awaitable, Callable, Dict, Optional
 
 try:
     from nonebot.adapters.onebot.v11 import Bot, MessageEvent
@@ -22,6 +22,8 @@ class ToolContext:
     is_admin: bool = False
     request_id: str = ""
     extra: Dict[str, Any] = field(default_factory=dict)
+    tool_effects_allowed: Optional[Callable[[], Awaitable[bool]]] = None
+    claim_like_confirmation: Optional[Callable[[], bool]] = None
 
 
 class PublicInformationContext(ToolContext):
