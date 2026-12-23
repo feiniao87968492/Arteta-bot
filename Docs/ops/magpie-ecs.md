@@ -115,3 +115,23 @@ ANYROUTER 本机直连发生 TLS 错误、经现有本机代理成功；大肥�
 - Bot、Dashboard、搜索 bridge 重启后全部 RUNNING，Dashboard HTTP 200，无插件加载失败。
 - 已知限制：直接 ECS 图片请求仍会在能力路由后落到较慢的中转，未达到图片独立高可用；
   本轮只确认断开本机后的文本兜底，以及本机在线时的图片识别。
+
+## 2026-12-23 线上 QQ 回复 502
+
+12 月 23 日 14:47 至 14:53，隧道拒绝连接，ECS Magpie 已经选中官方 DeepSeek。
+旧 Nginx 在第 25 秒中断请求，Magpie 记录 499。Nginx 同时把兜底节点暂时停用，
+Bot 重试遇到 `no live upstreams`，5 至 8 毫秒内就收到 502。
+
+1. 备份 `.env.prod` 和 `/etc/nginx/conf.d/arteta_magpie_prefer_local.conf`。
+   本次原件保存在 `/opt/arteta_bot/backups/magpie_reply_502_20261223/`。
+2. 安装仓库的 `deploy/magpie_prefer_local.conf`，执行 `nginx -t && systemctl reload nginx`。
+   主路等待 25 秒，ECS 单独等待 150 秒。两端不再共用失败计数。
+3. 在 `.env.prod` 设置 `ARTETA_AGENT_MODEL_CALL_TIMEOUT=185`，保留
+   `ARTETA_AGENT_RESPONSE_TIMEOUT=240`。执行 `supervisorctl restart arteta_bot`，
+   检查 Bot 启动日志中的超时值和 OneBot 连接。无需重启 Dashboard 或 Magpie。
+4. 检查 `/var/log/nginx/arteta_magpie_access.log` 的最终 `status`。
+   隧道未连接时，`upstream_status=502 : 200` 且 `status=200` 表示兜底成功。
+   用 `arteta` 账户执行 `magpie usage --csv --last 10m`，核对供应商、状态及耗时。
+
+回滚时恢复原 Nginx 文件，检查并重载 Nginx。再按备份还原单个超时字段，
+保留后续环境变更并重启 Bot。无需恢复模型组或数据库。
