@@ -9,6 +9,8 @@ import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+from plugins.arteta_agent.profile_refresh import bounded_display_profile, effective_profile, public_profile
+
 
 FAVOR_LEVEL_THRESHOLDS = [
     ("看台内鬼", -50),
@@ -191,19 +193,18 @@ class SQLiteService:
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def _latest_profile_update(self, conn, group_id: str, user_id: str) -> Dict[str, Any]:
+    def _latest_profile_update(self, conn, group_id: str, user_id: str) -> Optional[str]:
         if not self._table_exists(conn, "profile_updates"):
-            return {}
+            return None
         row = conn.execute(
-            "SELECT new_profile FROM profile_updates WHERE group_id = ? AND user_id = ? ORDER BY timestamp DESC LIMIT 1",
+            "SELECT new_profile FROM profile_updates WHERE group_id = ? AND user_id = ? ORDER BY timestamp DESC, rowid DESC LIMIT 1",
             (group_id, user_id),
         ).fetchone()
-        if not row or not row[0]:
-            return {}
-        try:
-            return json.loads(row[0])
-        except ValueError:
-            return {"raw": row[0]}
+        return row[0] if row else None
+
+    def _effective_profile(self, conn, group_id, user_id, raw_profile):
+        historical = self._latest_profile_update(conn, group_id, user_id)
+        return effective_profile(raw_profile, historical)
 
     def get_user_detail(self, group_id: str, user_id: str) -> Dict[str, Any]:
         with self._connect() as conn:
@@ -242,14 +243,12 @@ class SQLiteService:
                     (group_id, user_id),
                 ).fetchall()
             user_dict = dict(user) if user else None
-            personality_profile = {}
-            if user_dict and user_dict.get("profile_json"):
-                try:
-                    personality_profile = json.loads(user_dict["profile_json"])
-                except ValueError:
-                    personality_profile = {"raw": user_dict["profile_json"]}
-            if not personality_profile:
-                personality_profile = self._latest_profile_update(conn, group_id, user_id)
+            personality_profile = self._effective_profile(
+                conn, group_id, user_id, user_dict.get("profile_json") if user_dict else None,
+            )
+            personality_profile = bounded_display_profile(personality_profile)
+            if user_dict:
+                user_dict.pop("profile_json", None)
         detail = {
             "user_id": user_id,
             "current_nickname": user_dict.get("nickname", "") if user_dict else "",
@@ -348,22 +347,90 @@ class SQLiteService:
         candidate = self._hash_password(password, row["password_salt"])
         return hmac.compare_digest(candidate, row["password_hash"])
 
-    def update_user_profile(self, group_id: str, user_id: str, profile: Dict[str, Any]) -> Dict[str, Any]:
-        serialized = json.dumps(profile, ensure_ascii=False)
+    @staticmethod
+    def _merge_profile_update(current: Dict[str, Any], submitted: Dict[str, Any], base: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        merged = dict(current)
+        if base is None:
+            raise ValueError("档案版本缺失，请重新加载后保存。")
+        missing = object()
+        for key in set(base) | set(submitted):
+            if key.startswith("_profile_"):
+                continue
+            base_value = base.get(key, missing)
+            submitted_value = submitted.get(key, missing)
+            if submitted_value == base_value:
+                continue
+            if merged.get(key, missing) != base_value and merged.get(key, missing) != submitted_value:
+                raise ValueError("档案已被更新，请重新加载后保存。")
+            if submitted_value is missing:
+                merged.pop(key, None)
+            else:
+                merged[key] = submitted_value
+        return merged
+
+    def update_user_profile(
+        self,
+        group_id: str,
+        user_id: str,
+        profile: Dict[str, Any],
+        base_profile: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
-                "SELECT user_id FROM players WHERE group_id = ? AND user_id = ?",
+                "SELECT user_id, profile_json FROM players WHERE group_id = ? AND user_id = ?",
                 (group_id, user_id),
             ).fetchone()
+            raw_profile = existing["profile_json"] if existing else None
+            current_profile = self._effective_profile(conn, group_id, user_id, raw_profile)
+            if not isinstance(current_profile, dict):
+                current_profile = {}
+            old_profile = json.dumps(current_profile, ensure_ascii=False)
+            merged_profile = self._merge_profile_update(
+                current_profile,
+                profile if isinstance(profile, dict) else {},
+                base_profile if isinstance(base_profile, dict) else None,
+            )
+            if not any(not key.startswith("_profile_") for key in merged_profile):
+                merged_profile = {}
+            if public_profile(merged_profile) == public_profile(current_profile):
+                conn.commit()
+                return self.get_user_detail(group_id, user_id)
+            if merged_profile:
+                merged_profile["_profile_revision"] = secrets.token_hex(16)
+                merged_profile["_profile_manual_edit_at"] = int(time.time())
+                if self._table_exists(conn, "messages"):
+                    message_row = conn.execute(
+                        "SELECT COALESCE(MAX(rowid), 0) FROM messages WHERE group_id = ? AND user_id = ?",
+                        (group_id, user_id),
+                    ).fetchone()
+                    merged_profile["_profile_manual_message_rowid"] = message_row[0]
+            serialized = json.dumps(merged_profile, ensure_ascii=False)
+            stored_profile = serialized if merged_profile else json.dumps({"_profile_cleared": True, "_profile_revision": secrets.token_hex(16)})
             if existing:
                 conn.execute(
-                    "UPDATE players SET profile_json = ? WHERE group_id = ? AND user_id = ?",
-                    (serialized, group_id, user_id),
+                    "UPDATE players SET profile_json = ? WHERE group_id = ? AND user_id = ? AND profile_json IS ?",
+                    (stored_profile, group_id, user_id, raw_profile),
                 )
             else:
                 conn.execute(
                     "INSERT INTO players (user_id, group_id, nickname, level, favorability, last_seen, profile_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (user_id, group_id, user_id, "青训生", 0, 0, serialized),
+                    (user_id, group_id, user_id, "青训生", 0, 0, stored_profile),
+                )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS profile_updates ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL, group_id TEXT NOT NULL, "
+                "old_profile TEXT, new_profile TEXT, trigger_message TEXT, timestamp INTEGER NOT NULL)"
+            )
+            conn.execute(
+                "INSERT INTO profile_updates (user_id, group_id, old_profile, new_profile, trigger_message, timestamp) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (user_id, group_id, old_profile, serialized, "dashboard_edit", int(time.time())),
+            )
+            if self._table_exists(conn, "profile_refresh_state"):
+                conn.execute(
+                    "UPDATE profile_refresh_state SET fact_hashes_json = '[]' WHERE group_id = ? AND user_id = ?",
+                    (group_id, user_id),
                 )
             conn.commit()
         return self.get_user_detail(group_id, user_id)
@@ -407,9 +474,18 @@ class SQLiteService:
 
     def delete_user_profile(self, group_id: str, user_id: str) -> Dict[str, Any]:
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT user_id FROM players WHERE group_id = ? AND user_id = ?", (group_id, user_id),
+            ).fetchone()
+            if not existing:
+                conn.execute(
+                    "INSERT INTO players (user_id, group_id, nickname, level, favorability, last_seen, profile_json) "
+                    "VALUES (?, ?, ?, '青训生', 0, 0, '{}')", (user_id, group_id, user_id),
+                )
             conn.execute(
                 "UPDATE players SET profile_json = ? WHERE group_id = ? AND user_id = ?",
-                ("{}", group_id, user_id),
+                (json.dumps({"_profile_cleared": True, "_profile_revision": secrets.token_hex(16)}), group_id, user_id),
             )
             conn.commit()
         return self.get_user_detail(group_id, user_id)

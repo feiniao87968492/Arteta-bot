@@ -36,7 +36,7 @@ def test_overview_returns_mission_control_summary_without_real_chroma(monkeypatc
     env_file.write_text("DEEPSEEK_API_KEY=sk-abcdef123456\n", encoding="utf-8")
 
     monkeypatch.setenv("DASHBOARD_ADMIN_PASSWORD", "secret")
-    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "unit-test-secret")
+    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
     monkeypatch.setenv("ARTETA_DB_PATH", str(db_path))
     monkeypatch.setenv("ARTETA_CHROMA_DIR", str(chroma_dir))
     monkeypatch.setenv("DASHBOARD_ENV_FILE", str(env_file))
@@ -78,7 +78,7 @@ def test_overview_returns_ecs_sync_status(monkeypatch, tmp_path):
     )
 
     monkeypatch.setenv("DASHBOARD_ADMIN_PASSWORD", "secret")
-    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "unit-test-secret")
+    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
     monkeypatch.setenv("ARTETA_DB_PATH", str(db_path))
     monkeypatch.setenv("DASHBOARD_ENV_FILE", str(env_file))
     monkeypatch.setenv("DASHBOARD_SYNC_STATUS_PATH", str(status_path))

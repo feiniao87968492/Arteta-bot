@@ -140,7 +140,7 @@ executor 还会对安全相关事件写入 `agent_audit_logs`：参数校验失�
 
 线上如果出现大面积 `ReadTimeout`，优先检查 `ARTETA_USE_AGENT_REGISTRY`、`DEEPSEEK_MODEL`、`DEEPSEEK_API_URL` 和日志里的 `receive_response_headers.failed`。临时止血可以把 `ARTETA_USE_AGENT_REGISTRY=false` 切回 legacy `run_tool_loop()`，但长期应保持 Agent Registry 的 schema 收窄策略，避免普通聊天携带全量工具定义拖慢 DeepSeek 响应。
 
-用户画像更新是主回复发送后的后台维护任务。`update_user_profile()` 的 LLM 请求限制为 JSON object 和最多 600 tokens；这类后台请求超时不应阻断主回复，也不应被当作“所有聊天都断联”的根因。
+用户画像自动刷新是主回复后的后台维护任务，仅在成功更新到期或发现有界检测的新个人事实时执行，不再按消息数量触发。用户可用 `更新档案` / `刷新我的档案` 明确刷新本人画像。刷新策略使用统一 Behavior Policy 的 `reply.profile_refresh.*`；消息上下文和 JSON 输出（最多 600 tokens）均有界，失败不会标记成功，也不阻断主回复。Agent 档案写入仍须显式确认，普通用户仅能更新本人档案。
 
 ### 文档与链接分析工具
 

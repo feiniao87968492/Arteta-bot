@@ -1,6 +1,6 @@
 param(
     [string]$Password = "change-me",
-    [string]$SecretKey = "dev-secret",
+    [string]$SecretKey = "",
     [int]$ApiPort = 8765,
     [int]$WebPort = 5173,
     [switch]$ReadOnly,
@@ -41,6 +41,13 @@ if ($EcsSync) {
     python $SyncScript --once --host $EcsHost --user $EcsUser --key-path $EcsKeyPath --remote-db $RemoteDbPath --local-db $LocalDbFullPath --status-path $SyncStatusPath --interval $SyncIntervalSeconds
     if ($LASTEXITCODE -ne 0) {
         throw "Initial ECS SQLite sync failed. Check data/ecs_sync_status.json for details."
+    }
+}
+
+if (-not $SecretKey) {
+    $SecretKey = python -c "import secrets; print(secrets.token_urlsafe(32))"
+    if ($LASTEXITCODE -ne 0 -or -not $SecretKey) {
+        throw "Could not generate the local Dashboard signing key."
     }
 }
 

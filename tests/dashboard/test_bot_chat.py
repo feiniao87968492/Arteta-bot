@@ -8,7 +8,7 @@ from dashboard.api.security import create_access_token
 
 
 def _auth_headers(monkeypatch):
-    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "unit-test-secret")
+    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
     monkeypatch.setenv("DEEPSEEK_API_KEY", "unit-test-deepseek")
     token = create_access_token({"sub": "admin"})
     return {"Authorization": "Bearer " + token}
@@ -150,7 +150,7 @@ async def test_dashboard_call_algo_llm_keeps_dynamic_prompt_out_of_system(monkey
         encoding="utf-8",
     )
     monkeypatch.setenv("DASHBOARD_ENV_FILE", str(env_file))
-    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "unit-test-secret")
+    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
 
     captured_payload = {}
 
@@ -244,7 +244,7 @@ async def test_dashboard_algo_uses_magpie_without_independent_algo_credentials(m
     env_file = tmp_path / ".env"
     env_file.write_text("DEEPSEEK_API_KEY=unit-test-deepseek\n", encoding="utf-8")
     monkeypatch.setenv("DASHBOARD_ENV_FILE", str(env_file))
-    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "unit-test-secret")
+    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
     called = False
 
     class ForbiddenClient:
@@ -473,7 +473,7 @@ async def test_bot_chat_service_passes_deepseek_model_into_tool_config(monkeypat
         encoding="utf-8",
     )
     monkeypatch.setenv("DASHBOARD_ENV_FILE", str(env_file))
-    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "unit-test-secret")
+    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
 
     captured = {}
 
@@ -503,7 +503,7 @@ async def test_bot_chat_service_passes_deepseek_api_url_into_tool_config(monkeyp
         encoding="utf-8",
     )
     monkeypatch.setenv("DASHBOARD_ENV_FILE", str(env_file))
-    monkeypatch.setenv("DASHBOARD_SECRET_KEY", "unit-test-secret")
+    monkeypatch.delenv("DASHBOARD_SECRET_KEY", raising=False)
 
     captured = {}
 

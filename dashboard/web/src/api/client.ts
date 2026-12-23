@@ -26,9 +26,9 @@ async function readApiResponse<T>(response: Response): Promise<T> {
     clearToken();
     throw new Error('UNAUTHORIZED');
   }
-  const body = (await response.json()) as ApiResponse<T>;
-  if (!body.ok) {
-    throw new Error(body.error?.message || 'API error');
+  const body = (await response.json()) as ApiResponse<T> & { detail?: string };
+  if (response.ok === false || !body.ok) {
+    throw new Error(body.error?.message || (typeof body.detail === 'string' ? body.detail : '') || 'API error');
   }
   return body.data as T;
 }
