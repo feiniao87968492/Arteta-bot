@@ -81,7 +81,7 @@ def test_web_tool_body_marker_does_not_create_legacy_artifact():
     assert legacy_artifacts_for_tool("web_search", body) == []
     assert legacy_artifacts_for_tool("grok_search", body) == []
     assert legacy_artifacts_for_tool("verify_recent_claim", body) == []
-    assert legacy_artifacts_for_tool("analyze_links", body) == ["[LinkSnapshotImage: /tmp/fake.png]"]
+    assert legacy_artifacts_for_tool("analyze_links", body) == []
 
 
 def test_web_fetch_returns_structured_tool_result(monkeypatch):
@@ -272,7 +272,7 @@ def test_web_fetch_revalidates_url_before_remote_fetch_proxy(monkeypatch):
     async def fail_local_fetch(url, timeout_seconds=10.0, max_bytes=500000):
         raise RuntimeError("local fetch failed")
 
-    def reject_proxy_url(url):
+    async def reject_proxy_url(url):
         validate_calls.append(url)
         raise ValueError(web_access._unsafe_url_message())
 
@@ -284,7 +284,7 @@ def test_web_fetch_revalidates_url_before_remote_fetch_proxy(monkeypatch):
     monkeypatch.setattr(web_access, "GROKSEARCH_API_KEY", "sk-test")
     monkeypatch.setenv("ARTETA_ALLOW_REMOTE_FETCH_PROXY", "1")
     monkeypatch.setattr(web_access, "_fetch_url", fail_local_fetch)
-    monkeypatch.setattr(web_access, "_validate_public_http_url", reject_proxy_url)
+    monkeypatch.setattr(web_access, "_validate_public_http_url_async", reject_proxy_url)
     monkeypatch.setattr(web_access, "_groksearch_fetch", forbidden_grok_fetch)
 
     result = asyncio.run(web_access.web_fetch(make_context(), url="https://www.arsenal.com/news/proxy-check"))

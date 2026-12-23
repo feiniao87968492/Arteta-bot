@@ -1,8 +1,13 @@
 """URL and response safety helpers for Web access tools."""
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import ContextVar
 import ipaddress
 import re
 import socket
+import threading
 from dataclasses import dataclass
 from typing import Optional, Set, Tuple
 from urllib.parse import parse_qs, urlparse
@@ -11,9 +16,18 @@ from urllib.parse import parse_qs, urlparse
 MAX_URL_CHARS = 2048
 ALLOWED_FETCH_PORTS = set([80, 443])
 MAX_FETCH_REDIRECTS = 5
+DNS_LOOKUP_TIMEOUT_SECONDS = 3.0
+MAX_DNS_LOOKUPS = 16
+MAX_CALLER_DNS_LOOKUPS = 2
+_dns_caller = ContextVar("public_dns_caller", default="unbound")
+_dns_caller_counts = {}
+_dns_caller_lock = threading.Lock()
+_dns_capacity = threading.BoundedSemaphore(MAX_DNS_LOOKUPS)
+_dns_executor = ThreadPoolExecutor(max_workers=MAX_DNS_LOOKUPS, thread_name_prefix="arteta-public-dns")
 ALLOWED_TEXT_CONTENT_TYPES = (
     "text/html",
     "text/plain",
+    "text/css",
     "application/xhtml+xml",
     "application/json",
 )
@@ -171,6 +185,58 @@ def _validate_public_http_url(url: str, allowed_ports: Optional[Set[int]] = None
         port=port,
         resolved_ips=_resolve_public_ips(hostname, port),
     )
+
+
+@contextmanager
+def public_dns_caller(user_id):
+    token = _dns_caller.set(str(user_id or "unbound"))
+    try:
+        yield
+    finally:
+        _dns_caller.reset(token)
+
+
+async def _validate_public_http_url_async(url: str, allowed_ports: Optional[Set[int]] = None) -> _ValidatedURL:
+    caller = _dns_caller.get()
+    with _dns_caller_lock:
+        if _dns_caller_counts.get(caller, 0) >= MAX_CALLER_DNS_LOOKUPS:
+            raise ValueError("[UnsafeURL] caller DNS lookup capacity reached")
+        if not _dns_capacity.acquire(False):
+            raise ValueError("[UnsafeURL] public DNS lookup capacity reached")
+        _dns_caller_counts[caller] = _dns_caller_counts.get(caller, 0) + 1
+
+    def release(_future=None):
+        with _dns_caller_lock:
+            remaining = _dns_caller_counts[caller] - 1
+            if remaining:
+                _dns_caller_counts[caller] = remaining
+            else:
+                _dns_caller_counts.pop(caller, None)
+            _dns_capacity.release()
+
+    def resolve():
+        return _validate_public_http_url(url, allowed_ports)
+
+    try:
+        concurrent_future = _dns_executor.submit(resolve)
+    except Exception:
+        release()
+        raise ValueError("[UnsafeURL] public DNS lookup unavailable")
+
+    concurrent_future.add_done_callback(release)
+    try:
+        async_future = asyncio.wrap_future(concurrent_future)
+        def consume_async_result(done):
+            if not done.cancelled():
+                done.exception()
+        async_future.add_done_callback(consume_async_result)
+        return await asyncio.wait_for(asyncio.shield(async_future), timeout=DNS_LOOKUP_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        concurrent_future.cancel()
+        raise ValueError("[UnsafeURL] public DNS lookup timed out")
+    except asyncio.CancelledError:
+        concurrent_future.cancel()
+        raise
 
 
 def _is_allowed_text_content_type(content_type: str) -> bool:

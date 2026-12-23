@@ -7,7 +7,7 @@
 
 - 记录所有群聊消息到本地数据库，每天 22:30 自动生成一份"阿尔特塔风格"的群聊日报。
 - 通过 `SUMMARY_ENABLED` 配置开关（默认开启）控制是否启用自动总结。
-- 使用 DeepSeek API 生成总结文本，再通过 `text_to_tactical_board()` 渲染为战术板风格图片发送到各群。
+- 使用 DeepSeek API 生成总结文本，通过 Cream HTML 主路径及 Cream PIL 回退渲染；图片先独立发送，回退图片未容纳的完整文本按有界消息续发。发送适配器共用 `arteta_reply_delivery`，不再直接使用旧战术板 bytes 预览接口。
 
 ## 2. 数据库
 
@@ -23,6 +23,7 @@
 | `nickname` | TEXT DEFAULT '' | 群昵称 / 名片 |
 | `message` | TEXT NOT NULL | 消息纯文本 |
 | `timestamp` | INTEGER NOT NULL | Unix 时间戳 |
+| `daily_assistant_ids.user_id` | TEXT PRIMARY KEY | 已记录的机器人身份，用于从总结输入中排除机器人回复 |
 
 - 索引：`idx_daily_ts` on `(group_id, timestamp)` — 加速按群和时间范围查询。
 - 数据库在模块加载时由 `init_db()` 自动创建。
@@ -157,11 +158,13 @@ append_recent_group_context() → 注入 system prompt
 |---|---|
 | `plugins/arteta_daily.py` | 主逻辑：消息记录、总结生成、定时任务、手动指令 |
 | `plugins/arteta_chat.py` | 主聊天读取最近群聊上下文，并在主回复发送成功后写入机器人回复 |
-| `plugins/arteta_render.py` | 图片渲染：`text_to_tactical_board()` |
+| `plugins/arteta_render.py` | Cream HTML 主渲染、PIL 安全回退；`render_cream_reply()` 提供图片及必要续文 |
+| `plugins/arteta_reply_delivery.py` | 图片和续文逐段发送、发送前权限检查、返回实际送达状态 |
 
 ## 11. 注意事项
 
-- 图片渲染依赖 `arteta_render.py` 中的 `text_to_tactical_board()`，若该函数异常会自动降级为纯文本发送。
+- 图片使用 Cream HTML 主渲染和 PIL 回退；两者均失败时，在发送前改为有界纯文本。传输开始后失败不整篇重发；已送达内容保留，日志记录未完整送达。
+- 续文按转义后 UTF-8 大小分块。仅显式确认“请求已被限流拒绝、未被接受”的 `ReplyRateLimited` 信号可重试两次；普通异常、网络断开、`False` 或失败协议结果均不重试，避免重复发送。当前没有可靠拒绝信号的 QQ 错误不承诺自动恢复或 exactly-once。
 - 聊天记录截断为最后 4000 字符，若某群当天消息量极大可能会丢失早前上下文。
 - 数据清理与总结在同一定时任务中执行，若总结发送失败（如所有 bot 离线），清理仍会执行（无事务回滚）。
 - DeepSeek API 调用无内置 rate-limit 保护，高频手动触发可能触发 API 限流。

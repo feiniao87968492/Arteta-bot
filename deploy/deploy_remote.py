@@ -116,7 +116,7 @@ def main():
     run_ssh(client, """
         cd /opt/arteta_bot && \
         ./venv/bin/pip install --upgrade pip && \
-        ./venv/bin/pip install nonebot2 nonebot-adapter-onebot nonebot-plugin-apscheduler httpx aiosqlite pillow
+        ./venv/bin/pip install nonebot2 nonebot-adapter-onebot nonebot-plugin-apscheduler 'httpx>=0.27,<0.29' 'httpcore>=1.0,<1.1' aiosqlite pillow 'matplotlib>=3.7,<3.8'
     """, timeout=180)
 
     # ============================================

@@ -14,6 +14,50 @@ def _auth_headers(monkeypatch):
     return {"Authorization": "Bearer " + token}
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("algorithm", [False, True])
+@pytest.mark.parametrize("preview_fails", [False, True])
+async def test_dashboard_retains_complete_reply_when_preview_is_bounded(monkeypatch, tmp_path, algorithm, preview_fails):
+    from dashboard.api.services import bot_chat_service
+
+    monkeypatch.setenv("ARTETA_DB_PATH", str(tmp_path / "preview.db"))
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "unit-test-only")
+    answer = "完整回复🚀" * 5000 + "RECOVERABLE_END"
+
+    async def model(*args, **kwargs):
+        return answer
+
+    class Memory:
+        def query_memories(self, *args, **kwargs):
+            return []
+
+        def add_memory(self, *args, **kwargs):
+            pass
+
+    monkeypatch.setattr(bot_chat_service, "memory_store", Memory())
+    monkeypatch.setattr(bot_chat_service, "run_tool_loop", model)
+    monkeypatch.setattr(bot_chat_service, "call_algo_llm", model)
+    async def render_preview(text):
+        if preview_fails:
+            raise ValueError("preview over byte budget")
+        return b"bounded-preview", text
+
+    monkeypatch.setattr(bot_chat_service, "render_cream_reply", render_preview)
+    result = await bot_chat_service.BotChatService().reply(
+        "/算法 question" if algorithm else "hello", "dashboard", "dashboard-user", "测试球员",
+    )
+    assert result["reply"] == answer
+    assert result["reply"].endswith("RECOVERABLE_END")
+    if preview_fails:
+        assert result["reply_format"] == "text"
+        assert result["reply_image"] is None
+        assert result["reply_continuation"] is None
+    else:
+        assert result["reply_format"] == "image"
+        assert result["reply_image"] == "data:image/png;base64," + base64.b64encode(b"bounded-preview").decode("ascii")
+        assert result["reply_continuation"] == answer
+
+
 def test_dashboard_vision_config_does_not_borrow_image_generation_values(monkeypatch, tmp_path):
     env_file = tmp_path / ".env"
     env_file.write_text(
@@ -305,19 +349,15 @@ async def test_bot_chat_service_strips_legacy_favor_marker_without_random_delta(
         def add_memory(self, group_id, user_id, user_msg, assistant_reply, nickname="", aliases=None):
             self.saved = (group_id, user_id, user_msg, assistant_reply, nickname)
 
-    def fake_needs_html_render(text):
-        return False
-
-    def fake_text_to_tactical_board(text):
+    async def fake_render_cream_reply(text):
         assert "信任过程是每天训练出来的。" in text
         assert "【好感度+】" not in text
         assert "信任度无变化" not in text
         assert "[red]" not in text
-        return b"normal-chat-png"
+        return b"normal-chat-png", None
 
     monkeypatch.setattr("dashboard.api.services.bot_chat_service.run_tool_loop", fake_tool_loop)
-    monkeypatch.setattr("dashboard.api.services.bot_chat_service.needs_html_render", fake_needs_html_render)
-    monkeypatch.setattr("dashboard.api.services.bot_chat_service.text_to_tactical_board", fake_text_to_tactical_board)
+    monkeypatch.setattr("dashboard.api.services.bot_chat_service.render_cream_reply", fake_render_cream_reply)
     monkeypatch.setattr("dashboard.api.services.bot_chat_service.memory_store", FakeMemoryStore())
 
     from dashboard.api.services.bot_chat_service import BotChatService
@@ -327,6 +367,7 @@ async def test_bot_chat_service_strips_legacy_favor_marker_without_random_delta(
     assert result["reply"] == "信任过程是每天训练出来的。"
     assert result["reply_format"] == "image"
     assert result["reply_image"] == "data:image/png;base64," + base64.b64encode(b"normal-chat-png").decode("ascii")
+    assert result["reply_continuation"] is None
     assert result["favor_delta"] == 0
     assert result["verify_hints"] == ["chat", "memory", "render"]
 
@@ -342,13 +383,9 @@ async def test_bot_chat_service_routes_algo_command_to_rendered_image(monkeypatc
         assert "写一个二分查找" in user_text
         return "用二分，把区间每次砍半。\n```python\ndef search():\n    return 1\n```"
 
-    def fake_needs_html_render(text):
+    async def fake_render_cream_reply(text):
         assert "```python" in text
-        return True
-
-    async def fake_html_to_image(text):
-        assert "```python" in text
-        return b"algo-png"
+        return b"algo-png", None
 
     class FakeMemoryStore:
         def initialize(self):
@@ -361,8 +398,7 @@ async def test_bot_chat_service_routes_algo_command_to_rendered_image(monkeypatc
             raise AssertionError("algorithm command should not write normal chat memory")
 
     monkeypatch.setattr("dashboard.api.services.bot_chat_service.call_algo_llm", fake_algo_llm)
-    monkeypatch.setattr("dashboard.api.services.bot_chat_service.needs_html_render", fake_needs_html_render)
-    monkeypatch.setattr("dashboard.api.services.bot_chat_service.html_to_image", fake_html_to_image)
+    monkeypatch.setattr("dashboard.api.services.bot_chat_service.render_cream_reply", fake_render_cream_reply)
     monkeypatch.setattr("dashboard.api.services.bot_chat_service.memory_store", FakeMemoryStore())
 
     from dashboard.api.services.bot_chat_service import BotChatService
@@ -397,15 +433,11 @@ async def test_bot_chat_service_describes_uploaded_images(monkeypatch, tmp_path)
         def add_memory(self, group_id, user_id, user_msg, assistant_reply, nickname="", aliases=None):
             captured_messages["memory_user_msg"] = user_msg
 
-    def fake_needs_html_render(text):
-        return False
-
-    def fake_text_to_tactical_board(text):
-        return b"img-chat-png"
+    async def fake_render_cream_reply(text):
+        return b"img-chat-png", None
 
     monkeypatch.setattr("dashboard.api.services.bot_chat_service.run_tool_loop", fake_tool_loop)
-    monkeypatch.setattr("dashboard.api.services.bot_chat_service.needs_html_render", fake_needs_html_render)
-    monkeypatch.setattr("dashboard.api.services.bot_chat_service.text_to_tactical_board", fake_text_to_tactical_board)
+    monkeypatch.setattr("dashboard.api.services.bot_chat_service.render_cream_reply", fake_render_cream_reply)
     monkeypatch.setattr("dashboard.api.services.bot_chat_service.memory_store", FakeMemoryStore())
     monkeypatch.setattr("dashboard.api.services.bot_chat_service._analyze_image_base64", fake_describe)
 

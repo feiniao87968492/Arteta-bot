@@ -25,7 +25,7 @@
 | 关系数据库 | SQLite / aiosqlite | 用户数据、发言记录、好感度等结构化数据 |
 | 向量数据库 | ChromaDB (PersistentClient) | 语义化群聊记忆存储与检索 |
 | HTML 渲染 | Playwright + Jinja2 + KaTeX + marked.js | 将 Markdown/LaTeX 渲染为图片输出 |
-| 图片回退渲染 | Pillow + Pilmoji | 纯文本场景无需启动浏览器 |
+| 图片回退渲染 | Pillow | Cream HTML 失败时使用同款透明气泡，有界图片后按需发送完整文本续篇 |
 | 图表 | matplotlib | 好感度条形图 |
 | 足球数据 | football-data.org API + GrokSearch/web 工具 | 比赛结果、积分榜、伤病、赛程、转会与新闻核实 |
 | 新闻搜索 | GrokSearch，Bing/DuckDuckGo/Jina fallback | 足球/转会新闻搜索与来源发现 |
@@ -51,7 +51,7 @@
 | `plugins/arteta_chat.py` | **AI 对话核心**。包含：指令定义 (`A`/`塔子`/`阿尔特塔`、`算法`、`盒` 等)、`process_chat()` 主流程、好感度系统 (`extract_favor_marker`, `check_keyword_penalty`, `apply_favor_change`)、数据库初始化、成员追踪、图片视觉识别 |
 | `plugins/arteta_tools.py` | **Function Calling 工具注册与执行器**。定义 7 个工具（比赛结果、积分榜、伤病、新闻搜索、知识库查询、群成员列表、成员关系）；`run_tool_loop()` 驱动多轮工具调用 |
 | `plugins/arteta_memory.py` | **ChromaDB 向量记忆**。`MemoryStore` 全局单例：`add_memory()` 存入、`query_memory()` 语义检索；集合名 `group_memories` |
-| `plugins/arteta_render.py` | **图片渲染引擎**。PIL/Pilmoji 文字排版 (`text_to_tactical_board`)；Playwright HTML→图片 (`html_to_image`, `needs_html_render`)；matplotlib 好感度条形图 (`favorability_bar_chart`) |
+| `plugins/arteta_render.py` | **图片渲染引擎**。Cream HTML 主路径与 Cream PIL 回退 (`render_cream_reply`)；旧 `text_to_tactical_board` 是有界预览兼容接口；按需加载 matplotlib 绘制好感度条形图 (`favorability_bar_chart`) |
 
 ### 功能插件
 
@@ -127,10 +127,9 @@ process_chat(bot, event, custom_prompt)
     │   └── memory_store.add_memory(group_id, user_id, user_message, answer)
     │
     └── 7. 渲染输出
-        ├── needs_html_render(text) → True: html_to_image(text)
-        │   └── Playwright Chromium → Jinja2 模板 → KaTeX/marked → 截图
-        └── False: text_to_tactical_board(text)
-            └── PIL + Pilmoji → 战术板风格图片
+        ├── Cream HTML: Playwright Chromium → Jinja2 → KaTeX/marked → 截图
+        └── HTML 失败: Cream PIL 有界透明气泡 → 图片先独立发送
+            └── 内容超出图片边界时，通过有界文本消息发送完整续篇
 ```
 
 ### 好感度系统
@@ -146,9 +145,9 @@ process_chat(bot, event, custom_prompt)
 
 ### 渲染路由
 
-- `needs_html_render()` 检测文本是否包含复杂元素（Markdown 表格、代码块、LaTeX 公式）
+- 普通回复、算法回复及报告以 Cream HTML 为主，失败时统一回退 Cream PIL；旧 `needs_html_render()` 仍供兼容调用方检测复杂元素。
 - **HTML 路径**：Jinja2 渲染模板 → Playwright 加载 → KaTeX 渲染公式 → marked 转 Markdown → 截图返回 bytes
-- **PIL 路径**：Pilmoji 排版 + Pillow 绘制战术板风格图片，适合纯文本场景
+- **PIL 路径**：Pillow 绘制 Cream 透明气泡；图片尺寸有界，发送适配器按 UTF-8 字节预算分块发送完整续篇，不依赖 Pilmoji。
 
 ---
 

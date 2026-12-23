@@ -11,11 +11,13 @@
 
 ## Playwright Chromium 安装
 
-项目中的图片渲染功能（积分榜、每日总结、解题渲染等）依赖 Playwright Chromium 浏览器。
+要启用 Cream HTML 回复和预览，请在运行 Bot 和 Dashboard 的虚拟环境中安装
+Playwright 与 Chromium。基础安装使用 Cream PIL 降级渲染。以实际运行用户安装
+浏览器，或通过 `PLAYWRIGHT_BROWSERS_PATH` 指定服务可读的共享安装目录。
 
 ```bash
-# 安装 Playwright Chromium（含系统依赖）
-playwright install --with-deps chromium
+python -m pip install playwright
+python -m playwright install --with-deps chromium
 ```
 
 该命令会：

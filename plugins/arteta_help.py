@@ -3,8 +3,9 @@ import re
 
 from nonebot import on_command
 from nonebot.adapters.onebot.v11 import Bot, MessageEvent, MessageSegment
-from loguru import logger
-from plugins.arteta_render import text_to_tactical_board, html_to_image, needs_html_render
+from plugins.arteta_reply_delivery import finish_cream_reply
+from plugins.arteta_mute import is_muted
+from plugins.arteta_power import is_bot_enabled
 
 help_cmd = on_command("帮助", aliases={"help", "menu", "指令", "命令"}, priority=1, block=True)
 
@@ -64,18 +65,5 @@ def _plain_help_text(text: str) -> str:
 async def handle_help(bot: Bot, event: MessageEvent):
     help_text = build_help_text()
 
-    try:
-        if needs_html_render(help_text):
-            try:
-                img_bytes = await html_to_image(help_text)
-            except Exception as exc:
-                logger.warning("[Help] HTML 渲染失败 ({})", type(exc).__name__)
-                img_bytes = text_to_tactical_board(help_text)
-        else:
-            img_bytes = text_to_tactical_board(help_text)
-    except Exception as exc:
-        logger.warning("[Help] 图片渲染失败 ({})", type(exc).__name__)
-        await help_cmd.finish(_plain_help_text(help_text))
-        return
-
-    await help_cmd.finish(MessageSegment.image(img_bytes))
+    await finish_cream_reply(help_cmd, help_text, group_id=getattr(event, "group_id", "private:" + event.get_user_id()),
+                             can_send=lambda: is_bot_enabled() and not is_muted(str(getattr(event, "group_id", "private"))))

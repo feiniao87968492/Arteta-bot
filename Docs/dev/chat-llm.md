@@ -63,19 +63,19 @@ process_chat(bot, event, custom_prompt)
   │     ├── extract_favor_marker() 提取好感度标记
   │     ├── check_keyword_penalty() 关键词辅助扣分
   │     ├── apply_favor_change() 更新好感度和等级
-  │     ├── memory_store.add_memory() 存入 ChromaDB
   │     └── 触发人格画像更新（条件判断）
   │
-  └── 7. 渲染输出
-        ├── needs_html_render() → True: html_to_image()
-        └── False: text_to_tactical_board()
+  └── 7. 生成 Cream 回复并投递
+        ├── HTML 渲染优先，失败时在工作线程执行 PIL 降级
+        ├── 必要时发送文本续段，记录已接受的内容
+        └── 确认投递且历史保存成功后，将已接受正文写入 ChromaDB
 ```
 
 **关键特点**：
 
 - `process_chat()` 本身**不阻塞**：它通过 `asyncio.create_task(delayed_response())` 将 LLM 调用放入后台任务，主协程立即返回
 - 好感度更新和画像更新都在 LLM 返回后进行，不影响对话响应速度
-- 回复始终以图片形式发送（战术板风格或 HTML 渲染）
+- 回复支持 Cream 图片和文本续段，图片不可用时使用文本交付。
 
 ---
 

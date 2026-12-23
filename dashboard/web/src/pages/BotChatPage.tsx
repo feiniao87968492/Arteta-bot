@@ -4,7 +4,8 @@ import { apiPost } from '../api/client';
 type ChatResponse = {
   reply: string;
   reply_format: 'image' | 'text';
-  reply_image?: string;
+  reply_image?: string | null;
+  reply_continuation?: string | null;
   group_id: string;
   user_id: string;
   nickname: string;
@@ -24,6 +25,7 @@ type ChatLine = {
   role: 'user' | 'assistant';
   text: string;
   image?: string;
+  continuation?: string;
   uploadedImages?: string[];
   meta?: string;
 };
@@ -118,7 +120,8 @@ export function BotChatPage({ onOpenVerify }: { onOpenVerify: () => void }) {
         {
           role: 'assistant',
           text: result.reply,
-          image: result.reply_image,
+          image: result.reply_image || undefined,
+          continuation: result.reply_continuation || undefined,
           meta: `${result.favor_level} / 信任度 ${result.favor} / 本次 ${result.favor_delta >= 0 ? '+' : ''}${result.favor_delta}`,
         },
       ]);
@@ -197,9 +200,9 @@ export function BotChatPage({ onOpenVerify }: { onOpenVerify: () => void }) {
                 ))}
               </div>
             )}
-            {line.image
-              ? <img className="chat-rendered-image" src={line.image} alt={line.text || '阿尔特塔回复'} />
-              : (line.text ? <p>{line.text}</p> : null)}
+            {line.image && <img className="chat-rendered-image" src={line.image} alt={line.text || '阿尔特塔回复'} />}
+            {!line.image && line.text && <p>{line.text}</p>}
+            {line.continuation && <p className="chat-rendered-continuation">{line.continuation}</p>}
             {line.meta && <small>{line.meta}</small>}
           </article>
         ))}

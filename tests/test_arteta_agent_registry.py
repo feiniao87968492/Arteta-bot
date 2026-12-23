@@ -2742,9 +2742,11 @@ def test_agent_loop_preserves_link_snapshot_artifact_after_model_summary(monkeyp
     trace = new_trace("agent_registry")
 
     async def link_handler(ctx: ToolContext, url: str = "", max_links: int = 3):
-        return (
-            "link analyzed: https://example.com/a\n"
-            "[LinkSnapshotImage: artifacts/agent_tools/link_snapshots/snapshot.png]"
+        from plugins.arteta_agent.result import TOOL_STATUS_OK, ToolResult
+        return ToolResult(
+            "analyze_links", "safe_read", TOOL_STATUS_OK,
+            "link analyzed: https://example.com/a",
+            artifacts=["[LinkSnapshotImage: artifacts/agent_tools/link_snapshots/snapshot.png]"],
         )
 
     register_tool(ToolSpec(
@@ -3737,7 +3739,8 @@ def test_analyze_links_extracts_context_url_and_writes_snapshot(tmp_path, monkey
     async def fake_fetch(url, timeout_seconds=10.0, max_bytes=500000):
         return {"url": url, "final_url": url, "content_type": "text/html", "text": html}
 
-    async def fake_write_snapshot_image(page, source_url):
+    async def fake_write_snapshot_image(page, source_url, ctx=None, fetched=None):
+        assert fetched["final_url"] == source_url and fetched["text"] == html
         return str(tmp_path / "snapshot.png")
 
     monkeypatch.setattr(link_analysis, "SNAPSHOT_DIR", str(tmp_path))
@@ -3770,7 +3773,8 @@ def test_analyze_links_accepts_explicit_url(monkeypatch, tmp_path):
             "text": "<html><head><title>Explicit</title></head><body>Explicit url body.</body></html>",
         }
 
-    async def fake_write_snapshot_image(page, source_url):
+    async def fake_write_snapshot_image(page, source_url, ctx=None, fetched=None):
+        assert fetched["final_url"] == source_url and "Explicit url body" in fetched["text"]
         return str(tmp_path / "snapshot.png")
 
     monkeypatch.setattr(link_analysis, "SNAPSHOT_DIR", str(tmp_path))
@@ -3797,7 +3801,8 @@ def test_analyze_links_writes_browser_screenshot_artifact(monkeypatch, tmp_path)
     screenshot_bytes = b"\x89PNG\r\n\x1a\nbrowser-screenshot"
     captured_urls = []
 
-    async def fake_capture(url):
+    async def fake_capture(url, fetched=None):
+        assert fetched["final_url"] == url and "Snapshot body" in fetched["text"]
         captured_urls.append(url)
         return screenshot_bytes
 
@@ -5175,9 +5180,9 @@ def test_phase3_render_tool_writes_image_artifact(monkeypatch, tmp_path):
     from plugins.arteta_agent.tools import render
 
     async def fake_html_to_image(markdown):
-        return b"\x89PNG\r\nfake"
+        return b"\x89PNG\r\nfake", None
 
-    monkeypatch.setattr(render, "_get_arteta_render", lambda: types.SimpleNamespace(html_to_image=fake_html_to_image))
+    monkeypatch.setattr(render, "_get_arteta_render", lambda: types.SimpleNamespace(render_cream_reply=fake_html_to_image))
     monkeypatch.setattr(render, "ARTIFACT_DIR", str(tmp_path))
 
     result = asyncio.run(render.render_markdown_to_image(make_context(), markdown="# Report"))
@@ -5972,9 +5977,13 @@ def test_web_source_level_requires_exact_or_subdomain_primary_match():
 def test_fetch_url_rechecks_final_redirect_url(monkeypatch):
     from plugins.arteta_agent.tools import web_access
 
+    requested_urls = []
+    monkeypatch.setattr(socket, "getaddrinfo", lambda host, port, *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))])
+
     class FakeResponse(object):
-        url = "http://127.0.0.1/private"
-        headers = {"content-type": "text/html"}
+        status_code = 302
+        url = "https://93.184.216.34/start"
+        headers = {"location": "http://127.0.0.1/private"}
         encoding = "utf-8"
 
         def raise_for_status(self):
@@ -6001,6 +6010,7 @@ def test_fetch_url_rechecks_final_redirect_url(monkeypatch):
             return None
 
         def stream(self, method, url, **kwargs):
+            requested_urls.append(url)
             return FakeStream()
 
     def fake_getaddrinfo(host, port, *args, **kwargs):
@@ -6013,7 +6023,8 @@ def test_fetch_url_rechecks_final_redirect_url(monkeypatch):
         )]
 
     monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
-    monkeypatch.setattr(web_access, "_http_client", lambda: FakeAsyncClient())
+    from plugins.arteta_agent.tools.web import fetch
+    monkeypatch.setattr(fetch, "_http_client", lambda: FakeAsyncClient())
 
     try:
         asyncio.run(web_access._fetch_url("https://public.example/redirect"))
@@ -6021,6 +6032,7 @@ def test_fetch_url_rechecks_final_redirect_url(monkeypatch):
         assert "unsafe" in str(exc).lower()
     else:
         raise AssertionError("final redirect URL should be rejected")
+    assert requested_urls == ["https://93.184.216.34/redirect"]
 
 
 def test_fetch_url_stops_streaming_at_byte_limit(monkeypatch):
@@ -6071,7 +6083,8 @@ def test_fetch_url_stops_streaming_at_byte_limit(monkeypatch):
         )]
 
     monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
-    monkeypatch.setattr(web_access, "_http_client", lambda: FakeAsyncClient())
+    from plugins.arteta_agent.tools.web import fetch
+    monkeypatch.setattr(fetch, "_http_client", lambda: FakeAsyncClient())
 
     fetched = asyncio.run(web_access._fetch_url("https://public.example/large", max_bytes=5))
 
@@ -6082,9 +6095,13 @@ def test_fetch_url_stops_streaming_at_byte_limit(monkeypatch):
 def test_fetch_binary_rechecks_final_redirect_url(monkeypatch):
     from plugins.arteta_agent.tools import document
 
+    requested_urls = []
+    monkeypatch.setattr(socket, "getaddrinfo", lambda host, port, *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))])
+
     class FakeResponse(object):
-        url = "http://169.254.169.254/latest/meta-data/secret.pdf"
-        headers = {"content-type": "application/pdf"}
+        status_code = 302
+        url = "https://93.184.216.34/redirect.pdf"
+        headers = {"location": "http://169.254.169.254/latest/meta-data/secret.pdf"}
 
         def raise_for_status(self):
             return None
@@ -6110,6 +6127,7 @@ def test_fetch_binary_rechecks_final_redirect_url(monkeypatch):
             return None
 
         def stream(self, method, url, **kwargs):
+            requested_urls.append(url)
             return FakeStream()
 
     monkeypatch.setattr(document, "_http_client", lambda: FakeAsyncClient())
@@ -6120,10 +6138,13 @@ def test_fetch_binary_rechecks_final_redirect_url(monkeypatch):
         assert "unsafe" in str(exc).lower()
     else:
         raise AssertionError("final redirect URL should be rejected")
+    assert requested_urls == ["https://93.184.216.34/redirect.pdf"]
 
 
 def test_fetch_binary_stops_streaming_at_byte_limit(monkeypatch):
     from plugins.arteta_agent.tools import document
+
+    monkeypatch.setattr(socket, "getaddrinfo", lambda host, port, *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))])
 
     consumed = []
 

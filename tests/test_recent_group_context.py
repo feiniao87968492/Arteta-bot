@@ -110,7 +110,7 @@ class RecentGroupContextFormatTests(unittest.TestCase):
         self.assertEqual("match-report.pdf", refs[0]["name"])
         self.assertEqual("https://files.example/match-report.pdf", refs[0]["url"])
 
-    def test_extract_agent_image_artifacts_allows_agent_tool_outputs(self):
+    def test_extract_agent_image_artifacts_rejects_unregistered_markers(self):
         chat = importlib.import_module("plugins.arteta_chat")
 
         paths = chat.extract_agent_image_artifacts(
@@ -118,10 +118,7 @@ class RecentGroupContextFormatTests(unittest.TestCase):
             "[RenderedImage: artifacts/agent_tools/render_markdown_1.png]"
         )
 
-        self.assertEqual([
-            "artifacts/agent_tools/link_snapshots/snapshot.png",
-            "artifacts/agent_tools/render_markdown_1.png",
-        ], paths)
+        self.assertEqual([], paths)
 
     def test_collect_detected_urls_from_segments(self):
         chat = importlib.import_module("plugins.arteta_chat")

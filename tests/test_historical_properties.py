@@ -26,6 +26,7 @@ import pytest
 from hypothesis import given, strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
 from PIL import Image
+from plugins.arteta_reply_delivery import send_reply_parts
 
 from plugins.arteta_agent import behavior_policy
 from plugins.arteta_agent.context import ToolContext
@@ -180,16 +181,17 @@ def test_weekly_publish_targets_and_text_fallback(groups, manual, fallback, body
                 return [{"group_id": group} for group in groups]
             sent.append(kwargs)
 
-    def render(text):
+    async def render(text):
         if fallback:
             raise RuntimeError("render unavailable")
-        return b"image"
+        return b"image", None
 
     namespace = selected_functions("plugins/arteta_weekly.py", ["publish_to_groups"], {
         "nonebot": SimpleNamespace(get_bots=lambda: {"bot": Bot()}),
         "date": date, "logger": logging.getLogger("weekly-property"),
-        "text_to_tactical_board": render,
-        "MessageSegment": SimpleNamespace(image=lambda data: ("image", data)),
+        "render_cream_reply": render, "send_reply_parts": send_reply_parts,
+        "is_bot_enabled": lambda: True, "is_muted": lambda group: False,
+        "MessageSegment": SimpleNamespace(image=lambda data: ("image", data), text=lambda text: ("text", text)),
     })
     targets = [groups[0]] if manual else None
     asyncio.run(namespace["publish_to_groups"](body, group_ids=targets))
@@ -197,8 +199,11 @@ def test_weekly_publish_targets_and_text_fallback(groups, manual, fallback, body
     assert len(queried) == (0 if manual else 1)
     for message in sent:
         if fallback:
-            assert "[red]" not in message["message"]
-            assert "[blue]" not in message["message"]
+            assert message["message"][0] == "text"
+            assert body.strip() in message["message"][1]
+            assert "阿尔特塔的更衣室周报" in message["message"][1]
+            assert "[red]" not in message["message"][1]
+            assert "[blue]" not in message["message"][1]
         else:
             assert message["message"] == ("image", b"image")
 
@@ -274,20 +279,22 @@ def test_manual_daily_summary_sends_one_result_without_redundant_text(group, bod
     async def generate(messages):
         return body
 
-    def render(text):
+    async def render(sender, text, group_id=None, can_send=None):
         if fallback:
-            raise RuntimeError("render unavailable")
-        return b"image"
+            return await send_reply_parts(None, lambda chunk: sender(("text", chunk)), continuation=text)
+        return await send_reply_parts(lambda image: sender(("image", image)), None, b"image")
 
     with tempfile.TemporaryDirectory(prefix="arteta-summary-property-") as directory:
         db_path = str(Path(directory) / "daily.db")
-        namespace = selected_functions("plugins/arteta_daily.py", ["init_db", "handle_manual_summary"], {
+        namespace = selected_functions("plugins/arteta_daily.py", ["init_db", "_fetch_human_summary_messages", "handle_manual_summary"], {
             "sqlite3": sqlite3, "aiosqlite": aiosqlite, "DB_PATH": db_path,
             "date": date, "datetime": datetime, "ADMIN_QQ": "admin", "Bot": object,
+            "nonebot": SimpleNamespace(get_bots=lambda: {}),
             "GroupMessageEvent": object, "generate_summary": generate, "Message": str,
             "manual_cmd": SimpleNamespace(finish=finish),
-            "text_to_tactical_board": render,
-            "MessageSegment": SimpleNamespace(image=lambda data: ("image", data)),
+            "send_cream_reply": render, "send_reply_parts": send_reply_parts,
+            "is_bot_enabled": lambda: True, "is_muted": lambda group: False,
+            "MessageSegment": SimpleNamespace(image=lambda data: ("image", data), text=lambda text: ("text", text)),
         })
         namespace["init_db"]()
         with closing(sqlite3.connect(db_path)) as connection:
@@ -302,7 +309,9 @@ def test_manual_daily_summary_sends_one_result_without_redundant_text(group, bod
         assert finishes == [None]
         assert len(sent) == 1
         assert sent[0]["group_id"] == group
-        assert isinstance(sent[0]["message"], str) if fallback else sent[0]["message"] == ("image", b"image")
+        assert sent[0]["message"][0] == "text" if fallback else sent[0]["message"] == ("image", b"image")
+        if fallback:
+            assert body in sent[0]["message"][1]
 
 
 @given(token=st.text(alphabet="abcXYZ012", min_size=1, max_size=30))
@@ -342,7 +351,7 @@ def test_default_qq_reply_always_uses_cream_and_sends_exactly_one_image(body, br
 
     def render_fallback(text):
         rendered.append("cream_pil")
-        return b"image"
+        return b"image", None
 
     def forbidden_legacy(text):
         raise AssertionError("old tactical board must not render normal replies")
@@ -354,7 +363,8 @@ def test_default_qq_reply_always_uses_cream_and_sends_exactly_one_image(body, br
         "needs_html_render": lambda text: False,
         "html_to_image": render_html,
         "style_tags_to_html": lambda text: text,
-        "text_to_reply_bubble": render_fallback,
+        "render_reply_bubble_fallback": render_fallback,
+        "send_reply_parts": send_reply_parts,
         "text_to_tactical_board": forbidden_legacy,
         "open": mock_open(),
         "MessageSegment": SimpleNamespace(image=lambda data: ("image", data)),

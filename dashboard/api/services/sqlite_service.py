@@ -88,7 +88,15 @@ class SQLiteService:
         if self._table_exists(conn, "messages"):
             sources.append("SELECT group_id, user_id, NULL AS nickname FROM messages" + suffix)
         if self._table_exists(conn, "daily_messages"):
-            sources.append("SELECT group_id, user_id, nickname FROM daily_messages" + suffix)
+            daily_suffix = " WHERE user_id != 'arteta_bot'"
+            if self._table_exists(conn, "daily_assistant_ids"):
+                daily_suffix = """ WHERE user_id != 'arteta_bot' AND NOT EXISTS (
+                    SELECT 1 FROM daily_assistant_ids AS assistants
+                    WHERE assistants.user_id = daily_messages.user_id
+                )"""
+            if filtered:
+                daily_suffix += " AND group_id = ?"
+            sources.append("SELECT group_id, user_id, nickname FROM daily_messages" + daily_suffix)
         if self._table_exists(conn, "nicknames"):
             sources.append("SELECT group_id, user_id, nickname FROM nicknames" + suffix)
         if self._table_exists(conn, "member_relations"):

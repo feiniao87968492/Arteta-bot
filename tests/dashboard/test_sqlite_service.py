@@ -87,6 +87,29 @@ def test_list_users_includes_users_from_daily_messages(tmp_path):
     assert users == [{"user_id": "u2", "group_id": "491603775", "nickname": "Highbury", "level": "", "favorability": 0, "last_seen": None, "message_count": 1}]
 
 
+def test_bot_daily_reply_is_not_counted_as_group_user(tmp_path):
+    db_path = tmp_path / "arsenal_data.db"
+    _make_db(str(db_path))
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TABLE daily_assistant_ids (user_id TEXT PRIMARY KEY)")
+    conn.execute("INSERT INTO daily_assistant_ids VALUES ('bot-id')")
+    conn.executemany(
+        "INSERT INTO daily_messages VALUES (?, ?, ?, ?, ?)",
+        [
+            ("bot-id", "g1", "Custom bot name", "assistant reply", "2026-05-23 11:00:00"),
+            ("u2", "g1", "Arteta", "user reply", "2026-05-23 11:01:00"),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    groups = SQLiteService(str(db_path)).list_groups()
+    users = SQLiteService(str(db_path)).list_users("g1")
+
+    assert groups[0]["user_count"] == 2
+    assert {row["user_id"] for row in users} == {"u1", "u2"}
+
+
 def test_user_detail(tmp_path):
     db_path = tmp_path / "arsenal_data.db"
     _make_db(str(db_path))

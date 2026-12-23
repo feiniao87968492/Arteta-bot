@@ -24,6 +24,7 @@ from .result import (
 )
 from .tool_policy import PolicyToolBlocked, get_disabled_tools
 from .trace import record_tool
+from .tools.web.security import public_dns_caller
 
 
 def _audit_args_from_raw(raw_arguments) -> dict:
@@ -113,6 +114,7 @@ def _make_result(
     pending_action_id: str = "",
     duration_ms: int = 0,
     error_code: str = "",
+    ctx=None,
 ) -> ToolResult:
     result = ToolResult(
         name=str(name or ""),
@@ -121,7 +123,7 @@ def _make_result(
         content=str(content or ""),
         args=args or {},
         pending_action_id=str(pending_action_id or ""),
-        artifacts=legacy_artifacts_for_tool(name, content),
+        artifacts=legacy_artifacts_for_tool(name, content, ctx=ctx),
         duration_ms=max(0, int(duration_ms or 0)),
         error_code=str(error_code or ""),
     )
@@ -188,9 +190,10 @@ async def _run_tool_handler(spec, args: dict, ctx: ToolContext, trace, name: str
         blocked = await _recheck_disabled_tool(ctx, spec, trace, name)
         if blocked is not None:
             return blocked, None
-        result = spec.handler(ctx=ctx, **args)
-        if inspect.isawaitable(result):
-            result = await result
+        with public_dns_caller(ctx.user_id):
+            result = spec.handler(ctx=ctx, **args)
+            if inspect.isawaitable(result):
+                result = await result
         return None, result
 
     try:
@@ -207,7 +210,7 @@ async def _run_tool_handler(spec, args: dict, ctx: ToolContext, trace, name: str
                 _elapsed_ms(),
             )
         content = str(raw_result)
-        return _make_result(trace, name, spec.permission, args, TOOL_STATUS_OK, content, duration_ms=_elapsed_ms())
+        return _make_result(trace, name, spec.permission, args, TOOL_STATUS_OK, content, duration_ms=_elapsed_ms(), ctx=ctx)
     except asyncio.TimeoutError:
         content = "[ToolTimeout] {0} execution timed out".format(name)
         if name == "update_behavior_policy":

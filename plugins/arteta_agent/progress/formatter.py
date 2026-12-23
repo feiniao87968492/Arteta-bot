@@ -55,7 +55,7 @@ TOOL_PROGRESS_CATALOG: Dict[str, ToolProgressSpec] = {
     "read_document": ToolProgressSpec("文档阅读 Agent 服务", "读取 PDF 或 DOCX 并定位与问题相关的内容"),
     "generate_image": ToolProgressSpec("图像生成服务", "根据用户描述生成图片 artifact"),
     "render_markdown_to_image": ToolProgressSpec("Markdown 与公式渲染服务", "将公式、代码或结构化内容排版成图片"),
-    "render_text_to_tactical_board": ToolProgressSpec("战术板渲染服务", "将普通文本排版成战术板风格图片"),
+    "render_text_to_tactical_board": ToolProgressSpec("Cream 图片渲染服务", "将普通文本排版成 Cream 风格回复图片（兼容旧工具名）"),
     "query_group_memory": ToolProgressSpec("群聊长期记忆检索服务", "按语义查找本群保存的历史对话"),
     "get_recent_group_context": ToolProgressSpec("近期群聊上下文服务", "回看最近聊天并解析指代"),
     "find_recent_messages_by_alias": ToolProgressSpec("群成员发言检索服务", "根据昵称或别名查找成员最近发言"),

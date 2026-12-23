@@ -4,28 +4,21 @@ import io
 import os
 import html
 import base64
+import hashlib
 import random
+import math
 from functools import lru_cache
+from html.parser import HTMLParser
 import jinja2
 import asyncio
 import logging
-import matplotlib
-matplotlib.use('Agg')
-import matplotlib.pyplot as plt
-from PIL import Image, ImageDraw, ImageFont
-from pilmoji import Pilmoji
+from PIL import Image, ImageDraw, ImageFont, PngImagePlugin
 
 logger = logging.getLogger(__name__)
 
 FONT_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "msyh.ttc")
 TEMPLATE_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "templates")
 TEMPLATE_FILE = "arteta_render.html"
-HEADER_IMAGE_PATH = os.path.join(
-    os.path.dirname(os.path.dirname(__file__)),
-    "assets",
-    "render",
-    "situation_room_header.png",
-)
 REPLY_STICKER_PATHS = tuple(
     os.path.join(TEMPLATE_DIR, os.pardir, "assets", "render", filename)
     for filename in ("arteta_calm.webp", "arteta_puff.webp", "arteta_shout.webp")
@@ -37,6 +30,12 @@ RENDER_ASSET_DIR = os.path.join(TEMPLATE_DIR, os.pardir, "assets", "render", "ve
 # 全局 Playwright 实例和浏览器（复用，避免每次启动 Chromium）
 _playwright = None
 _playwright_browser = None
+_browser_lock = None
+_browser_cleanup_task = None
+_browser_cleanup_failed = False
+_browser_start_pending = False
+_BROWSER_CLEANUP_TIMEOUT_SECONDS = 5.0
+_BROWSER_STARTUP_TIMEOUT_SECONDS = 15.0
 
 # 缓存的 Jinja2 环境
 _TEMPLATE_ENV = None
@@ -50,41 +49,247 @@ def _get_template_env():
     return _TEMPLATE_ENV
 
 
+def _get_browser_lock():
+    global _browser_lock
+    if _browser_lock is None:
+        _browser_lock = asyncio.Lock()
+    return _browser_lock
+
+
+def _consume_async_task(task):
+    if task.cancelled():
+        return
+    try:
+        task.exception()
+    except Exception:
+        return
+
+
+async def _bounded_browser_start(awaitable, label, late_cleanup=None):
+    global _browser_start_pending
+    task = asyncio.ensure_future(awaitable)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=_BROWSER_STARTUP_TIMEOUT_SECONDS)
+        if not done:
+            _browser_start_pending = True
+            task.cancel()
+            task.add_done_callback(lambda completed: _schedule_late_browser_cleanup(completed, late_cleanup))
+            raise TimeoutError("{} exceeded startup deadline".format(label))
+        return task.result()
+    except asyncio.CancelledError:
+        _browser_start_pending = True
+        task.cancel()
+        task.add_done_callback(lambda completed: _schedule_late_browser_cleanup(completed, late_cleanup))
+        raise
+
+
+def _schedule_late_browser_cleanup(task, cleanup):
+    global _browser_start_pending
+    if task.cancelled():
+        _browser_start_pending = False
+        return
+    try:
+        value = task.result()
+    except Exception:
+        _browser_start_pending = False
+        return
+    if cleanup is None:
+        _browser_start_pending = False
+        return
+    try:
+        cleanup_task = asyncio.ensure_future(cleanup(value))
+    except Exception:
+        logger.exception("Late browser startup cleanup could not be started")
+        return
+
+    def cleanup_finished(done):
+        global _browser_start_pending
+        if done.cancelled():
+            return
+        try:
+            done.result()
+        except Exception:
+            logger.exception("Late browser startup cleanup failed")
+            return
+        _browser_start_pending = False
+
+    cleanup_task.add_done_callback(cleanup_finished)
+
+    async def cancel_slow_cleanup():
+        done, _ = await asyncio.wait({cleanup_task}, timeout=_BROWSER_CLEANUP_TIMEOUT_SECONDS)
+        if not done:
+            cleanup_task.cancel()
+
+    deadline_task = asyncio.create_task(cancel_slow_cleanup())
+    deadline_task.add_done_callback(_consume_async_task)
+
+
+async def _bounded_browser_cleanup(awaitable, playwright=None):
+    global _browser_start_pending, _browser_cleanup_failed, _playwright
+    task = asyncio.ensure_future(awaitable)
+
+    def allow_restart_after_cleanup(done):
+        global _browser_start_pending, _browser_cleanup_failed, _playwright
+        if done.cancelled():
+            _browser_cleanup_failed = True
+            _browser_start_pending = False
+            return
+        try:
+            done.result()
+        except Exception:
+            logger.exception("Timed-out browser cleanup did not finish successfully")
+            _browser_cleanup_failed = True
+            _browser_start_pending = False
+            return
+        if playwright is not None and _playwright is playwright and _playwright_browser is None:
+            _playwright = None
+        _browser_cleanup_failed = False
+        _browser_start_pending = False
+
+    try:
+        done, _ = await asyncio.wait({task}, timeout=_BROWSER_CLEANUP_TIMEOUT_SECONDS)
+        if not done:
+            _browser_start_pending = True
+            task.cancel()
+            task.add_done_callback(allow_restart_after_cleanup)
+            return
+        else:
+            task.result()
+            if playwright is not None and _playwright is playwright and _playwright_browser is None:
+                _playwright = None
+            _browser_cleanup_failed = False
+            _browser_start_pending = False
+    except asyncio.CancelledError:
+        _browser_start_pending = True
+        task.cancel()
+        task.add_done_callback(allow_restart_after_cleanup)
+        raise
+    except Exception as exc:
+        _browser_cleanup_failed = True
+        _browser_start_pending = False
+        raise RuntimeError("browser shutdown was not confirmed; renderer unavailable") from exc
+
+
 async def _get_browser():
     global _playwright, _playwright_browser
-    if _playwright_browser is None or not _playwright_browser.is_connected():
-        if _playwright:
-            await _playwright.stop()
+    async with _get_browser_lock():
+        if _browser_start_pending:
+            raise RuntimeError("previous browser startup is still pending cleanup")
+        if _browser_cleanup_failed:
+            await _close_browser_locked()
+        if _playwright_browser is not None and _playwright_browser.is_connected():
+            return _playwright_browser
+        await _close_browser_locked()
         from playwright.async_api import async_playwright
-        _playwright = await async_playwright().start()
-        _playwright_browser = await _playwright.chromium.launch(headless=True)
-    return _playwright_browser
+        playwright = await _bounded_browser_start(
+            async_playwright().start(),
+            "Playwright startup",
+            lambda value: value.stop(),
+        )
+        _playwright = playwright
+        browser = None
+        try:
+            browser = await _bounded_browser_start(
+                playwright.chromium.launch(headless=True),
+                "Chromium launch",
+                lambda value: value.close(),
+            )
+        except BaseException:
+            await _bounded_browser_cleanup(playwright.stop(), playwright=playwright)
+            raise
+        _playwright = playwright
+        _playwright_browser = browser
+        return browser
 
 
-def split_text_to_lines(text: str, font: ImageFont.FreeTypeFont, max_width: int):
-    lines = []
-    for paragraph in text.split('\n'):
-        if not paragraph.strip():
-            lines.append("")
-            continue
-        current_line = ""
-        for char in paragraph:
-            test_line = current_line + char
-            if font.getlength(test_line) <= max_width:
-                current_line = test_line
+async def _close_browser_locked():
+    global _playwright, _playwright_browser, _browser_cleanup_task, _browser_cleanup_failed
+    browser, playwright = _playwright_browser, _playwright
+    if browser is None and playwright is None:
+        _browser_cleanup_failed = False
+        return
+    if _browser_cleanup_task is not None and not _browser_cleanup_task.done():
+        raise RuntimeError("previous browser cleanup is still pending")
+
+    async def cleanup():
+        cleanup_errors = []
+        try:
+            if browser is not None:
+                try:
+                    await browser.close()
+                except Exception as exc:
+                    logger.exception("关闭渲染浏览器失败")
+                    cleanup_errors.append(exc)
+        finally:
+            if playwright is not None:
+                try:
+                    await playwright.stop()
+                except Exception as exc:
+                    logger.exception("停止 Playwright 失败")
+                    cleanup_errors.append(exc)
+        if cleanup_errors:
+            raise RuntimeError("browser shutdown was not confirmed") from cleanup_errors[0]
+
+    task = asyncio.create_task(cleanup())
+    _browser_cleanup_task = task
+
+    def clear_closed_instance(done):
+        global _playwright, _playwright_browser, _browser_cleanup_task, _browser_cleanup_failed
+        if done.cancelled():
+            if _playwright_browser is browser and _playwright is playwright:
+                _browser_cleanup_failed = True
+            return
+        failure = done.exception()
+        if _browser_cleanup_task is done:
+            _browser_cleanup_task = None
+        if _playwright_browser is browser and _playwright is playwright:
+            if failure is None:
+                _playwright_browser = None
+                _playwright = None
+                _browser_cleanup_failed = False
             else:
-                lines.append(current_line)
-                current_line = char
-        if current_line:
-            lines.append(current_line)
-    return lines
+                _browser_cleanup_failed = True
+
+    task.add_done_callback(clear_closed_instance)
+    deadline = asyncio.get_running_loop().time() + _BROWSER_CLEANUP_TIMEOUT_SECONDS
+    cancellation = None
+    while not task.done():
+        try:
+            done, _ = await asyncio.wait({task}, timeout=max(0, deadline - asyncio.get_running_loop().time()))
+            if not done:
+                if cancellation is not None:
+                    raise cancellation
+                raise RuntimeError("browser cleanup deadline exceeded; renderer unavailable")
+        except asyncio.CancelledError as exc:
+            cancellation = exc
+            if asyncio.get_running_loop().time() >= deadline:
+                raise
+    try:
+        task.result()
+    except BaseException:
+        if _playwright_browser is browser and _playwright is playwright:
+            _browser_cleanup_failed = True
+        raise
+    if _playwright_browser is browser and _playwright is playwright:
+        _playwright_browser = None
+        _playwright = None
+        _browser_cleanup_failed = False
+    if _browser_cleanup_task is task:
+        _browser_cleanup_task = None
+    if cancellation is not None:
+        raise cancellation
 
 
 STYLE_TAG_RE = re.compile(r'\[(/?)(blue|red|bold|large|color|scale)(?:=([^\]]+))?\]')
-SPAN_STYLE_RE = re.compile(r'<span\s+style=["\']([^"\']*)["\']\s*>(.*?)</span>', re.I | re.S)
-SPAN_CLASS_RE = re.compile(r'<span\s+class=["\']([^"\']*)["\']\s*>(.*?)</span>', re.I | re.S)
-HTML_TAG_RE = re.compile(r'<[^>]+>')
+CODE_RE = re.compile(r'(```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`\n]*`)')
+MATH_BLOCK_RE = re.compile(r'\$\$[\s\S]+?\$\$|\$[\s\S]+?\$')
 DEFAULT_TEXT_COLOR = (30, 41, 59)
+MAX_FALLBACK_INPUT_CHARS = 12000
+MAX_FALLBACK_IMAGE_HEIGHT = 4096
+MAX_HTML_IMAGE_WIDTH = 1280
+MAX_REPLY_IMAGE_BYTES = 512000
+HTML_RECOVERY_INPUT_CHARS = 2000
+FALLBACK_OMISSION_NOTICE = "... [content omitted; ask for continuation]"
 STYLE_COLORS = {
     "blue": (2, 132, 199),
     "red": (220, 38, 38),
@@ -131,7 +336,7 @@ def _normalize_scale(value, default: float = 1.0) -> float:
         scale = float(str(value or "").strip().lower().rstrip("x"))
     except Exception:
         return default
-    return scale if scale > 0 else default
+    return max(0.5, min(5.0, scale)) if math.isfinite(scale) and scale > 0 else default
 
 
 def _format_scale(value) -> str:
@@ -153,10 +358,12 @@ def _style_wrappers_from_css(style: str) -> list:
                 wrappers.append(("[color={0}]".format(color), "[/color]"))
     if "font-weight:bold" in compact or "font-weight:700" in compact or "font-weight:800" in compact:
         wrappers.append(("[bold]", "[/bold]"))
-    size_match = re.search(r"font-size:(\d+(?:\.\d+)?)px", compact)
+    size_match = re.search(r"font-size:(\d+(?:\.\d+)?)(px|em)", compact)
     if size_match:
         size = float(size_match.group(1))
-        if size >= 56:
+        if size_match.group(2) == "em":
+            wrappers.append(("[scale={0}]".format(_format_scale(size)), "[/scale]"))
+        elif size >= 56:
             wrappers.append(("[scale={0}]".format(_format_scale(size / 28.0)), "[/scale]"))
         elif size >= 18:
             wrappers.append(("[large]", "[/large]"))
@@ -184,25 +391,71 @@ def _wrap_style_text(text: str, wrappers: list) -> str:
     return result
 
 
+class _InlineStyleParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self.spans = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "span":
+            self.parts.append(self.get_starttag_text())
+            return
+        attributes = dict(attrs)
+        wrappers = _style_wrappers_from_class(attributes.get("class", ""))
+        wrappers += _style_wrappers_from_css(attributes.get("style", ""))
+        self.parts.extend(start for start, end in wrappers)
+        self.spans.append(wrappers)
+
+    def handle_endtag(self, tag):
+        if tag == "span":
+            if self.spans:
+                self.parts.extend(end for start, end in reversed(self.spans.pop()))
+        else:
+            self.parts.append("</{0}>".format(tag))
+
+    def handle_data(self, data):
+        self.parts.append(data)
+
+    def normalized(self):
+        self.close()
+        while self.spans:
+            self.parts.extend(end for start, end in reversed(self.spans.pop()))
+        return "".join(self.parts)
+
+
+def _outside_code(text: str, transform) -> str:
+    return "".join(
+        part if index % 2 else transform(part)
+        for index, part in enumerate(CODE_RE.split(str(text or "")))
+    )
+
+
 def normalize_inline_style_markup(text: str) -> str:
-    def replace_style(match):
-        wrappers = _style_wrappers_from_css(match.group(1))
-        content = normalize_inline_style_markup(match.group(2))
-        return _wrap_style_text(content, wrappers) if wrappers else content
+    def normalize(part):
+        parser = _InlineStyleParser()
+        parser.feed(part)
+        return parser.normalized()
 
-    def replace_class(match):
-        wrappers = _style_wrappers_from_class(match.group(1))
-        content = normalize_inline_style_markup(match.group(2))
-        return _wrap_style_text(content, wrappers) if wrappers else content
-
-    normalized = SPAN_STYLE_RE.sub(replace_style, str(text or ""))
-    normalized = SPAN_CLASS_RE.sub(replace_class, normalized)
-    normalized = HTML_TAG_RE.sub("", normalized)
-    return html.unescape(normalized)
+    return _outside_code(text, normalize)
 
 
 def style_tags_to_html(text: str) -> str:
     normalized = normalize_inline_style_markup(text)
+    return _outside_code(normalized, _style_tags_to_html)
+
+
+def _style_tags_to_html(text: str) -> str:
+    prefix = "ARTETA_MATH_BLOCK"
+    while prefix in text:
+        prefix = "_" + prefix
+    math_blocks = []
+
+    def preserve_math(match):
+        math_blocks.append(match.group(0))
+        return "{0}{1}END".format(prefix, len(math_blocks) - 1)
+
+    normalized = html.escape(MATH_BLOCK_RE.sub(preserve_math, text), quote=False)
     normalized = normalized.replace("[red]", '<span class="arsenal-red">')
     normalized = normalized.replace("[/red]", '</span>')
     normalized = normalized.replace("[blue]", '<span class="arsenal-blue">')
@@ -223,6 +476,8 @@ def style_tags_to_html(text: str) -> str:
         normalized,
     )
     normalized = normalized.replace("[/scale]", '</span>')
+    for index, formula in enumerate(math_blocks):
+        normalized = normalized.replace("{0}{1}END".format(prefix, index), formula)
     return normalized
 
 
@@ -230,7 +485,9 @@ def parse_inline_style_chunks(text: str) -> list:
     text = normalize_inline_style_markup(text)
     chunks = []
     state = {"color": DEFAULT_TEXT_COLOR, "bold": False, "large": False, "scale": 1.0}
+    stack = []
     pos = 0
+    code_ranges = [(code.start(), code.end()) for code in CODE_RE.finditer(text)]
     for match in STYLE_TAG_RE.finditer(text):
         if match.start() > pos:
             chunks.append({
@@ -241,6 +498,19 @@ def parse_inline_style_chunks(text: str) -> list:
                 "scale": state["scale"],
             })
         closing, tag, value = match.groups()
+        if any(start <= match.start() < end for start, end in code_ranges):
+            chunks.append(dict(state, text=match.group(0)))
+            pos = match.end()
+            continue
+        if closing:
+            for index in range(len(stack) - 1, -1, -1):
+                if stack[index][0] == tag:
+                    state = stack[index][1]
+                    del stack[index:]
+                    break
+            pos = match.end()
+            continue
+        stack.append((tag, dict(state)))
         if tag in STYLE_COLORS:
             state["color"] = DEFAULT_TEXT_COLOR if closing else STYLE_COLORS[tag]
         elif tag == "bold":
@@ -268,28 +538,11 @@ def parse_inline_style_chunks(text: str) -> list:
 def _font_for_chunk(chunk: dict, normal_font, large_font):
     scale = _normalize_scale(chunk.get("scale"), 1.0)
     if scale != 1.0 and hasattr(normal_font, "font_variant"):
-        return normal_font.font_variant(size=max(1, int(normal_font.size * scale)))
+        try:
+            return normal_font.font_variant(size=max(1, int(normal_font.size * scale)))
+        except (OSError, ValueError, AttributeError):
+            return normal_font
     return large_font if chunk.get("large") else normal_font
-
-
-def _draw_text(pilmoji, xy, text: str, font, fill, bold: bool = False):
-    x, y = xy
-    pilmoji.text((x, y), text, font=font, fill=fill)
-    if bold:
-        pilmoji.text((x + 1, y), text, font=font, fill=fill)
-
-
-def _load_header_image(width: int):
-    if not os.path.exists(HEADER_IMAGE_PATH):
-        return None
-    try:
-        with Image.open(HEADER_IMAGE_PATH) as source:
-            ratio = width / float(source.width)
-            height = max(1, int(source.height * ratio))
-            return source.convert("RGB").resize((width, height), Image.Resampling.LANCZOS)
-    except Exception as exc:
-        logger.warning("回复框顶部横幅加载失败: %s", exc)
-        return None
 
 
 @lru_cache(maxsize=3)
@@ -320,11 +573,132 @@ def _render_asset_paths():
 
 
 async def _serve_render_asset(route):
-    path = _render_asset_paths().get(route.request.url)
+    url = route.request.url
+    if url.startswith("data:"):
+        await route.continue_()
+        return
+    path = _render_asset_paths().get(url)
     if path:
         await route.fulfill(path=path)
     else:
         await route.abort()
+
+
+def _pil_style_chunks(text):
+    chunks = []
+    for index, part in enumerate(CODE_RE.split(text)):
+        if index % 2:
+            if part.startswith(("```", "~~~")):
+                delimiter = part[:3]
+                literal = re.sub(r"^[^\n]*\n", "", part[3:], count=1) if "\n" in part else part[3:]
+                if literal.endswith(delimiter):
+                    literal = literal[:-3]
+            else:
+                literal = part[1:-1]
+            chunks.append({"text": literal, "color": DEFAULT_TEXT_COLOR, "bold": False, "large": False, "scale": 1.0})
+        else:
+            normalized = normalize_inline_style_markup(part)
+            normalized = re.sub(r"\*\*(.+?)\*\*|__(.+?)__", r"[bold]\1\2[/bold]", normalized)
+            pieces = re.split(r"(\$\$[\s\S]*?\$\$|\$[^$\n]+\$|\\\([\s\S]*?\\\)|\\\[[\s\S]*?\\\])", normalized)
+            for piece_index in range(0, len(pieces), 2):
+                pieces[piece_index] = re.sub(r"(?<![\w*\\])\*(?!\s)([^*\n]*?\S)\*(?![\w*])", r"[bold]\1[/bold]", pieces[piece_index])
+            chunks.extend(parse_inline_style_chunks("".join(pieces)))
+    return [chunk for chunk in chunks if chunk["text"]]
+
+
+def _load_reply_font(size):
+    path = _get_chinese_font()
+    if path:
+        try:
+            return ImageFont.truetype(path, size)
+        except (OSError, ValueError):
+            logger.warning("回复字体不可用，使用 Pillow 默认字体")
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _font_text_width(font, text):
+    if hasattr(font, "getlength"):
+        return font.getlength(text)
+    bounds = font.getbbox(text)
+    return bounds[2] - bounds[0]
+
+
+def _font_text(font, text):
+    try:
+        font.getbbox(text)
+        return text
+    except UnicodeEncodeError:
+        return text.encode("latin-1", errors="replace").decode("latin-1")
+
+
+def _missing_glyph(font, character):
+    if character.isspace() or ord(character) < 128:
+        return False
+    try:
+        mask = font.getmask(character)
+        signature = (mask.size, bytes(mask))
+        return any(signature == (missing.size, bytes(missing)) for missing in (
+            font.getmask("\uffff"), font.getmask("\ufffd"),
+        ))
+    except (AttributeError, UnicodeEncodeError):
+        return True
+
+
+def _layout_pil_reply(text, font, large_font, truncated=False):
+    truncated = truncated or len(text) > MAX_FALLBACK_INPUT_CHARS
+    chunks = _pil_style_chunks(text[:MAX_FALLBACK_INPUT_CHARS])
+    lines = []
+    line = []
+    line_width = 0
+    line_height = 0
+    used_height = 0
+    base_height = font.getbbox("Tg")[3] - font.getbbox("Tg")[1] + 12
+    content_budget = MAX_FALLBACK_IMAGE_HEIGHT - 100 - base_height
+    for chunk in chunks:
+        chunk_font = _font_for_chunk(chunk, font, large_font)
+        bounds = chunk_font.getbbox("Tg")
+        chunk_height = bounds[3] - bounds[1] + 12
+        style = {key: value for key, value in chunk.items() if key != "text"}
+        segment = []
+        drawable_text = _font_text(chunk_font, chunk["text"])
+        truncated = truncated or drawable_text != chunk["text"]
+        truncated = truncated or any(_missing_glyph(chunk_font, character) for character in set(drawable_text))
+        for char in drawable_text:
+            width = _font_text_width(chunk_font, char) if char != "\n" else 0
+            if char == "\n" or (line_width and line_width + width > 455):
+                if segment:
+                    line.append(("".join(segment), style, chunk_font))
+                    segment = []
+                height = max(line_height, base_height)
+                if used_height + height > content_budget:
+                    truncated = True
+                    break
+                lines.append((line, height))
+                used_height += height
+                line, line_width, line_height = [], 0, 0
+            if char != "\n":
+                segment.append(char)
+                line_width += width
+                line_height = max(line_height, chunk_height)
+        else:
+            if segment:
+                line.append(("".join(segment), style, chunk_font))
+            continue
+        break
+    else:
+        if line:
+            height = max(line_height, base_height)
+            if used_height + height <= content_budget:
+                lines.append((line, height))
+            else:
+                truncated = True
+    if truncated:
+        style = {"color": DEFAULT_TEXT_COLOR, "bold": True}
+        lines.append(([(FALLBACK_OMISSION_NOTICE, style, font)], base_height))
+    return lines or [([], base_height)]
 
 
 def _compress_reply_png(screenshot: bytes) -> bytes:
@@ -336,18 +710,32 @@ def _compress_reply_png(screenshot: bytes) -> bytes:
     return compressed if len(compressed) < len(screenshot) else screenshot
 
 
+def _validate_reply_png(image):
+    if len(image) > MAX_REPLY_IMAGE_BYTES:
+        raise ValueError("rendered image exceeds delivery byte budget")
+    return image
+
+
 def text_to_reply_bubble(text: str) -> bytes:
-    """Render a Cream bubble when browser rendering is unavailable."""
-    clean = normalize_inline_style_markup(str(text or ""))
-    clean = re.sub(r"<[^>]+>", "", clean)
-    clean = re.sub(r"```(?:[A-Za-z0-9_+-]+)?\n?", "", clean)
-    clean = clean.replace("```", "").replace("*", "")
-    clean = re.sub(r"\[/?(?:red|blue|green|bold|large|scale(?:=[^\]]+)?|color(?:=[^\]]+)?)\]", "", clean)
+    """Return a bounded preview; senders must use render_cream_reply for continuation."""
+    return render_reply_bubble_fallback(text)[0]
+
+
+def render_reply_bubble_fallback(text: str):
+    """Return a bounded Cream image and its full text when the image omits content."""
+    original = str(text or "")
+    clean = normalize_inline_style_markup(original[:MAX_FALLBACK_INPUT_CHARS])
     clean = re.sub(r"\n{3,}", "\n\n", clean).strip() or "…"
-    font_path = _get_chinese_font()
-    font = ImageFont.truetype(font_path, 22) if font_path else ImageFont.load_default()
-    lines = split_text_to_lines(clean, font, 455)
-    height = max(178, 76 + len(lines) * 32)
+    font = _load_reply_font(22)
+    large_font = _load_reply_font(27)
+    lines = _layout_pil_reply(clean, font, large_font, len(original) > MAX_FALLBACK_INPUT_CHARS)
+    omitted = any(
+        text_part == FALLBACK_OMISSION_NOTICE
+        for line, _ in lines
+        for text_part, _, _ in line
+    )
+    heights = [line_height for line, line_height in lines]
+    height = max(178, min(MAX_FALLBACK_IMAGE_HEIGHT, 100 + sum(heights)))
     image = Image.new("RGBA", (REPLY_WIDTH, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image)
     draw.rounded_rectangle((12, 12, REPLY_WIDTH - 12, height - 12), radius=30, fill=(255, 250, 241, 255))
@@ -362,181 +750,81 @@ def text_to_reply_bubble(text: str) -> bytes:
             image.paste(sticker, (48, 43), mask)
         except OSError as exc:
             logger.warning("回复气泡配图读取失败: %s", exc)
-    for index, line in enumerate(lines):
-        draw.text((155, 38 + index * 32), line, font=font, fill=(30, 41, 59, 255))
+    y_position = 38
+    for line, line_height in lines:
+        x_position = 155
+        for text_part, style, chunk_font in line:
+            text_part = _font_text(chunk_font, text_part)
+            fill = tuple(style.get("color", DEFAULT_TEXT_COLOR)) + (255,)
+            draw.text((x_position, y_position), text_part, font=chunk_font, fill=fill)
+            if style.get("bold"):
+                draw.text((x_position + 1, y_position), text_part, font=chunk_font, fill=fill)
+            x_position += _font_text_width(chunk_font, text_part)
+        y_position += line_height
     output = io.BytesIO()
     image.save(output, format="PNG", optimize=True)
-    return _compress_reply_png(output.getvalue())
+    return _validate_reply_png(_compress_reply_png(output.getvalue())), original if omitted else None
 
 
 def text_to_tactical_board(text: str) -> bytes:
-    text = normalize_inline_style_markup(text)
-    text = text.replace('*', '')
-    text = re.sub(r'(?m)^\s{0,3}#{1,6}\s*', '', text)
-    text = re.sub(r'^\s*[-+]\s+', '', text, flags=re.MULTILINE)
-    text = re.sub(r'^\s*\d+\.\s+', '', text, flags=re.MULTILINE)
-    text = re.sub(r'\n{3,}', '\n\n', text)
+    """Compatibility preview; active senders use the continuation-aware Cream API."""
+    return text_to_reply_bubble(text)
 
-    CANVAS_WIDTH = 1500
-    FRAME_MARGIN = 32
-    FRAME_TOP_GAP = 34
-    OUTER_BORDER = 5
-    RED_BORDER = 8
-    GOLD_BORDER = 3
-    FRAME_GAP = 9
-    PAPER_PADDING_X = 58
-    PAPER_PADDING_TOP = 54
-    PAPER_PADDING_BOTTOM = 64
-    CONTENT_X = FRAME_MARGIN + OUTER_BORDER + FRAME_GAP + RED_BORDER + FRAME_GAP + GOLD_BORDER + 7 + PAPER_PADDING_X
-    CONTENT_RIGHT = CONTENT_X
-    LINE_SPACING = 30
-    header_image = _load_header_image(CANVAS_WIDTH)
-    HEADER_HEIGHT = header_image.height if header_image else 120
 
+async def render_cream_reply_with_error(text: str, render_mode: str = "full"):
     try:
-        font = ImageFont.truetype(FONT_PATH, 45)
-        large_font = ImageFont.truetype(FONT_PATH, 54)
-        title_font = ImageFont.truetype(FONT_PATH, 55)
-    except IOError:
-        logger.warning(f"字体文件 {FONT_PATH} 未找到，使用 PIL 默认字体（输出质量会严重下降）")
-        font = ImageFont.load_default()
-        large_font = font
-        title_font = font
+        if len(text) > MAX_FALLBACK_INPUT_CHARS:
+            raise ValueError("HTML input exceeds bounded preview")
+        rendered_source = style_tags_to_html(text)
+        image = await html_to_image(rendered_source, render_mode=render_mode)
+        return image, html_reply_continuation(text, image, rendered_source), None
+    except Exception as primary_error:
+        logger.warning("Cream HTML renderer failed; using bounded PIL fallback: %s", type(primary_error).__name__)
+        image, continuation = await asyncio.get_running_loop().run_in_executor(
+            None, render_reply_bubble_fallback, text,
+        )
+        return image, continuation, primary_error
 
-    max_text_width = CANVAS_WIDTH - CONTENT_X - CONTENT_RIGHT
-    wrapped_lines = []
 
-    for paragraph in text.split('\n'):
-        if not paragraph.strip():
-            wrapped_lines.append([])
-            continue
-        if paragraph.strip() == '---':
-            wrapped_lines.append([{"text": "---", "color": None}])
-            continue
-        chunks = parse_inline_style_chunks(paragraph)
+async def render_cream_reply(text: str, render_mode: str = "full"):
+    image, continuation, _render_error = await render_cream_reply_with_error(text, render_mode)
+    return image, continuation
 
-        current_line = []
-        current_x = 0
-        for chunk in chunks:
-            temp_str = ""
-            color = chunk["color"]
-            chunk_font = _font_for_chunk(chunk, font, large_font)
-            for char in chunk["text"]:
-                if chunk_font.getlength(temp_str + char) + current_x <= max_text_width:
-                    temp_str += char
-                else:
-                    if temp_str:
-                        current_line.append({
-                            "text": temp_str,
-                            "color": color,
-                            "bold": chunk.get("bold", False),
-                            "large": chunk.get("large", False),
-                            "scale": chunk.get("scale", 1.0),
-                        })
-                    wrapped_lines.append(current_line)
-                    current_line = []
-                    current_x = 0
-                    temp_str = char
-            if temp_str:
-                current_line.append({
-                    "text": temp_str,
-                    "color": color,
-                    "bold": chunk.get("bold", False),
-                    "large": chunk.get("large", False),
-                    "scale": chunk.get("scale", 1.0),
-                })
-                current_x += chunk_font.getlength(temp_str)
-        if current_line:
-            wrapped_lines.append(current_line)
 
-    def line_height_for(line_segments):
-        fonts = [_font_for_chunk(segment, font, large_font) for segment in (line_segments or [{"large": False, "scale": 1.0}])]
-        heights = []
-        for item_font in fonts:
-            bbox = item_font.getbbox("Tg")
-            heights.append(bbox[3] - bbox[1])
-        fallback_bbox = font.getbbox("Tg")
-        return max(heights or [fallback_bbox[3] - fallback_bbox[1]]) + LINE_SPACING
+def html_reply_continuation(text, image, rendered_source=None):
+    if len(image) > MAX_REPLY_IMAGE_BYTES:
+        raise ValueError("HTML image exceeds delivery byte budget")
+    if html_reply_image_is_complete(image, rendered_source if rendered_source is not None else text):
+        return None
+    return text if len(text) > HTML_RECOVERY_INPUT_CHARS else None
 
-    text_height = sum(line_height_for(line) for line in wrapped_lines)
-    frame_top = HEADER_HEIGHT + FRAME_TOP_GAP
-    paper_top = frame_top + OUTER_BORDER + FRAME_GAP + RED_BORDER + FRAME_GAP + GOLD_BORDER + 7
-    y_start = paper_top + PAPER_PADDING_TOP
-    frame_bottom = y_start + text_height + PAPER_PADDING_BOTTOM
-    img_height = frame_bottom + FRAME_MARGIN
 
-    img = Image.new('RGB', (CANVAS_WIDTH, int(max(520, img_height))), color=(216, 210, 198))
-    draw = ImageDraw.Draw(img)
+def _mark_complete_reply_png(image, source):
+    digest = hashlib.sha256(str(source).encode("utf-8")).hexdigest()
+    with Image.open(io.BytesIO(image)) as source_image:
+        output = io.BytesIO()
+        metadata = PngImagePlugin.PngInfo()
+        metadata.add_text("arteta_complete_reply_sha256", digest)
+        source_image.save(output, format="PNG", pnginfo=metadata)
+    return _validate_reply_png(output.getvalue())
 
-    if header_image:
-        img.paste(header_image, (0, 0))
-    else:
-        draw.rectangle([0, 0, CANVAS_WIDTH, 15], fill=(219, 0, 7))
-        draw.text((CONTENT_X, 45), "PREMIER LEAGUE | SITUATION ROOM", font=title_font, fill=(219, 0, 7))
 
-    frame_left = FRAME_MARGIN
-    frame_right = CANVAS_WIDTH - FRAME_MARGIN
-    frame_outer = [frame_left, frame_top, frame_right, frame_bottom]
-    draw.rectangle(frame_outer, fill=(253, 252, 247), outline=(15, 76, 129), width=OUTER_BORDER)
-
-    red_rect = [
-        frame_left + OUTER_BORDER + FRAME_GAP,
-        frame_top + OUTER_BORDER + FRAME_GAP,
-        frame_right - OUTER_BORDER - FRAME_GAP,
-        frame_bottom - OUTER_BORDER - FRAME_GAP,
-    ]
-    draw.rectangle(red_rect, outline=(219, 0, 7), width=RED_BORDER)
-
-    gold_rect = [
-        red_rect[0] + RED_BORDER + FRAME_GAP,
-        red_rect[1] + RED_BORDER + FRAME_GAP,
-        red_rect[2] - RED_BORDER - FRAME_GAP,
-        red_rect[3] - RED_BORDER - FRAME_GAP,
-    ]
-    draw.rectangle(gold_rect, outline=(215, 191, 106), width=GOLD_BORDER)
-
-    paper_rect = [
-        gold_rect[0] + GOLD_BORDER + 7,
-        gold_rect[1] + GOLD_BORDER + 7,
-        gold_rect[2] - GOLD_BORDER - 7,
-        gold_rect[3] - GOLD_BORDER - 7,
-    ]
-    draw.rectangle(paper_rect, fill=(255, 254, 250), outline=(239, 227, 170), width=2)
-
-    with Pilmoji(img) as pilmoji:
-        if not header_image:
-            draw.line([(CONTENT_X, 115), (CANVAS_WIDTH - CONTENT_RIGHT, 115)], fill=(203, 213, 225), width=3)
-        y_text = y_start
-        for line_segments in wrapped_lines:
-            line_height = line_height_for(line_segments)
-            if not line_segments:
-                y_text += line_height
-                continue
-            if len(line_segments) == 1 and line_segments[0]["text"] == '---':
-                draw.line([(CONTENT_X, y_text + line_height // 2), (CANVAS_WIDTH - CONTENT_RIGHT, y_text + line_height // 2)], fill=(230, 230, 230), width=2)
-                y_text += line_height
-                continue
-            current_x = CONTENT_X
-            for segment in line_segments:
-                segment_font = _font_for_chunk(segment, font, large_font)
-                _draw_text(
-                    pilmoji,
-                    (current_x, y_text),
-                    segment["text"],
-                    font=segment_font,
-                    fill=segment["color"],
-                    bold=segment.get("bold", False),
-                )
-                current_x += segment_font.getlength(segment["text"])
-            y_text += line_height
-
-    img_byte_arr = io.BytesIO()
-    img.save(img_byte_arr, format='PNG', quality=95)
-    return img_byte_arr.getvalue()
+def html_reply_image_is_complete(image, source):
+    if not image:
+        return False
+    try:
+        with Image.open(io.BytesIO(image)) as rendered:
+            expected = hashlib.sha256(str(source).encode("utf-8")).hexdigest()
+            return rendered.info.get("arteta_complete_reply_sha256") == expected
+    except (OSError, ValueError):
+        return False
 
 
 async def html_to_image(markdown_text: str, render_mode: str = "full") -> bytes:
     """将 Markdown 文本渲染为图片（支持 KaTeX 公式 + 代码高亮）"""
+    if len(markdown_text) > MAX_FALLBACK_INPUT_CHARS:
+        raise ValueError("HTML input exceeds bounded preview")
+    source_text = markdown_text
     markdown_text = normalize_math_delimiters(markdown_text)
     env = _get_template_env()
     template = env.get_template(TEMPLATE_FILE)
@@ -552,13 +840,17 @@ async def html_to_image(markdown_text: str, render_mode: str = "full") -> bytes:
         device_scale_factor=1
     )
     try:
-        await page.route(RENDER_ASSET_URL + "**", _serve_render_asset)
+        await page.route("**/*", _serve_render_asset)
         await page.set_content(html_content, wait_until="networkidle", timeout=15000)
         await page.wait_for_function("window.__RENDERED__ === true", timeout=15000)
         content_width = await page.evaluate("Math.max(640, document.body.scrollWidth)")
+        if content_width > MAX_HTML_IMAGE_WIDTH:
+            raise ValueError("HTML dimensions exceed bounded preview")
         if content_width > REPLY_WIDTH:
             await page.evaluate("width => document.body.style.width = width + 'px'", content_width)
         content_height = await page.evaluate("Math.ceil(document.body.getBoundingClientRect().height)")
+        if content_width > MAX_HTML_IMAGE_WIDTH or content_height > MAX_FALLBACK_IMAGE_HEIGHT:
+            raise ValueError("HTML dimensions exceed bounded preview")
         await page.set_viewport_size({"width": content_width, "height": max(1, content_height)})
 
         screenshot = await page.locator("body").screenshot(
@@ -566,8 +858,13 @@ async def html_to_image(markdown_text: str, render_mode: str = "full") -> bytes:
             omit_background=True,
             animations="disabled",
         )
+        if len(screenshot) > MAX_REPLY_IMAGE_BYTES:
+            raise ValueError("HTML image exceeds delivery byte budget")
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, _compress_reply_png, screenshot)
+        image = _validate_reply_png(await loop.run_in_executor(None, _compress_reply_png, screenshot))
+        if render_mode == "full":
+            image = _mark_complete_reply_png(image, source_text)
+        return image
     finally:
         await page.close()
 
@@ -586,17 +883,21 @@ def _get_chinese_font():
 
 def favorability_bar_chart(data: list, title: str = "信任度排行", bar_color: tuple = (0.859, 0.0, 0.027)) -> bytes:
     """绘制横向柱状图。data 为 [(nickname, favorability, level, user_id), ...]"""
-    # 临时关闭 LaTeX 渲染（arteta_cmath.py 全局设了 usetex=True，会与中文冲突）
-    _old_usetex = plt.rcParams.get('text.usetex', False)
-    plt.rcParams['text.usetex'] = False
-    try:
-        return _do_bar_chart(data, title, bar_color)
-    finally:
-        plt.rcParams['text.usetex'] = _old_usetex
+    return _do_bar_chart(data, title, bar_color)
 
 
 def _do_bar_chart(data: list, title: str, bar_color: tuple) -> bytes:
+    import matplotlib
+
+    from matplotlib.figure import Figure
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.font_manager import FontProperties
+
+    with matplotlib.rc_context({"text.usetex": False}):
+        return _render_bar_chart(data, title, bar_color, Figure, FigureCanvasAgg, FontProperties)
+
+
+def _render_bar_chart(data: list, title: str, bar_color: tuple, Figure, FigureCanvasAgg, FontProperties) -> bytes:
 
     font_path = _get_chinese_font()
     font_prop = FontProperties(fname=font_path) if font_path else None
@@ -606,7 +907,9 @@ def _do_bar_chart(data: list, title: str, bar_color: tuple) -> bytes:
 
     n = len(data)
     fig_height = max(3, n * 0.55)
-    fig, ax = plt.subplots(figsize=(14, fig_height))
+    fig = Figure(figsize=(14, fig_height))
+    FigureCanvasAgg(fig)
+    ax = fig.subplots()
     fig.patch.set_facecolor('#F8FAFC')
     ax.set_facecolor('#F8FAFC')
 
@@ -670,19 +973,16 @@ def _do_bar_chart(data: list, title: str, bar_color: tuple) -> bytes:
     ax.plot([0, 1], [1.04, 1.04], transform=ax.transAxes, color='#DB0007', linewidth=3, clip_on=False)
 
     buf = io.BytesIO()
-    fig.savefig(buf, format='png', dpi=150, bbox_inches='tight', facecolor=fig.get_facecolor())
-    plt.close(fig)
-    return buf.getvalue()
+    try:
+        fig.savefig(buf, format='png', dpi=150, bbox_inches='tight', facecolor=fig.get_facecolor())
+        return buf.getvalue()
+    finally:
+        fig.clear()
 
 
 async def close_browser():
-    global _playwright, _playwright_browser
-    if _playwright_browser:
-        await _playwright_browser.close()
-        _playwright_browser = None
-    if _playwright:
-        await _playwright.stop()
-        _playwright = None
+    async with _get_browser_lock():
+        await _close_browser_locked()
 
 
 def normalize_math_delimiters(text: str) -> str:
@@ -702,5 +1002,11 @@ def needs_html_render(text: str) -> bool:
     if re.search(r'\$[^$]+\$', text):
         return True
     if re.search(r'(?m)^    ', text):
+        return True
+    if re.search(r'(?m)^ {0,3}(?:#{1,6}\s|>\s|[-*+]\s|\d+[.)]\s)', text):
+        return True
+    if re.search(r'(?m)^\s*\|?.+\|.+\|?\s*$\n^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$', text):
+        return True
+    if re.search(r'(?<![\\*])\*\*?[^*\n]+\*\*?(?!\*)|(?<!_)_[^_\n]+_(?!_)|!?\[[^\]\n]+\]\([^)\n]+\)', text):
         return True
     return False

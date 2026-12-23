@@ -1,10 +1,15 @@
 import base64
 import os
-import time
+import uuid
 
 from ..context import ToolContext
 from ..providers.http_client import get_shared_async_client
 from ..registry import ToolSpec, ensure_tool
+from ..response.artifacts import (
+    create_private_artifact_file,
+    ensure_private_artifact_directory,
+    register_image_artifact,
+)
 
 
 ARTIFACT_DIR = os.path.join("artifacts", "agent_tools")
@@ -52,11 +57,11 @@ async def _request_generated_image(prompt: str, size: str = "1024x1024") -> byte
 
 
 def _write_image(content: bytes) -> str:
-    os.makedirs(ARTIFACT_DIR, exist_ok=True)
-    path = os.path.join(ARTIFACT_DIR, "generated_image_{0}.png".format(int(time.time() * 1000)))
-    with open(path, "wb") as fh:
+    folder = ensure_private_artifact_directory(ARTIFACT_DIR)
+    path = folder / "generated_image_{0}.png".format(uuid.uuid4().hex)
+    with create_private_artifact_file(path) as fh:
         fh.write(content)
-    return path
+    return str(path)
 
 
 async def generate_image(ctx: ToolContext, prompt: str, size: str = "1024x1024") -> str:
@@ -67,6 +72,7 @@ async def generate_image(ctx: ToolContext, prompt: str, size: str = "1024x1024")
         return "请提供图片生成提示词。"
     content = await _request_generated_image(text, size=size or "1024x1024")
     path = _write_image(content)
+    register_image_artifact(ctx, path, ARTIFACT_DIR)
     return "[GeneratedImage: {0}]".format(path)
 
 
