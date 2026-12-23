@@ -8,7 +8,7 @@ import sqlite3
 import time
 from datetime import datetime
 
-from typing import List
+from typing import Awaitable, Callable, List, Optional
 from plugins.arteta_knowledge import query_knowledge
 from plugins.arteta_model_gateway import get_model_gateway
 from plugins.arteta_agent.response.contract import append_reply_contract, chat_temperature, effective_temperature
@@ -285,6 +285,10 @@ async def execute_tool_call(tc: dict, ctx=None) -> str:
     except (store.sqlite3.Error, OSError, asyncio.TimeoutError, ValueError):
         return "行为策略暂时不可用，此次未执行工具。"
 
+    from plugins.arteta_agent.participation import context_participation_allowed
+
+    if not await context_participation_allowed(ctx):
+        return "[NO_REPLY]"
     if name == "get_arsenal_result":
         return await _get_arsenal_result()
     elif name == "get_pl_table":
@@ -303,7 +307,14 @@ async def execute_tool_call(tc: dict, ctx=None) -> str:
         return f"未知工具: {name}"
 
 
-async def run_tool_loop(user_messages: List[dict], ctx=None, policy_snapshot=None, policy_turn=None) -> str:
+async def run_tool_loop(
+    user_messages: List[dict],
+    ctx=None,
+    policy_snapshot=None,
+    policy_turn=None,
+    *,
+    response_allowed: Optional[Callable[[], Awaitable[bool]]] = None,
+) -> str:
     from plugins.arteta_agent.tools.behavior_policy import policy_write_scope
     from plugins.arteta_agent.context import PublicInformationContext, is_context_free_public_read
     from plugins.arteta_agent.service import (
@@ -313,6 +324,10 @@ async def run_tool_loop(user_messages: List[dict], ctx=None, policy_snapshot=Non
 
     if ctx is None:
         ctx = PublicInformationContext()
+    if response_allowed is not None:
+        ctx.tool_effects_allowed = response_allowed
+    if ctx.tool_effects_allowed is not None and not await ctx.tool_effects_allowed():
+        return "[NO_REPLY]"
     if policy_turn is None:
         policy_turn = PolicyTurnCompletion(str(ctx.group_id), str(ctx.user_id))
     ctx.extra = dict(ctx.extra or {})
@@ -342,6 +357,7 @@ async def _run_legacy_tool_loop(user_messages, ctx, policy_snapshot, policy_turn
     from plugins.arteta_agent.routing.heuristic_router import route_message
     from plugins.arteta_agent.behavior_policy import policy_read_snapshot
 
+    response_allowed = ctx.tool_effects_allowed
     with policy_read_snapshot(policy_snapshot):
         temperature = effective_temperature(ctx.group_id, DEEPSEEK_TEMPERATURE)
     decision = route_message(user_messages, ctx)
@@ -366,6 +382,8 @@ async def _run_legacy_tool_loop(user_messages, ctx, policy_snapshot, policy_turn
     for round_index in range(6):
         if round_index >= 5 and not style_repair_pending:
             break
+        if response_allowed is not None and not await response_allowed():
+            return "[NO_REPLY]"
         style_repair_pending = False
         resp_msgs = await call_deepseek_tool(messages, temperature=temperature)
         messages.extend(resp_msgs)
@@ -387,6 +405,8 @@ async def _run_legacy_tool_loop(user_messages, ctx, policy_snapshot, policy_turn
 
         # 执行所有 tool call
         for tc in last["tool_calls"]:
+            if response_allowed is not None and not await response_allowed():
+                return "[NO_REPLY]"
             result = await execute_tool_call(tc, ctx=ctx)
             print(f"[Tool] {tc['function']['name']} -> {result[:100]}...")
             messages.append({

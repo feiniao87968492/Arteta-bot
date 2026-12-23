@@ -3,6 +3,7 @@ import time
 
 from ..context import ToolContext
 from ..registry import ToolSpec, ensure_tool
+from ..participation import context_participation_allowed
 
 
 ARTIFACT_DIR = os.path.join("artifacts", "agent_tools")
@@ -30,6 +31,8 @@ async def render_markdown_to_image(ctx: ToolContext, markdown: str) -> str:
     renderer = _get_arteta_render()
     style_tags_to_html = getattr(renderer, "style_tags_to_html", lambda value: value)
     image_bytes = await renderer.html_to_image(style_tags_to_html(text))
+    if not await context_participation_allowed(ctx):
+        return "[NO_REPLY]"
     path = _write_artifact("render_markdown", image_bytes)
     return "[RenderedImage: {0}]".format(path)
 

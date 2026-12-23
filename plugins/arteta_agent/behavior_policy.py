@@ -10,6 +10,7 @@ from typing import Any, Dict, Set
 from .policy import store
 from .policy.styles import ALLOWED_TARGETS, merge_style, normalize_color, normalize_style
 from .policy.write_guard import check_write_allowed
+from .participation_lock import participation_write_lock
 
 
 logger = logging.getLogger(__name__)
@@ -507,6 +508,13 @@ def _with_sqlite():
 
 @contextmanager
 def _transaction():
+    with participation_write_lock():
+        with _unlocked_transaction() as conn:
+            yield conn
+
+
+@contextmanager
+def _unlocked_transaction():
     conn = _with_sqlite()
     try:
         conn.execute("BEGIN IMMEDIATE")

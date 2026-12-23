@@ -33,6 +33,7 @@ from ..result import (
     ToolResult,
 )
 from ..trace import record_round
+from ..participation import context_participation_allowed
 from .config import AgentRunConfig
 from .loop_guard import LoopGuard, loop_guard_message
 from .state import (
@@ -64,6 +65,12 @@ async def _maybe_await(value):
 
 
 class AgentRuntimeRunner:
+    async def _participation_stop(self, state):
+        if await context_participation_allowed(state.ctx):
+            return None
+        state.stop_reason = "participation_blocked"
+        return AgentRunResult("[NO_REPLY]", state.stop_reason, state)
+
     def __init__(
         self,
         model_call: ModelCall,
@@ -134,6 +141,9 @@ class AgentRuntimeRunner:
                 return AgentRunResult(content, STOP_REASON_INITIAL_TOOLS_COMPLETE, state)
 
         for round_index in range(config.max_rounds + 1):
+            stopped = await self._participation_stop(state)
+            if stopped is not None:
+                return stopped
             repair_turn = state.metadata.pop("style_repair_pending", False)
             if round_index >= config.max_rounds and not repair_turn:
                 break
@@ -148,7 +158,13 @@ class AgentRuntimeRunner:
                     tools=[self._progress_call_from_result(result) for result in state.tool_results[-3:]],
                     metadata={"scene": self._synthesis_scene(state)},
                 ), state)
+            stopped = await self._participation_stop(state)
+            if stopped is not None:
+                return stopped
             assistant_msg = await self.model_call(state.messages, state)
+            stopped = await self._participation_stop(state)
+            if stopped is not None:
+                return stopped
             state.append_message(assistant_msg)
             tool_calls = assistant_msg.get("tool_calls") or []
             if not tool_calls:
@@ -205,6 +221,9 @@ class AgentRuntimeRunner:
         index = 0
         completed_call_ids = self._completed_tool_call_ids(state)
         while index < len(calls):
+            stopped = await self._participation_stop(state)
+            if stopped is not None:
+                return stopped
             if self._should_skip_satisfied_current_information_call(calls[index], config, state):
                 skipped_call = calls[index] or {}
                 skipped_id = str(skipped_call.get("id") or "")
@@ -247,6 +266,9 @@ class AgentRuntimeRunner:
                         metadata={"stop_reason": STOP_REASON_LOOP_GUARD},
                     ), state)
                     return AgentRunResult(loop_guard_message(guard_reason), STOP_REASON_LOOP_GUARD, state)
+            stopped = await self._participation_stop(state)
+            if stopped is not None:
+                return stopped
             if len(batch) > 1:
                 tool_results = await asyncio.gather(*[
                     self.tool_executor(tool_call, state.ctx) for tool_call in batch
@@ -469,6 +491,9 @@ class AgentRuntimeRunner:
         return compose_current_information_unavailable_response()
 
     async def _finish_final_response(self, state: AgentState, assistant_msg: dict) -> AgentRunResult:
+        stopped = await self._participation_stop(state)
+        if stopped is not None:
+            return stopped
         content = (assistant_msg.get("content") or "").strip()
         if self.finalizer:
             finalized = await _maybe_await(self.finalizer(content, state))

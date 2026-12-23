@@ -58,7 +58,11 @@ from plugins.arteta_vision import (
 )
 from plugins.arteta_agent.context import ToolContext
 from plugins.arteta_agent.policy import store as policy_store
-from plugins.arteta_agent.activation import decide_activation_with_agent, is_activation_candidate
+from plugins.arteta_agent.participation import ParticipationGate, autonomous_policy_token, commit_participating
+from plugins.arteta_agent.activation import (
+    decide_activation_with_agent,
+    is_activation_candidate,
+)
 from plugins.arteta_agent.planner import run_agent_loop
 from plugins.arteta_agent.prompts import ARTETA_DEFAULT_PROMPT
 from plugins.arteta_agent.response.style import (
@@ -172,9 +176,6 @@ AGENT_RESPONSE_TIMEOUT = float(
 AGENT_MODEL_CALL_TIMEOUT = float(
     _read_runtime_setting("ARTETA_AGENT_MODEL_CALL_TIMEOUT", "arteta_agent_model_call_timeout", "60")
 )
-AGENT_AUTONOMOUS_ACTIVATION = _setting_enabled(
-    _read_runtime_setting("ARTETA_AGENT_AUTONOMOUS_ACTIVATION", "arteta_agent_autonomous_activation", "true")
-)
 AGENT_ACTIVATION_TIMEOUT = float(
     _read_runtime_setting("ARTETA_AGENT_ACTIVATION_TIMEOUT", "arteta_agent_activation_timeout", "4")
 )
@@ -220,6 +221,7 @@ async def send_agent_answer_message(
     answer: str,
     agent_image_artifacts,
     user_requested_image: bool = False,
+    send_allowed=None,
 ):
     decision = choose_reply_transport(
         answer,
@@ -237,6 +239,11 @@ async def send_agent_answer_message(
         with open("/tmp/debug.log", "a") as df:
             df.write("RENDER: Cream HTML failed ({0}), using Cream PIL fallback\n".format(type(exc).__name__))
         img_bytes = await asyncio.get_running_loop().run_in_executor(None, text_to_reply_bubble, answer)
+    if send_allowed is not None:
+        if not await send_allowed():
+            return None
+    elif not is_chat_entry_allowed(event):
+        return None
     await bot.send(event, MessageSegment.image(img_bytes))
     return decision
 
@@ -477,18 +484,51 @@ def should_consider_agent_response(event, raw_text: str = "", has_image=None) ->
     return False
 
 
+ACTIVATION_POLICY_READ_TIMEOUT = 1.0
+
+
+def is_chat_entry_allowed(event) -> bool:
+    if not is_bot_enabled():
+        return False
+    group_id = str(getattr(event, "group_id", "") or "")
+    return not group_id or not is_muted(group_id)
+
+
+async def is_chat_response_allowed(event, autonomous: bool = False) -> bool:
+    gate = getattr(event, "_arteta_participation_gate", None) if autonomous else None
+    if gate is None:
+        gate = new_chat_participation_gate(event, autonomous)
+        if autonomous:
+            event.__dict__["_arteta_participation_gate"] = gate
+    return await gate()
+
+
+def new_chat_participation_gate(event, autonomous=False):
+    group_id = str(getattr(event, "group_id", "") or "")
+    return ParticipationGate(
+        lambda: is_chat_entry_allowed(event),
+        (lambda: autonomous_policy_token(group_id) if group_id else None) if autonomous else None,
+        timeout=ACTIVATION_POLICY_READ_TIMEOUT,
+    )
+
+
 async def _message_should_trigger_agent(event) -> bool:
+    if not is_chat_entry_allowed(event):
+        return False
     if await _message_mentions_bot(event):
         return True
     raw_text = event.get_message().extract_plain_text().strip()
     has_image = _message_has_image(event)
     if should_consider_agent_response(event, raw_text=raw_text, has_image=has_image):
         return True
-    if not (USE_AGENT_REGISTRY and AGENT_AUTONOMOUS_ACTIVATION):
+    group_id = str(getattr(event, "group_id", "") or "")
+    if not group_id or not USE_AGENT_REGISTRY:
         return False
     if not is_activation_candidate(raw_text, has_image=has_image):
         return False
-    group_id = str(getattr(event, "group_id", ""))
+    event.__dict__["_arteta_participation_gate"] = new_chat_participation_gate(event, autonomous=True)
+    if not await is_chat_response_allowed(event, autonomous=True):
+        return False
     decision = await decide_activation_with_agent(
         raw_text,
         has_image=has_image,
@@ -499,7 +539,7 @@ async def _message_should_trigger_agent(event) -> bool:
         timeout=AGENT_ACTIVATION_TIMEOUT,
     )
     print(f"[AgentActivation] judged group={group_id} reply={decision.should_reply} reason={decision.reason[:80]}")
-    return decision.should_reply
+    return decision.should_reply and await is_chat_response_allowed(event, autonomous=True)
 
 
 # --- 2. 指令定义区 ---
@@ -927,16 +967,27 @@ async def get_message_count(user_id: str, group_id: str) -> int:
             row = await cursor.fetchone()
             return row[0] if row else 0
 
-async def track_member_interaction(user_id: str, target_id: str, group_id: str):
+async def track_member_interaction(user_id: str, target_id: str, group_id: str, response_allowed=None):
     """记录用户 A 与用户 B 之间的互动（回复/@），建立关系数据"""
+    if response_allowed is not None and not await response_allowed():
+        return False
     now = int(time.time())
     async with aiosqlite.connect(DB_PATH) as db:
+        if response_allowed is not None and not await response_allowed():
+            return False
         await db.execute("""INSERT INTO member_relations (user_id, target_user_id, group_id, interaction_count, last_interaction_time)
             VALUES (?, ?, ?, 1, ?)
             ON CONFLICT(user_id, target_user_id, group_id)
             DO UPDATE SET interaction_count = interaction_count + 1, last_interaction_time = ?""",
             (user_id, target_id, group_id, now, now))
-        await db.commit()
+        if response_allowed is not None and not await response_allowed():
+            await db.rollback()
+            return False
+        if not await commit_participating(db, response_allowed):
+            return False
+    if response_allowed is not None and not await response_allowed():
+        return False
+    return True
 
 
 def get_active_members_snapshot(group_id: str, limit: int = 8) -> str:
@@ -1100,7 +1151,7 @@ async def should_update_profile(user_id: str, group_id: str, message_count: int)
 
     return False
 
-async def update_user_profile(user_id: str, group_id: str, nickname: str, level: str, favorability: int):
+async def update_user_profile(user_id: str, group_id: str, nickname: str, level: str, favorability: int, response_allowed=None):
     """调用 LLM 分析用户消息并更新人格画像"""
     now = int(time.time())
     print(f"[Profile] 开始更新 {nickname}({user_id}) 的画像...")
@@ -1154,6 +1205,8 @@ async def update_user_profile(user_id: str, group_id: str, nickname: str, level:
 
     # 调用 LLM 进行画像分析
     try:
+        if response_allowed is not None and not await response_allowed():
+            return
         print(f"[Profile] 正在调用 LLM 分析 {nickname} 的画像...")
         async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.post(
@@ -1182,6 +1235,8 @@ async def update_user_profile(user_id: str, group_id: str, nickname: str, level:
 
                     # 保存到数据库
                     async with aiosqlite.connect(DB_PATH) as db:
+                        if response_allowed is not None and not await response_allowed():
+                            return
                         await db.execute(
                             "UPDATE players SET profile_json = ? WHERE user_id = ? AND group_id = ?",
                             (new_profile, user_id, group_id)
@@ -1191,7 +1246,11 @@ async def update_user_profile(user_id: str, group_id: str, nickname: str, level:
                             "INSERT INTO profile_updates (user_id, group_id, old_profile, new_profile, trigger_message, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
                             (user_id, group_id, current_profile, new_profile, recent_messages.split('\n')[-1] if recent_messages else "", now)
                         )
-                        await db.commit()
+                        if response_allowed is not None and not await response_allowed():
+                            await db.rollback()
+                            return
+                        if not await commit_participating(db, response_allowed):
+                            return
 
                     print(f"[Profile] ✅ 已成功更新 {nickname}({user_id}) 的人格画像")
                 else:
@@ -1587,8 +1646,10 @@ async def get_known_aliases(user_id: str, group_id: str, nickname: str) -> list:
     return aliases
 
 
-async def apply_favor_change(user_id: str, group_id: str, nickname: str, inc: int, is_admin: bool = False):
-    """应用好感度变更并返回更新后的 (level, favorability)"""
+async def apply_favor_change(user_id: str, group_id: str, nickname: str, inc: int, is_admin: bool = False, response_allowed=None):
+    """返回提交后的 (level, favorability)，参与门禁拒绝时返回 None。"""
+    if response_allowed is not None and not await response_allowed():
+        return None
     if is_admin:
         # 管理员固定满值
         async with aiosqlite.connect(DB_PATH) as db:
@@ -1597,7 +1658,13 @@ async def apply_favor_change(user_id: str, group_id: str, nickname: str, inc: in
                                 ON CONFLICT(user_id, group_id) DO UPDATE SET
                                 favorability = 999999, level = '传奇队长', nickname = excluded.nickname, last_seen = excluded.last_seen''',
                              (user_id, group_id, nickname, 999999, "传奇队长", int(time.time())))
-            await db.commit()
+            if response_allowed is not None and not await response_allowed():
+                await db.rollback()
+                return None
+            if not await commit_participating(db, response_allowed):
+                return None
+        if response_allowed is not None and not await response_allowed():
+            return None
         return ("传奇队长", 999999)
 
     async with aiosqlite.connect(DB_PATH) as db:
@@ -1617,8 +1684,14 @@ async def apply_favor_change(user_id: str, group_id: str, nickname: str, inc: in
                 break
         await db.execute("UPDATE players SET level = ? WHERE user_id = ? AND group_id = ?",
                          (new_level, user_id, group_id))
-        await db.commit()
-        return new_level, current_fav
+        if response_allowed is not None and not await response_allowed():
+            await db.rollback()
+            return None
+        if not await commit_participating(db, response_allowed):
+            return None
+    if response_allowed is not None and not await response_allowed():
+        return None
+    return new_level, current_fav
 
 
 # --- 递归引用消息链提取 ---
@@ -1629,13 +1702,18 @@ async def fetch_quoted_chain(
     analyze_images: bool = True,
     document_urls: list = None,
     detected_urls: list = None,
-) -> str:
+    response_allowed=None,
+) -> Optional[str]:
     """递归提取引用消息链，最多 3 层。返回由旧到新的缩进格式文本。"""
 
     async def _collect(mid: int, depth: int, chain: list):
         """收集引用链条目到 chain 列表（新→旧），异常时占位。"""
         try:
+            if response_allowed is not None and not await response_allowed():
+                return False
             msg_data = await asyncio.wait_for(bot.get_msg(message_id=mid), timeout=45.0)
+            if response_allowed is not None and not await response_allowed():
+                return False
             with open("/tmp/debug.log", "a") as df:
                 df.write(f"_collect mid={mid} depth={depth}\n")
                 df.write(f"  msg_data keys={list(msg_data.keys())}\n")
@@ -1722,7 +1800,11 @@ async def fetch_quoted_chain(
                                 # 优先从 bot.get_image() 获取最新 URL（含最新 auth 参数）
                                 img_url = None
                                 if file_id:
+                                    if response_allowed is not None and not await response_allowed():
+                                        return False
                                     img_info = await asyncio.wait_for(bot.get_image(file=file_id), timeout=45.0)
+                                    if response_allowed is not None and not await response_allowed():
+                                        return False
                                     img_url = img_info.get("url")
                                     with open("/tmp/debug.log", "a") as df:
                                         df.write(f"  get_image returned url={img_url}\n")
@@ -1732,7 +1814,11 @@ async def fetch_quoted_chain(
                                 if img_url and image_urls is not None:
                                     image_urls.append(img_url)
                                 if img_url and analyze_images:
+                                    if response_allowed is not None and not await response_allowed():
+                                        return False
                                     desc = await analyze_image(img_url)
+                                    if response_allowed is not None and not await response_allowed():
+                                        return False
                                     img_descriptions.append(desc)
                                 elif img_url:
                                     img_descriptions.append("[图片：可调用 analyze_image 工具识别]")
@@ -1760,13 +1846,17 @@ async def fetch_quoted_chain(
                 if seg.get("type") == "reply" and depth < 2:
                     nested_id = seg.get("data", {}).get("id")
                     if nested_id:
-                        await _collect(int(nested_id), depth + 1, chain)
+                        if not await _collect(int(nested_id), depth + 1, chain):
+                            return False
                     break
+            return True
         except Exception as e:
             chain.append((f"[消息获取失败：{e}]", "", "", False))
+            return True
 
     chain = []
-    await _collect(message_id, 0, chain)
+    if not await _collect(message_id, 0, chain):
+        return None
     # chain = [最新, ..., 最旧] → 反转得到 [最旧, ..., 最新]
     chain.reverse()
 
@@ -1790,6 +1880,12 @@ async def fetch_quoted_chain(
 
 # --- 7. 核心引擎与路由 ---
 async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None, allow_no_reply: bool = False):
+    response_allowed = getattr(event, "_arteta_participation_gate", None) if allow_no_reply else None
+    if response_allowed is None:
+        response_allowed = new_chat_participation_gate(event, autonomous=allow_no_reply)
+
+    if not await response_allowed():
+        return
     import json
     with open("/tmp/debug.log", "a") as df:
         df.write(f"process_chat called, custom_prompt={custom_prompt}\n")
@@ -1823,6 +1919,8 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
         raw_message = event.get_message().extract_plain_text().strip()
         if raw_message:
             await save_message(user_id, group_id, raw_message)
+    if not await response_allowed():
+        return
 
     prompt = custom_prompt if custom_prompt else event.get_message().extract_plain_text().strip()
     if not custom_prompt:
@@ -1860,7 +1958,12 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
             analyze_images=not USE_AGENT_REGISTRY,
             document_urls=quoted_document_urls,
             detected_urls=quoted_detected_urls,
+            response_allowed=response_allowed,
         )
+        if chain_text is None:
+            return
+        if not await response_allowed():
+            return
         with open("/tmp/debug.log", "a") as df:
             df.write(f"chain_text length={len(chain_text) if chain_text else 0}\n")
             if chain_text:
@@ -1882,14 +1985,20 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
             if m:
                 reply_to_id = m.group(1)
         if reply_to_id and reply_to_id != user_id and reply_to_id != bot.self_id:
-            await track_member_interaction(user_id, reply_to_id, group_id)
+            if not await track_member_interaction(
+                user_id, reply_to_id, group_id, response_allowed=response_allowed
+            ):
+                return
 
         # 追踪 @ 关系
         for seg in event.get_message():
             if seg.type == "at":
                 target_id = str(seg.data.get("qq", ""))
                 if target_id and target_id != user_id and target_id != bot.self_id:
-                    await track_member_interaction(user_id, target_id, group_id)
+                    if not await track_member_interaction(
+                        user_id, target_id, group_id, response_allowed=response_allowed
+                    ):
+                        return
 
     # 分析当前消息中的图片。新 Agent Registry 链路只收集 URL，让
     # analyze_image 作为工具调用进入 trace；旧链路仍保留预处理 fallback。
@@ -1907,19 +2016,31 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
         document_urls.extend(collect_document_refs_from_segments(current_segments))
         detected_urls.extend(collect_detected_urls_from_segments(current_segments))
         if current_img_urls and not USE_AGENT_REGISTRY:
+            if not await response_allowed():
+                return
             descs = await asyncio.gather(*[analyze_image(u) for u in current_img_urls])
+            if not await response_allowed():
+                return
             img_analysis = "\n\n【用户发送的图片内容】：" + "；".join(descs)
         elif current_img_urls or quoted_image_urls:
             img_analysis = "\n\n【用户发送了图片】：需要理解图片内容时，请调用 analyze_image 工具。"
 
     # --- 用 LLM 评估好感度（在 LLM 回复后处理），之前只获取当前数据 ---
+    if not await response_allowed():
+        return
     lvl, fav = await get_player_data(user_id, group_id, nickname)
+    if not await response_allowed():
+        return
 
     # 获取消息数量并检查是否需要更新画像
     msg_count = await get_message_count(user_id, group_id)
+    if not await response_allowed():
+        return
 
     # 加载用户画像
     profile_section = await get_profile_section(user_id, group_id)
+    if not await response_allowed():
+        return
 
     # 获取系统当前的准确时间，作为大模型的"现实时间基准"
     current_time = datetime.now().strftime('%Y年%m月%d日 %H:%M')
@@ -1961,7 +2082,8 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
         initial_policy_snapshot = await read_policy(partial(snapshot_policy_state, group_id))
     except (policy_store.sqlite3.Error, OSError, asyncio.TimeoutError, ValueError) as error:
         logger.warning("Policy snapshot unavailable ({}); chat stopped before execution", type(error).__name__)
-        await bot.send(event, Message("行为策略暂时不可用，请稍后重试。此次未执行工具或生成回复。"))
+        if await response_allowed():
+            await bot.send(event, Message("行为策略暂时不可用，请稍后重试。此次未执行工具或生成回复。"))
         return
     if USE_AGENT_REGISTRY:
         runtime_context += "\n\n" + AGENT_TOOL_PRINCIPLES
@@ -1976,6 +2098,8 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
     messages = [{"role": "system", "content": STATIC_CHAT_SYSTEM_PROMPT}]
     append_untrusted_context_message(messages, "当前运行上下文", runtime_context)
     recent_group_messages = await get_recent_group_messages(group_id, RECENT_GROUP_CONTEXT_LIMIT)
+    if not await response_allowed():
+        return
     append_recent_group_context(messages, recent_group_messages)
 
     # 优先补充“某人今天说了什么”这类按别名追问的最近发言
@@ -1998,8 +2122,14 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
         memory_banner = f"【相关历史对话（本群）】：\n{memory_block}"
         append_untrusted_context_message(messages, "相关历史对话（本群）", memory_banner)
 
+    if not await response_allowed():
+        return
     direct_football_news_answer = await maybe_answer_football_news_directly(user_message)
+    if not await response_allowed():
+        return
     football_news_context = await maybe_search_football_news_for_prompt(user_message)
+    if not await response_allowed():
+        return
     if football_news_context:
         append_untrusted_context_message(messages, "足球新闻上下文", football_news_context)
 
@@ -2043,6 +2173,7 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
         is_group=isinstance(event, GroupMessageEvent),
         is_admin=str(user_id) == ADMIN_QQ,
         request_id=f"{group_id}_{user_id}_{int(time.time() * 1000)}",
+        tool_effects_allowed=response_allowed,
         extra={
             "level": lvl,
             "favorability": fav,
@@ -2057,6 +2188,8 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
     # 立即发送提示消息（不阻塞心跳）
     async def delayed_response():
         nonlocal lvl, fav
+        if not await response_allowed():
+            return
         from plugins.arteta_agent.service import PolicyTurnCompletion, complete_policy_turn
 
         policy_turn = PolicyTurnCompletion(str(group_id), str(user_id), snapshot=initial_policy_snapshot, deferred=True)
@@ -2098,12 +2231,18 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
             if trace is None:
                 trace = new_trace("legacy_run_tool_loop") if show_trace else None
                 set_fallback(trace, "legacy_run_tool_loop")
-            return await asyncio.wait_for(run_tool_loop(active_messages, ctx=tool_context,
-                policy_snapshot=initial_policy_snapshot, policy_turn=policy_turn), timeout=AGENT_RESPONSE_TIMEOUT)
+            return await asyncio.wait_for(
+                run_tool_loop(active_messages, ctx=tool_context,
+                              policy_snapshot=initial_policy_snapshot, policy_turn=policy_turn,
+                              response_allowed=response_allowed),
+                timeout=AGENT_RESPONSE_TIMEOUT,
+            )
 
         try:
+            if not await response_allowed():
+                return
             answer = await call_answer_model(messages)
-            if should_skip_agent_reply(answer) and not allow_no_reply:
+            if should_skip_agent_reply(answer) and not allow_no_reply and await response_allowed():
                 print(f"[AgentActivation] retry explicit no_reply group={group_id} user={user_id}")
                 retry_messages = list(messages)
                 retry_messages.append({
@@ -2114,27 +2253,39 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                         "Provide a concise normal answer now."
                     ),
                 })
+                if not await response_allowed():
+                    return
                 answer = await call_answer_model(retry_messages)
             if policy_turn.snapshot is not None:
                 await complete_policy_turn(tool_context, policy_turn.snapshot, policy_turn)
+            if not await response_allowed():
+                return
         except asyncio.TimeoutError:
+            if not await response_allowed():
+                return
             print(f"[delayed_response] timeout group={group_id} user={user_id}")
             await bot.send(event, Message("连接中断：LLM 通道响应超时，请稍后再试。"))
             return
         except Exception as e:
+            if not await response_allowed():
+                return
             print(f"[delayed_response] 异常: {e} group={group_id} user={user_id}")
             await bot.send(event, Message(format_user_facing_exception(e)))
             return
 
         if should_skip_agent_reply(answer):
+            if not await response_allowed():
+                return
             if allow_no_reply:
-                await send_pending_mood_emojis(tool_context)
+                await send_pending_mood_emojis(tool_context, send_allowed=response_allowed)
                 print(f"[AgentActivation] skipped reply group={group_id} user={user_id}")
                 return
             await bot.send(event, Message("我在。刚才这条被误判成不用回复了，重新问我一句，我直接接上。"))
             print(f"[AgentActivation] explicit no_reply fallback group={group_id} user={user_id}")
             return
 
+        if not await response_allowed():
+            return
         if answer:
             try:
                 print(f"[delayed_response] LLM 返回 answer (len={len(answer)}) group={group_id}")
@@ -2148,27 +2299,39 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                 inc, reason = favor_decision.delta, favor_decision.reason
 
                 # 应用好感度变更（管理员不参与）
+                if not await response_allowed():
+                    return
                 if not is_admin:
-                    lvl, fav = await apply_favor_change(user_id, group_id, nickname, inc)
+                    favor_result = await apply_favor_change(
+                        user_id, group_id, nickname, inc, response_allowed=response_allowed
+                    )
                 else:
-                    lvl, fav = await apply_favor_change(user_id, group_id, nickname, 0, is_admin=True)
+                    favor_result = await apply_favor_change(
+                        user_id,
+                        group_id,
+                        nickname,
+                        0,
+                        is_admin=True,
+                        response_allowed=response_allowed,
+                    )
+                if favor_result is None:
+                    return
+                lvl, fav = favor_result
 
                 with open("/tmp/debug.log", "a") as df:
                     df.write(f"[FAV] user={user_id} nick={nickname} inc={inc} reason={reason}\n")
 
                 # 检查是否需要更新画像
+                if not await response_allowed():
+                    return
                 if await should_update_profile(user_id, group_id, msg_count):
-                    asyncio.create_task(update_user_profile(user_id, group_id, nickname, lvl, fav))
+                    if not await response_allowed():
+                        return
+                    asyncio.create_task(update_user_profile(user_id, group_id, nickname, lvl, fav, response_allowed=response_allowed))
 
                 known_aliases = await get_known_aliases(user_id, group_id, nickname)
-                memory_store.add_memory(
-                    group_id,
-                    user_id,
-                    user_message,
-                    answer,
-                    nickname=nickname,
-                    aliases=known_aliases,
-                )
+                if not await response_allowed():
+                    return
 
                 favor_notice = format_favorability_notice(inc, old_level, lvl, fav)
                 if favor_notice:
@@ -2187,11 +2350,23 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                         if trace_block:
                             answer = append_agent_visual_trace(answer, trace)
 
+                if not await response_allowed():
+                    return
                 transport_decision = await send_agent_answer_message(
                     bot,
                     event,
                     answer,
                     agent_image_artifacts,
+                    send_allowed=response_allowed,
+                )
+                if transport_decision is None:
+                    return
+                await save_bot_reply_to_daily_messages(
+                    str(getattr(bot, "self_id", "arteta_bot")), group_id, "Arteta", context_answer,
+                )
+                memory_store.add_memory(
+                    group_id, user_id, user_message, context_answer,
+                    nickname=nickname, aliases=known_aliases,
                 )
                 print(
                     "[delayed_response] 发送回复成功 "
@@ -2199,6 +2374,8 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                     f"group={group_id} user={user_id}"
                 )
                 for artifact_path in agent_image_artifacts:
+                    if not await response_allowed():
+                        return
                     resolved_artifact = _resolve_agent_image_artifact(artifact_path)
                     if not resolved_artifact:
                         print(f"[AgentArtifact] skip unsafe/missing image artifact: {artifact_path}")
@@ -2208,16 +2385,9 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
                         print(f"[AgentArtifact] sent image artifact={resolved_artifact}")
                     except Exception as artifact_exc:
                         print(f"[AgentArtifact] send failed artifact={artifact_path}: {artifact_exc}")
-                try:
-                    await save_bot_reply_to_daily_messages(
-                        str(getattr(bot, "self_id", "arteta_bot")),
-                        group_id,
-                        "Arteta",
-                        context_answer,
-                    )
-                except Exception as save_exc:
-                    print(f"[RecentContext] save bot reply failed group={group_id}: {save_exc}")
-                sent_emojis = await send_pending_mood_emojis(tool_context)
+                if not await response_allowed():
+                    return
+                sent_emojis = await send_pending_mood_emojis(tool_context, send_allowed=response_allowed)
                 if sent_emojis:
                     print(f"[MoodEmoji] sent_after_main count={sent_emojis} group={group_id} user={user_id}")
                 if trace_block:
@@ -2227,6 +2397,8 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
             except Exception as e:
                 print(f"[delayed_response] 回复处理出错: {e}")
                 try:
+                    if not await response_allowed():
+                        return
                     await bot.send(event, Message(f"回复处理出错：{str(e)}"))
                 except Exception as e2:
                     print(f"[delayed_response] 连错误提示都发不出去: {e2}")
@@ -2238,15 +2410,22 @@ async def process_chat(bot: Bot, event: MessageEvent, custom_prompt: str = None,
 
 @notice_handler.handle()
 async def handle_notices(bot: Bot, event: NoticeEvent):
-    raw = event.dict()
-    sid, tid, gid, sub = str(raw.get("user_id", "")), str(raw.get("target_id", "")), str(raw.get("group_id", "")), raw.get("sub_type", "")
-    if sub in ["poke", "pat"]:
-        if sid == ADMIN_QQ and tid != str(bot.self_id):
-            await bot.send_group_msg(group_id=int(gid), message="（满意地点头）这名球员展现了惊人的能量，我们在关注他。")
-            await bot.call_api("group_poke", group_id=int(gid), user_id=int(tid))
-        elif tid == str(bot.self_id):
-            await bot.send_group_msg(group_id=int(gid), message="保持你的专注度！在场上你需要自主做出正确的决策！")
-            await bot.call_api("group_poke", group_id=int(gid), user_id=int(sid))
+    group_id = getattr(event, "group_id", None)
+    if not group_id or getattr(event, "sub_type", None) not in ("poke", "pat") or not is_chat_entry_allowed(event):
+        return
+    sender = str(event.user_id)
+    target = str(event.target_id)
+    if target == str(bot.self_id):
+        reply = "保持你的专注度！在场上你需要自主做出正确的决策！"
+        poke_user = sender
+    elif sender == ADMIN_QQ:
+        reply = "（满意地点头）这名球员展现了惊人的能量，我们在关注他。"
+        poke_user = target
+    else:
+        return
+    await bot.send_group_msg(group_id=int(group_id), message=reply)
+    if is_chat_entry_allowed(event):
+        await bot.call_api("group_poke", group_id=int(group_id), user_id=int(poke_user))
 
 @box_cmd.handle()
 async def handle_box(bot: Bot, event: GroupMessageEvent):
@@ -2333,7 +2512,10 @@ async def call_algo_llm(system_prompt: str, user_text: str) -> str:
 
 @algo_cmd.handle()
 async def handle_algo(bot: Bot, event: MessageEvent):
-    if not is_bot_enabled():
+    async def response_allowed():
+        return is_chat_entry_allowed(event)
+
+    if not is_chat_entry_allowed(event):
         return
     raw_text = event.get_message().extract_plain_text().strip()
     for cmd in ["算法", "代码", "leetcode", "战术演练", "算法题", "amath", "物理", "数学", "计算"]:
@@ -2355,19 +2537,27 @@ async def handle_algo(bot: Bot, event: MessageEvent):
     quoted_context = ""
     if reply_id:
         try:
-            chain_text = await fetch_quoted_chain(bot, int(reply_id))
+            chain_text = await fetch_quoted_chain(
+                bot, int(reply_id), response_allowed=response_allowed
+            )
+            if chain_text is None:
+                return
             if chain_text:
                 quoted_context = "\n\n【引用消息】：\n" + chain_text
         except Exception as e:
             logger.warning(f"[algo] fetch_quoted_chain 失败: {e}")
 
     if not raw_text and not quoted_context:
+        if not is_chat_entry_allowed(event):
+            return
         await algo_cmd.finish("把你需要解决的问题写在白板上！")
         return
 
     # 分析当前消息中的图片
     img_analysis = ""
     img_urls = [s.data.get("url") for s in event.get_message() if s.type == "image" and s.data.get("url")]
+    if not is_chat_entry_allowed(event):
+        return
     if img_urls:
         descs = await asyncio.gather(*[analyze_image(u) for u in img_urls])
         img_analysis = "\n\n【用户发送的图片内容】：" + "；".join(descs)
@@ -2392,7 +2582,11 @@ async def handle_algo(bot: Bot, event: MessageEvent):
         is_admin=str(event.get_user_id()) == ADMIN_QQ,
         extra={"image_urls": img_urls},
     )
+    if not is_chat_entry_allowed(event):
+        return
     answer = await solve_algorithm_problem(tool_context, question=user_text)
+    if not is_chat_entry_allowed(event):
+        return
 
     if answer:
         memory_store.add_memory(
@@ -2411,10 +2605,14 @@ async def handle_algo(bot: Bot, event: MessageEvent):
                     img_bytes = text_to_tactical_board(answer)
             else:
                 img_bytes = text_to_tactical_board(answer)
+            if not is_chat_entry_allowed(event):
+                return
             await algo_cmd.finish(MessageSegment.image(img_bytes))
         except FinishedException:
             raise
         except Exception as e:
+            if not is_chat_entry_allowed(event):
+                return
             await algo_cmd.finish(Message(f"回复处理出错：{str(e)}"))
     else:
         await algo_cmd.finish(Message("让我想想再回答你。"))
@@ -2451,15 +2649,13 @@ async def handle_clear_memory(event: MessageEvent):
 
 @chat_cmd.handle()
 async def handle_chat_cmd(bot: Bot, event: MessageEvent):
-    if not is_bot_enabled():
-        return
-    if isinstance(event, GroupMessageEvent) and is_muted(str(event.group_id)):
+    if not is_chat_entry_allowed(event):
         return
     await process_chat(bot, event, allow_no_reply=False)
 
 @at_cmd.handle()
 async def handle_at_msg(bot: Bot, event: MessageEvent):
-    if not is_bot_enabled():
+    if not is_chat_entry_allowed(event):
         return
     raw = event.get_message().extract_plain_text().strip()
     # 如果消息以命令前缀开头（A/a等），说明已被 chat_cmd 处理，跳过

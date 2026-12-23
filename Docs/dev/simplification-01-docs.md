@@ -26,7 +26,7 @@
 | 日报 | `arteta_daily.py` | 手动当前群；定时当天有记录的群；定时开关不拦截手动入口。多个 bot 同在目标群时定时摘要可能重复投递。 |
 | 图片预处理 | `arteta_image.preprocess_reference_image` | 非正方形参考图按比例完整贴到白色正方形画布，再缩放 1024×1024；不是裁剪，已有文档描述与当前实现一致。 |
 | 独立积分榜模块 | `plugins/arteta_standings.py` | 文件仅保留 DEPRECATED 说明。积分榜问题走主聊天，AGENTS/CLAUDE 目录树已同步。 |
-| 足球资料 | `arteta_chat.handle_refresh`、`arteta_football_news.py`、`arteta_football_intelligence/config.py` | `刷新情报` 仅清理自身缓存并获取/展示本次情报；主聊天不读取这份缓存，不能宣称影响后续聊天。全局新闻同步另有入口，新情报链路有独立启用条件。 |
+| 足球资料 | `arteta_chat.handle_refresh`、`arteta_football_news.py`、`arteta_football_intelligence/config.py` | 本文记录原 PR1 审核时的命令行为；Task04 后续将 `刷新情报` 统一为受特权校验的全局资料同步别名，并新增 `足球情报维护 status/retry/rebuild`。当前语义见 `Docs/user/commands.md` 与 `Docs/dev/simplification-04-football-sync.md`。 |
 | 群/全局开关 | `arteta_mute.py`、`arteta_chat.py`、`arteta_power.py` | 显式 `chat_cmd` 检查静音；`handle_mute` 无角色校验，任意成员能禁用该路径。独立 `at_cmd` 没有相同 mute 检查，静音后 @ 仍可能收到回复；任务 09 跟进授权及全路径静音边界。 |
 | 权限 | 传统 handler 的 `ADMIN_QQ`、Registry Executor | 固定特权账号不是任意群管理员；传统入口不自动走工具二次确认。 |
 | 旧修复台账 | `refactor-evidence.md` | 按追加指示更新 c3f309e/af7f59d 的无进度消息 witness；验证又发现 2898f9a/d26002f 的 Cream witness 已改名，同步修正。 |

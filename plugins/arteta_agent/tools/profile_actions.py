@@ -14,7 +14,10 @@ async def update_user_profile_by_llm(ctx: ToolContext, user_id: str = "", group_
     target_nick = str(nickname or ctx.nickname or target_user)
     level = str((ctx.extra or {}).get("level", ""))
     favorability = int((ctx.extra or {}).get("favorability", 0))
-    await _get_arteta_chat().update_user_profile(target_user, target_group, target_nick, level, favorability)
+    await _get_arteta_chat().update_user_profile(
+        target_user, target_group, target_nick, level, favorability,
+        response_allowed=ctx.tool_effects_allowed,
+    )
     return "已触发 {0} 在群 {1} 的档案更新。".format(target_user, target_group)
 
 

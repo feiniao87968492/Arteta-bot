@@ -29,11 +29,18 @@ async def send_like(ctx: ToolContext, user_id: str = "", times: int = 1) -> str:
         return "当前没有可用 bot，无法点赞。"
     target_id = str(user_id or ctx.user_id)
     safe_times = max(1, min(int(times or 1), 10))
-    if hasattr(ctx.bot, "send_like"):
-        for _ in range(safe_times):
-            await ctx.bot.send_like(user_id=int(target_id))
-    else:
+    gate = ctx.tool_effects_allowed
+    send_once = getattr(ctx.bot, "send_like", None)
+    if send_once is None and gate is None:
         await ctx.bot.call_api("send_like", user_id=int(target_id), times=safe_times)
+    else:
+        for sent in range(safe_times):
+            if sent and gate is not None and not await gate():
+                return "已为 {0} 点赞 {1} 次，当前对话已停止，剩余点赞已取消。".format(target_id, sent)
+            if send_once is None:
+                await ctx.bot.call_api("send_like", user_id=int(target_id), times=1)
+            else:
+                await send_once(user_id=int(target_id))
     return "已为 {0} 点赞 {1} 次。".format(target_id, safe_times)
 
 async def send_group_message(ctx: ToolContext, message: str, group_id: str = "") -> str:
@@ -151,7 +158,7 @@ def _resize_image_to_one_third(image_bytes: bytes) -> bytes:
         return output.getvalue()
 
 
-async def send_pending_mood_emojis(ctx: ToolContext) -> int:
+async def send_pending_mood_emojis(ctx: ToolContext, send_allowed=None) -> int:
     pending = list((ctx.extra or {}).get("pending_mood_emojis") or [])
     if not pending or ctx.bot is None:
         return 0
@@ -159,10 +166,14 @@ async def send_pending_mood_emojis(ctx: ToolContext) -> int:
     sent = 0
     remaining = []
     for item in pending:
+        if send_allowed is not None and not await send_allowed():
+            break
         try:
             path = Path(item["path"])
             image_bytes = _resize_image_to_one_third(path.read_bytes())
             image_message = _build_image_segment(image_bytes)
+            if send_allowed is not None and not await send_allowed():
+                break
             if ctx.event is not None and hasattr(ctx.bot, "send"):
                 await ctx.bot.send(ctx.event, image_message)
             else:

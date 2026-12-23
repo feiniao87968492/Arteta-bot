@@ -302,7 +302,10 @@ def test_actual_qq_no_reply_outer_turn_consumes_once_after_final_answer(monkeypa
     async def no_profile(*args, **kwargs):
         return False
 
-    async def send(*args):
+    async def allowed():
+        return True
+
+    async def send(*args, **kwargs):
         sent.append(args[2])
         return SimpleNamespace(mode="image", reason="test")
 
@@ -316,6 +319,7 @@ def test_actual_qq_no_reply_outer_turn_consumes_once_after_final_answer(monkeypa
         "group_id": "one", "user_id": "user", "nickname": "player", "msg_count": 1,
         "prompt": "hello", "user_message": "hello", "messages": [{"role": "user", "content": "hello"}],
         "event": None, "bot": SimpleNamespace(send=error_reply), "tool_context": ctx,
+        "response_allowed": allowed,
         "ADMIN_QQ": "user", "agent_visual_trace_enabled": lambda *args: False,
         "USE_AGENT_REGISTRY": not legacy, "direct_football_news_answer": "",
         "run_agent_loop": planner.run_agent_loop, "run_tool_loop": arteta_tools.run_tool_loop,

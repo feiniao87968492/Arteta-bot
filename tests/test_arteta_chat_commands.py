@@ -167,6 +167,7 @@ def install_chat_import_stubs(memory_module, config_values=None):
     activation_mod = types.ModuleType("plugins.arteta_agent.activation")
     activation_mod.decide_activation_with_agent = None
     activation_mod.is_activation_candidate = lambda *args, **kwargs: False
+    activation_mod.is_autonomous_activation_enabled = lambda *args, **kwargs: False
     remember("plugins.arteta_agent.activation", activation_mod)
 
     planner_mod = types.ModuleType("plugins.arteta_agent.planner")
@@ -215,6 +216,7 @@ def install_chat_import_stubs(memory_module, config_values=None):
 
     behavior_policy_mod = types.ModuleType("plugins.arteta_agent.behavior_policy")
     behavior_policy_mod.format_group_policies = lambda group_id: ""
+    behavior_policy_mod.get_group_policy = lambda group_id, key: {}
     behavior_policy_mod.snapshot_policy_state = lambda group_id: {"group_id": str(group_id), "items": {}, "phrase_styles": [], "expiring": {"policies": [], "phrases": []}}
     behavior_policy_mod.policy_read_snapshot = lambda snapshot: nullcontext()
     remember("plugins.arteta_agent.behavior_policy", behavior_policy_mod)
