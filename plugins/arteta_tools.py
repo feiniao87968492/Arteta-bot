@@ -7,11 +7,14 @@ import logging
 import sqlite3
 import time
 from datetime import datetime
+from dataclasses import replace
 
 from typing import List
 from plugins.arteta_knowledge import query_knowledge
 from plugins.arteta_model_gateway import get_model_gateway
 from plugins.arteta_agent.response.contract import append_reply_contract, chat_temperature, effective_temperature
+from plugins.arteta_agent.tools.web.schema import SEARCH_PARAMETERS
+from plugins.arteta_agent.context import ToolContext
 
 DB_PATH = __import__("os").environ.get("ARTETA_DB_PATH", "arsenal_data.db")
 
@@ -130,18 +133,9 @@ TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "search_news",
-            "description": "搜索足球/转会/阿森纳相关最新新闻。当用户问转会传闻、签约、官宣、联赛动态时调用。搜索词请用英文",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "q": {
-                        "type": "string",
-                        "description": "英文搜索关键词，如 'Arsenal transfer news', 'Premier League results'"
-                    }
-                },
-                "required": ["q"]
-            }
+            "name": "web_search",
+            "description": "统一搜索通用网页、足球与 X 来源，可指定 source/domain；结论须核实来源。",
+            "parameters": SEARCH_PARAMETERS
         }
     },
     {
@@ -236,6 +230,14 @@ async def call_deepseek_tool(messages: List[dict], temperature=None) -> List[dic
         return result_messages
 
 
+def _legacy_context(ctx=None):
+    if ctx is not None:
+        return ctx
+    from plugins.arteta_agent.context import PublicInformationContext
+
+    return PublicInformationContext()
+
+
 async def _legacy_disabled_tools(ctx):
     from functools import partial
     from plugins.arteta_agent.tool_policy import get_disabled_tools
@@ -252,7 +254,30 @@ async def _legacy_disabled_tools(ctx):
 async def execute_tool_call(tc: dict, ctx=None) -> str:
     """执行单个 tool call，返回结果字符串"""
     name = tc["function"]["name"]
-    if name not in {"get_arsenal_result", "get_pl_table", "get_arsenal_injuries", "search_news", "get_football_knowledge", "get_group_members", "get_member_relations"}:
+    ctx = _legacy_context(ctx)
+    if name in {"web_search", "search_news", "grok_search"}:
+        from plugins.arteta_agent.executor import execute_tool_call_result
+        from plugins.arteta_agent.tools.web.registration import register_tools
+
+        register_tools()
+        canonical = dict(tc)
+        function = dict(tc["function"])
+        if name != "web_search":
+            try:
+                arguments = json.loads(function["arguments"])
+                if not isinstance(arguments, dict):
+                    raise ValueError("arguments must be an object")
+            except (TypeError, ValueError):
+                return "[InvalidArguments] Search arguments must be a JSON object."
+            if name == "search_news":
+                arguments["query"] = arguments.pop("q", arguments.get("query", ""))
+            arguments["source"] = "football" if name == "search_news" else "grok"
+            function["arguments"] = json.dumps(arguments, ensure_ascii=False)
+        function["name"] = "web_search"
+        canonical["function"] = function
+        result = await execute_tool_call_result(canonical, _legacy_context(ctx))
+        return result.content
+    if name not in {"get_arsenal_result", "get_pl_table", "get_arsenal_injuries", "get_football_knowledge", "get_group_members", "get_member_relations"}:
         return f"未知工具: {name}"
     from plugins.arteta_agent.context import PublicInformationContext, is_context_free_public_read
 
@@ -291,8 +316,6 @@ async def execute_tool_call(tc: dict, ctx=None) -> str:
         return await _get_pl_table()
     elif name == "get_arsenal_injuries":
         return await _get_arsenal_injuries()
-    elif name == "search_news":
-        return await _search_news(args.get("q", ""))
     elif name == "get_football_knowledge":
         return query_knowledge(args.get("topic", ""), max_chars=3000)
     elif name == "get_group_members":
@@ -327,8 +350,15 @@ async def run_tool_loop(user_messages: List[dict], ctx=None, policy_snapshot=Non
     ctx.extra["policy_request_snapshot"] = snapshot
     prepared = prepare_agent_run(user_messages, ctx, None, policy_snapshot=snapshot)
     prepared.policy_turn = policy_turn
-    with policy_write_scope(ctx, policy_turn.write_actions):
-        result = await _run_legacy_tool_loop(user_messages, ctx, snapshot, policy_turn)
+    from plugins.arteta_agent.service import complete_policy_turn
+
+    try:
+        with policy_write_scope(ctx, policy_turn.write_actions):
+            result = await _run_legacy_tool_loop(user_messages, ctx, snapshot, policy_turn)
+    except BaseException:
+        if not policy_turn.deferred:
+            await complete_policy_turn(ctx, snapshot, policy_turn)
+        raise
     return await complete_agent_run(result, ctx, prepared)
 
 
@@ -352,8 +382,11 @@ async def _run_legacy_tool_loop(user_messages, ctx, policy_snapshot, policy_turn
         from plugins.arteta_agent.tools import register_all_tools
 
         register_all_tools()
+        public_ctx = ctx
+        if decision.constraints.get("current_information_required"):
+            public_ctx = replace(ctx, extra=dict(ctx.extra or {}, public_information_only=True))
         return await run_agent_loop(
-            user_messages, ctx, DEEPSEEK_MODEL, DEEPSEEK_API_KEY,
+            user_messages, public_ctx, DEEPSEEK_MODEL, DEEPSEEK_API_KEY,
             api_url=DEEPSEEK_API_URL,
             temperature=temperature,
             policy_snapshot=policy_snapshot,
@@ -492,36 +525,11 @@ async def _get_arsenal_injuries() -> str:
         return f"[搜索失败]"
 
 
-async def _search_news(q: str) -> str:
-    """搜索最新新闻（英文搜索词）"""
-    if not HAS_WEB_SEARCH or not q:
-        return "搜索功能不可用或关键词为空。"
-
-    try:
-        from duckduckgo_search import DDGS
-
-        def _search():
-            with DDGS(headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"}) as ddgs:
-                return list(ddgs.text(q, max_results=5))
-
-        results = await asyncio.wait_for(
-            asyncio.get_event_loop().run_in_executor(None, _search),
-            timeout=5.0
-        )
-
-        snippets = []
-        for r in results:
-            t = r.get("title", "").strip()
-            b = r.get("body", "").strip()[:200]
-            if t or b:
-                snippets.append(f"• {t}：{b}" if t else f"• {b}")
-
-        return "\n".join(snippets) if snippets else "未找到相关信息。"
-    except asyncio.TimeoutError:
-        return "[搜索超时]"
-    except Exception as e:
-        print(f"[Tool Error] _search_news: {e}")
-        return "[搜索失败]"
+async def _search_news(q: str, ctx=None) -> str:
+    """Unadvertised adapter for callers using the old football search name."""
+    return await execute_tool_call({
+        "function": {"name": "search_news", "arguments": json.dumps({"q": q})},
+    }, ctx=ctx)
 
 
 async def _search_football_news(query: str, category=None, days: int = 14) -> str:

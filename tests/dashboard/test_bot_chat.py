@@ -283,6 +283,9 @@ async def test_bot_chat_service_strips_legacy_favor_marker_without_random_delta(
     monkeypatch.setenv("DEEPSEEK_API_KEY", "unit-test-deepseek")
 
     async def fake_tool_loop(messages, ctx=None):
+        assert ctx.group_id == "dashboard" and ctx.user_id == "dashboard-user"
+        assert ctx.bot is None and ctx.event is None and not ctx.is_admin
+        assert ctx.extra["public_information_only"] is True
         assert messages[-1] == {"role": "user", "content": "你好"}
         system_messages = [message for message in messages if message["role"] == "system"]
         assert len(system_messages) == 1
@@ -384,6 +387,10 @@ async def test_bot_chat_service_describes_uploaded_images(monkeypatch, tmp_path)
     captured_messages = {}
 
     async def fake_tool_loop(messages, ctx=None):
+        assert ctx.group_id == "g-img" and ctx.user_id == "u-img"
+        assert ctx.raw_message == "看看这个" and "测试图片" in ctx.image_analysis
+        assert ctx.bot is None and ctx.event is None and not ctx.is_admin
+        assert ctx.extra["public_information_only"] is True
         captured_messages["messages"] = messages
         return "看了你这张白板，理解了。"
 

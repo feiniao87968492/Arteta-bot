@@ -56,7 +56,7 @@ python tools/verify_features.py --suite agent_loop --case continues_after_unavai
 
 ## Appendix: Optional GrokSearch Backend
 
-`plugins/arteta_agent/tools/web_access.py` can use GrokSearch as the first backend for `web_search`, `web_fetch`, and `verify_recent_claim`. It also registers a standalone `grok_search` tool for Grok-only searches.
+`plugins/arteta_agent/tools/web_access.py` can use GrokSearch as the first backend for `web_search`, `web_fetch`, and `verify_recent_claim`. Search is advertised only as `web_search(query, source, domain, freshness, max_results)`; `grok_search` and `search_news` are unregistered compatibility adapters.
 
 For X/Twitter original posts, `fetch_x_post` can optionally use a separate authenticated browser bridge before public fallback paths. This is the recommended way to read posts that require login.
 
@@ -113,7 +113,7 @@ Security notes for the X bridge:
 
 When `ARTETA_GROKSEARCH_API_URL` and `ARTETA_GROKSEARCH_API_KEY` are both set, the Agent web tools try GrokSearch first:
 
-- `grok_search` posts to `<ARTETA_GROKSEARCH_API_URL>/web_search` only; it does not fall back to Bing/DuckDuckGo/Jina, so the model can explicitly choose a Grok-backed path for X/Twitter and high-freshness news checks
+- `web_search(source="grok")` and `web_search(source="x")` post to `<ARTETA_GROKSEARCH_API_URL>/web_search` only and fail closed without generic fallback; X additionally filters source URLs to X/Twitter domains
 - `web_search` posts to `<ARTETA_GROKSEARCH_API_URL>/web_search`; if the response only contains `session_id`, the bot follows with `<ARTETA_GROKSEARCH_API_URL>/get_sources`
 - `fetch_x_post` extracts the tweet/status id from `x.com` or `twitter.com`, tries the authenticated X bridge when configured, then the public syndication payload, then public X mirrors with author validation, then falls back to GrokSearch fetch, and returns a clear `[x-post-unavailable]` message when the original post text cannot be read
 - `web_fetch` posts to `<ARTETA_GROKSEARCH_API_URL>/web_fetch`
@@ -121,7 +121,7 @@ When `ARTETA_GROKSEARCH_API_URL` and `ARTETA_GROKSEARCH_API_KEY` are both set, t
 
 Security: `web_fetch`, `analyze_links`, Grok-backed source screenshots, and `read_document` reject loopback/private/link-local/internal hosts before fetching and re-check the final URL after redirects. Plain web/document fetches stream response bodies and stop buffering at their byte limits instead of downloading the full response first.
 
-If GrokSearch returns no usable result, times out, or raises an error, the existing Bing/DuckDuckGo/Jina fallback chain still runs. This keeps the bot usable when the optional backend is down.
+For generic/football search, if GrokSearch returns no usable result, times out, or raises an error, the existing Bing/DuckDuckGo/Jina fallback chain still runs. Strict X/Grok search never uses that fallback.
 
 GrokSearch itself is a separate Python 3.10+ FastMCP service. The bot runtime remains Python 3.8 compatible and does not import GrokSearch as a library.
 
@@ -133,9 +133,9 @@ The bridge can load `/opt/arteta_bot/.env.prod` directly through `ARTETA_ENV_FIL
 
 Bot-side observability: when `grok_search`, `web_search`, `web_fetch`, or `verify_recent_claim` returns data through the GrokSearch bridge, the tool observation starts with `[grok]`. Agent Trace also records this as `markers:[grok]`, without storing raw search results or secrets. If the final answer was produced after a `[grok]` observation, the planner prefixes the user-facing answer with `[grok]` as well, so rendered replies show the source path at the top instead of only inside trace details.
 
-Grok source screenshots: `grok_search`, Grok-backed `web_search`, and Grok-backed `verify_recent_claim` append a `[LinkSnapshotImage: ...]` artifact for the first safe, screenshotable source URL returned by GrokSearch. The screenshot is captured through the existing Playwright link snapshot path and is sent by `arteta_chat.py` after the main rendered reply. If the first source cannot be screenshotted, the tool tries the next source; if all screenshots fail, the Grok text result is still returned without blocking the reply.
+Unified `web_search` discovers sources without fetching or screenshotting result URLs. Fetch/snapshot capabilities remain separate and retain their destination checks. The strict Grok compatibility adapter delegates to unified search and does not create screenshots either.
 
-Prompt priority and routing: the Agent tool principles explicitly tell the model to prefer `grok_search` or `verify_recent_claim` for latest news, transfers, injuries, official announcements, X/Twitter/social posts, and recent circulating claims. In addition, `planner.detect_forced_web_verification_args()` identifies public current-fact football questions such as recent Arsenal transfer status, then chooses the first-hop tool from Behavior Policy key `route.public_current_fact.preferred_tool`. The default preferred tool is now `web_search`, which gives GrokSearch a bounded first hop and then falls back to Bing/DuckDuckGo/Jina. Supported preferred tools are `web_search`, `verify_recent_claim`, and `grok_search`; if the configured tool is unavailable or disabled, planner falls back through `web_search` / `verify_recent_claim` / `grok_search`. Natural-language instructions like "以后类似这种实事性的问题统一走grok-research" are parsed into this route policy. Local memory questions such as "what did you say earlier" remain routed through memory/recent-context tools. If a concrete X/Twitter status URL is known, the model should call `fetch_x_post` instead of generic `web_fetch`. `[x-post-unavailable]` is treated as unavailable evidence in trace and follow-up answer handling, not as a successful original-post read.
+Prompt priority and routing use canonical `web_search` arguments for current facts. Transfers/injuries/breaking news preserve strict Grok, and explicit X requests preserve `source="x"`, even when a stored route preference requests generic verification. The legacy `grok_search` route preference is normalized to strict unified search, not advertised as another tool. Generic routes can still prefer `verify_recent_claim`. Required current facts fail closed when no permitted verification route survives. Local memory questions remain on memory/recent-context tools. Concrete X status URLs use `fetch_x_post`; `[x-post-unavailable]` is unavailable evidence, not an original-post read.
 
 Compatibility notes: the HTTP bridge filters request fields against the installed upstream GrokSearch tool signature before invocation, because some GrokSearch versions accept `query/platform/model/extra_sources` but not the bot-side `max_results/freshness` fields. Bot-side parsing also accepts GrokSearch responses that return Markdown links in `content` with a `session_id` but no structured `sources` list, so X/Twitter citations such as `https://x.com/.../status/...` can still surface as `[grok]` search results.
 

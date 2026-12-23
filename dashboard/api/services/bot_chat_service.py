@@ -13,6 +13,7 @@ from fastapi import HTTPException
 from dashboard.api.config import REPO_ROOT, get_settings
 from dashboard.api.services.env_service import EnvService
 from dashboard.api.services.prompt_service import get_prompt
+from plugins.arteta_agent.context import ToolContext
 from plugins.arteta_agent.response.favorability import (
     evaluate_favorability,
     format_favorability_notice,
@@ -377,11 +378,10 @@ class BotChatService:
             raise HTTPException(status_code=400, detail="message or images required")
         level, favor = self._get_player_data(clean_user_id, clean_group_id, clean_nickname)
         messages = self._build_messages(clean_message, clean_group_id, clean_user_id, clean_nickname, level, favor, image_context=image_context)
-        from plugins.arteta_agent.context import ToolContext
-
         tool_context = ToolContext(
             bot=None, event=None, user_id=clean_user_id, group_id=clean_group_id,
             nickname=clean_nickname, raw_message=clean_message, is_group=False,
+            image_analysis=image_context,
             is_admin=False, extra={"public_information_only": True},
         )
         answer = await run_tool_loop(messages, ctx=tool_context)

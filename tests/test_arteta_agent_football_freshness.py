@@ -5,7 +5,7 @@ from plugins.arteta_agent.context import ToolContext
 from plugins.arteta_agent.result import TOOL_STATUS_OK, TOOL_STATUS_TIMEOUT, TOOL_STATUS_UNAVAILABLE, ToolResult
 
 
-WEB_TOOLS = {"grok_search", "verify_recent_claim", "web_search", "fetch_x_post", "web_fetch"}
+WEB_TOOLS = {"verify_recent_claim", "web_search", "fetch_x_post", "web_fetch"}
 
 
 def make_context(**kwargs):
@@ -245,7 +245,7 @@ def test_required_current_information_tool_timeout_blocks_model_fallback():
 
     async def fake_execute(tool_call, ctx):
         return ToolResult(
-            name="grok_search",
+            name="web_search",
             permission="safe_read",
             status=TOOL_STATUS_TIMEOUT,
             content="[GrokSearchTimeout] search timed out",
@@ -271,7 +271,7 @@ def test_required_current_information_tool_timeout_blocks_model_fallback():
         initial_tool_calls=[{
             "id": "planned-grok-search-1",
             "type": "function",
-            "function": {"name": "grok_search", "arguments": json.dumps({"query": "Bukayo Saka absent Arsenal"})},
+            "function": {"name": "web_search", "arguments": json.dumps({"query": "Bukayo Saka absent Arsenal"})},
         }],
     ))
 
@@ -287,7 +287,7 @@ def test_required_current_information_tool_unavailable_blocks_model_fallback():
 
     async def fake_execute(tool_call, ctx):
         return ToolResult(
-            name="grok_search",
+            name="web_search",
             permission="safe_read",
             status=TOOL_STATUS_UNAVAILABLE,
             content="no reliable source",
@@ -313,7 +313,7 @@ def test_required_current_information_tool_unavailable_blocks_model_fallback():
         initial_tool_calls=[{
             "id": "planned-grok-search-1",
             "type": "function",
-            "function": {"name": "grok_search", "arguments": json.dumps({"query": "Arsenal transfer latest"})},
+            "function": {"name": "web_search", "arguments": json.dumps({"query": "Arsenal transfer latest"})},
         }],
     ))
 
@@ -370,7 +370,7 @@ def test_required_current_information_tool_success_allows_model_answer():
 
     async def fake_execute(tool_call, ctx):
         return ToolResult(
-            name="grok_search",
+            name="web_search",
             permission="safe_read",
             status=TOOL_STATUS_OK,
             content="source result says Saka has a knock",
@@ -396,7 +396,7 @@ def test_required_current_information_tool_success_allows_model_answer():
         initial_tool_calls=[{
             "id": "planned-grok-search-1",
             "type": "function",
-            "function": {"name": "grok_search", "arguments": json.dumps({"query": "Bukayo Saka absent Arsenal"})},
+            "function": {"name": "web_search", "arguments": json.dumps({"query": "Bukayo Saka absent Arsenal"})},
         }],
     ))
 
@@ -452,7 +452,7 @@ def test_fresh_local_football_knowledge_skips_web_fallback():
             {
                 "id": "planned-grok-search-2",
                 "type": "function",
-                "function": {"name": "grok_search", "arguments": json.dumps({"query": "Saka injury"})},
+                "function": {"name": "web_search", "arguments": json.dumps({"query": "Saka injury"})},
             },
         ],
     ))
@@ -514,13 +514,13 @@ def test_miss_local_football_knowledge_continues_to_web_fallback():
             {
                 "id": "planned-grok-search-2",
                 "type": "function",
-                "function": {"name": "grok_search", "arguments": json.dumps({"query": "Saka injury"})},
+                "function": {"name": "web_search", "arguments": json.dumps({"query": "Saka injury"})},
             },
         ],
     ))
 
     assert result.stop_reason == "final"
-    assert calls == ["query_current_football_knowledge", "grok_search"]
+    assert calls == ["query_current_football_knowledge", "web_search"]
 
 
 def test_implicit_current_football_questions_pass_activation_candidate_gate():

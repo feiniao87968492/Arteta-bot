@@ -60,10 +60,11 @@ def test_breaking_transfer_prefers_grok_when_configured():
 
     ctx = make_context(raw_message="这笔转会到底成没成")
     decision = route_message([{"role": "user", "content": "这笔转会到底成没成"}], ctx)
-    plan = build_plan(decision, ctx, is_tool_available=lambda name: name == "grok_search")
+    plan = build_plan(decision, ctx, is_tool_available=lambda name: name == "web_search")
 
     assert decision.freshness.intent == "transfer_status"
-    assert tool_names(plan) == ["grok_search"]
+    assert tool_names(plan) == ["web_search"]
+    assert plan.required_tools[0].arguments["source"] == "grok"
     assert plan.required_tools[0].arguments["freshness"] == "recent"
     assert plan.required_tools[0].arguments["max_results"] == 5
 

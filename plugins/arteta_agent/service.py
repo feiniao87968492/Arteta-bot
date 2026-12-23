@@ -27,7 +27,7 @@ from .policy import store
 from .policy.io import read_policy
 from .policy.write_guard import WriteGuard, guarded_write
 from .registry import get_tool, list_enabled_tools
-from .response.composer import compose_final_response, compose_trace_response
+from .response.composer import compose_final_response, compose_trace_response, compose_current_information_unavailable_response
 from .response.contract import append_reply_contract, effective_temperature
 from .runtime.confirmation import (
     detect_pending_action_confirmation_id,
@@ -329,7 +329,9 @@ async def _run_agent_request(request: AgentRequest) -> str:
     schema_excluded_tools = set(disabled_tools) | detect_contextual_tool_exclusions(state, ctx)
 
     route_decision = route_message(state, ctx)
-    is_tool_available = lambda name: get_tool(name) is not None
+    def is_tool_available(name):
+        spec = get_tool(name)
+        return bool(spec is not None and spec.enabled and spec.permission in allowed)
     with policy_read_snapshot(policy_snapshot):
         initial_plan = build_plan(
             route_decision,
@@ -340,6 +342,11 @@ async def _run_agent_request(request: AgentRequest) -> str:
     planned_initial_calls = initial_tool_calls_from_plan(initial_plan, disabled_tools, is_tool_available)
     planned_tool_dependencies = initial_tool_dependencies_from_plan(initial_plan, planned_initial_calls)
     required_current_call_ids = required_current_information_call_ids(initial_plan, planned_initial_calls)
+    if initial_plan.constraints.get("current_information_required") and (
+        initial_plan.constraints.get("required_current_information_unavailable")
+        or not required_current_call_ids
+    ):
+        return await complete_agent_run(compose_current_information_unavailable_response(), ctx, prepared)
     if planned_initial_calls and should_execute_initial_plan(initial_plan, disabled_tools, is_tool_available):
         initial_result = await run_runtime_loop_from_state(
             state,

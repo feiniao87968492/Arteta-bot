@@ -205,8 +205,8 @@ def test_agent_loop_executes_multi_intent_memory_and_web_plan(monkeypatch):
         executed.append(("query_group_memory", query))
         return "memory says old prediction"
 
-    async def grok_handler(ctx: ToolContext, query: str, freshness: str = "recent", max_results: int = 5):
-        executed.append(("grok_search", query))
+    async def grok_handler(ctx: ToolContext, query: str, freshness: str = "recent", max_results: int = 5, source: str = "auto"):
+        executed.append(("web_search", query))
         return "latest result verified"
 
     register_tool(ToolSpec(
@@ -217,7 +217,7 @@ def test_agent_loop_executes_multi_intent_memory_and_web_plan(monkeypatch):
         permission="safe_read",
     ))
     register_tool(ToolSpec(
-        "grok_search",
+        "web_search",
         "research",
         {
             "type": "object",
@@ -225,6 +225,7 @@ def test_agent_loop_executes_multi_intent_memory_and_web_plan(monkeypatch):
                 "query": {"type": "string"},
                 "freshness": {"type": "string"},
                 "max_results": {"type": "integer"},
+                "source": {"type": "string"},
             },
             "required": ["query"],
         },
@@ -248,8 +249,8 @@ def test_agent_loop_executes_multi_intent_memory_and_web_plan(monkeypatch):
     ))
 
     assert result == "combined answer"
-    assert [name for name, _value in executed] == ["query_group_memory", "grok_search"]
-    assert [item["name"] for item in trace["tools"][:2]] == ["query_group_memory", "grok_search"]
+    assert [name for name, _value in executed] == ["query_group_memory", "web_search"]
+    assert [item["name"] for item in trace["tools"][:2]] == ["query_group_memory", "web_search"]
 
 
 def test_plan_builder_applies_public_current_fact_route_policy(tmp_path, monkeypatch):
@@ -267,13 +268,13 @@ def test_plan_builder_applies_public_current_fact_route_policy(tmp_path, monkeyp
         reason="prefer verifier for current facts",
     )
 
-    messages = [{"role": "user", "content": "latest Arsenal transfer news"}]
+    messages = [{"role": "user", "content": "塔子你了解西班牙和比利时最近的一场比赛吗"}]
     decision = route_message(messages, make_context(group_id="group-1"))
     plan = build_plan(decision, make_context(group_id="group-1"))
 
     assert tool_names(plan) == ["verify_recent_claim"]
     assert plan.required_tools[0].arguments == {
-        "claim": "latest Arsenal transfer news",
+        "claim": "塔子你了解西班牙和比利时最近的一场比赛吗 latest match result scorers",
         "preferred_sources": "",
         "max_results": 5,
     }
@@ -294,6 +295,7 @@ def test_plan_builder_routes_recent_team_match_questions_to_web_search(tmp_path,
     assert tool_names(plan) == ["web_search"]
     assert plan.required_tools[0].arguments == {
         "query": "塔子你了解西班牙和比利时最近的一场比赛吗 latest match result scorers",
+        "source": "football",
         "freshness": "recent",
         "max_results": 5,
     }
@@ -365,7 +367,7 @@ def test_agent_loop_executes_single_current_fact_plan_before_legacy_forced_web(m
     monkeypatch.setattr(planner, "call_llm_with_tools", fake_call)
 
     result = __import__("asyncio").run(planner.run_agent_loop(
-        [{"role": "user", "content": "latest Arsenal transfer news"}],
+        [{"role": "user", "content": "塔子你了解西班牙和比利时最近的一场比赛吗"}],
         make_context(group_id="group-1", extra={"agent_trace": trace}),
         "model",
         "key",
@@ -374,7 +376,7 @@ def test_agent_loop_executes_single_current_fact_plan_before_legacy_forced_web(m
     ))
 
     assert result == "verified answer"
-    assert executed == [("verify_recent_claim", "latest Arsenal transfer news", "", 5)]
+    assert executed == [("verify_recent_claim", "塔子你了解西班牙和比利时最近的一场比赛吗 latest match result scorers", "", 5)]
     assert trace["tools"][0]["name"] == "verify_recent_claim"
 
 
@@ -392,7 +394,7 @@ def test_plan_builder_selects_available_public_current_fact_fallback_tool(tmp_pa
         reason="prefer verifier for current facts",
     )
 
-    available = {"grok_search"}
+    available = {"web_search"}
     planned = build_public_current_fact_planned_call(
         make_context(group_id="group-1"),
         {"query": "Arsenal latest injury news", "freshness": "recent", "max_results": 4},
@@ -401,7 +403,7 @@ def test_plan_builder_selects_available_public_current_fact_fallback_tool(tmp_pa
     )
 
     assert planned is not None
-    assert planned.name == "grok_search"
+    assert planned.name == "web_search"
     assert planned.arguments == {
         "query": "Arsenal latest injury news",
         "freshness": "recent",

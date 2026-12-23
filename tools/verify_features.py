@@ -725,12 +725,14 @@ def agent_registry_has_tools(ctx: RunContext) -> CaseResult:
         "get_arsenal_result",
         "get_pl_table",
         "get_arsenal_injuries",
-        "search_news",
         "get_football_knowledge",
         "get_group_members",
         "get_member_relations",
     ]
     missing = [name for name in expected if name not in names]
+    retired = [name for name in ("search_news", "grok_search", "search_football_news") if name in names]
+    if retired:
+        return fail_result("agent_registry", "registry_has_tools", "Retired search tools advertised", start, details={"names": names})
     if missing:
         return fail_result("agent_registry", "registry_has_tools", "Missing tools: %s" % ", ".join(missing), start, details={"names": names})
     return pass_result("agent_registry", "registry_has_tools", "Agent registry exposes %s phase-1 tools" % len(names), start, details={"names": names})
@@ -744,7 +746,7 @@ def agent_registry_phase2_read_tools(ctx: RunContext) -> CaseResult:
     tools.register_phase2_tools()
     specs = {spec.name: spec for spec in registry.list_enabled_tools()}
     expected = [
-        "search_football_news",
+        "query_current_football_knowledge",
         "get_user_profile",
         "get_current_user_profile",
         "query_group_memory",
@@ -757,13 +759,14 @@ def agent_registry_phase2_read_tools(ctx: RunContext) -> CaseResult:
     ]
     missing = [name for name in expected if name not in specs]
     unsafe = [name for name in expected if name in specs and specs[name].permission != "safe_read"]
-    if missing or unsafe:
+    retired = [name for name in ("search_news", "grok_search", "search_football_news") if name in specs]
+    if missing or unsafe or retired:
         return fail_result(
             "agent_registry",
             "phase2_read_tools",
             "Phase-2 read tools are missing or have unsafe permissions",
             start,
-            details={"missing": missing, "unsafe": unsafe, "registered": sorted(specs.keys())},
+            details={"missing": missing, "unsafe": unsafe, "retired": retired, "registered": sorted(specs.keys())},
         )
     return pass_result(
         "agent_registry",
@@ -1769,7 +1772,7 @@ def agent_loop_allows_llm_to_choose_web_verification_tool(ctx: RunContext) -> Ca
     try:
         planner.call_llm_with_tools = fake_call
         result = asyncio.run(planner.run_agent_loop(
-            [{"role": "user", "content": "查一下 2026 年阿森纳最新转会新闻"}],
+            [{"role": "user", "content": "请用网页工具核验我接下来提供的公开说法"}],
             tool_ctx,
             "model",
             "key",

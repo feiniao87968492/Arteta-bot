@@ -142,7 +142,8 @@ def test_web_tool_registration_has_schema_bounds_and_explicit_parallel_metadata(
     register_phase2_tools()
     tools = {tool.name: tool for tool in list_enabled_tools()}
 
-    for name in ("grok_search", "web_search"):
+    assert "grok_search" not in tools
+    for name in ("web_search",):
         query_schema = tools[name].parameters["properties"]["query"]
         max_results_schema = tools[name].parameters["properties"]["max_results"]
         assert tools[name].parameters["additionalProperties"] is False

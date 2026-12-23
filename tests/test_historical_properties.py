@@ -83,15 +83,19 @@ def test_bing_redirect_cannot_introduce_private_result(address):
 
 @given(
     question=st.sampled_from(["萨卡怎么没上", "阿森纳下一场踢谁", "阿森纳想买谁", "阿森纳最近一场比分"]),
-    available=st.sets(st.sampled_from(["web_search", "grok_search", "verify_recent_claim"]), min_size=1),
+    available=st.sets(st.sampled_from(["web_search", "verify_recent_claim"]), min_size=1),
 )
-def test_current_football_fact_always_has_available_verification(question, available):
+def test_current_football_fact_has_available_verification_or_fails_closed(question, available):
     ctx = ToolContext(bot=None, event=None, user_id="u", group_id="g", raw_message=question)
     route = route_message([{"role": "user", "content": question}], ctx)
     plan = build_plan(route, ctx, is_tool_available=lambda name: name in available)
     assert plan.constraints.get("current_information_required") is True
-    assert plan.required_tools
-    assert all(tool.name in available for tool in plan.required_tools)
+    if plan.required_tools:
+        assert all(tool.name in available for tool in plan.required_tools)
+    else:
+        assert plan.constraints["required_current_information_unavailable"] is True
+        assert "web_search" not in available
+        assert any(call.arguments.get("source") in {"grok", "x"} for call in route.required_tools)
 
 
 @given(home=st.integers(0, 20), away=st.integers(0, 20))
@@ -522,48 +526,22 @@ def test_weekly_color_markers_are_balanced_on_each_line(parts):
 
 @given(text=st.text(), timeout=st.booleans(), enabled=st.booleans())
 def test_legacy_news_search_enforces_timeout_and_handles_unavailable_sources(text, timeout, enabled):
-    timeouts = []
+    calls = []
+    content = "[搜索超时]" if timeout else "• title：body https://public.example/news"
+    ctx = ToolContext(bot=None, event=None, user_id="actual-user", group_id="actual-group")
 
-    class DDGS:
-        def __init__(self, **kwargs):
-            pass
+    async def guarded_dispatch(call, ctx=None):
+        arguments = json.loads(call["function"]["arguments"])
+        calls.append((call["function"]["name"], arguments, ctx))
+        return content
 
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def text(self, *args, **kwargs):
-            return [{"title": "title", "body": "body"}]
-
-    def execute(pool, function):
-        future = asyncio.get_running_loop().create_future()
-        future.set_result(function())
-        return future
-
-    async def wait_for(future, timeout):
-        timeouts.append(timeout)
-        if timeout_flag:
-            future.cancel()
-            raise asyncio.TimeoutError()
-        return await future
-
-    timeout_flag = timeout
     namespace = selected_functions("plugins/arteta_tools.py", ["_search_news"], {
-        "HAS_WEB_SEARCH": enabled, "asyncio": SimpleNamespace(
-            wait_for=wait_for, TimeoutError=asyncio.TimeoutError,
-            get_event_loop=lambda: SimpleNamespace(run_in_executor=execute),
-        ),
+        "HAS_WEB_SEARCH": enabled, "json": json, "execute_tool_call": guarded_dispatch,
     })
-    with patch.dict(sys.modules, {"duckduckgo_search": SimpleNamespace(DDGS=DDGS)}):
-        result = asyncio.run(namespace["_search_news"](text))
-    if not enabled or not text:
-        assert timeouts == []
-        assert result == "搜索功能不可用或关键词为空。"
-    else:
-        assert timeouts == [5.0]
-        assert result == ("[搜索超时]" if timeout else "• title：body")
+    result = asyncio.run(namespace["_search_news"](text, ctx=ctx))
+    assert result == content
+    assert calls == [("search_news", {"q": text}, ctx)]
+    assert result == content
 
 
 @given(text=st.text(), value=st.booleans(), scale=st.floats(min_value=.1, max_value=10, allow_nan=False))
