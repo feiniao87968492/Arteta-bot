@@ -28,6 +28,14 @@ OPERATIONAL_KEYS = {
     "reports.daily.draft_only", "reports.weekly.draft_only", "entertainment.enabled",
     "entertainment.oaths.enabled", "entertainment.likes.enabled", "entertainment.poke.enabled",
 }
+REPORT_POLICY_KEYS = frozenset((
+    "reports.daily.subscribed", "reports.daily.draft_only",
+    "reports.weekly.subscribed", "reports.weekly.draft_only",
+))
+ENTERTAINMENT_POLICY_KEYS = frozenset((
+    "entertainment.enabled", "entertainment.oaths.enabled",
+    "entertainment.likes.enabled", "entertainment.poke.enabled",
+))
 BOOLEAN_POLICY_KEYS = frozenset({
     "emoji.enabled", "progress.enabled", "progress.show_observations", "trace.enabled",
 })
@@ -545,6 +553,8 @@ def set_group_policy(group_id: str, key: str, value: Any, mode=None, ttl_turns=N
                      renew=False, write_guard=None) -> Dict[str, Any]:
     renew = validate_policy_renewal(renew, ttl_turns)
     key = validate_policy_key(key)
+    if key in ENTERTAINMENT_POLICY_KEYS | REPORT_POLICY_KEYS and _group_id(group_id) == "global":
+        raise ValueError("operational policy requires a group")
     value = _normalize_value(key, value)
     preserve_mode = mode is None
     mode = _normalize_mode(mode)

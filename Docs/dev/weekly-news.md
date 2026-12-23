@@ -1,11 +1,19 @@
 # 阿森纳周报模块 — 技术文档
 
+> Task10 更新：以下保留原抓取与模型链路背景；当前订阅/草稿/发布语义以
+> [simplification-10-reports.md](simplification-10-reports.md) 为准。
+> 定时周报默认不订阅，仅明确订阅的群参与；仅草稿设置不发送也不更新共享知识库。
+> `/周报` 仅当前群生成并发布，`/周报 草稿` 只保存，`/周报 发布`
+> 发送本群已存草稿。旧 `publish_to_groups` 现为订阅受控适配器，不能隐式全群广播。
+> 正式发布前必须原子保存知识库成功；多 Bot 成员关系合并后每群只选一个成员 Bot，
+> 发送使用统一的逐段权限复查 helper。
+
 > 周报模型调用现统一走 Magpie `group/artetabot`，不再读取独立 DeepSeek
 > 密钥和模型。接入配置见 [模型路由说明](dashboard-provider-configuration.md)。
 
 ## 1. 背景
 
-阿森纳周报（arteta_weekly）是机器人的核心功能模块之一。该模块每周一自动爬取多家体育媒体的阿森纳相关新闻，调用 DeepSeek 大语言模型生成阿尔特塔（Arteta）更衣室讲话风格的周报，将周报写入知识库供后续检索使用，并渲染为图片发布到所有 QQ 群。
+阿森纳周报（arteta_weekly）每周一抓取阿森纳相关新闻并通过 Magpie 生成周报，为已订阅的群保存草稿。符合发布条件的群可收到周报，首次发送前更新共享知识库。
 
 功能入口位于 `plugins/arteta_weekly.py`，约 440 行。通过 NoneBot 的 `on_command` 和 `APScheduler` 实现手动触发与定时任务。
 
@@ -58,8 +66,7 @@
 
 ### generate_weekly_report(articles)
 
-- 模型: `gpt-5.5`
-- API: `https://www.boxying.com/v1/chat/completions`
+- 模型入口：Magpie `group/artetabot`
 - 参数: temperature 0.7, max_tokens 2500
 - 重试: 最多 2 次，首次失败后 sleep 3 秒再试
 - 系统提示词 (`WEEKLY_PROMPT`):
@@ -78,7 +85,7 @@
 
 ## 4. 知识库注入
 
-### save_to_knowledge_base(report)
+### save_to_knowledge_base(draft)
 
 - 写入路径: `knowledge_base/weekly-news.md`
 - 内容格式:
@@ -88,7 +95,7 @@
   ## 本周新闻
   [LLM 生成的报告正文]
   ```
-- ISO 周数由 `date.today().isocalendar()[1]` 计算
+- ISO 周数和生成时间取自草稿生成时刻。原子替换在 SQLite 写锁内检查现有版本。
 - 自动创建 `knowledge_base/` 目录（如果不存在）
 
 ### 缓存失效
@@ -99,18 +106,8 @@
 
 ## 5. 发布流程
 
-### publish_to_groups(report, group_ids=None)
-
-发布流程分为三步:
-
-1. **构建消息文本**: 拼接带颜色标签的头信息 + 报告正文
-2. **确定目标群**:
-   - `group_ids` 不为 None: 只发送到指定群列表（手动触发场景）
-   - `group_ids` 为 None: 遍历所有 bot 实例，调用 `get_group_list` 获取全部群（定时任务场景）
-3. **渲染与发送**:
-   - 调用 `text_to_tactical_board(final_text)` 渲染为图片（来自 `plugins/arteta_render`）
-   - 遍历所有目标群，调用 `send_group_msg` 发送图片
-   - **降级方案**: 如果图片渲染失败（如颜色标签解析异常），自动降级为纯文本发送，去除 `[red]`、`[blue]`、`*` 等标记，截取前 2000 字符
+`publish_to_groups()` 为每个符合订阅条件的群使用一个成员 Bot。有手动授权上下文时只处理当前群。
+发送每段之前复查电源和该路径的发布权限。使用统一 Cream 发送入口，缺少共享入口时发送分段纯文本。
 
 ---
 
@@ -123,12 +120,9 @@
 - 宽容时间: `misfire_grace_time=300` 秒（任务延迟 5 分钟内仍执行）
 - 开关: 由配置项 `weekly_news_enabled` 控制（默认 true）
 - 流程:
-  1. 调用 `_generate_and_save()` — 抓取新闻 -> 生成周报 -> 写入知识库 -> 清除缓存
-  2. 如果生成成功，调用 `publish_to_groups(report)` 发送到所有群
-
-### _generate_and_save()
-
-内部辅助函数，封装了"获取新闻 → 生成周报 → 保存知识库 → 清除缓存"的完整链路。任一环节失败（无新闻、LLM 返回空）则返回 None，调用方据此决定是否继续发送。
+  1. 确定订阅群和在线成员 Bot，抓取文章并生成一份周报。
+  2. 在一个事务中保存仍订阅群的草稿。
+  3. 首次发送前更新共享知识及缓存，发送期间继续复查权限。
 
 ---
 
@@ -137,15 +131,10 @@
 ### 命令: `/周报` / `/weekly` / `/weeklynews`
 
 - 注册方式: `on_command("周报", aliases={"weekly", "weeklynews"})`
-- 权限: 仅管理员可用（QQ: 2648955710）
+- 权限：机器人管理员、配置的超级用户和当前群管理员或群主。
 - 非管理员回复: "只有教练组可以手动发布周报！"
 
-手动触发流程:
-
-1. 回复 "开始爬取新闻生成周报，请稍候..."
-2. 调用 `_generate_and_save()` 完整链路
-3. 调用 `publish_to_groups(report, group_ids=[event.group_id])` — 仅发送到**当前群**（区别于定时任务的全局发送）
-4. 成功回复 "周报已生成！"，失败回复 "周报生成失败，请检查日志。"
+无参数时生成并发布到当前群。`草稿` 只生成并保存。`发布` 使用本群保存的草稿，早于共享知识版本的草稿无法发布。
 
 ---
 
